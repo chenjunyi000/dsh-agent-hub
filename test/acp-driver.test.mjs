@@ -1282,9 +1282,11 @@ test('held steers go out as the next prompt and keep the run open', async () => 
     session: { sessionId: 'remote', modes: { currentModeId: 'agent', availableModes: [{ id: 'agent', name: 'Agent' }] } },
     script: (frame) => frame.method === 'session/prompt',
   }));
-  const driver = turn(agent, { harness: 'antigravity', sandbox: 'read-only' });
+  const images = Object.freeze([{ type: 'image', mimeType: 'image/png', data: 'fixture' }]);
+  const driver = turn(agent, { harness: 'antigravity', sandbox: 'read-only', images });
   const collected = collect(driver);
   await until(() => promptsOf(agent).length === 1, 'the opening prompt was not sent');
+  assert.deepEqual(promptsOf(agent)[0].params.prompt[0], images[0]);
   assert.equal(driver.steer({ id: 's1', text: '  use the parser  ' }).mode, 'next-turn');
   assert.equal(driver.steer({ id: 's2', text: 'and add tests' }).ok, true);
   assert.equal(promptsOf(agent).length, 1, 'a harness that takes no input mid-turn is written nothing');
@@ -1294,6 +1296,8 @@ test('held steers go out as the next prompt and keep the run open', async () => 
   assert.equal(next.params.sessionId, 'remote');
   const text = next.params.prompt[0].text;
   assert.ok(text.startsWith(READ_ONLY_PLAN_PREFIX) && text.endsWith('use the parser\n\nand add tests'), text);
+  assert.equal(promptsOf(agent)[1].params.prompt.some(block => block.type === 'image'), false);
+  assert.equal(images.length, 1, 'the caller retains its attachment array');
   answer(agent, 1, END_TURN);
   const { events, end } = await collected;
   assert.deepEqual(pick(end.result, RESULT), { ok: true, error: null, cancelled: false, timedOut: false, sessionId: 'remote' });

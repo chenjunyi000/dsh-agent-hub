@@ -92,7 +92,7 @@
 
 本轮已在正式桌面核对 Pi 侧栏所列的两项本机模型。Codex 项目技能已走通流程预检及实际执行，原生输入包含技能文件和调用参数。详见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证) 和 [Pi 桌面截图](picker-pi-dark.png)。
 
-当前工作区实测 1558 项测试，1555 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 155 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse 和 OpenCode 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+当前工作区实测 1558 项测试，1555 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 155 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 

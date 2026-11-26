@@ -895,6 +895,7 @@ export function startAcpTurn(options = {}) {
     return [{ name, type, url, headers }];
   }
   const images = Array.isArray(options.images) ? options.images.filter(isRecord) : [];
+  const hadImages = images.length > 0;
   const model = typeof options.model === 'string' ? options.model : '';
   const effort = typeof options.effort === 'string' ? options.effort : null;
   const signal = options.signal ?? null;
@@ -976,7 +977,7 @@ export function startAcpTurn(options = {}) {
       // Kimi reports model-level image capability failures in ACP error data:
       // that reason is kept instead of only "Internal error".
       const data = isRecord(error) ? error.data : null;
-      if (images.length > 0 && isRecord(data) && typeof data.error === 'string') {
+      if (hadImages && isRecord(data) && typeof data.error === 'string') {
         return `Kimi could not process the screenshot: ${Array.from(data.error).slice(0, 4000).join('')}`;
       }
       return field(error, 'message') || 'Kimi request failed; run kimi login if authentication is required';
@@ -1394,7 +1395,8 @@ export function startAcpTurn(options = {}) {
 
   /** `providers.rs::prompt_content`: the screenshots first, then the text, with the plan prefix where plan mode is enforced here. */
   function promptContent(body = typeof options.prompt === 'string' ? options.prompt : '') {
-    const content = [...images];
+    // Only the opening request owns these attachments (providers.rs::prompt_content).
+    const content = images.splice(0);
     let text = body;
     if ((PLAN_PREFIX_HARNESSES.includes(harness) || protocol.planFallback) && protocol.mode === 'plan' && text.trim() !== '') {
       text = `${READ_ONLY_PLAN_PREFIX}\n\n${text}`;

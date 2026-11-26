@@ -1939,7 +1939,10 @@ test('A question of a harness goes to DSH\'s question card for the session\'s ag
   assert.equal(started.at(-1).askQuestions, null);
 });
 
-test('New images are delivered to supported harnesses and fail before startup otherwise', async () => {
+test('New images are delivered to supported harnesses and fail before startup otherwise', async (t) => {
+  const imageDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-engine-images-'));
+  t.after(() => fs.rmSync(imageDirectory, { recursive: true, force: true }));
+  t.mock.method(os, 'tmpdir', () => imageDirectory);
   // engine.js `turnImages` with `images.js`: what DSH stored for a message (`ctx.attachments`) becomes the CLI's image
   // blocks, in the reference's shapes (`providers/attachments.rs` `load`).
   const started = [];
