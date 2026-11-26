@@ -854,6 +854,16 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
     return clone(next);
   }
 
+  function settledWorkersForLead(sessionId) {
+    const settled = [];
+    for (const worker of state.workers) {
+      if (worker.leadSessionId !== sessionId) continue;
+      const status = { idle: 'completed', failed: 'failed', cancelled: 'stopped' }[worker.status];
+      if (status) settled.push({ sessionId: worker.id, workerId: worker.id, name: worker.name, status });
+    }
+    return settled;
+  }
+
   function listWorkers(limit = 30) {
     const count = Math.max(1, Math.min(Number(limit) || 30, 60));
     return clone(state.workers.slice(-count).reverse());
@@ -1101,6 +1111,7 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
     upsertWorker,
     updateWorker,
     listWorkers,
+    settledWorkersForLead,
     removeWorker,
     recordArchitectRun,
     listArchitectRuns,

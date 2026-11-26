@@ -1,3 +1,4 @@
+import { trackFiles, trackingTool } from './turn-file-tools.js';
 import { createMcp } from './mcp.js';
 import { ACP_LAUNCH } from './acp-harnesses.js';
 
@@ -18,17 +19,22 @@ export function supportsTurnMcp(harness) {
  * Each CLI invocation gets its own loopback connection. Its workspace and
  * catalog are fixed by the host, and the bearer expires when the turn ends.
  */
-export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools = READ_TOOLS, dynamic = false, turnAgent = null, beginWorkerReview = null, architectScope = null }) {
+export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools = READ_TOOLS, dynamic = false, turnAgent = null, tracking = null, beginWorkerReview = null, architectScope = null }) {
   if (!(mcp?.tools instanceof Map)) return null;
   const writable = ['workspace-write', 'danger-full-access'].includes(sandbox);
   const allowed = allowedTools ? new Set(allowedTools) : null;
-  const catalog = [...mcp.tools.keys()].filter((name) => name !== 'agent_hub_architect_start'
+  const registry = new Map(mcp.tools);
+  if (writable && tracking) {
+    registry.set(trackFiles, trackingTool(tracking.report));
+    allowed?.add(trackFiles);
+  }
+  const catalog = [...registry.keys()].filter((name) => name !== 'agent_hub_architect_start'
     && (!allowed || allowed.has(name)));
   const readable = new Set(readTools);
   const tools = writable ? catalog : catalog.filter((name) => readable.has(name));
   if (tools.length === 0) return null;
   const bridge = createMcp({
-    tools: mcp.tools,
+    tools: registry,
     allowedTools: tools,
     turnCwd: cwd || process.cwd(),
     turnAgent,
@@ -42,7 +48,7 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
       required: writable,
       tools,
       dynamicTools: catalog.map((name) => {
-        const definition = mcp.tools.get(name);
+        const definition = registry.get(name);
         return {
           type: 'function', name, description: definition.description ?? '',
           inputSchema: definition.parameters ?? { type: 'object', properties: {} },

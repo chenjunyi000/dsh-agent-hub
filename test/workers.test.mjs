@@ -576,3 +576,43 @@ test('a legacy worker record without mcp/extraArgs loads and runs byte-identical
   assert.equal('extraArgs' in calls[1], false);
   assert.equal('mcp' in workers.read(legacy.id), false);
 });
+
+test('worker reports pre-write batches over its scoped bridge and captures independent native file edits', async t => {
+  const { createTurnChanges } = await import('../src/turn-changes.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-worker-capture-'));
+  const changes = createTurnChanges({ directory: dir });
+  t.after(async () => { await changes.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const cwd = path.join(dir, 'project');
+  fs.mkdirSync(cwd);
+  const write = (file, value) => fs.writeFileSync(path.join(cwd, file), value);
+  write('before.txt', 'before\n');
+  const { workers } = fixture({
+    turnChanges: changes,
+    openHostTools: (_entry, worker, _record, _runId, tracking) => openTurnMcp({
+      mcp: { tools: new Map() }, cwd: worker.cwd, sandbox: 'workspace-write', dynamic: true, tracking,
+    }),
+    runner: { async run(input) {
+      const report = (args, callId) => input.mcpServer.call({ tool: 'pandacode_track_files', arguments: args, callId });
+      const { captureId } = await report({ action: 'begin', paths: ['before.txt'] }, 'first');
+      await input.onToolActivity({ type: 'tool-start', callId: 'covered', name: 'Write', input: { file_path: 'before.txt' } });
+      write('before.txt', 'after\n');
+      await input.onToolActivity({ type: 'tool-end', callId: 'covered' });
+      await report({ action: 'complete', paths: ['before.txt'], captureId }, 'second');
+      await input.onToolActivity({ type: 'tool-start', callId: 'native', name: 'Edit', input: {
+        type: 'fileChange', changes: [{ path: 'native.txt', kind: { type: 'add' } }],
+      } });
+      write('native.txt', 'native\n');
+      write('unreported.txt', 'unrelated\n');
+      await input.onToolActivity({ type: 'tool-end', callId: 'native' });
+      return { ok: true, output: 'done', sessionId: 'native-id' };
+    } },
+  });
+  const worker = await workers.start({ agent: 'codex', cwd, prompt: 'edit files', approval: 'auto', leadSessionId: 'lead' });
+  assert.equal(worker.status, 'idle', worker.lastOutput);
+  const [summary] = await changes.list({ sessionId: worker.id });
+  assert.equal(summary.concurrent, false);
+  assert.deepEqual(summary.files.map(file => file.path).sort(), ['before.txt', 'native.txt']);
+  const diff = await changes.detail({ sessionId: worker.id, id: summary.id, path: 'before.txt' });
+  assert.match(diff.patch, /-before/);
+  assert.match(diff.patch, /\+after/);
+});

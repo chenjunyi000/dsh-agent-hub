@@ -175,6 +175,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 ![账号与连接](docs/agents-accounts.png)
 
 - **Codex**：读取 `CODEX_HOME`（默认 `~/.codex`）下的 `auth.json`，从 id_token 只提取 email / plan / account id，**不复制 token**；当前登录显示为 `trails...@... · plus plan`。
+- **Codex 额度与重置卡**：在「提供方 → Codex」查看每个登录账号的重置卡数、各额度窗口剩余百分比和重置时间。点「使用重置卡」并确认目标账号后，桌面通过该账号的 Codex CLI 提交一次请求并重新读取余额。独立登录目录的命名连接也能单独查看。
 - **Claude**：读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`），文件不可见时调用 `claude auth status` 判断登录态。
 - **导入当前账号**：把 CLI 现有登录注册为 Agent Hub 账号，`agent_hub_run` 通过 `CODEX_HOME` / `CLAUDE_CONFIG_DIR` 使用它。
 - **添加账号**：创建私有目录（`~/.codex-agent-hub-*` / `~/.claude-agent-hub-*`），运行 `codex login` / `claude auth login --claudeai`；面板显示等待浏览器、登录链接和代码输入框（Claude 需要时），完成后自动变为已登录。
@@ -316,6 +317,8 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - 模型工具：`agent_hub_worktrees`、`agent_hub_approvals`。
 
 ### 动态模型发现与团队协作
+
+在会话标题栏打开「团队改动」，可以按回合查看宿主及已结算 worker 的文件清单、作者和补丁。工具在写入前后上报的文件会进入记录；遇到并发编辑时，面板会提示归属不确定。[桌面截图](docs/turn-changes.png)
 
 - **Discover models**（Provider 页每张卡、`agent_hub_models`）：有 Base URL + Key 时读 OpenAI 兼容的 `GET <baseUrl>/models`；Base URL 或 Key 缺失时回退到该行 harness 的 CLI 探测器（Claude/Codex/OpenCode/Kimi/Pi/omp/Muse/ZCode/Grok/8 个 ACP harness；GLM/MiMo 是静态阵容）。Harbor Agent 明确回答“没有已验证的模型源”。
 - 成功缓存 10 分钟、失败缓存 1 分钟；密钥只用于一次请求，不出现在结果、错误或状态文件里。
@@ -527,7 +530,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-26 本机实测：1518 项，1515 通过，0 失败，3 跳过（65 个测试文件）
+npm test          # 2026-11-26 本机实测：1544 项，1541 通过，0 失败，3 跳过（67 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -650,7 +653,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1518 项，1515 通过，0 失败，3 跳过**（65 个测试文件，2026-11-26 本机实测）
+- `npm test` **1544 项，1541 通过，0 失败，3 跳过**（67 个测试文件，2026-11-26 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

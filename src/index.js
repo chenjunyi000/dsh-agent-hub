@@ -22,6 +22,8 @@ import { createTasks } from './tasks.js';
 import { createWorktrees } from './worktrees.js';
 import { createApprovals, permissionSupported } from './approvals.js';
 import { createModelDiscovery } from './model-discovery.js';
+import { createCodexQuota } from './codex-quota.js';
+import { createAccountQuotaPanel } from './account-quota-panel.js';
 import { createUsage } from './usage.js';
 import { createUpdates } from './updates.js';
 import { coordinationOwner, createCoordination } from './coordination.js';
@@ -32,6 +34,7 @@ import { createConnectionPool } from './connection-pool.js';
 import { createArchitect } from './architect.js';
 import { createSubagents } from './subagents.js';
 import { createSubagentScheduler } from './subagent-scheduler.js';
+import { createTurnChanges } from './turn-changes.js';
 import { createEngine } from './engine.js';
 import { createHarnessDrivers } from './harness-drivers.js';
 import { sandboxOfApproval, withDrivers } from './runner-drivers.js';
@@ -111,12 +114,13 @@ export function apply(ctx, _config = {}, overrides = {}) {
   // Beside state.json, like architects/workers.js do (an injected store may sit
   // in another directory than DSH_AGENT_HUB_STATE names).
   const stateDir = path.dirname(typeof store.file === 'string' && store.file.length > 0 ? store.file : stateFile);
+  const turnChanges = overrides.turnChanges ?? createTurnChanges({ directory: stateDir });
   const workerBridgeFile = path.join(stateDir, 'mcp-worker.json');
   const workerConfigFile = path.join(stateDir, 'mcp-worker-claude.json');
   const workerMcpHolder = { current: null };
   let subagentScheduler;
   const workers = overrides.workers ?? createWorkers({
-    store, detector, runner, secrets, accounts, pooled, connections,
+    store, detector, runner, secrets, accounts, pooled, connections, turnChanges,
     executableOverride,
     failoverWorker,
     mailboxBrief: (worker) => coordination.unreadBrief?.(worker.id, coordinationOwner({ worker }).scope),
@@ -130,7 +134,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       starting: (id) => subagentScheduler?.starting(id),
       existingBrief: (id) => subagentScheduler?.existingBrief(id),
     },
-    openHostTools: (entry, worker, record, runId) => {
+    openHostTools: (entry, worker, record, runId, tracking) => {
       if (record?.configPath !== workerConfigFile) return undefined;
       if (entry.adapter !== 'claude' && entry.aliasOf !== 'claude' && !supportsTurnMcp(entry.id)) return null;
       const shared = workerMcpHolder.current;
@@ -149,7 +153,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
           return definition.execute(args, { ...exec, worker: current });
         } });
       }
-      return openTurnMcp({ mcp: { tools, calls: shared?.calls }, cwd: worker.cwd,
+      return openTurnMcp({ tracking, mcp: { tools, calls: shared?.calls }, cwd: worker.cwd,
         sandbox: sandboxOfApproval(worker.approval), readTools: catalog, dynamic: entry.id === 'codex' });
     },
   });
@@ -228,6 +232,11 @@ export function apply(ctx, _config = {}, overrides = {}) {
     store, detector, secrets, environmentFor: harnessEnvironment, argumentsFor,
     executableFor: (harness) => harnessSettings.executableOverride(harness) ?? detector.get(harness)?.path ?? null,
   });
+  const accountQuota = createAccountQuotaPanel({ accounts, connections, connectionPool, quota: overrides.codexQuota ?? createCodexQuota({
+    command: account => account.launch?.executable || executableOverride('codex') || detector.get('codex')?.path,
+    env: account => ({ ...harnessEnvironment('codex'), ...account.launch?.env }),
+    args: account => account.launch?.args ?? [],
+  }) });
   const usage = overrides.usage ?? createUsage({ store, secrets });
   // Release checks read the injected detector (never a private probe) and keep
   // their snapshot in the store's `updates` section.
@@ -448,7 +457,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const taskLimits = createTaskLimits({ ctx, store, connections, isActive: (id) => engine.isActive?.(id),
     onError: (error) => warn(ctx, `task limit recovery: ${error?.message ?? error}`) });
   const engine = overrides.engine ?? createEngine({
-    taskLimits,
+    taskLimits, turnChanges,
     store,
     detector,
     runner,
@@ -463,7 +472,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const workerReviews = createWorkerReviews({ store, workers: toolWorkers,
     onError: (error) => warn(ctx, `worker review could not start: ${error?.message ?? error}`) });
   const toolRegistry = registerTools(ctx, {
-    store,
+    store, turnChanges,
     detector,
     runner,
     executableOverride,
@@ -534,7 +543,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
 
   ctx.inject(['webServer'], (webCtx) => {
     const handler = createRouteHandler({
-      store,
+      store, accountQuota,
       detector,
       runner,
       secrets,
@@ -557,6 +566,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       connectionPool,
       btw,
       rewind,
+      turnChanges,
       recipes: recipeEditor(stateDir, ctx, engine),
       taskLimits,
       isConnectionActive: (id) => engine.isActive?.(id) || pooled.isActive(id) || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
@@ -591,6 +601,11 @@ export function apply(ctx, _config = {}, overrides = {}) {
     taskLimits.event(session, event);
     turnChecks.event(session, event);
     workerReviews.event(session, event);
+    if (event?.type === 'turn/end' && session?.id && Number.isSafeInteger(event.data?.turn)) {
+      const workers = store.settledWorkersForLead(session.id);
+      void turnChanges.finish({ sessionId: session.id, turn: event.data.turn, workers })
+        .catch(error => warn(ctx, `turn changes: ${error?.message ?? error}`));
+    }
     const id = event?.data?.id;
     if (event?.type === 'user/message' && typeof id === 'string' && id.startsWith(urgentMessagePrefix)) {
       coordination.markRead?.(id.slice(urgentMessagePrefix.length), 'architect', `session:${session.id}`);
@@ -625,6 +640,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    void turnChanges.close?.().catch(error => warn(ctx, String(error)));
     taskLimits.dispose();
     turnChecks.dispose();
     workerReviews.dispose();

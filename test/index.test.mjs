@@ -143,6 +143,27 @@ test('apply wires tools, prompt, routes and disposal', () => {
   assert.deepEqual(fixture.warnings, [], 'nothing is wrong when the host has an llm service');
 });
 
+test('turn settlement attributes only terminal workers linked to the host session', async () => {
+  const fixture = makeFixture();
+  const recorded = [];
+  apply(fixture.ctx, {}, {
+    store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    turnChanges: { async finish(args) { recorded.push(args); } },
+  });
+  for (const [id, status, leadSessionId] of [
+    ['done', 'idle', 'project'], ['active', 'running', 'project'], ['stopped', 'cancelled', 'project'],
+    ['other', 'idle', 'another-project'], ['failed', 'failed', 'project'],
+  ]) fixture.store.upsertWorker({ id, name: id, status, leadSessionId });
+  const event = fixture.events.get('session/event');
+  event({ id: 'project' }, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } });
+  assert.deepEqual(recorded, [{ sessionId: 'project', turn: 3, workers: [
+    { sessionId: 'done', workerId: 'done', name: 'done', status: 'completed' },
+    { sessionId: 'stopped', workerId: 'stopped', name: 'stopped', status: 'stopped' },
+    { sessionId: 'failed', workerId: 'failed', name: 'failed', status: 'failed' },
+  ] }]);
+  fixture.events.get('dispose')();
+});
+
 test('the round check hooks only run after a completed project turn when enabled', async () => {
   const fixture = makeFixture();
   const checked = [];

@@ -130,7 +130,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -351,6 +351,38 @@ export function createRouteHandler({
     const query = request.query ?? new URLSearchParams();
 
     try {
+      if (pathname === '/accounts/codex/quota' || pathname === '/accounts/codex/reset-card') {
+        const reading = pathname.endsWith('/quota');
+        if (method !== (reading ? 'GET' : 'POST')) return methodNotAllowed(method);
+        if (!accountQuota) return missing('Codex account service', false);
+        const id = reading ? query.get('id') : body.id;
+        if (typeof id !== 'string' || !id || id.length > 256) return fail(400, 'INVALID_BODY', 'Choose a Codex account.');
+        const account = accountQuota.find(id);
+        if (!account) return fail(404, 'NOT_FOUND', 'Codex account not found.');
+        if (reading) return result(200, { ok: true, quota: await accountQuota.read(account) });
+        if (typeof body.confirmation !== 'string' || !body.confirmation) return fail(400, 'INVALID_BODY', 'Confirm this reset first.');
+        return result(200, { ok: true, ...await accountQuota.use(account, body.confirmation) });
+      }
+      if (pathname === '/turn-changes' || pathname === '/turn-changes/patch') {
+        if (method !== 'GET') return methodNotAllowed(method);
+        if (!turnChanges) return missing('turn changes');
+        const sessionId = query.get('sessionId');
+        if (!sessionId?.trim() || sessionId.length > 300) return fail(400, 'INVALID_BODY', 'A session ID is required.');
+        if (pathname === '/turn-changes') {
+          const turns = await turnChanges.list({ sessionId });
+          return result(200, { ok: true, turns: turns.map(turn => ({
+            ...turn,
+            files: turn.files.map(file => ({ ...file, id: JSON.stringify([turn.id, file.path]) })),
+          })) });
+        }
+        let key;
+        try { key = JSON.parse(query.get('id')); } catch { /* Invalid key, below. */ }
+        if (!Array.isArray(key) || key.length !== 2 || !key.every(part => typeof part === 'string' && part)) {
+          return fail(400, 'INVALID_BODY', 'Choose a file from a saved turn.');
+        }
+        const detail = await turnChanges.detail({ sessionId, id: key[0], path: key[1] });
+        return detail ? result(200, { ok: true, ...detail }) : fail(404, 'NOT_FOUND', 'No patch for this session and file.');
+      }
       if (pathname === '/recipes') {
         if (!recipes) throw missing('recipe editor', false);
         if (method === 'POST') return result(200, { ok: true, ...await recipes.act(body) });

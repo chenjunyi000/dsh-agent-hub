@@ -37,6 +37,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file-tools.js';
 import { randomUUID } from 'node:crypto';
 import { getAgent } from './catalog.js';
 import { adapterSupports, normalizeEffort, supportsResume } from './adapters.js';
@@ -331,6 +332,7 @@ export function createWorkers({
   pooled,
   connections,
   openHostTools,
+  turnChanges,
   children,
   failoverWorker,
   mailboxBrief,
@@ -480,8 +482,10 @@ export function createWorkers({
     let result;
     let mcpServer;
     let temporary;
+    const changeContext = { sessionId: worker.id, cwd: worker.cwd, turn: (worker.turns ?? 0) + 1 };
+    const tracking = createTurnTracking(turnChanges, changeContext);
     try {
-      if (openHostTools) mcpServer = await openHostTools(entry, worker, mcpRecord, runId);
+      if (openHostTools) mcpServer = await openHostTools(entry, worker, mcpRecord, runId, tracking);
       if (acceptsMcpConfig(entry) || (entry.aliasOf === 'claude' && mcpServer?.type === 'http')) {
         if (mcpServer?.type === 'http') {
           bearer = mcpServer.headers.find(({ name }) => name === 'Authorization')?.value.slice(7);
@@ -497,7 +501,7 @@ export function createWorkers({
       if ((connections?.contextEpoch(worker.id) ?? null) !== connectionEpoch) throw fail('The worker connection changed before launch. Send the message again.');
       const fileBrief = worker.files || worker.readOnly ? scopeInstruction(worker.files ?? [], worker.readOnly === true) : '';
       const request = [prompt, worker.failoverPending ? children?.existingBrief?.(worker.id) : ''].filter(Boolean).join('\n\n');
-      const task = [fileBrief, mailboxBrief?.(worker), request].filter(Boolean).join('\n\n');
+      const task = [fileBrief, mailboxBrief?.(worker), mcpServer?.tools?.includes(trackFiles) ? trackingInstruction : '', request].filter(Boolean).join('\n\n');
       const historyIndex = worker.transcript.findLastIndex((entry) => entry.role === 'user' && entry.text === prompt);
       const history = worker.transcript.slice(0, historyIndex < 0 ? -1 : historyIndex);
       const claude = entry.adapter === 'claude' || entry.aliasOf === 'claude';
@@ -525,6 +529,7 @@ export function createWorkers({
         // Absent (not `[]`) when nothing applies, so a legacy worker record runs
         // byte-identically to before this option existed.
         ...(passthrough.length > 0 ? { extraArgs: passthrough } : {}),
+        ...(tracking ? { onToolActivity: event => tracking.observe(event) } : {}),
         onEvent,
       });
     } catch (error) {
@@ -542,6 +547,7 @@ export function createWorkers({
         error: messageOf(error),
       };
     } finally {
+      tracking?.close();
       mcpServer?.close();
       if (temporary) void removeAgentTemp(temporary);
     }
@@ -582,6 +588,10 @@ export function createWorkers({
       ...(store.getWorker(worker.id)?.transcript ?? []),
       { role: 'assistant', text: output || error || '(no output)', at: now() },
     ].slice(-40);
+    if (tracking && !retry) {
+      try { await turnChanges.finish({ sessionId: worker.id, turn: changeContext.turn }); }
+      catch { /* Capture availability must not change the outcome of the work. */ }
+    }
     const next = store.updateWorker(worker.id, {
       status: retry ? 'running' : status,
       runId: null,

@@ -284,6 +284,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-account-head-actions .ah-btn{min-height:28px;padding:0 9px;font-size:12px}
 .ah-account-list{display:flex;flex-direction:column;gap:5px;min-width:0}
 .ah-account-row{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card-inner)}
+.ah-account-with-quota{flex-wrap:wrap}.ah-account-quota{flex:0 0 100%;min-width:0;margin:0;display:grid;gap:6px;border-top:1px solid var(--ah-line);padding-top:8px;color:var(--ah-text);font-size:12px}.ah-quota-actions,.ah-quota-window{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}.ah-quota-actions>.ah-btn{font-size:12px;min-height:24px}.ah-quota-window small,.ah-account-quota>small{color:var(--ah-muted)}
 .ah-account-row.is-active{border-color:var(--ah-line-2)}
 .ah-account-main{display:flex;flex-direction:column;min-width:0;flex:1}
 .ah-account-main strong{font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -321,6 +322,24 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-btw-entry p{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
 .ah-btw-form{display:grid;gap:8px}
 .ah-btw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+.ah-changes.ah-pop{width:min(800px,calc(100vw - 36px));padding:0;gap:0;overflow:hidden;border-radius:20px}
+.ah-changes .ah-pop-head{padding:12px 16px;margin:0;gap:8px;border-bottom:1px solid var(--ah-line)}
+.ah-changes .ah-pop-head strong{margin-inline-end:auto}
+.ah-change-body{display:grid;grid-template-columns:minmax(130px,32%) minmax(0,1fr);height:min(420px,65vh);min-height:0}
+.ah-change-files,.ah-change-view{min-width:0;overflow:auto;overscroll-behavior:contain}
+.ah-change-files{padding:10px 8px;background:var(--ah-card);border-inline-end:1px solid var(--ah-line)}
+.ah-change-files details>summary{cursor:pointer;padding:6px;overflow-wrap:anywhere}
+.ah-change-files details details{margin-inline-start:8px;color:var(--ah-muted)}
+.ah-change-file{display:flex;align-items:baseline;gap:6px;width:100%;padding:6px 8px;border:0;border-radius:8px;background:transparent;color:var(--ah-text);text-align:start;cursor:pointer}
+.ah-change-counts{white-space:nowrap}.ah-change-counts span:first-child{color:var(--ah-success)}.ah-change-counts span:last-child{color:var(--ah-danger)}
+.ah-change-file:hover{background:var(--ah-hover)}
+.ah-change-file[aria-pressed=true]{background:var(--ah-accent-soft)}
+.ah-change-file span{overflow-wrap:anywhere}.ah-change-file small{color:var(--ah-muted);margin-inline-start:auto}
+.ah-change-authors{margin:4px 0;color:var(--ah-muted);font-size:12px;overflow-wrap:anywhere}
+.ah-change-view{padding:12px 14px}.ah-change-view strong{overflow-wrap:anywhere}
+.ah-change-code{margin:10px 0 0;min-width:max-content;font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
+.ah-change-code span{display:block;white-space:pre}.ah-change-add{background:color-mix(in srgb,var(--ah-success) 11%,transparent)}.ah-change-del{background:color-mix(in srgb,var(--ah-danger) 11%,transparent)}.ah-change-hunk{color:var(--ah-accent)}
+.ah-change-status{padding:10px 16px;margin:0;color:var(--ah-muted)}
 .ah-recipes.ah-pop{width:min(408px,calc(100vw - 32px));padding:18px;border-radius:20px;color:var(--ah-text)}
 .ah-recipes .ah-pop-head{margin-bottom:6px;font-size:17px}
 .ah-recipes.ah-pop .ah-btn{border-radius:999px;box-shadow:none}
@@ -3619,6 +3638,67 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
         content);
     }
 
+    function CodexAccountQuota({ account }) {
+      const [quota, setQuota] = useState(null);
+      const [phase, setPhase] = useState('loading');
+      const [error, setError] = useState('');
+      const [confirm, setConfirm] = useState(false);
+      const revision = useRef(0);
+      const consuming = useRef(false);
+      const label = account.label || account.email || account.id;
+
+      async function request(consume = false) {
+        if (consuming.current || (consume && !quota?.confirmation)) return;
+        const current = ++revision.current;
+        consuming.current = consume;
+        setConfirm(false);
+        setError('');
+        setPhase(consume ? 'using' : 'loading');
+        try {
+          const result = consume
+            ? await api('/accounts/codex/reset-card', { method: 'POST', body: { id: account.id, confirmation: quota.confirmation } })
+            : await api('/accounts/codex/quota?id=' + encodeURIComponent(account.id));
+          if (revision.current !== current) return;
+          const next = result.quota ?? {};
+          const outcomeMessage = result.message || (result.outcome === 'reset' ? '已使用 1 张重置卡。' : '');
+          const message = next.message?.includes(outcomeMessage) ? next.message : [outcomeMessage, next.message].filter(Boolean).join(' ');
+          setQuota({ ...next, message });
+          setPhase('ready');
+        } catch (failure) {
+          if (revision.current !== current) return;
+          setQuota(null);
+          setError(messageOf(failure));
+          setPhase('failed');
+        } finally {
+          if (revision.current === current) consuming.current = false;
+        }
+      }
+      useEffect(() => {
+        if (account.signedIn) void request();
+        return () => { revision.current++; consuming.current = false; };
+      }, [account.id, account.signedIn]);
+      if (!account.signedIn) return h('p', { className: 'ah-account-quota' }, '登录后可查看额度和重置卡。');
+      const pending = phase === 'using' || phase === 'loading';
+      const count = quota?.resetCredits;
+      const canUse = !pending && phase !== 'failed' && quota?.canReset === true && Boolean(quota.confirmation) && count !== 0;
+      return h('section', { className: 'ah-account-quota', 'aria-label': label + ' 的额度与重置卡' },
+        h('div', { className: 'ah-quota-actions' }, h('strong', null, Number.isInteger(count) ? '重置卡 ' + count + ' 张' : '重置卡数量未知'),
+          h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: pending, onClick: () => void request(),
+            'aria-label': '刷新 ' + label + ' 的额度' }, phase === 'loading' ? '查询中…' : '刷新额度'),
+          !confirm && canUse ? h('button', { type: 'button', className: 'ah-btn', onClick: () => setConfirm(true) }, '使用重置卡') : null),
+        (quota?.windows || []).map((win, i) => h('div', { className: 'ah-quota-window', key: i },
+          h('span', null, win.label), h('strong', null, Number.isFinite(win.remainingPercent) ? '剩余 ' + win.remainingPercent + '%' : '剩余额度未知'),
+          h('small', null, Number.isFinite(win.resetsAt) ? new Date(win.resetsAt).toLocaleString() + ' 重置' : '重置时间未知'))),
+        quota?.message ? h('small', { role: 'status' }, quota.message) : null,
+        confirm ? h('div', { className: 'ah-quota-actions', role: 'group', 'aria-label': '确认使用重置卡' },
+          h('span', null, '为「' + label + '」使用 1 张重置卡？'),
+          h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', onClick: () => setConfirm(false) }, '取消'),
+          h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: !canUse,
+            onClick: () => { if (canUse) void request(true); } }, '确认使用')) : null,
+        phase === 'using' ? h('small', { role: 'status' }, '正在使用重置卡…') : null,
+        errorBox(error));
+    }
+
     function AccountPanel({ provider, accounts, onChanged }) {
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
@@ -3662,7 +3742,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
           ? h('p', { className: 'ah-note' }, '还没有账号。先导入当前 CLI 登录，或点“添加账号”创建独立配置目录。')
           : rows.map((account) => {
             const active = activeId ? account.id === activeId : account.source === 'native';
-            return h('div', { className: `ah-account-row${active ? ' is-active' : ''}`, key: account.id },
+            return h('div', { className: `ah-account-row${active ? ' is-active' : ''}${provider === 'codex' ? ' ah-account-with-quota' : ''}`, key: account.id },
               h('span', { className: `ah-dot${account.signedIn ? ' is-on' : ''}` }),
               h('div', { className: 'ah-account-main' },
                 h('strong', null, account.label || account.email || account.id),
@@ -3678,7 +3758,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
                 active ? null : h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: !account.signedIn || busy === '/accounts/active', onClick: () => void act('/accounts/active', { provider, id: account.id }) }, '使用'),
                 account.source !== 'native'
                   ? h('button', { type: 'button', className: 'ah-icon-btn', title: '移除账号', disabled: busy === '/accounts', onClick: () => void act('/accounts', { id: account.id }, 'DELETE') }, icons.close)
-                  : null));
+                  : null),
+              provider === 'codex' ? h(CodexAccountQuota, { key: account.id, account }) : null);
           })),
         h('div', { className: 'ah-account-options' },
           h('label', { className: 'ah-check' },
@@ -3944,7 +4025,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
               : member.sameAs !== null ? '与另一成员共用登录'
                 : member.limitedUntil ? `限额至 ${new Date(member.limitedUntil).toLocaleString()}`
                   : member.nearUntil ? '接近限额' : member.active ? `运行中 ${member.active}` : '可用';
-            return h('div', { className: 'ah-env-row', key: member.id },
+            const connection = snapshot?.connections?.find(row => row.id === member.id);
+            const separateHome = connection?.configDir || Object.entries(connection?.env ?? {})
+              .some(([key, value]) => key.toUpperCase() === 'CODEX_HOME' && value);
+            const showQuota = provider === 'codex' && member.id && member.sameAs == null && separateHome;
+            return h('div', { key: member.id }, h('div', { className: 'ah-env-row' },
               h('span', null, member.name), h('small', null, status),
               (member.limitedUntil || member.nearUntil) ? h('button', {
                 className: 'ah-btn', type: 'button', disabled: busy,
@@ -3954,7 +4039,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
                 type: 'checkbox', checked: !member.excluded, disabled: busy,
                 'aria-label': `在账号池中使用 ${member.name}`,
                 onChange: (event) => void change('/member', 'PUT', { id: member.id, included: event.target.checked }),
-              }), '纳入账号池'));
+              }), '纳入账号池')), showQuota ? h(CodexAccountQuota, { key: member.id + ':' + connection.revision,
+                account: { id: member.id, label: member.name, signedIn: member.signedIn } }) : null);
           })));
     }
 
@@ -7968,6 +8054,109 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
       return '';
     }
 
+    function changeCounts(row) {
+      return Number.isFinite(row.additions) && Number.isFinite(row.deletions)
+        ? h('small', { className: 'ah-change-counts' }, h('span', null, '+' + row.additions), ' ', h('span', null, '−' + row.deletions)) : null;
+    }
+
+    function changeFileTree(files, selectedId, select) {
+      const root = { folders: new Map(), files: [] };
+      for (const file of files) {
+        const path = file.path.split(/[\\/]/);
+        const name = path.pop();
+        let folder = root;
+        for (const part of path) {
+          if (!folder.folders.has(part)) folder.folders.set(part, { folders: new Map(), files: [] });
+          folder = folder.folders.get(part);
+        }
+        folder.files.push({ name, file });
+      }
+      const status = { added: '新增', deleted: '删除', modified: '修改', renamed: '重命名' };
+      function render(folder) {
+        return [
+          ...Array.from(folder.folders, ([name, child]) => h('details', { key: 'folder:' + name, open: true },
+            h('summary', null, name), render(child))),
+          ...folder.files.map(({ name, file }) => h('button', { key: file.id, type: 'button',
+            className: 'ah-change-file', 'aria-pressed': file.id === selectedId, 'aria-label': '查看改动 ' + file.path,
+            title: file.oldPath ? file.oldPath + ' → ' + file.path : file.path, onClick: () => select(file) }, h('span', null, name), h('small', null, status[file.status] || file.status), changeCounts(file))),
+        ];
+      }
+      return render(root);
+    }
+
+    function TurnChangesAction({ sessionId }) {
+      const [open, setOpen] = useState(false);
+      const [list, setList] = useState({});
+      const [diff, setDiff] = useState(null);
+      const generation = useRef(0);
+      const trigger = useRef(null);
+      const query = '?sessionId=' + encodeURIComponent(sessionId);
+      async function refresh() {
+        const request = ++generation.current;
+        setList({});
+        setDiff(null);
+        try {
+          const { turns } = await api('/turn-changes' + query);
+          if (request === generation.current) setList({ turns: turns.filter(turn => turn.files.length || turn.concurrent || turn.truncated) });
+        } catch (error) {
+          if (request === generation.current) setList({ error: messageOf(error) });
+        }
+      }
+      async function select(file) {
+        const request = ++generation.current;
+        setDiff({ file });
+        try {
+          const detail = await api('/turn-changes/patch' + query + '&id=' + encodeURIComponent(file.id));
+          if (request === generation.current) setDiff({ file, ...detail, loaded: true });
+        } catch (error) {
+          if (request === generation.current) setDiff({ file, error: messageOf(error) });
+        }
+      }
+      function close() {
+        generation.current++;
+        setOpen(false);
+        trigger.current?.focus();
+      }
+      function patchView() {
+        if (!diff) return h('p', { className: 'ah-change-status' },
+          list.turns?.some(turn => turn.files.length) ? '选择文件查看补丁' : '本次记录没有可查看的补丁。');
+        const { file, patch, error, loaded, binary, truncated } = diff;
+        const authors = (file.authors || (file.worker ? [file.worker] : []))
+          .map(author => typeof author === 'string' ? author : author.name || author.workerId || (author.sessionId === sessionId ? '当前会话' : author.sessionId)).filter(Boolean);
+        return h(React.Fragment, null,
+          h('strong', null, file.oldPath ? file.oldPath + ' → ' + file.path : file.path), authors.length ? h('p', { className: 'ah-change-authors' }, '参与者 · ', authors.join('、')) : null,
+          truncated ? h('p', { role: 'status' }, '仅显示已保存的部分补丁。') : null,
+          error ? h('div', { role: 'alert' }, error, h('button', { type: 'button', className: 'ah-btn', onClick: () => select(file) }, '重试')) :
+          !loaded ? h('p', { role: 'status' }, '正在读取补丁…') :
+          binary ? h('p', null, '二进制文件没有文本补丁。') :
+          !patch ? h('p', null, '此文件没有可显示的文本补丁。') :
+          h('pre', { className: 'ah-change-code', 'aria-label': '统一差异' }, patch.split(/\r?\n/).map((line, i) => {
+            const style = line.startsWith('@@') ? 'ah-change-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'ah-change-add' :
+              line.startsWith('-') && !line.startsWith('---') ? 'ah-change-del' : '';
+            return h('span', { key: i, className: style }, line || ' ');
+          })));
+      }
+      if (!sessionId) return null;
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-trigger', 'aria-expanded': open, onClick: () => {
+          if (open) close();
+          else { setOpen(true); void refresh(); }
+        } }, '团队改动'),
+        open ? h('section', { className: 'ah-root ah-pop ah-btw ah-changes', role: 'region', 'aria-label': '逐回合团队改动',
+          onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); close(); } } },
+          h('div', { className: 'ah-pop-head' }, h('strong', null, '团队改动'),
+            h('button', { type: 'button', className: 'ah-btn', onClick: refresh }, '刷新'),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭团队改动', onClick: close }, icons.close)),
+          list.error ? errorBox(list.error) :
+          !list.turns?.length ? h('p', { className: 'ah-change-status', role: 'status' }, list.turns ? '当前会话暂无已记录的团队改动。' : '正在读取回合…') :
+          h('div', { className: 'ah-change-body' }, h('nav', { className: 'ah-change-files', 'aria-label': '按回合浏览文件' },
+            list.turns.map((turn, index) => h('details', { key: turn.id, open: index === 0 },
+              h('summary', { title: String(turn.id) }, turn.title || ('回合 ' + (turn.turn ?? turn.id)), ' · ', turn.files.length ? turn.files.length + ' 个文件 ' : '记录不完整', turn.files.length ? changeCounts(turn) : null),
+              turn.concurrent || turn.truncated ? h('p', { className: 'ah-change-status' },
+                turn.concurrent ? '并行修改存在冲突，已略过归属不明的文件。' : '部分改动未完整记录。') : null,
+              changeFileTree(turn.files, diff?.file.id, select)))),
+            h('div', { className: 'ah-change-view', 'aria-live': 'polite' }, patchView()))) : null);
+    }
     function RecipeAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [rows, setRows] = useState([]);
@@ -8936,6 +9125,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
             }
           };
         });
+        const disposeChanges = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities', id: 'agent-hub-turn-changes', order: -6,
+          label: '团队改动', inject: (sessionId) => ({ sessionId, key: sessionId }),
+        }, TurnChangesAction));
+        ctx.effect?.(() => disposeChanges, 'dsh-agent-hub: turn changes');
         const disposeRecipes = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-recipes', order: -7,
           label: '任务流程', inject: (sessionId) => ({ sessionId, key: sessionId }),

@@ -7,6 +7,8 @@
  * teammates; these tools are for external CLI harnesses.
  */
 import path from 'node:path';
+import { activeStep } from './engine.js';
+import { reportFiles, trackingTool } from './turn-file-tools.js';
 import { randomUUID } from 'node:crypto';
 import { CATALOG, getAgent, publicAgent } from './catalog.js';
 import { providerEnv, providerRows, resolveProviderId } from './providers.js';
@@ -791,7 +793,7 @@ async function runDispatchWaves(units, records, limit, runOne) {
 export function registerTools(ctx, {
   store, detector, runner, secrets, accounts, pooled, workers, architect, mcp,
   tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, updates,
-  executableOverride, workerReviews,
+  executableOverride, workerReviews, turnChanges,
   health = null, repoLanguages = null,
   now = Date.now,
 } = {}) {
@@ -803,6 +805,15 @@ export function registerTools(ctx, {
     registry.set(definition.name, definition);
     ctx.tools.register(definition);
   };
+  if (turnChanges) {
+    const definition = trackingTool(async (args, exec) => {
+      const agent = exec?.agent;
+      const session = agent?.session;
+      const context = { sessionId: session?.id ?? agent?.id, turn: activeStep(session)?.turn, cwd: session?.header?.cwd };
+      return JSON.stringify(await reportFiles(turnChanges, context, args));
+    });
+    ctx.tools.register({ ...definition, output: textOutput });
+  }
   /** What a run reads of its host: `health` records model health (`lib.rs:2417`), `repoLanguages` a checkout's languages. */
   const runDeps = (exec) => ({ store, detector, runner, executableOverride, secrets, accounts, pooled, now, exec, health, repoLanguages });
 

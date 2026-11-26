@@ -140,6 +140,9 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
           break;
         }
         const event = next.value;
+        if (input.onToolActivity && (event.type === 'tool-start' || event.type === 'tool-end')) {
+          try { await input.onToolActivity(event); } catch { /* File capture is best effort. */ }
+        }
         if (event.type === 'text') {
           parts.push(event.text);
           notify({ type: 'stdout', id, text: event.text });

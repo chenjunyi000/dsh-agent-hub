@@ -134,6 +134,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
     'conversation.session.header.utilities',
     'conversation.session.header.utilities',
     'conversation.session.header.utilities',
+    'conversation.session.header.utilities',
     'settings.section',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
@@ -795,7 +796,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 7, 'seven slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 8, 'eight slot registrations through the official slots');
   assert.equal(apply.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
 });
 
@@ -1199,7 +1200,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { CodexAccountQuota, TurnChangesAction, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -4136,7 +4137,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   // told their session: the team dialog shows and changes that conversation.
   assert.deepEqual(
     taken.registered.map((entry) => entry.options.name).filter((name) => name !== 'conversation.input.model'),
-    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
+    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
@@ -4151,11 +4152,11 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(kept.registered.some((entry) => entry.options.name === 'conversation.input.model'), false);
   assert.equal(kept.probe.seatStore.getSnapshot(), false);
   assert.equal(kept.probe.hostServices.conversationFor, null, 'no service, nothing to resolve');
-  assert.equal(kept.registered.length, 7);
+  assert.equal(kept.registered.length, 8);
   const noRemoteSession = run(['slots', 'modelDirectories', 'sessions']);
   assert.equal(noRemoteSession.probe.seatStore.getSnapshot(), false);
   const older = run(false);
-  assert.equal(older.registered.length, 7);
+  assert.equal(older.registered.length, 8);
   assert.equal(older.probe.seatStore.getSnapshot(), false);
 
   // An occupant already shadowing at the same priority makes the host throw: the plugin absorbs it.
@@ -5267,4 +5268,131 @@ test('p19 picker: the rail fades at its bottom edge while more harnesses sit bel
   Object.assign(element, { scrollTop: 0, scrollHeight: 150 });
   view[1].onScroll();
   assert.deepEqual([...classes], []);
+});
+
+
+test('turn changes loads attributed files on open and ignores late patch responses', async () => {
+  const runtime = hookRuntime();
+  const first = Promise.withResolvers();
+  const file = (id, name) => ({ id, path: 'src/' + name, status: 'modified', authors: [{ workerId: 'worker-1', name: 'Alice' }, { sessionId: 'worker-2' }] });
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (!url.includes('/patch?')) return JSON.stringify({ turns: [{ id: 'turn/key', turn: 3,
+      files: [file('a/b', 'old.js'), file('b+c', 'new.js')] }, { id: 'omitted', turn: 2, files: [], concurrent: true }] });
+    if (url.includes('id=a%2Fb')) return first.promise;
+    return JSON.stringify({ patch: '@@ -1 +1 @@\n-previous\n+next', truncated: true });
+  } });
+  runtime.mount(probe.TurnChangesAction, { sessionId: 'session/a' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(([tag, props, text]) =>
+    tag === 'button' && (props['aria-label'] === label || text === label));
+  assert.equal(calls.length, 0);
+  button('团队改动')[1].onClick();
+  await flushAsync();
+  assert.equal(calls.length, 1);
+  assert.ok(view().texts.includes('回合 3'));
+  assert.ok(view().texts.includes('并行修改存在冲突，已略过归属不明的文件。'));
+  button('查看改动 src/old.js')[1].onClick();
+  button('查看改动 src/new.js')[1].onClick();
+  await flushAsync();
+  first.resolve(JSON.stringify({ patch: 'STALE PATCH' }));
+  await flushAsync();
+  assert.match(calls.at(-1).url, /patch\?sessionId=session%2Fa&id=b%2Bc$/);
+  assert.ok(view().texts.includes('仅显示已保存的部分补丁。'));
+  assert.ok(view().texts.includes('Alice、worker-2'));
+  assert.ok(view().nodes.some(node => node[1]?.className === 'ah-change-add' && node[2] === '+next'));
+  assert.ok(!view().texts.includes('STALE PATCH'));
+  button('关闭团队改动')[1].onClick();
+  assert.equal(button('团队改动')[1]['aria-expanded'], false);
+});
+
+
+test('Codex account quota confirms the specific account, prevents duplicate use and renders returned windows', async () => {
+  const pending = Promise.withResolvers();
+  const quota = (remainingPercent, resetCredits, canReset) => ({ quota: { resetCredits, canReset, confirmation: 'confirm-' + resetCredits, windows: [
+    { label: '5 小时', remainingPercent, resetsAt: 1987654321000 }, { label: '每周', remainingPercent: null, resetsAt: null },
+  ] } });
+  function mount(id, label, balance) {
+    const runtime = hookRuntime();
+    const { calls, probe } = probeClient(runtime.hooks, { respond(url, init) {
+      if (init.method === 'POST') return pending.promise;
+      return JSON.stringify(quota(12, balance, true));
+    } });
+    runtime.mount(probe.CodexAccountQuota, { account: { id, label, signedIn: true } });
+    const view = () => walkTree(runtime.tree, runtime.run);
+    return { calls, view, button: label => view().nodes.find(([tag, , text]) => tag === 'button' && text === label) };
+  }
+  const a = mount('first/a', '甲账号', 2), b = mount('second+b', '乙账号', 0);
+  await flushAsync();
+  assert.match(a.calls[0].url, /quota\?id=first%2Fa$/);
+  assert.match(b.calls[0].url, /quota\?id=second%2Bb$/);
+  assert.equal(b.button('使用重置卡'), undefined);
+  assert.ok(a.view().texts.includes('剩余 12%'));
+  assert.ok(a.view().texts.includes('重置时间未知'));
+  a.button('使用重置卡')[1].onClick();
+  assert.ok(a.view().texts.includes('为「甲账号」使用 1 张重置卡？'));
+  a.button('取消')[1].onClick();
+  assert.equal(a.calls.length, 1);
+  a.button('使用重置卡')[1].onClick();
+  const confirm = a.button('确认使用')[1].onClick;
+  confirm(); confirm();
+  assert.equal(a.calls.length, 2);
+  assert.equal(b.calls.length, 1);
+  assert.deepEqual(JSON.parse(a.calls[1].init.body), { id: 'first/a', confirmation: 'confirm-2' });
+  assert.match(a.calls[1].url, /reset-card$/);
+  pending.resolve(JSON.stringify(quota(100, 1, false)));
+  await flushAsync();
+  assert.ok(a.view().texts.includes('重置卡 1 张'));
+  assert.ok(a.view().texts.includes('剩余 100%'));
+  assert.equal(a.button('使用重置卡'), undefined);
+  assert.ok(b.view().texts.includes('重置卡 0 张'));
+});
+
+test('a failed Codex card use permits a read-only quota refresh before another confirmation', async () => {
+  const runtime = hookRuntime();
+  let reads = 0;
+  const { calls, probe } = probeClient(runtime.hooks, { respond(url, init) {
+    if (init.method === 'POST') return JSON.stringify({ ok: false, error: 'quota unavailable' });
+    reads++;
+    return JSON.stringify({ quota: { windows: [], resetCredits: reads === 1 ? 1 : null,
+      canReset: reads === 1, confirmation: reads === 1 ? 'fresh' : null, message: reads === 1 ? undefined : '服务未返回卡数' } });
+  } });
+  runtime.mount(probe.CodexAccountQuota, { account: { id: 'named', label: '乙', signedIn: true } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(([tag, , text]) => tag === 'button' && text === label);
+  await flushAsync();
+  button('使用重置卡')[1].onClick();
+  button('确认使用')[1].onClick();
+  await flushAsync();
+  assert.ok(view().texts.includes('quota unavailable'));
+  assert.equal(button('使用重置卡'), undefined);
+  button('刷新额度')[1].onClick();
+  await flushAsync();
+  assert.equal(calls.filter(c => c.init.method === 'POST').length, 1);
+  assert.ok(view().texts.includes('重置卡数量未知'));
+  assert.ok(view().texts.includes('服务未返回卡数'));
+});
+
+
+test('Codex reset outcomes retain the authoritative message when the post-reset quota is unavailable', async () => {
+  for (const [outcome, message] of [['reset', '已使用一张重置卡。'], ['nothingToReset', '当前无需重置。'],
+    ['noCredit', '没有重置卡。'], ['alreadyRedeemed', '此请求先前已完成。']]) {
+    const runtime = hookRuntime();
+    const result = { outcome, message, quota: { windows: [], resetCredits: null, canReset: false,
+      message: message + ' 最新额度暂时无法读取，请刷新。' } };
+    const { probe } = probeClient(runtime.hooks, { respond(url, init) {
+      return JSON.stringify(init.method === 'POST' ? result
+        : { quota: { windows: [], resetCredits: 1, canReset: true, confirmation: 'selected-account-ticket' } });
+    } });
+    runtime.mount(probe.CodexAccountQuota, { account: { id: 'isolated', signedIn: true } });
+    await flushAsync();
+    const view = () => walkTree(runtime.tree, runtime.run);
+    const button = label => view().nodes.find(([tag, , text]) => tag === 'button' && text === label);
+    button('使用重置卡')[1].onClick();
+    button('确认使用')[1].onClick();
+    await flushAsync();
+    assert.ok(view().texts.includes(result.quota.message));
+    assert.equal(view().texts.join(' ').split(message).length, 2);
+    assert.equal(button('使用重置卡'), undefined);
+    assert.equal(button('刷新额度')[1].disabled, false);
+  }
 });

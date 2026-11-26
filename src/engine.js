@@ -72,6 +72,7 @@ import { cancelledPromise, startStdoutTurn } from './engine-driver.js';
 import { startClaudeTurn } from './claude-driver.js';
 import { codexCommandError, codexSlashCommand } from './codex-appserver-driver.js';
 import { attachClaudeTurnMcp } from './hub-mcp.js';
+import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file-tools.js';
 import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
 import { cardQuestions, formAnswers, needsLocalQuestionForm } from './host-questions.js';
 import { createPrivateQuestions } from './private-questions.js';
@@ -749,6 +750,7 @@ export function createEngine({
   connections = null,
   connectionPool = null,
   taskLimits = null,
+  turnChanges = null,
   now = () => Date.now(),
   sessionFile = null,
   harnesses = null,
@@ -1602,6 +1604,7 @@ export function createEngine({
     let mcpServer;
     let driver;
     let turnAgent;
+    const tracking = nativeCommand ? null : createTurnTracking(turnChanges, { sessionId, cwd, turn: activeStep(hostSession(sessionId))?.turn });
     let claudeTurnBriefing = known?.claudeTurnBriefing === true;
     try {
       if (signal?.aborted) {
@@ -1612,10 +1615,11 @@ export function createEngine({
       }
       let hub = { extraArgs: [], tools: [] };
       // Every team turn loads only the host tools attached to this invocation.
-      if (teamState()) {
+      const team = teamState();
+      if (team || tracking) {
         turnAgent = sessionId ? hostAgent(sessionId) : null;
         if (scopedClaude || (typeof protocolDrivers[harness] === 'function' && supportsTurnMcp(harness))) {
-          mcpServer = await openTurnMcp({ mcp, cwd, sandbox, turnAgent, dynamic: harness === 'codex' });
+          mcpServer = await openTurnMcp({ mcp, cwd, sandbox, turnAgent, tracking, allowedTools: team ? undefined : [], dynamic: harness === 'codex' });
           if (scopedClaude && mcpServer) {
             const bearer = mcpServer.headers.find(({ name }) => name === 'Authorization')?.value.slice(7);
             if (bearer) secretsToRedact.push(bearer);
@@ -1625,10 +1629,10 @@ export function createEngine({
           }
         }
       }
-      const writableTeam = mcpServer?.required;
+      const writableTeam = team && mcpServer?.required;
       const backgroundReview = mcpServer?.required && typeof turnAgent?.followup === 'function'
         && turnAgent.session?.header?.origin !== 'subagent';
-      const briefing = writableTeam ? briefingFor(backgroundReview) : '';
+      const briefing = [writableTeam ? briefingFor(backgroundReview) : '', mcpServer?.tools?.includes(trackFiles) ? trackingInstruction : ''].filter(Boolean).join('\n\n');
       const turnBriefing = scopedClaude && (briefing || claudeTurnBriefing)
         ? `${CLAUDE_BRIEFING_OPEN}\n${briefing || 'No team briefing applies to this turn.'}\n${CLAUDE_BRIEFING_CLOSE}` : briefing;
       if (scopedClaude && !retry?.resumeId) claudeTurnBriefing = Boolean(briefing);
@@ -1692,6 +1696,7 @@ export function createEngine({
       if (sessionId && harness === 'codex') activeCodex.set(sessionId, driver);
     } catch (error) {
       claim.release?.();
+      tracking?.close();
       mcpServer?.close();
       if (sessionId) active.delete(sessionId);
       for (const file of scratch) void removeAgentTemp(file);
@@ -1754,12 +1759,14 @@ export function createEngine({
           if (steersAfterTools.size > 0) replyAfterTools.push(event);
           else yield* turn.delta(event.type, event.text, event.type === TEXT && event.boundary === true);
         } else if (event.type === 'tool-start') {
+          await tracking?.observe(event).catch(() => {});
           // A card is about to enter the log: the text around it stays in order.
           if (tools.start(event)) {
             yield* turn.boundary();
             toolCount += 1;
           }
         } else if (event.type === 'tool-end') {
+          await tracking?.observe(event).catch(() => {});
           if (tools.end(event.callId, event)) {
             if (event.isError) failedToolCount += 1;
             if (tools.open === 0 && steer && !nativeCommand) {
@@ -1798,6 +1805,7 @@ export function createEngine({
       claim.release?.();
       mcpServer?.close();
       cancelled.dispose();
+      tracking?.close();
       steer?.stop();
       // The private copies of stored images go with the turn.
       for (const file of scratch) void removeAgentTemp(file);

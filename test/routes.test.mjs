@@ -81,6 +81,80 @@ const request = (method, pathname, body = {}, query = new URLSearchParams()) => 
   headers: {},
 });
 
+test('Codex account quota and confirmed resets are scoped to the selected login', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createAccountQuotaPanel } = await import('../src/account-quota-panel.js');
+  const a = { id: 'a', provider: 'codex', home: path.join(dir, 'a') };
+  const b = { id: 'b', provider: 'codex', home: path.join(dir, 'b') };
+  const named = { id: 'named', provider: 'codex', revision: 1 };
+  const calls = [];
+  const holds = [];
+  let postReadFails = false;
+  const accountQuota = createAccountQuotaPanel({
+    connections: { list: () => ({ connections: [named] }), launch: () => ({ env: { CODEX_HOME: dir } }) },
+    accounts: { listProvider: () => [a, b], clearLimit: (...args) => holds.push(args) },
+    quota: {
+      async read(account) {
+        if (postReadFails) throw new Error('offline');
+        return { usageAccountId: 'remote-' + account.id, availableCount: 2, eligible: true, status: 'ready',
+          windows: [{ limitName: 'Codex', windowDurationMins: 300, remainingPercent: 83, resetsAt: 1234 }] };
+      },
+      async redeem(account, options) { calls.push([account.id, options]); return { outcome: 'reset' }; },
+    },
+  });
+  const handle = createRouteHandler({ store, detector, runner, accountQuota });
+  const read = id => handle(request('GET', '/accounts/codex/quota', {}, new URLSearchParams({ id })));
+  const use = (id, confirmation) => handle(request('POST', '/accounts/codex/reset-card', { id, confirmation }));
+  const first = (await read('a')).body.quota;
+  assert.equal(first.windows[0].resetsAt, 1234000);
+  assert.equal(first.windows[0].remainingPercent, 83);
+  assert.equal(first.resetCredits, 2);
+  assert.equal((await read('unregistered')).status, 404);
+  assert.equal((await use('b', first.confirmation)).status, 409);
+  const [one, two] = await Promise.all([use('a', first.confirmation), use('a', first.confirmation)]);
+  assert.deepEqual([one.status, two.status], [200, 409]);
+  assert.equal((await use('a', first.confirmation)).status, 409);
+  assert.deepEqual(calls, [['a', { expectedUsageAccountId: 'remote-a', idempotencyKey: first.confirmation }]]);
+  assert.deepEqual(holds, [['codex', 'a']]);
+  const ticket = (await read('named')).body.quota.confirmation;
+  named.revision++;
+  assert.equal((await use('named', ticket)).status, 409);
+  const updated = (await read('named')).body.quota.confirmation;
+  postReadFails = true;
+  const result = await use('named', updated);
+  assert.equal(result.body.outcome, 'reset');
+  assert.equal(result.body.quota.resetCredits, null);
+  assert.equal(result.body.quota.confirmation, null);
+});
+
+test('turn changes only expose patch bodies on demand within their stored session', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  const { createTurnChanges } = await import('../src/turn-changes.js');
+  const turnChanges = createTurnChanges({ directory: dir });
+  t.after(async () => { await turnChanges.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const scope = { sessionId: 'lead', turn: 1 };
+  const paths = ['work file.txt'];
+  const captureId = await turnChanges.begin({ ...scope, cwd: dir, paths });
+  fs.writeFileSync(path.join(dir, paths[0]), 'added line\n');
+  await turnChanges.complete({ ...scope, captureId, paths });
+  await turnChanges.finish(scope);
+
+  const handler = createRouteHandler({ store, detector, runner, turnChanges });
+  const read = (route, params) => handler(request('GET', route, {}, new URLSearchParams(params)));
+  const list = await read('/turn-changes', scope);
+  assert.equal(list.status, 200);
+  const [file] = list.body.turns[0].files;
+  assert.equal(file.path, paths[0]);
+  assert.equal(file.patch, undefined);
+  const patch = '/turn-changes/patch';
+  assert.match((await read(patch, { sessionId: 'lead', id: file.id })).body.patch, /\+added line/);
+  assert.equal((await read(patch, { sessionId: 'other', id: file.id })).status, 404);
+  assert.equal((await read(patch, { sessionId: 'lead', id: 'bad' })).status, 400);
+  assert.equal((await read('/turn-changes', {})).status, 400);
+  assert.equal((await handler(request('POST', patch))).status, 405);
+});
+
 test('task limit routes bind every action to the addressed session and current notice', async (t) => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

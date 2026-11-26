@@ -114,7 +114,7 @@ function fakeSession() {
   };
 }
 
-function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, services: extra } = {}) {
+function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, turnChanges, mcp, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, services: extra } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-'));
   const state = store ?? (() => {
     // Only `get()` and `file` are read; a tiny stand-in keeps the test independent of the store.
@@ -122,7 +122,7 @@ function makeEngine({ runner = fakeRunner(async () => []), installed, session, s
     fs.writeFileSync(file, '{}');
     return { file, get: () => ({ profiles: [{ id: 'default', name: 'Core', maxParallel: 2, workers: [{ name: 'Reviewer', provider: 'codex', model: 'gpt' }] }], activeProfileId: 'default' }) };
   })();
-  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, sessionFile: path.join(dir, 'engine-sessions.json') });
+  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, turnChanges, mcp, sessionFile: path.join(dir, 'engine-sessions.json') });
   const services = { sessions: session ? { get: (id) => (id === 'sess-1' ? session : undefined) } : undefined };
   if (sandbox) services.sandboxPolicy = { resolve: () => ({ mode: sandbox }) };
   // Any other host service a test stands in (`agents`, `userQuestions`, …).
@@ -594,6 +594,34 @@ test('Invalid Codex native commands fail before reading screenshots or starting 
   }
   assert.equal(imageReads, 0);
   assert.equal(driverStarts, 0);
+});
+
+test('host turn exposes a scoped capture before a write and rejects late calls', async t => {
+  const { createTurnChanges } = await import('../src/turn-changes.js');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-engine-capture-'));
+  const changes = createTurnChanges({ directory });
+  t.after(async () => { await changes.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+  const session = fakeSession();
+  session.header.cwd = directory;
+  let report;
+  const { engine } = makeEngine({
+    session, sandbox: 'workspace-write', turnChanges: changes, mcp: { tools: new Map() },
+    drivers: { codex(options) {
+      report = (args, callId) => options.mcpServer.call({ tool: 'pandacode_track_files', arguments: args, callId });
+      return { state: { decoded: 1 }, stdout: () => '', cancel() {}, events: (async function* () {
+        const { captureId } = await report({ action: 'begin', paths: ['lead.txt'] }, 'begin');
+        fs.writeFileSync(path.join(directory, 'lead.txt'), 'lead change\n');
+        await report({ action: 'complete', captureId, paths: ['lead.txt'] }, 'complete');
+        return { result: { ok: true } };
+      })() };
+    } },
+  });
+  const response = await collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [user('change', 'edit')] }));
+  assert.equal(finishOf(response).kind, 'stop');
+  await changes.finish({ sessionId: 'sess-1', turn: 1 });
+  const [summary] = await changes.list({ sessionId: 'sess-1' });
+  assert.deepEqual(summary.files.map(file => file.path), ['lead.txt']);
+  await assert.rejects(report({ action: 'begin', paths: ['late.txt'] }, 'late'), /ended|closed/i);
 });
 
 test('manual Codex skill commands dispatch a typed skill while unknown slash commands remain ordinary prompts', async () => {
