@@ -750,6 +750,41 @@ test('OpenCode, Kilo and Kimi keep ACP commands as a single native text request 
   }
 });
 
+test('Muse completion dispatches a skill with exact arguments after recovering the conversation', async () => {
+  const session = fakeSession();
+  const agent = { session, options: { provider: engineProviderId('muse') } };
+  const command = { name: 'project-note', description: 'Write notes', skill: true };
+  const calls = [];
+  const { engine } = makeEngine({ session, installed: ['muse'],
+    services: { agents: { get: () => agent }, commands: { list: () => [] } },
+    models: { ...fakeModels(), async readMuseCommands(options) {
+      assert.equal(options.cwd, session.header.cwd);
+      assert.equal(options.forCompletion, true);
+      return [command];
+    } }, drivers: { muse(options) {
+      calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: 'muse-native' },
+        events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  assert.deepEqual(await engine.slashCompletions('sess-1'), { harness: 'muse', commands: [command] });
+  const run = (...messages) => collect(engine.stream({ provider: engineProviderId('muse'), model: 'default', sessionId: 'sess-1', messages }));
+  const history = [user('old', 'Previous question'), assistant('answer', 'Previous answer')];
+  const slash = user('slash', '/project-note\tARG  followed\nby a line');
+  assert.equal(finishOf(await run(...history, slash)).failure.code, 'AGENT_HUB_ENGINE_CONNECTION');
+  assert.equal(calls.length, 0);
+  const ordinary = user('ordinary', 'Restore this project conversation');
+  await run(...history, ordinary);
+  assert.match(calls[0].prompt, /Previous answer/);
+  assert.equal(finishOf(await run(...history, ordinary, slash)).kind, 'stop');
+  assert.equal(calls[1].resumeSessionId, 'muse-native');
+  assert.equal(calls[1].prompt, '');
+  assert.deepEqual(calls[1].museSkill, { selector: 'project-note', arguments: 'ARG  followed\nby a line' });
+});
+
 test('DeepSeek completion uses its named skill directory and only fresh user text can activate skills', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-deepseek-slash-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

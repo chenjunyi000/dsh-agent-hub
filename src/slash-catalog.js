@@ -92,3 +92,17 @@ export function acpPromptCommands(entries, hidden) {
   }
   return [...commands.values()];
 }
+
+/** Muse calls the skill by selector, which also names its slash suggestion. */
+export function museSkillCommands(skills) {
+  const commands = new Map();
+  for (const item of skills.slice(0, 512)) {
+    if (item?.userInvocable === false || !validSlashName(item?.selector)) continue;
+    const name = item.selector.replace(/^\//, '');
+    if (commands.has(name)) continue;
+    const description = typeof item.description === 'string'
+      ? item.description.replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '').trim().slice(0, 600) : '';
+    commands.set(name, { name, description, skill: true });
+  }
+  return [...commands.values()];
+}

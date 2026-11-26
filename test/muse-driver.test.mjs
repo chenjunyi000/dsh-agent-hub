@@ -1091,6 +1091,20 @@ test('a leading slash that is a listed skill runs as a skill part', async () => 
   assert.equal(sent(unknown.child).find((frame) => frame.method === 'turn/start').params.input[0].text, '/unknown thing');
 });
 
+test('an explicit Muse skill rechecks the native catalog and sends exact arguments beside images', async () => {
+  const image = { type: 'image', mimeType: 'image/png', data: 'cG5n' };
+  const skill = { selector: 'review', arguments: 'focus\n  on tests' };
+  const options = { prompt: 'team briefing', museSkill: skill, images: [image], sandbox: 'read-only' };
+  const live = start(options, serve({ 'turn/start': completed }));
+  assert.equal((await collect(live.driver)).outcome.result.ok, true);
+  const calls = sent(live.child);
+  assert.ok(calls.some(frame => frame.method === 'skill/list' && frame.params.sessionId === SESSION_ID));
+  assert.deepEqual(calls.find(frame => frame.method === 'turn/start').params.input, [image, { type: 'skill', ...skill }]);
+  const removed = start(options, serve({ 'skill/list': process => process.say({ jsonrpc: '2.0', id: 5, result: { skills: [] } }) }));
+  assert.match((await collect(removed.driver)).outcome.result.error, /review/);
+  assert.ok(!methods(sent(removed.child)).includes('turn/start'));
+});
+
 test('the host\'s tool server rides along as session MCP', async () => {
   // `muse.rs` tests `new_session_starts_with_mode_model_and_tools_then_streams_the_turn` and `resume_reattaches_pandacode_tools_as_session_mcp`. A Muse that grants no `sessionMcp` has no recorded frame: `muse_response` attaches nothing then, or fails when the server is required.
   const server = { type: 'http', name: 'pandacode_architect', url: 'http://127.0.0.1:9/mcp', headers: [{ name: 'Authorization', value: 'Bearer t' }] };

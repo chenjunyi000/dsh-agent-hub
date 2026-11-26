@@ -1417,7 +1417,7 @@ test('Muse command discovery binds skill selectors to the project using a memory
     }
     if (frame.method === 'skill/list') {
       assert.equal(frame.params.sessionId, 'native');
-      emit({ id: 3, result: { skills: [{ selector: 'review' }, { selector: 'bad name' }, { selector: 'review' }] } });
+      emit({ id: 3, result: { skills: [{ selector: 'review', description: 'Review changes' }, { selector: 'bad name' }, { selector: 'review' }] } });
     }
   } }) });
   const models = makeDiscovery({ spawnProcess(command, args, options) {
@@ -1427,6 +1427,11 @@ test('Muse command discovery binds skill selectors to the project using a memory
     return script.spawnProcess(command, args, options);
   } });
   assert.deepEqual(await models.readMuseCommands({ cwd: '/project' }), ['/review']);
+  assert.deepEqual(writes, ['initialize', 'initialized', 'session/start', 'skill/list']);
+  writes.length = 0;
+  assert.deepEqual(await models.readMuseCommands({ cwd: '/project', forCompletion: true }), [
+    { name: 'review', description: 'Review changes', skill: true },
+  ]);
   assert.deepEqual(writes, ['initialize', 'initialized', 'session/start', 'skill/list']);
 });
 

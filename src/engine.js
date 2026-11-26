@@ -1720,8 +1720,9 @@ export function createEngine({
     }
     const commandNotes = { images: 0, files: 0 };
     const piHarness = harness === 'pi' || harness === 'omp';
+    const museHarness = harness === 'muse';
     const acpSlash = ACP_SLASH_HARNESSES.has(harness);
-    const nativePromptHarness = piHarness || scopedClaude || acpSlash;
+    const nativePromptHarness = piHarness || scopedClaude || acpSlash || museHarness;
     const commandText = (harness === 'codex' || nativePromptHarness) && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
     const nativeCommand = harness === 'codex' ? codexSlashCommand(commandText) : null;
     const commandError = nativeCommand && codexCommandError(nativeCommand, commandNotes.images > 0);
@@ -1781,6 +1782,7 @@ export function createEngine({
     }
     let slashPrompt = '';
     let slashName;
+    let museSkill;
     const slashInvocation = nativePromptHarness && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
     const slashCwd = slashInvocation ? sessionCwd(sessionId) : null;
     if (slashInvocation) {
@@ -1799,8 +1801,12 @@ export function createEngine({
           yield* turn.finish({ kind: 'error', failure: failureOf('此命令需要单独发送。请先移除附件。', 'AGENT_HUB_ENGINE_COMMAND') });
           return;
         }
-        slashName = command.name;
-        slashPrompt = '/' + slashName + (slashInvocation[2] ? ' ' + slashInvocation[2] : '');
+        if (museHarness) {
+          museSkill = { selector: command.name, arguments: (slashInvocation[2] ?? '').trim() };
+        } else {
+          slashName = command.name;
+          slashPrompt = '/' + slashName + (slashInvocation[2] ? ' ' + slashInvocation[2] : '');
+        }
       }
     }
     if (queuedSkill && !retry?.resumeId && (!skill || !queuedSkill.id.endsWith('~skill-' + skillHash(skill.name, skill.path)))) {
@@ -1852,7 +1858,7 @@ export function createEngine({
     }
     if (sessionId) active.set(sessionId, runId);
     const cwd = sessionId ? sessionCwd(sessionId) : null;
-    if ((skill && skillCwd !== cwd) || (slashPrompt && slashCwd !== cwd)) {
+    if ((skill && skillCwd !== cwd) || ((slashPrompt || museSkill) && slashCwd !== cwd)) {
       if (sessionId) active.delete(sessionId);
       for (const file of scratch) void removeAgentTemp(file);
       yield* turn.finish({ kind: 'error', failure: failureOf('技能所在的项目目录已更改，请重新选择技能。', 'AGENT_HUB_ENGINE_COMMAND') });
@@ -1912,7 +1918,7 @@ export function createEngine({
         harness,
         entry: ready.entry,
         id: runId,
-        prompt: retry?.resumeId ? 'Continue where you left off.' : nativeCommand ? commandText : slashPrompt || enginePrompt({
+        prompt: retry?.resumeId ? 'Continue where you left off.' : nativeCommand ? commandText : museSkill ? '' : slashPrompt || enginePrompt({
           fresh: skill ? [{ content: '$' + skill.name + invocation[2] }] : input.fresh,
           transcript: input.transcript,
           needsTranscript: input.needsTranscript,
@@ -1921,6 +1927,7 @@ export function createEngine({
         }),
         ...(piHarness && slashInstructions ? { instructions: slashInstructions } : {}),
         ...((scopedClaude || acpSlash) && slashName ? { slashName } : {}),
+        ...(museSkill ? { museSkill } : {}),
         model: text(options.model),
         effort,
         cwd,
@@ -2419,6 +2426,7 @@ export function createEngine({
   function readSlashPromptCatalog(harness, cwd, connection) {
     const options = { cwd, connection, forCompletion: true };
     if (harness === 'deepseek') return deepseekSkillCompletions(cwd, deepseekEnvironment(connection));
+    if (harness === 'muse') return models.readMuseCommands?.(options);
     if (baseOf(harness) === 'claude') return models.readClaudeCommands?.(options, harness);
     if (ACP_SLASH_HARNESSES.has(harness)) return models.readAcpCommands?.(harness, options);
     return models.readPiCommands?.(harness, options);
@@ -2430,7 +2438,7 @@ export function createEngine({
     const registry = scope?.get?.('commands');
     const harness = engineHarnessOf(selectedModel(agent)?.provider);
     const empty = { harness: null, commands: [] };
-    if (!agent?.session || (!['codex', 'pi', 'omp', 'claude', 'glm', 'mimo', 'deepseek'].includes(harness) && !ACP_SLASH_HARNESSES.has(harness))
+    if (!agent?.session || (!['codex', 'pi', 'omp', 'claude', 'glm', 'mimo', 'deepseek', 'muse'].includes(harness) && !ACP_SLASH_HARNESSES.has(harness))
       || (onlyHarness && onlyHarness !== harness) || typeof registry?.list !== 'function') return empty;
     const cwd = sessionCwd(sessionId);
     const fingerprint = () => {

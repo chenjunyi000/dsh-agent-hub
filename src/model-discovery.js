@@ -36,7 +36,7 @@ import { reserveKiloStartup } from './kilo-startup.js';
 import { familyDiscoverySettings } from './claude-family.js';
 import { normalizeProviders } from './providers.js';
 import { codexSkills } from './codex-skills.js';
-import { acpPromptCommands, claudePromptCommands, piPromptCommands, slashCommandNames } from './slash-catalog.js';
+import { acpPromptCommands, claudePromptCommands, museSkillCommands, piPromptCommands, slashCommandNames } from './slash-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1768,7 +1768,7 @@ export function createModelDiscovery(options = {}) {
     return exchange.commands ?? null;
   }
 
-  async function readMuseCommands({ cwd, connection }) {
+  async function readMuseCommands({ cwd, connection, forCompletion = false }) {
     if (!cwd) return null;
     const executable = connection?.executable ?? pathOfProbe('muse') ?? 'muse';
     const exchange = await probing.run({ harness: 'muse', executable }, () => exchangeMuseCatalog(
@@ -1783,7 +1783,7 @@ export function createModelDiscovery(options = {}) {
         }
         if (frame.id !== 3) return undefined;
         const skills = frame.result?.skills;
-        return !frame.error && Array.isArray(skills) ? { commands: slashCommandNames(skills.map((skill) => skill?.selector)) }
+        return !frame.error && Array.isArray(skills) ? { commands: forCompletion ? museSkillCommands(skills) : slashCommandNames(skills.map((skill) => skill?.selector)) }
           : { error: 'Muse could not list its skills' };
       },
     ));

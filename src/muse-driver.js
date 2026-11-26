@@ -571,6 +571,7 @@ export function createMuseProtocol(config = {}) {
   let turnId = '';
   let phase = 0;
   let prompt = text(config.prompt);
+  let requestedSkill = isRecord(config.museSkill) ? config.museSkill : null;
   const images = Array.isArray(config.images) ? config.images.filter(isRecord) : [];
   let skills = null;
   let nextId = 0;
@@ -774,7 +775,11 @@ export function createMuseProtocol(config = {}) {
   const museTurn = (step, withImages = true) => {
     const leading = trimStart(prompt);
     let skill = null;
-    if (leading.startsWith('/')) {
+    if (requestedSkill) {
+      const selector = field(requestedSkill, 'selector');
+      if (!(skills ?? []).includes(selector)) throw new MuseFailure(`Muse Code 当前会话不再提供 /${selector}，请重新选择技能。`);
+      skill = [selector, field(requestedSkill, 'arguments')];
+    } else if (leading.startsWith('/')) {
       const rest = leading.slice(1);
       const cut = SPACE_ONE.exec(rest)?.index ?? -1;
       const name = cut === -1 ? rest : rest.slice(0, cut);
@@ -784,6 +789,7 @@ export function createMuseProtocol(config = {}) {
     let body = skill ? '' : prompt;
     prompt = '';
     if (mode === 'plan' && trim(body).length > 0) body = `${READ_ONLY_PLAN_PREFIX}\n\n${body}`;
+    requestedSkill = null;
     // The images went with the opening prompt; a steered turn is text alone.
     const input = [...(withImages ? images : [])];
     if (trim(body).length > 0) input.push({ type: 'text', text: body });
@@ -801,7 +807,7 @@ export function createMuseProtocol(config = {}) {
 
   /** `muse.rs::muse_ready`: a leading `/name` may be a skill, so the catalog is read first. */
   const museReady = (step) => {
-    if (trimStart(prompt).startsWith('/')) {
+    if (requestedSkill || trimStart(prompt).startsWith('/')) {
       step.write.push({ jsonrpc: '2.0', id: SKILLS, method: 'skill/list', params: { sessionId: remoteId } });
     } else {
       museTurn(step);
@@ -1187,6 +1193,7 @@ export function createMuseProtocol(config = {}) {
       case SKILLS:
         skills = (Array.isArray(at(result, 'skills')) ? result.skills : [])
           .slice(0, 1000)
+          .filter(skill => skill?.userInvocable !== false)
           .map((skill) => field(skill, 'selector'))
           .filter((selector) => selector.length > 0);
         museTurn(step);
@@ -1394,6 +1401,7 @@ export function startMuseTurn(options = {}) {
     model: options.model,
     reasoningEffort: effort,
     prompt: options.prompt,
+    museSkill: options.museSkill,
     images: options.images,
     // The process would run in this folder when DSH names none; Muse is told the same root.
     cwd: options.cwd ?? process.cwd(),
