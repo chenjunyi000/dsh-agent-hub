@@ -795,6 +795,7 @@ export function createEngine({
   /** DSH session id -> run id of the turn in flight. */
   const active = new Map();
   const activeCodex = new Map();
+  const recipeProbes = new Map();
   const pausingCodexTurns = new WeakSet();
   const suspended = new Map();
   const privateQuestions = createPrivateQuestions();
@@ -2134,6 +2135,8 @@ export function createEngine({
       if (binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
         && (binding.connectionEpoch ?? null) === (epoch ?? null) && Array.isArray(binding.slashCommands)) return binding.slashCommands;
       if (!['pi', 'omp', 'muse', 'deepseek', 'kimi', 'opencode', 'kilo', 'claude', 'glm', 'mimo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin'].includes(harness)) return null;
+      const probeKey = JSON.stringify([sessionId, harness, cwd, key, epoch]);
+      if (recipeProbes.has(probeKey)) return recipeProbes.get(probeKey);
       const options = { cwd, connection: connections?.launch(assigned) };
       let pending;
       if (harness === 'deepseek') {
@@ -2142,12 +2145,15 @@ export function createEngine({
       else if (harness === 'muse') pending = models.readMuseCommands?.(options);
       else if (harness === 'pi' || harness === 'omp') pending = models.readPiCommands?.(harness, options);
       else pending = models.readAcpCommands?.(harness, options);
-      return pending?.then((commands) => {
+      if (!pending) return null;
+      const probe = pending.then((commands) => {
         const current = connections?.find(sessionId, harness);
         if (cwd !== sessionCwd(sessionId) || current?.id !== assigned?.id || current?.revision !== assigned?.revision
           || epoch !== connections?.contextEpoch?.(sessionId)) return null;
         return commands;
-      }) ?? null;
+      }).finally(() => recipeProbes.delete(probeKey));
+      recipeProbes.set(probeKey, probe);
+      return probe;
     },
     bindingOf: (sessionId) => bindings.get(cleanId(sessionId)) ?? null,
   };

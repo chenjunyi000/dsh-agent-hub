@@ -380,6 +380,27 @@ test('Claude recipe commands belong to one session, harness, project and connect
   assert.equal(engine.recipeSlashCommands('sess-1', 'claude'), null);
 });
 
+test('concurrent recipe checks share a pending probe only in the same session context', async () => {
+  const session = fakeSession();
+  const attempts = [];
+  const { engine } = makeEngine({ session, models: { readAcpCommands() {
+    return new Promise((resolve, reject) => attempts.push({ resolve, reject }));
+  } } });
+  const get = () => engine.recipeSlashCommands('sess-1', 'opencode');
+  const first = get();
+  assert.equal(get(), first);
+  session.header.cwd += '-new';
+  const second = get();
+  assert.notEqual(second, first);
+  attempts[0].resolve(['/old']);
+  assert.equal(await first, null);
+  attempts[1].reject(new Error('probe stopped'));
+  await assert.rejects(second, /probe stopped/);
+  const retry = get();
+  attempts[2].resolve(['/fresh']);
+  assert.deepEqual(await retry, ['/fresh']);
+});
+
 test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

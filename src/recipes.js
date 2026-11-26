@@ -121,6 +121,7 @@ function preflight(step, harness, commands) {
   };
   const required = step.requires ?? [];
   if (harness !== 'codex' && !commands && (step.kind === 'slash' || required.some((need) => need.startsWith('slash:')))) {
+    if (harness === 'zcode') return ['阻断', 'ZCode 未提供可用于流程预检的命令目录。'];
     return ['待发现', `尚未读取 ${harness} 在此项目的命令目录。`];
   }
   const missing = required.find((need) => need.startsWith('slash:') && !offers(need.slice(6)));

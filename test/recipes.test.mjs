@@ -38,6 +38,9 @@ test('recipe catalog prefers valid project entries and previews steps without ru
   const precheck = { agent, rawInput: 'check plan' };
   assert.match((await command.handler(precheck)).text, /kimi · 待核对命令/);
   assert.match((await command.handler(precheck)).text, /4\. \[排队\]/);
+  const zcode = await command.handler({ ...precheck, agent: { ...agent, options: { provider: 'agent-hub:zcode' } } });
+  assert.match(zcode.text, /zcode · 流程受阻/);
+  assert.match(zcode.text, /1\. \[阻断\] ZCode 未提供/);
   const ctx = { get: () => ({ stateOf: () => ({ pending: { provider: 'agent-hub:codex' } }) }) };
   const report = await recipeCommand(state, ctx).handler(precheck);
   assert.match(report.text, /codex · 流程受阻/);
