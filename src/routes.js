@@ -6,6 +6,7 @@
  * `createRouteHandler` consumes, so the same logic is unit-testable without a
  * socket.
  */
+import { architectDraftDestination } from './architect.js';
 import { CATALOG, publicAgent } from './catalog.js';
 import { PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
 import { providerRows } from './providers.js';
@@ -355,9 +356,13 @@ export function createRouteHandler({
       if (pathname === '/architect/drafts') {
         if (!architectDrafts) return missing('architect drafts');
         if (method === 'GET') return result(200, { ok: true, drafts: architectDrafts.list() });
-        if (method === 'POST') return result(201, { ok: true, draft: architectDrafts.stage({
-          goal: body.goal, images: body.images, profileId: store.get().activeProfileId,
-        }) });
+        if (method === 'POST') {
+          const state = store.get();
+          const profileId = state.activeProfileId;
+          const destination = architectDraftDestination(state, profileId, connections);
+          if (!destination) return fail(409, 'CONFLICT', 'Choose an architect team setup before adding reference images.');
+          return result(201, { ok: true, draft: architectDrafts.stage({ goal: body.goal, images: body.images, profileId, destination }) });
+        }
         if (method === 'DELETE') {
           if (typeof body.id !== 'string' || !body.id) return fail(400, 'INVALID_BODY', 'An architect draft ID is required.');
           if (startingArchitectDrafts.has(body.id)) return fail(409, 'CONFLICT', 'This architect draft is already starting.');
@@ -1400,7 +1405,14 @@ export function createRouteHandler({
           const draft = architectDrafts?.read(draftId);
           if (draft?.status !== 'pending') return fail(409, 'CONFLICT', 'This architect draft is no longer available to send.');
           input = draft.input;
-          onDispatch = () => { architectDrafts.claim(draft.id); claimed = true; };
+          const checkDestination = () => {
+            const current = architectDraftDestination(store.get(), input.profileId, connections);
+            if (!input.destination || input.destination !== current) {
+              throw Object.assign(new Error('架构师的团队、模型或连接已变更。请核对设置后重新附图。'), { code: 'AGENT_HUB_CONFLICT' });
+            }
+          };
+          checkDestination();
+          onDispatch = () => { checkDestination(); architectDrafts.claim(draft.id); claimed = true; };
         }
         if (typeof input.goal !== 'string' || input.goal.trim().length === 0) {
           return fail(400, 'INVALID_BODY', 'goal is required');

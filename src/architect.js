@@ -28,7 +28,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CATALOG, capabilitiesOf, getAgent } from './catalog.js';
 import { adapterSupports, capable, normalizeEffort } from './adapters.js';
-import { providerEnv, resolveProviderId } from './providers.js';
+import { providerEnv, resolveProviderId, selectProvider } from './providers.js';
+import { normalizeHarnessSettings } from './harness-settings.js';
 import { contextRecoveryPrompt } from './context-recovery.js';
 import { createSecrets } from './secrets.js';
 import { attachClaudeTurnMcp, hubMcpAttach } from './hub-mcp.js';
@@ -242,6 +243,30 @@ function modelKeyOf(model) {
 /** One resume slot per setup + harness + model: a change is a new session. */
 export function sessionKey({ profileId, agent, model }) {
   return `${profileId ?? 'default'}|${agent}|${modelKeyOf(model)}`;
+}
+
+// Drafts use the profile's default architect slot. Hash the effective
+// destination without storing credentials in the draft.
+export function architectDraftDestination(state, profileId, connections) {
+  const profile = state.profiles?.find(row => row.id === profileId);
+  if (!profile) return null;
+  const setup = profile.architect;
+  const lead = setup?.agent && (setup.mode === 'cli' || profile.rosterOnly === true) ? setup : null;
+  const entry = harnessOf(lead?.agent);
+  const providerId = resolveProviderId(state, entry.id, lead?.providerId);
+  const provider = selectProvider(state, entry.id, providerId) ?? selectProvider(state, entry.id);
+  const key = sessionKey({ profileId, agent: entry.id });
+  const connectionTaskId = 'architect-' + createHash('sha256').update(key).digest('hex');
+  const connection = connections?.find(connectionTaskId, entry.id);
+  const settings = normalizeHarnessSettings(state.harnessSettings);
+  const executableAgent = entry.aliasOf ?? entry.id;
+  const globalEnv = settings.globalEnvironmentDisabled.includes(entry.id) ? null : settings.globalEnvironment;
+  return createHash('sha256').update(JSON.stringify([
+    profileId, entry.id, lead?.model ?? null, lead?.effort ?? null, lead?.providerId ?? null,
+    provider?.id ?? null, provider?.protocol ?? null, provider?.baseUrl ?? null, provider?.keyEnv ?? null,
+    connection?.id ?? null, connection?.revision ?? null, connections?.contextEpoch(connectionTaskId) ?? null,
+    settings.executablePaths[executableAgent] ?? null, globalEnv, settings.environment[entry.id] ?? null,
+  ])).digest('hex');
 }
 
 /**
@@ -700,6 +725,7 @@ export function createArchitect({
         : null;
       watchdog?.unref?.();
       let result;
+      let admitting = false;
       let mcpServer;
       let imageDirectory;
       let configDir;
@@ -740,7 +766,11 @@ export function createArchitect({
             await fs.promises.writeFile(image.path, image.data, { flag: 'wx', mode: 0o600, signal: reviewSignal ?? signal });
           }
         }
-        if (index === 1) onDispatch?.();
+        if (index === 1 && onDispatch) {
+          admitting = true;
+          onDispatch();
+          admitting = false;
+        }
         result = await runner.run({
           id,
           entry: target,
@@ -758,9 +788,11 @@ export function createArchitect({
           } : {}),
           resumeSessionId: resumeSessionId ?? null,
           connectionTaskId,
+          ...(onDispatch && attachments?.blocks.length ? { fixedConnection: true } : {}),
           onEvent: () => { lastOutputAt = now(); },
         });
       } catch (error) {
+        if (admitting) throw error;
         result = { ok: false, output: '', error: messageOf(error), durationMs: 0, sessionId: null };
       } finally {
         acceptingWorkers = false;

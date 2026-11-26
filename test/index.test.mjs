@@ -812,6 +812,9 @@ test('an architect refuses malformed images and keeps a failed image turn out of
   await assert.rejects(architect.start({ ...args, images: [{ mediaType: 'image/png', data: 'dGV4dA==' }] }), /not an image/);
   await assert.rejects(architect.start({ ...args, images: Array(5).fill(args.images[0]) }), /up to 4 images/);
   assert.equal(calls.length, 0);
+  const changed = new Error('The architect destination changed');
+  await assert.rejects(architect.start({ ...args, onDispatch() { throw changed; } }), error => error === changed);
+  assert.equal(calls.length, 0);
   const answer = await architect.start(args);
   assert.match(answer.error, /Model stream disconnected after upload/);
   assert.equal(calls.length, 1);

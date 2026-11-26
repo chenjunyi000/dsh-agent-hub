@@ -89,7 +89,7 @@ export function createPooledRunner({ connections, pool, now = Date.now }) {
     }
 
     try {
-      const initial = pooled && !controller.signal.aborted && pool.choose(harness, connection, resumeId);
+      const initial = !input.fixedConnection && pooled && !controller.signal.aborted && pool.choose(harness, connection, resumeId);
       if (initial) move(initial);
       for (;;) {
         const launch = connections.launch(connection);

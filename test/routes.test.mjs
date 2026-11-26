@@ -630,6 +630,42 @@ test('queued architect attachments remain available after preflight failure and 
   assert.equal((await post('/architect/start', { draftId })).status, 409);
 });
 
+test('an image draft rejects a revised connection before recovery and again before native dispatch', async t => {
+  const { dir, store, detector, runner } = fixture();
+  const { createArchitectDrafts } = await import('../src/architect-drafts.js');
+  const architectDrafts = createArchitectDrafts({ directory: dir });
+  t.after(async () => { architectDrafts.close(); await fs.promises.rm(dir, { recursive: true, force: true }); });
+  let revision = 1;
+  let changeDuringPreparation = false;
+  const connections = { find: () => ({ id: 'bound', revision }), contextEpoch: () => null };
+  let nativeCalls = 0;
+  const architect = { async start(input) {
+    if (changeDuringPreparation) revision++;
+    input.onDispatch();
+    nativeCalls++;
+    return { ok: true };
+  } };
+  const handle = createRouteHandler({ store, detector, runner, architect, architectDrafts, connections });
+  const post = (path, body) => handle(request('POST', path, body));
+  const staged = await post('/architect/drafts', {
+    goal: 'Use the saved team', images: [{ mediaType: 'image/png', data: 'AQID' }],
+  });
+  const draftId = staged.body.draft.id;
+  revision++;
+  assert.equal((await post('/architect/start', { draftId })).status, 409);
+  assert.equal(nativeCalls, 0);
+  assert.equal(architectDrafts.read(draftId).status, 'pending');
+  revision = 1;
+  changeDuringPreparation = true;
+  assert.equal((await post('/architect/start', { draftId })).status, 409);
+  assert.equal(nativeCalls, 0);
+  assert.equal(architectDrafts.read(draftId).status, 'pending');
+  revision = 1;
+  changeDuringPreparation = false;
+  assert.equal((await post('/architect/start', { draftId })).status, 200);
+  assert.equal(nativeCalls, 1);
+});
+
 test('architect resume loads the selected run after restart and rejects a stale or duplicate click', async () => {
   const { dir, store, detector, runner, secrets } = fixture();
   const cwd = path.join(dir, 'project');
