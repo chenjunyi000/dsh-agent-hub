@@ -2133,12 +2133,13 @@ export function createEngine({
       const key = assigned ? `${assigned.id}#${assigned.revision}` : null;
       if (binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
         && (binding.connectionEpoch ?? null) === (epoch ?? null) && Array.isArray(binding.slashCommands)) return binding.slashCommands;
-      if (!['pi', 'omp', 'muse', 'deepseek', 'kimi', 'opencode', 'kilo'].includes(harness)) return null;
+      if (!['pi', 'omp', 'muse', 'deepseek', 'kimi', 'opencode', 'kilo', 'claude'].includes(harness)) return null;
       const options = { cwd, connection: connections?.launch(assigned) };
       let pending;
       if (harness === 'deepseek') {
         pending = deepseekCommands(cwd, { ...process.env, ...harnessEnvironment(harness).env, ...options.connection?.env });
-      } else if (harness === 'muse') pending = models.readMuseCommands?.(options);
+      } else if (harness === 'claude') pending = models.readClaudeCommands?.(options);
+      else if (harness === 'muse') pending = models.readMuseCommands?.(options);
       else if (harness === 'pi' || harness === 'omp') pending = models.readPiCommands?.(harness, options);
       else pending = models.readAcpCommands?.(harness, options);
       return pending?.then((commands) => {

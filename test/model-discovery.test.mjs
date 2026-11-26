@@ -594,6 +594,32 @@ test('claude: the initialize control response supplies the live catalog', async 
   ]);
 });
 
+test('cold Claude command discovery waits for its initialize reply and declines tool requests', async () => {
+  let initializeId;
+  const script = scriptedSpawn({ 'named-claude': () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    if (frame.type === 'control_request') {
+      initializeId = frame.request_id;
+      emit({ type: 'control_response', response: { subtype: 'success', request_id: 'foreign', response: { commands: ['wrong'] } } });
+      emit({ type: 'control_request', request_id: 'permission', request: { subtype: 'can_use_tool' } });
+    } else {
+      assert.equal(frame.response.request_id, 'permission');
+      assert.equal(frame.response.subtype, 'error');
+      emit({ type: 'control_response', response: { subtype: 'success', request_id: initializeId,
+        response: { commands: [{ name: 'project:brief', aliases: ['brief'] }, { name: 'hidden', userInvocable: false }] } } });
+    }
+  } }) });
+  const models = makeDiscovery({ spawnProcess(command, args, opts) {
+    assert.equal(command, 'named-claude');
+    assert.equal(opts.cwd, '/project');
+    assert.deepEqual(opts.envRemove, ['CLAUDECODE']);
+    assert.ok(args.includes('--no-session-persistence'));
+    assert.deepEqual(args.slice(-2), ['--settings', '{"disableAllHooks":true}']);
+    return script.spawnProcess(command, args, opts);
+  } });
+  assert.deepEqual(await models.readClaudeCommands({ cwd: '/project', connection: { executable: 'named-claude' } }), ['/project:brief', '/brief']);
+});
+
 test('claude: the exact initialize request is written to stdin', async () => {
   const writes = [];
   const plan = {

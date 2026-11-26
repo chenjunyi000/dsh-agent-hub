@@ -96,13 +96,16 @@ const OPENCODE_LINE = /^[\w.-]+\/[\w.:-]+$/;
 const EFFORT_IDS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 const EFFORT_RANK = new Map(EFFORT_IDS.map((id, index) => [id, index]));
 
-const CLAUDE_MODEL_ARGS = Object.freeze([
+const CLAUDE_STREAM_ARGS = Object.freeze([
   '-p',
   '--input-format', 'stream-json',
   '--output-format', 'stream-json',
   '--verbose',
   '--permission-prompt-tool', 'stdio',
   '--no-session-persistence',
+]);
+const CLAUDE_MODEL_ARGS = Object.freeze([
+  ...CLAUDE_STREAM_ARGS,
   '--strict-mcp-config',
   '--mcp-config', '{"mcpServers":{}}',
   '--settings', '{"disableAllHooks":true}',
@@ -1246,20 +1249,39 @@ export function createModelDiscovery(options = {}) {
     return ['Sonnet', 'Opus', 'Haiku', 'Fable'].includes(name) ? `Claude ${name}` : name;
   }
 
-  async function probeClaude() {
-    const exchange = await runCliExchange(spawnProcess, 'claude', CLAUDE_MODEL_ARGS, {
-      label: 'Claude model discovery',
-      timeoutMs: CLAUDE_TIMEOUT_MS,
+  function exchangeClaude(executable, args, spawnOptions, parse) {
+    return runCliExchange(spawnProcess, executable, args, {
+      label: spawnOptions ? 'Claude command discovery' : 'Claude model discovery',
+      timeoutMs: spawnOptions ? 20_000 : CLAUDE_TIMEOUT_MS,
+      spawnOptions,
       start: (handle) => { handle.write(CLAUDE_REQUEST); },
-      onFrame: (frame) => {
-        if (frame?.type !== 'control_response') return undefined;
-        if (frame?.response?.request_id !== CLAUDE_REQUEST_ID) return undefined;
-        if (frame.response.subtype !== 'success') {
-          return { error: 'Claude could not load its model catalog' };
+      onFrame: (frame, handle) => {
+        if (frame?.type === 'control_request' && typeof frame.request_id === 'string') {
+          handle.write(jsonLine({ type: 'control_response', response: { subtype: 'error', request_id: frame.request_id,
+            error: 'Catalog discovery does not execute requests' } }));
+          return undefined;
         }
-        return parseClaudeModels(frame.response.response);
+        if (frame?.type !== 'control_response' || frame.response?.request_id !== CLAUDE_REQUEST_ID) return undefined;
+        if (frame.response.subtype !== 'success') return { error: spawnOptions ? 'Claude could not load its command catalog' : 'Claude could not load its model catalog' };
+        return parse(frame.response.response);
       },
     });
+  }
+
+  async function readClaudeCommands({ cwd, connection }) {
+    if (!cwd) return null;
+    const executable = connection?.executable ?? pathOfProbe('claude') ?? 'claude';
+    const args = [...CLAUDE_STREAM_ARGS, ...(connection?.args ?? []), '--settings', '{"disableAllHooks":true}'];
+    const result = await probing.run({ harness: 'claude', executable }, () => exchangeClaude(executable, args,
+      { cwd, env: connection?.env, envRemove: ['CLAUDECODE'] }, (data) => {
+        const entries = data?.commands ?? data?.slash_commands;
+        return Array.isArray(entries) ? { commands: slashCommandNames(entries) } : { error: 'Missing command catalog' };
+      }));
+    return result.commands ?? null;
+  }
+
+  async function probeClaude() {
+    const exchange = await exchangeClaude('claude', CLAUDE_MODEL_ARGS, undefined, parseClaudeModels);
     if (exchange.error) return failEntry(exchange.error);
     if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
       return failEntry('Claude did not return a model catalog');
@@ -2256,5 +2278,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands, readMuseCommands, readAcpCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
 }
