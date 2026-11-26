@@ -325,6 +325,13 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-provider-grid .ah-btn{align-self:flex-start}
 .ah-provider-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .ah-provider-models{display:flex;flex-wrap:wrap;gap:5px;margin:0}
+.ah-provider-readiness{display:grid;gap:5px;padding:9px 10px;border:1px solid var(--ah-line);border-radius:11px;background:linear-gradient(145deg,var(--ah-accent-soft),transparent 55%),var(--ah-card)}
+.ah-provider-readiness-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.ah-provider-readiness-state{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600}
+.ah-provider-readiness-state svg{width:15px;height:15px;color:var(--ah-muted)}
+.ah-provider-readiness-state[data-state=ready] svg{color:var(--ah-success)}
+.ah-provider-readiness p{margin:0;color:var(--ah-muted);font-size:12px}
+@media(prefers-reduced-transparency:reduce){.ah-provider-readiness{background:var(--ah-glass-solid)}}
 .ah-provider-discovered{display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--ah-line)}
 .ah-provider-discovered small{font-size:12px;color:var(--ah-faint);line-height:1.5}
 .ah-provider-discovered .ah-error{margin:0;padding:6px 8px;font-size:12px}
@@ -4507,6 +4514,50 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           hasTokens ? h(UsageBreakdown, { rows: filteredRows, today: activity.today, providerName, pricing: activity.pricing }) : null) : null);
     }
 
+    const readinessGlyph = icon(h('path', { d: 'M2 8h3l2-4 2 8 2-4h3' }));
+    const antigravityReadinessLabels = {
+      ready: '连接就绪',
+      authenticationRequired: '需要登录',
+      missing: '未找到 ACP 程序',
+      startupFailed: 'ACP 启动失败',
+      sessionFailed: '无法建立会话',
+    };
+    function AntigravityReadiness({ disabled = false }) {
+      const [pending, setPending] = useState(false);
+      const [result, setResult] = useState(null);
+      const [failed, setFailed] = useState(false);
+      const active = useRef(null);
+      useEffect(() => () => active.current?.abort(), []);
+
+      async function check() {
+        if (disabled || active.current) return;
+        const request = new AbortController();
+        active.current = request;
+        setPending(true);
+        setFailed(false);
+        try {
+          const { connection } = await api('/providers/check-connection', {
+            method: 'POST', body: { provider: 'antigravity' }, signal: request.signal,
+          });
+          if (!Object.hasOwn(antigravityReadinessLabels, connection?.state)) throw new Error('Antigravity connection state unavailable');
+          if (!request.signal.aborted) setResult(connection);
+        } catch {
+          if (!request.signal.aborted) { setResult(null); setFailed(true); }
+        } finally {
+          if (!request.signal.aborted) { active.current = null; setPending(false); }
+        }
+      }
+
+      return h('section', { className: 'ah-provider-readiness', 'aria-label': 'Antigravity 连接检查' },
+        h('div', { className: 'ah-provider-readiness-head' },
+          h('div', { className: 'ah-provider-readiness-state', 'data-state': pending ? 'checking' : result?.state, role: 'status' },
+            readinessGlyph, pending ? '正在检查…' : failed ? '连接检查暂不可用' : antigravityReadinessLabels[result?.state] ?? '尚未检查'),
+          h('button', { type: 'button', className: 'ah-btn', disabled: disabled || pending, onClick: () => void check() },
+            pending ? '检查中…' : result || failed ? '重新检查' : '检查连接')),
+        !pending ? h('p', null, result?.message ||
+          (failed ? '可重试检查已保存的 Antigravity 程序设置。' : '检查 ACP 启动和会话建立，无需发送消息。')) : null);
+    }
+
     function ProvidersTab({ overview }) {
       const data = overview.data;
       const rows = data?.providers ?? [];
@@ -5281,6 +5332,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState(null);
       const [drafts, setDrafts] = useState({});
+      const [configurationRevision, setConfigurationRevision] = useState(0);
 
       useEffect(() => {
         let live = true;
@@ -5296,6 +5348,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         try {
           const answer = await api(pathname, { method, body });
           setConfig(answer.configuration);
+          setConfigurationRevision(value => value + 1);
           await overview.reload();
           return true;
         } catch (failure) {
@@ -5400,6 +5453,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
                         void change('/harness-settings/executable', { provider: id, path: '' });
                       },
                     }, '清除') : null)),
+              id === 'antigravity' ? h(AntigravityReadiness, { key: configurationRevision, disabled: busy }) : null,
               h('label', { className: 'ah-check' },
                 h('input', {
                   type: 'checkbox',

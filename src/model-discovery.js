@@ -398,6 +398,7 @@ async function runCliExchange(spawnProcess, command, args, {
     let lingerTimer = null;
 
     child.on?.('error', () => finish({ error: `${label} could not start` }));
+    child.stdin?.on?.('error', () => finish({ error: `${label} stopped reading its input` }));
     // A process that leaves on its own ended the exchange, unless it had already ended well.
     child.on?.('exit', () => finish(lingering === null
       ? { error: `${label} exited before returning a catalog` }
@@ -952,7 +953,7 @@ export function createModelDiscovery(options = {}) {
   // place. A test seam, like `runCommand`.
   const resolveExecutable = typeof options.resolveExecutable === 'function'
     ? options.resolveExecutable
-    : (command) => resolveCommandPath(command, { env });
+    : (command, searchEnv = env) => resolveCommandPath(command, { env: searchEnv });
 
   function readSection() {
     let raw;
@@ -1901,12 +1902,14 @@ export function createModelDiscovery(options = {}) {
     commandGraceMs = null,
     authenticate = false,
     spawnOptions,
+    startProcess = spawnProcess,
+    readiness,
   }) {
     const sessionRequest = jsonLine({
       jsonrpc: '2.0',
       id: 2,
       method: 'session/new',
-      params: { cwd: commandCatalog ? spawnOptions.cwd : os.tmpdir(), mcpServers: [] },
+      params: { cwd: commandCatalog || readiness ? spawnOptions.cwd : os.tmpdir(), mcpServers: [] },
     });
     let initialize = null;
     let owner = null;
@@ -1924,7 +1927,7 @@ export function createModelDiscovery(options = {}) {
     const launch = kilo ? launchWithHarnessSettings(command, args, spawnOptions) : null;
     const startup = launch ? reserveKiloStartup({ ...process.env, ...launch[2]?.env }) : null;
     if (startup) await startup.wait;
-    const start = launch ? () => spawn(...launch) : spawnProcess;
+    const start = launch ? () => spawn(...launch) : startProcess;
     return runCliExchange(start, command, args, {
       label,
       timeoutMs,
@@ -1962,6 +1965,11 @@ export function createModelDiscovery(options = {}) {
           }
           return undefined;
         }
+        if (readiness) {
+          // Only answers to the request actually sent can advance the check.
+          if (frame.id !== (initialize ? 2 : 1)) return undefined;
+          if (frame.error?.code === -32000) readiness.authenticationRequired = true;
+        }
         if (frame.id === 1) {
           // The server's own words ride along (`refusedBy`) for the caller that knows what they mean; they are never shown.
           if (frame.error) return { error: `${label} refused the ACP handshake`, refusedBy: refusal(frame.error) };
@@ -1969,6 +1977,7 @@ export function createModelDiscovery(options = {}) {
             return { error: `${label} does not support ACP protocol v1` };
           }
           initialize = frame.result;
+          if (readiness) readiness.acpReady = true;
           const method = authenticate ? cachedAuthMethod(frame.result) : '';
           if (method.length > 0) {
             handle.write(jsonLine({
@@ -2266,6 +2275,61 @@ export function createModelDiscovery(options = {}) {
     return okEntry(id === 'devin' ? devinCatalog(exchange.session, exchange.efforts ?? new Map()) : acpModelsFor(id, exchange.session));
   }
 
+  /** Explicit Antigravity check, equivalent to PandaCode's provider_check_connection. */
+  async function checkAntigravity() {
+    const harness = 'antigravity';
+    const spec = ACP_AGENTS[harness];
+    const configured = pathOfProbe(harness);
+    const revision = agentRevisions.get(harness);
+    const runtimeEnv = { ...environmentFor?.(harness) };
+    const launchEnv = { ...env, ...runtimeEnv };
+    const readiness = { acpReady: false, authenticationRequired: false };
+    const status = (state, message) => ({
+      installed: state !== 'missing', acpReady: readiness.acpReady, sessionReady: state === 'ready', state, message,
+    });
+    let command;
+    for (const candidate of configured ? [configured] : spec.candidates) {
+      try { command = await resolveExecutable(candidate, launchEnv); } catch { command = null; }
+      if (typeof command === 'string' && command) break;
+      command = null;
+    }
+    if (!command) return status('missing', '请安装 agy CLI，或选择 Antigravity ACP 服务端程序。');
+
+    const stem = command.split(/[\\/]/).pop()?.replace(/\.(exe|cmd|bat|ps1|com)$/i, '').toLowerCase();
+    const protocolArgs = stem === 'agy' ? ['acp'] : [];
+    const args = argumentsFor?.(harness, protocolArgs) ?? protocolArgs;
+    let cwd;
+    try {
+      cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-antigravity-check-'));
+      const exchange = await acpExchange(command, args, {
+        label: 'Antigravity connection check',
+        readiness,
+        startProcess: spawn,
+        spawnOptions: {
+          cwd,
+          env: { ...runtimeEnv, ...(process.platform === 'win32' ? { TEMP: cwd, TMP: cwd } : {}) },
+        },
+      });
+      if (exchange.session) {
+        if (revision === agentRevisions.get(harness) && configured === pathOfProbe(harness)) {
+          saveEntry('agents', harness, {
+            ...okEntry(acpModelsFor(harness, exchange.session)),
+            ...(configured ? { launchPath: configured } : {}),
+          });
+        }
+        return status('ready', 'ACP 已建立会话。模型权限和额度将在发送消息后确认。');
+      }
+    } catch {
+      // Only the protocol stage escapes the probe, never paths, credentials or stderr.
+    } finally {
+      if (cwd) await fs.promises.rm(cwd, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+    }
+    if (readiness.authenticationRequired) return status('authenticationRequired', '请使用 Antigravity 官方入口登录后重试。');
+    return readiness.acpReady
+      ? status('sessionFailed', 'ACP 已启动，但未能建立会话。')
+      : status('startupFailed', '无法完成 ACP 握手，请检查所选程序是否支持 ACP v1。');
+  }
+
   /* ------------------------------------------------------------- Grok Build */
 
   async function probeGrok() {
@@ -2406,5 +2470,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readCodexSkills, readSavedCodexGoal, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexSkills, readSavedCodexGoal, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
 }

@@ -1265,6 +1265,13 @@ export function createRouteHandler({
         return result(200, { ok: true, approval: approvals.decide(id, body.decision, by) });
       }
 
+      if (pathname === '/providers/check-connection') {
+        if (method !== 'POST') return methodNotAllowed(method);
+        if (body.provider !== 'antigravity') return fail(400, 'INVALID_BODY', '请选择 Antigravity。');
+        if (!models?.checkAntigravity) return missing('Antigravity connection check', false);
+        return result(200, { ok: true, connection: await models.checkAntigravity() });
+      }
+
       if (pathname === '/models/discover') {
         if (!models) return missing('model discovery', false);
         const force = body.force === true;

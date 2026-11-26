@@ -1889,6 +1889,90 @@ test('hermes and antigravity: argv follows the resolved executable', async () =>
   assert.deepEqual(agy.calls[0].args, ['acp']);
 });
 
+
+test('explicit Antigravity check opens only a scoped metadata session through the configured CLI', async () => {
+  const program = 'C:/fixture/agy.cmd';
+  const store = makeStore();
+  const writes = [];
+  let childClosed = false;
+  const planned = scriptedSpawn({
+    [program]: () => ({
+      onStart(_emit, child) { child.on('exit', () => { childClosed = true; }); },
+      onWrite(line, emit) {
+        const frame = JSON.parse(line);
+        writes.push(frame);
+        if (frame.method === 'initialize') {
+          emit({ id: 2, result: { sessionId: 'not-our-request' } });
+          emit({ id: 1, result: { protocolVersion: 1, authMethods: [{ id: 'cached' }] } });
+        }
+        if (frame.method === 'session/new') {
+          emit({ id: 77, method: 'fs/write_text_file', params: { path: 'ignored', content: 'ignored' } });
+          emit({ id: 2, result: { sessionId: 'owned-session', configOptions: ACP_SESSION.configOptions } });
+        }
+      },
+    }),
+  });
+  const discovery = createModelDiscovery({
+    store,
+    env: { BASE: 'fixture' },
+    executableFor: () => program,
+    environmentFor: () => ({ AGY_CHECK_FLAG: 'yes' }),
+    fetchImpl: null,
+    async resolveExecutable(name, env) {
+      assert.equal(name, program);
+      assert.equal(env.AGY_CHECK_FLAG, 'yes');
+      return name;
+    },
+    spawnProcess: planned.spawnProcess,
+  });
+  const answer = await discovery.checkAntigravity();
+  assert.deepEqual([answer.installed, answer.acpReady, answer.sessionReady, answer.state], [true, true, true, 'ready']);
+  assert.deepEqual(writes.map(({ method, id }) => [method, id]), [['initialize', 1], ['session/new', 2], [undefined, 77]]);
+  assert.equal(writes[2].error?.code, -32601);
+  const { command, args, options } = planned.calls[0];
+  assert.equal(command, program);
+  assert.deepEqual(args, ['acp']);
+  assert.equal(options.env.AGY_CHECK_FLAG, 'yes');
+  assert.equal(writes[1].params.cwd, options.cwd);
+  assert.deepEqual(writes[1].params.mcpServers, []);
+  assert.equal(fs.existsSync(options.cwd), false, 'remove isolated working directory after the check');
+  assert.equal(childClosed, true);
+  assert.equal(discovery.list().agents.antigravity.ok, true);
+});
+
+test('explicit Antigravity check separates missing, startup, sign-in and metadata session failure', async () => {
+  const missing = makeDiscovery({ resolveExecutable: () => null, spawnProcess: () => assert.fail('missing CLI must not spawn') });
+  assert.deepEqual(await missing.checkAntigravity(), {
+    installed: false, acpReady: false, sessionReady: false, state: 'missing',
+    message: '请安装 agy CLI，或选择 Antigravity ACP 服务端程序。',
+  });
+
+  const program = 'C:/fixture/agy_acp_server.exe';
+  const build = init => makeDiscovery({ resolveExecutable: () => program,
+    spawnProcess: scriptedSpawn({ [program]: init }).spawnProcess });
+  const responses = (hello, metadata) => () => ({
+    onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      if (frame.method === 'initialize') emit({ id: 1, ...hello });
+      if (frame.method === 'session/new') emit({ id: 2, ...metadata });
+    },
+  });
+  const valid = { result: { protocolVersion: 1 } };
+  const signIn = { error: { code: -32000, message: 'SECRET-RAW-RPC' } };
+  const probes = [
+    [responses({ result: { protocolVersion: 2 } }), false, 'startupFailed'],
+    [responses(signIn), false, 'authenticationRequired'],
+    [responses(valid, signIn), true, 'authenticationRequired'],
+    [responses(valid, { error: { code: -32099, message: 'SECRET-RAW-RPC' } }), true, 'sessionFailed'],
+    [responses(valid, { result: { sessionId: '' } }), true, 'sessionFailed'],
+  ];
+  for (const [scenario, acpReady, state] of probes) {
+    const result = await build(scenario).checkAntigravity();
+    assert.deepEqual([result.installed, result.acpReady, result.sessionReady, result.state], [true, acpReady, false, state]);
+    assert.doesNotMatch(JSON.stringify(result), /SECRET-RAW-RPC|C:\/fixture/);
+  }
+});
+
 test('ACP harnesses: sign-in, no session, a refused handshake and an early exit are short failures', async () => {
   const signIn = scriptedSpawn({
     cline: () => ({

@@ -1196,7 +1196,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -5648,6 +5648,60 @@ test('file view selects the matching original patch across a rename', async () =
   assert.ok(!view().texts.includes('这份补丁无法按行对齐，以下显示原始差异。'));
   click('自动换行');
   assert.equal(patchRegion().className, 'ah-change-diff-scroll');
+});
+
+test('Antigravity only checks its connection on request and exposes the provider result', async () => {
+  const runtime = hookRuntime();
+  const response = Promise.withResolvers();
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    assert.ok(url.endsWith('/providers/check-connection'));
+    assert.deepEqual(JSON.parse(init.body), { provider: 'antigravity' });
+    if (calls.length === 1) return response.promise;
+    return JSON.stringify({ connection: { state: 'ready', message: 'ACP 已建立会话。' } });
+  } });
+  runtime.mount(probe.AntigravityReadiness, {});
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = () => view().nodes.find(node => node[0] === 'button')[1];
+  assert.equal(calls.length, 0);
+  assert.ok(view().texts.includes('尚未检查'));
+  const click = button().onClick;
+  click();
+  click();
+  assert.equal(calls.length, 1);
+  assert.equal(button().disabled, true);
+  assert.ok(view().texts.includes('正在检查…'));
+  response.resolve(JSON.stringify({ connection: { state: 'authenticationRequired', message: '请在官方入口登录。' } }));
+  await flushAsync();
+  assert.ok(view().texts.includes('需要登录'));
+  assert.ok(view().texts.includes('重新检查'));
+  button().onClick();
+  await flushAsync();
+  assert.ok(view().texts.includes('连接就绪'));
+  assert.ok(view().texts.includes('ACP 已建立会话。'));
+});
+
+test('Antigravity readiness appears under the saved CLI executable settings', async () => {
+  const runtime = hookRuntime();
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (url.endsWith('/harness-settings')) return JSON.stringify({ configuration: {
+      executablePaths: {}, globalEnvironment: {}, globalEnvironmentDisabled: [], environment: {},
+    } });
+  } });
+  runtime.mount(probe.HarnessSettingsPanel, { overview: { data: { agents: [
+    { id: 'antigravity', name: 'Antigravity', installed: true },
+    { id: 'codex', name: 'Codex', installed: true },
+  ] } } });
+  await flushAsync();
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const hasReadiness = () => view().nodes.some(([, props]) => props?.['aria-label'] === 'Antigravity 连接检查');
+  const open = name => view().nodes.find(node => node[0] === 'button' && classesOfNode(node).includes('ah-provider-head') &&
+    textOfNode(node, runtime.run).startsWith(name))[1].onClick();
+  assert.equal(hasReadiness(), false);
+  open('Codex');
+  assert.equal(hasReadiness(), false);
+  open('Antigravity');
+  assert.equal(hasReadiness(), true);
+  assert.equal(calls.length, 1);
 });
 
 test('local usage calendar keeps civil dates, falls back to actual prompts and supports keyboard days', async () => {
