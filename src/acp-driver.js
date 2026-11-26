@@ -43,6 +43,7 @@
  * is empty: there is no raw text to fall back to.
  */
 import { spawn as nodeSpawn } from 'node:child_process';
+import { reserveKiloStartup } from './kilo-startup.js';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
 import { slashCommandNames } from './slash-catalog.js';
 import { ACP_LAUNCH, deepseekResumeId, deepseekSavedSession } from './acp-harnesses.js';
@@ -911,6 +912,7 @@ export function startAcpTurn(options = {}) {
 
   let client = null;
   let childProcess = null;
+  let kiloStartup = null;
   let settled = false;
   /** The turn is over; only the process is left to finish. */
   let done = false;
@@ -1155,7 +1157,14 @@ export function startAcpTurn(options = {}) {
 
   /** A stop (`RunInput::Stop`): the running prompt is cancelled, and the agent has STOP_GRACE to settle. */
   function stop(timed) {
-    if (stopped || done || settled || client === null) return false;
+    if (stopped || done || settled) return false;
+    if (client === null) {
+      if (!kiloStartup) return false;
+      stopped = true;
+      timedOut = timed;
+      cutWith(new Cut('stop'));
+      return true;
+    }
     stopped = true;
     timedOut = timed;
     clearTimeout(startupTimer);
@@ -1217,7 +1226,7 @@ export function startAcpTurn(options = {}) {
       if (!done) cutWith(stopped ? new Cut('stop') : new Cut('exit', 'Agent exited before completing its response'));
     });
     signal?.addEventListener?.('abort', onAbort, { once: true });
-    if (timeoutMs > 0) {
+    if (timeoutMs > 0 && turnTimer === null) {
       turnTimer = setTimeout(() => stop(true), timeoutMs);
       turnTimer.unref?.();
     }
@@ -1567,6 +1576,17 @@ export function startAcpTurn(options = {}) {
       throw new Cut('spawn', `Could not start ${harness}: no command to launch`);
     }
     status('Starting agent');
+    if (harness === 'kilo') {
+      kiloStartup = reserveKiloStartup({ ...process.env, ...options.env, ...launch.env });
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+      if (timeoutMs > 0) {
+        turnTimer = setTimeout(() => stop(true), timeoutMs);
+        turnTimer.unref?.();
+      }
+      const interruption = await Promise.race([kiloStartup.wait, interrupted]);
+      if (interruption instanceof Cut) throw interruption;
+      if (stopped || signal?.aborted) throw new Cut('stop');
+    }
     try {
       open();
     } catch (error) {
@@ -1620,6 +1640,7 @@ export function startAcpTurn(options = {}) {
     const returned = field(session, 'sessionId');
     if (returned !== '' && Buffer.byteLength(returned) <= 256) protocol.sessionId = returned;
     if (protocol.sessionId === '') throw new Error('ACP did not return a session ID');
+    kiloStartup?.finish(true);
     protocol.config = isRecord(session) ? session : {};
     // `deepseek.rs` `resume_id`: the session is saved with the sandbox it ran under.
     const saved = harness === 'deepseek' ? deepseekResumeId(protocol.sessionId, protocol.mode) : protocol.sessionId;
@@ -1657,6 +1678,7 @@ export function startAcpTurn(options = {}) {
   }
 
   function settle(outcome) {
+    kiloStartup?.finish();
     if (settled) return;
     settled = true;
     clearTimeout(startupTimer);

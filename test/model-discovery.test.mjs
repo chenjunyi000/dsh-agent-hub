@@ -16,6 +16,7 @@ import path from 'node:path';
 import { CATALOG } from '../src/catalog.js';
 import { acpDiscoveryEnvironment } from '../src/acp-harnesses.js';
 import { createModelDiscovery } from '../src/model-discovery.js';
+import { reserveKiloStartup } from '../src/kilo-startup.js';
 import { fakeClock } from './helpers.mjs';
 
 const START = 1_700_000_000_000;
@@ -1661,6 +1662,34 @@ const ACP_ARGV = [
   ['hermes', 'hermes', ['acp']],
   ['antigravity', ACP_SERVER, []],
 ];
+
+test('Kilo model and command discovery share the startup gate with conversation turns', async t => {
+  const env = { XDG_DATA_HOME: 'D:/kilo-discovery-shared-data' };
+  const held = reserveKiloStartup(env);
+  t.after(() => held.finish());
+  const script = scriptedSpawn({ kilo: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'initialize') emit({ id: 1, result: { protocolVersion: 1 } });
+    if (frame.method !== 'session/new') return;
+    emit({ method: 'session/update', params: { sessionId: 'probe',
+      update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'status' }] } } });
+    emit({ id: 2, result: { sessionId: 'probe' } });
+  } }) });
+  const models = makeDiscovery({ environmentFor: () => env, spawnProcess: script.spawnProcess });
+  const catalog = models.discoverAgent('kilo');
+  const commands = models.readAcpCommands('kilo', { cwd: '/project' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(script.calls.length, 0);
+  const otherEnv = { XDG_DATA_HOME: 'D:/kilo-discovery-other-data' };
+  assert.deepEqual(await models.readAcpCommands('kilo', { cwd: '/other', connection: { env: otherEnv } }), ['/status']);
+  assert.equal(script.calls.length, 1);
+  assert.equal(script.calls[0].options.env.XDG_DATA_HOME, otherEnv.XDG_DATA_HOME);
+  held.finish(true);
+  assert.equal((await catalog).ok, true);
+  assert.deepEqual(await commands, ['/status']);
+  assert.equal(script.calls.length, 3);
+  for (const call of script.calls.slice(1)) assert.equal(call.options.env.XDG_DATA_HOME, env.XDG_DATA_HOME);
+});
 
 test('ACP harnesses: the exact discovery argv and the advertised catalog', async () => {
   for (const [id, command, args] of ACP_ARGV) {

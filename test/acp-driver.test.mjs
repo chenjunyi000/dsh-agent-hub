@@ -209,6 +209,59 @@ async function until(predicate, message) {
   }
 }
 
+test('Kilo serializes initial session creation per data directory and releases waiting prompts together', async () => {
+  const opening = fakeAgent(cooperative({ script: frame => ['session/new', 'session/prompt'].includes(frame.method) }));
+  const second = fakeAgent(cooperative({ script: frame => frame.method === 'session/prompt' }));
+  const third = fakeAgent(cooperative({ script: frame => frame.method === 'session/prompt' }));
+  const cancelled = fakeAgent(cooperative());
+  const timed = fakeAgent(cooperative());
+  const independent = fakeAgent(cooperative());
+  const env = { XDG_DATA_HOME: 'D:/kilo-startup-same-data' };
+  const opts = { harness: 'kilo', sandbox: 'read-only', env, launch: { command: 'kilo', args: ['acp'] } };
+  const controller = new AbortController();
+  const first = collect(turn(opening, opts));
+  const stopped = collect(turn(cancelled, { ...opts, signal: controller.signal }));
+  const timedOut = collect(turn(timed, { ...opts, timeoutMs: 20 }));
+  const secondResult = collect(turn(second, opts));
+  const thirdResult = collect(turn(third, opts));
+  const otherResult = collect(turn(independent, { ...opts, env: { XDG_DATA_HOME: 'D:/kilo-startup-other-data' } }));
+  await until(() => opening.written.some(frame => frame.method === 'session/new'), 'first initialization did not start');
+  assert.equal((await otherResult).end.result.ok, true);
+  for (const peer of [cancelled, timed, second, third]) assert.equal(peer.spawnOptions, null);
+  controller.abort();
+  assert.equal((await stopped).end.result.cancelled, true);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal((await timedOut).end.result.timedOut, true);
+  assert.equal(timed.spawnOptions, null);
+  const init = opening.written.find(frame => frame.method === 'session/new');
+  opening.say({ jsonrpc: '2.0', id: init.id, result: METADATA });
+  const peers = [opening, second, third];
+  await until(() => peers.every(agent => agent.written.some(frame => frame.method === 'session/prompt')), 'same directory prompts could not overlap');
+  for (const agent of peers) {
+    const prompts = agent.written.filter(frame => frame.method === 'session/prompt');
+    assert.equal(prompts.length, 1);
+    agent.say({ jsonrpc: '2.0', id: prompts[0].id, result: { stopReason: 'end_turn' } });
+  }
+  for (const result of await Promise.all([first, secondResult, thirdResult])) assert.equal(result.end.result.ok, true);
+});
+
+test('a Kilo startup failure permits another session without retrying the failed prompt', async () => {
+  const first = fakeAgent(cooperative({ script: frame => frame.method === 'session/new' }));
+  const second = fakeAgent(cooperative());
+  const opts = { harness: 'kilo', sandbox: 'read-only', env: { XDG_DATA_HOME: 'D:/kilo-startup-failure-data' } };
+  const failed = collect(turn(first, opts));
+  const next = collect(turn(second, opts));
+  await until(() => first.written.some(frame => frame.method === 'session/new'), 'first initialization did not start');
+  assert.equal(second.spawnOptions, null);
+  const init = first.written.find(frame => frame.method === 'session/new');
+  first.say({ jsonrpc: '2.0', id: init.id, error: { code: -32603, message: 'Native startup failed' } });
+  assert.match((await failed).end.result.error, /Native startup failed/);
+  assert.equal((await next).end.result.ok, true);
+  assert.equal(first.written.filter(frame => frame.method === 'session/new').length, 1);
+  assert.equal(first.written.filter(frame => frame.method === 'session/prompt').length, 0);
+  assert.equal(second.written.filter(frame => frame.method === 'session/prompt').length, 1);
+});
+
 /* ------------------------------------------------------------------- one turn */
 
 test('a new session, its mode, model and effort, then the prompt and its updates end in end_turn', async () => {

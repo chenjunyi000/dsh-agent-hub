@@ -32,6 +32,7 @@
  *
  * Only `createModelDiscovery` is exported; the spawn/exec defaults stay internal.
  */
+import { reserveKiloStartup } from './kilo-startup.js';
 import { familyDiscoverySettings } from './claude-family.js';
 import { normalizeProviders } from './providers.js';
 import { codexSkills } from './codex-skills.js';
@@ -926,20 +927,21 @@ export function createModelDiscovery(options = {}) {
   const agentRevisions = new Map();
   /** The harness whose models are being asked for in the current probe. */
   const probing = new AsyncLocalStorage();
-  const withHarnessSettings = (start) => {
-    if (environmentFor === null && executableFor === null && argumentsFor === null) return start;
-    return async (command, args, spawnOptions) => {
-      const probe = probing.getStore();
-      const vars = probe ? environmentFor?.(probe.harness) : null;
-      const given = spawnOptions && typeof spawnOptions === 'object' ? spawnOptions : undefined;
-      const argv = probe ? argumentsFor?.(probe.harness, args) ?? args : args;
-      return start(probe?.executable || command, argv, vars && Object.keys(vars).length > 0
-        ? { ...given, env: { ...vars, ...(given?.env ?? {}) } }
-        : given);
-    };
+  const launchWithHarnessSettings = (command, args, spawnOptions) => {
+    const probe = probing.getStore();
+    const vars = probe ? environmentFor?.(probe.harness) : null;
+    const given = spawnOptions && typeof spawnOptions === 'object' ? spawnOptions : undefined;
+    const argv = probe ? argumentsFor?.(probe.harness, args) ?? args : args;
+    return [probe?.executable || command, argv, vars && Object.keys(vars).length > 0
+      ? { ...given, env: { ...vars, ...(given?.env ?? {}) } }
+      : given];
   };
+  const withHarnessSettings = (start) => environmentFor === null && executableFor === null && argumentsFor === null
+    ? start
+    : async (command, args, spawnOptions) => start(...launchWithHarnessSettings(command, args, spawnOptions));
   const runCommand = withHarnessSettings(typeof options.runCommand === 'function' ? options.runCommand : defaultRunCommand);
-  const spawnProcess = withHarnessSettings(typeof options.spawnProcess === 'function' ? options.spawnProcess : defaultSpawnProcess);
+  const spawn = typeof options.spawnProcess === 'function' ? options.spawnProcess : defaultSpawnProcess;
+  const spawnProcess = withHarnessSettings(spawn);
   const fetchImpl = options.fetchImpl === undefined
     ? (typeof globalThis.fetch === 'function' ? globalThis.fetch : null)
     : options.fetchImpl;
@@ -1753,6 +1755,7 @@ export function createModelDiscovery(options = {}) {
     const exchange = await probing.run({ harness, executable }, async () => {
       const target = await acpArgv(spec);
       return acpExchange(executable || target.command, [...target.args, ...(connection?.args ?? [])], {
+        kilo: harness === 'kilo',
         label: `${harness} command discovery`, timeoutMs: harness === 'kimi' ? 20_000 : 60_000,
         authenticate: harness === 'grok', commandCatalog: true, deleteAfterCatalog: harness === 'devin',
         hiddenCommands: ACP_LAUNCH[harness]?.hiddenCommands, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
@@ -1888,6 +1891,7 @@ export function createModelDiscovery(options = {}) {
    * `initialize`, `authenticate:true` inserts a cached-sign-in `authenticate`.
    */
   async function acpExchange(command, args, {
+    kilo,
     label,
     timeoutMs = ACP_TIMEOUT_MS,
     session = true,
@@ -1915,7 +1919,13 @@ export function createModelDiscovery(options = {}) {
       handle.write(jsonLine({ jsonrpc: '2.0', id: 3, method: 'session/delete', params: { sessionId: owner } }));
       return undefined;
     };
-    return runCliExchange(spawnProcess, command, args, {
+    // Freeze the executable, arguments and effective data directory before awaiting
+    // the gate. Changing a connection while it waits cannot relocate this probe.
+    const launch = kilo ? launchWithHarnessSettings(command, args, spawnOptions) : null;
+    const startup = launch ? reserveKiloStartup({ ...process.env, ...launch[2]?.env }) : null;
+    if (startup) await startup.wait;
+    const start = launch ? () => spawn(...launch) : spawnProcess;
+    return runCliExchange(start, command, args, {
       label,
       timeoutMs,
       spawnOptions,
@@ -1989,6 +1999,7 @@ export function createModelDiscovery(options = {}) {
           if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 256) {
             return { error: `${label} did not return a session ID` };
           }
+          startup?.finish(true);
           if (commandCatalog) {
             owner = sessionId;
             if (earlyCatalogs.has(owner)) return finishCatalog(handle, { commands: earlyCatalogs.get(owner) });
@@ -2001,7 +2012,7 @@ export function createModelDiscovery(options = {}) {
         }
         return undefined;
       },
-    });
+    }).finally(() => startup?.finish());
   }
 
   /** The picker catalog of one ACP agent, from its `session/new` metadata. */
@@ -2236,6 +2247,7 @@ export function createModelDiscovery(options = {}) {
     const exchange = id === 'devin'
       ? await devinModels(target.command, target.args, { spec, given })
       : await acpExchange(target.command, target.args, {
+      kilo: id === 'kilo',
         label,
         spawnOptions: spawnOptionsFor(spec, given),
       });
