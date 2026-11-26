@@ -45,7 +45,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { reserveKiloStartup } from './kilo-startup.js';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
-import { acpPromptCommands, slashCommandNames } from './slash-catalog.js';
+import { acpPromptCommands, isCopilotPermissionCommand, slashCommandNames } from './slash-catalog.js';
 import { ACP_LAUNCH, deepseekResumeId, deepseekSavedSession } from './acp-harnesses.js';
 
 /** `Protocol::initial`: ACP v1, and no client capability at all, so the agent runs its own tools. */
@@ -1142,7 +1142,7 @@ export function startAcpTurn(options = {}) {
       if (state.sessionId && owner !== protocol.sessionId) return;
       const hidden = ACP_LAUNCH[harness]?.hiddenCommands;
       const catalog = { names: slashCommandNames(update.availableCommands, hidden),
-        commands: acpPromptCommands(update.availableCommands, hidden) };
+        commands: acpPromptCommands(update.availableCommands, hidden, harness) };
       if (state.sessionId) {
         state.slashCommands = catalog.names;
         state.slashCatalog = catalog.commands;
@@ -1441,6 +1441,7 @@ export function startAcpTurn(options = {}) {
     clearTimeout(startupTimer);
     let body = typeof options.prompt === 'string' ? options.prompt : '';
     for (;;) {
+      if (harness === 'github-copilot' && isCopilotPermissionCommand(body)) throw new Error('请在桌面权限控件中修改 Copilot 会话权限。');
       const result = await send('session/prompt', { sessionId: protocol.sessionId, prompt: promptContent(body) }, 'session/prompt');
       if (grok) {
         const total = count(isRecord(result) ? result._meta?.totalTokens : null);
@@ -1465,6 +1466,9 @@ export function startAcpTurn(options = {}) {
       return { ok: false, error: 'The turn is over; the message stays queued.' };
     }
     if (body === '' || Buffer.byteLength(body, 'utf8') > STEER_LIMIT) return { ok: false, error: 'Write a steering message under 16 MiB.' };
+    if (harness === 'github-copilot' && isCopilotPermissionCommand(body)) {
+      return { ok: false, error: '请在桌面权限控件中修改 Copilot 会话权限。' };
+    }
     if (steers.held.length + steers.live.length >= MAX_STEERS) {
       return { ok: false, error: 'Too many steering messages are waiting; the message stays queued.' };
     }

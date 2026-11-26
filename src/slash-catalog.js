@@ -74,19 +74,34 @@ export function claudePromptCommands(data) {
 const ACP_DESKTOP_COMMANDS = new Set([
   'new', 'model', 'permissions', 'settings', 'theme', 'resume', 'rename', 'btw', 'copy', 'pwd', 'diff', 'console', 'resume-claude', 'resume-codex',
 ]);
+const COPILOT_ACP_COMMANDS = new Set(['compact', 'context', 'usage']);
+const COPILOT_PERMISSION_COMMANDS = new Set(['allow-all', 'permissions', 'autopilot', 'add-dir', 'sandbox', 'reset-allowed-tools']);
+const ACP_MAINTENANCE = new Set(['compact', 'status', 'context', 'usage', 'cost', 'mcp', 'tasks', 'help']);
 
-/** ACP only publishes commands usable by session/prompt. Desktop controls keep their own entry points. */
-export function acpPromptCommands(entries, hidden) {
+export function isCopilotPermissionCommand(text) {
+  const command = /^\s*\/([^\s]+)(?=\s|$)/u.exec(text)?.[1];
+  return COPILOT_PERMISSION_COMMANDS.has(command?.toLowerCase());
+}
+
+/** Commands that can be dispatched from a conversation through the ACP prompt. */
+export function acpPromptCommands(entries, hidden, harness) {
   const commands = new Map();
   for (const entry of entries.slice(0, 512)) {
     const primary = typeof entry === 'string' ? entry : entry?.name;
-    if (!validSlashName(primary) || ACP_DESKTOP_COMMANDS.has(primary.replace(/^\//, ''))) continue;
+    if (!validSlashName(primary)) continue;
+    const primaryName = primary.replace(/^\//, '');
+    if (ACP_DESKTOP_COMMANDS.has(primaryName) || hidden?.includes(primaryName)) continue;
+    // Copilot's catalogue also lists desktop/terminal actions with side effects.
+    const copilotSkill = harness === 'github-copilot' && entry?.input?.hint === 'instructions for the skill';
+    if (harness === 'github-copilot' && !copilotSkill && !COPILOT_ACP_COMMANDS.has(primaryName)) continue;
     const description = typeof entry.description === 'string'
       ? entry.description.replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '').trim().slice(0, 600) : '';
     for (const spelling of slashCommandNames([entry], hidden)) {
       const name = spelling.slice(1);
-      if (!ACP_DESKTOP_COMMANDS.has(name) && !commands.has(name) && commands.size < 512) {
-        commands.set(name, { name, description, skill: name.startsWith('skill:') });
+      if (!ACP_DESKTOP_COMMANDS.has(name) && !hidden?.includes(name) && !commands.has(name) && commands.size < 512
+        && (harness !== 'github-copilot' || !COPILOT_PERMISSION_COMMANDS.has(name.toLowerCase()))) {
+        commands.set(name, { name, description, skill: copilotSkill || name.startsWith('skill:'),
+          ...(harness === 'antigravity' && (ACP_MAINTENANCE.has(primaryName) || ACP_MAINTENANCE.has(name)) ? { maintenance: true } : {}) });
       }
     }
   }

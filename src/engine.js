@@ -56,7 +56,7 @@
  * steered: DSH runs it as a turn of its own.
  */
 import { TOKEN_SAVER_NOTICE_KIND } from './token-saver.js';
-import { isClaudeLocalSlash } from './slash-catalog.js';
+import { isClaudeLocalSlash, isCopilotPermissionCommand } from './slash-catalog.js';
 import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import os from 'node:os';
@@ -149,7 +149,7 @@ const MAX_SESSIONS = 200;
 const MAX_USAGE_SESSIONS = 1_000;
 const MAX_USAGE_LINKS = 32;
 const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi']);
+const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'github-copilot', 'antigravity']);
 
 /** Bounds on what a tool card and a context transcript carry into the session log. */
 const MAX_TOOL_FIELD_CHARS = 32 * 1024;
@@ -1786,6 +1786,10 @@ export function createEngine({
     const slashInvocation = nativePromptHarness && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
     const slashCwd = slashInvocation ? sessionCwd(sessionId) : null;
     if (slashInvocation) {
+      if (harness === 'github-copilot' && isCopilotPermissionCommand(commandText)) {
+        yield* turn.finish({ kind: 'error', failure: failureOf('请在桌面权限控件中修改 Copilot 会话权限。', 'AGENT_HUB_ENGINE_COMMAND') });
+        return;
+      }
       if (scopedClaude && isClaudeLocalSlash(slashInvocation[1])) {
         yield* turn.finish({ kind: 'error', failure: failureOf('此命令由桌面控件或 Claude Code 终端处理。可在 / 菜单中选择当前会话支持的命令。', 'AGENT_HUB_ENGINE_COMMAND') });
         return;
@@ -1797,7 +1801,9 @@ export function createEngine({
           yield* turn.finish({ kind: 'error', failure: failureOf('请先发送一条普通消息恢复对话，再执行此命令。', 'AGENT_HUB_ENGINE_CONNECTION') });
           return;
         }
-        if ((acpSlash || command.maintenance) && (commandNotes.images > 0 || commandNotes.files > 0)) {
+        const hasAttachments = commandNotes.images > 0 || commandNotes.files > 0;
+        const textOnly = command.maintenance || (acpSlash && (harness !== 'antigravity' || commandNotes.files > 0));
+        if (hasAttachments && textOnly) {
           yield* turn.finish({ kind: 'error', failure: failureOf('此命令需要单独发送。请先移除附件。', 'AGENT_HUB_ENGINE_COMMAND') });
           return;
         }

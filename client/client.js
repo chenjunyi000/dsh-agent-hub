@@ -11204,7 +11204,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               });
               const token = query.toLowerCase();
               const label = { omp: 'Oh My Pi', pi: 'Pi', claude: 'Claude Code', glm: 'GLM', mimo: 'MiMo',
-                opencode: 'OpenCode', kilo: 'Kilo', kimi: 'Kimi Code', deepseek: 'DeepSeek', muse: 'Muse Code' }[harness] ?? 'Codex';
+                opencode: 'OpenCode', kilo: 'Kilo', kimi: 'Kimi Code', 'github-copilot': 'GitHub Copilot CLI',
+                deepseek: 'DeepSeek', muse: 'Muse Code', antigravity: 'Antigravity' }[harness] ?? 'Codex';
               return (commands ?? []).filter(row => row.name.toLowerCase().includes(token) || row.description.toLowerCase().includes(token))
                 .map(row => ({ name: row.name, description: row.description, section: `${label} ${row.skill ? '技能' : '命令'}` }));
             } catch (error) {

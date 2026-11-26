@@ -1761,7 +1761,7 @@ export function createModelDiscovery(options = {}) {
         kilo: harness === 'kilo',
         label: `${harness} command discovery`, timeoutMs: harness === 'kimi' ? 20_000 : 60_000,
         authenticate: harness === 'grok', commandCatalog: true, deleteAfterCatalog: harness === 'devin',
-        hiddenCommands: ACP_LAUNCH[harness]?.hiddenCommands, commandDetails: forCompletion,
+        hiddenCommands: ACP_LAUNCH[harness]?.hiddenCommands, commandDetails: forCompletion ? harness : null,
         commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
       });
     });
@@ -1860,7 +1860,7 @@ export function createModelDiscovery(options = {}) {
     }
     if (typeof resolved !== 'string' || resolved.length === 0) return '';
     const base = resolved.split(/[\\/]/).pop() ?? '';
-    return base.replace(/\.(exe|cmd|bat|ps1|com)$/i, '').toLowerCase();
+    return base.replace(/\.(exe|cmd|bat|ps1|com|mjs|cjs|js)$/i, '').toLowerCase();
   }
 
   /**
@@ -1900,7 +1900,7 @@ export function createModelDiscovery(options = {}) {
     timeoutMs = ACP_TIMEOUT_MS,
     session = true,
     commandCatalog = false,
-    commandDetails = false,
+    commandDetails = null,
     deleteAfterCatalog = false,
     hiddenCommands,
     commandGraceMs = null,
@@ -1963,7 +1963,7 @@ export function createModelDiscovery(options = {}) {
           const { update, sessionId } = frame.params ?? {};
           if (!initialize || typeof sessionId !== 'string' || !sessionId || sessionId.length > 256
             || update?.sessionUpdate !== 'available_commands_update' || !Array.isArray(update.availableCommands)) return undefined;
-          const commands = commandDetails ? acpPromptCommands(update.availableCommands, hiddenCommands) : slashCommandNames(update.availableCommands, hiddenCommands);
+          const commands = commandDetails ? acpPromptCommands(update.availableCommands, hiddenCommands, commandDetails) : slashCommandNames(update.availableCommands, hiddenCommands);
           if (owner === sessionId) return finishCatalog(handle, { commands });
           if (!owner && (earlyCatalogs.has(sessionId) || earlyCatalogs.size < 16)) {
             earlyCatalogs.set(sessionId, commands);

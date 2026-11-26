@@ -17,6 +17,7 @@ import { CATALOG } from '../src/catalog.js';
 import { acpDiscoveryEnvironment } from '../src/acp-harnesses.js';
 import { createModelDiscovery } from '../src/model-discovery.js';
 import { reserveKiloStartup } from '../src/kilo-startup.js';
+import { acpPromptCommands } from '../src/slash-catalog.js';
 import { fakeClock } from './helpers.mjs';
 
 const START = 1_700_000_000_000;
@@ -1289,6 +1290,7 @@ test('muse: serve argv, MUSE_LOGIN=0 and the model/list projection', async () =>
 
 for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
   test(`cold ${harness} command discovery waits for the matching session catalog in either response order`, async () => {
+    const nativeName = harness === 'github-copilot' ? 'usage' : 'status';
     for (const early of [true, false]) {
       const writes = [];
       const script = scriptedSpawn({ [harness === 'github-copilot' ? 'copilot' : harness]: () => ({ onWrite(line, emit) {
@@ -1299,27 +1301,41 @@ for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
         assert.deepEqual(frame.params, { cwd: '/project', mcpServers: [] });
         const notify = (id, commands) => emit({ method: 'session/update', params: { sessionId: id,
           update: { sessionUpdate: 'available_commands_update', availableCommands: commands } } });
-        if (early) notify('current', [{ name: 'status', description: 'Show status' }, { name: 'model', aliases: ['pick'] }]);
+        if (early) notify('current', [{ name: nativeName, description: 'Show status' }, { name: 'model', aliases: ['pick'] }]);
         notify('foreign', [{ name: 'wrong' }]);
         emit({ id: 2, result: { sessionId: 'current' } });
         if (!early) notify('current', []);
       } }) });
       const models = makeDiscovery({ spawnProcess: script.spawnProcess });
-      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project' }), early ? ['/status', '/model', '/pick'] : []);
+      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project' }), early ? ['/' + nativeName, '/model', '/pick'] : []);
       if (harness === 'github-copilot') assert.deepEqual(script.calls[0].args, ['--no-auto-update', '--acp', '--stdio']);
       if (harness === 'cline') assert.deepEqual(script.calls[0].args, ['--acp']);
       assert.deepEqual(writes, ['initialize', 'session/new']);
       writes.length = 0;
       assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project', forCompletion: true }), early
-        ? [{ name: 'status', description: 'Show status', skill: false }] : []);
+        ? [{ name: nativeName, description: 'Show status', skill: false }] : []);
       assert.deepEqual(writes, ['initialize', 'session/new']);
     }
   });
 }
 
+test('Copilot only suggests ACP skills and verified controls, while Antigravity marks maintenance commands', () => {
+  const entries = [
+    { name: 'project-brief', description: 'Brief the project', input: { hint: 'instructions for the skill' }, aliases: ['allow-all'] },
+    { name: 'usage' }, { name: 'allow-all' }, { name: 'share' }, { name: 'compact' },
+  ];
+  assert.deepEqual(acpPromptCommands(entries, [], 'github-copilot'), [
+    { name: 'project-brief', description: 'Brief the project', skill: true },
+    { name: 'usage', description: '', skill: false }, { name: 'compact', description: '', skill: false },
+  ]);
+  const agy = acpPromptCommands(entries, [], 'antigravity');
+  assert.equal(agy.find(row => row.name === 'compact').maintenance, true);
+  assert.equal(agy.find(row => row.name === 'project-brief').maintenance, undefined);
+});
+
 for (const [harness, binary, prefix] of [
   ['hermes', 'hermes.exe', ['acp']], ['hermes', 'hermes-acp.exe', []],
-  ['antigravity', 'agy.exe', ['acp']], ['antigravity', 'agy_acp_server.exe', []],
+  ['antigravity', 'agy.exe', ['acp']], ['antigravity', 'agy.mjs', ['acp']], ['antigravity', 'agy_acp_server.exe', []],
 ]) {
   test(`cold command discovery launches the selected ${binary} entry point`, async () => {
     const executable = '/named/' + binary;

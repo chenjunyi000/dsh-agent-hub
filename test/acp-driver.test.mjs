@@ -1524,3 +1524,11 @@ test('ACP rejects a stale native slash or a text-based plan fallback before prom
   assert.equal(native.result.ok, true);
   assert.deepEqual(native.calls[0].params.prompt, [{ type: 'text', text: command }]);
 });
+
+test('Copilot cannot change the selected access mode through typed slash controls', async () => {
+  const agent = fakeAgent(cooperative({ session: COPILOT_SESSION }));
+  const { end } = await collect(turn(agent, { harness: 'github-copilot', sandbox: 'read-only', prompt: '  /allow-all show' }));
+  assert.match(end.result.error, /桌面权限/);
+  assert.ok(!agent.written.some(frame => frame.method === 'session/prompt'));
+  assert.ok(agent.written.some(frame => frame.method === 'session/set_config_option' && frame.params.value === 'off'));
+});
