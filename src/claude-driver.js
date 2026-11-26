@@ -71,6 +71,11 @@ const SHELL_NOTICE_GRACE_MS = 120_000;
 /** `crate::MESSAGE_LIMIT`: the bytes one steering message may take. */
 const STEER_LIMIT = 16 * 1024 * 1024;
 /** The request id of the handshake (`pandacode-init` in the reference). */
+function validSlashName(value) {
+  return typeof value === 'string' && Buffer.byteLength(value.replace(/^\//, '')) <= 160
+    && /^\/?[\p{L}\p{N}_.:?-]+$/u.test(value);
+}
+
 const INIT_REQUEST = 'agent-hub-init';
 
 function isRecord(value) {
@@ -808,6 +813,23 @@ export function startClaudeTurn(options = {}) {
     if (frame !== null && childTranscript(frame)) return;
     for (const event of parser.push(`${line}\n`)) stream.push(event);
     if (frame === null || line.trim().length === 0) return;
+    // PandaCode slash_commands/claude.rs accepts full replacements, including an empty list.
+    const catalog = frame.type === 'system' && ['init', 'commands_changed'].includes(frame.subtype) ? frame
+      : frame.type === 'control_response' && frame.response?.subtype === 'success' ? frame.response.response : null;
+    const entries = catalog?.commands ?? catalog?.slash_commands;
+    if (Array.isArray(entries)) {
+      const names = new Set();
+      for (const entry of entries.slice(0, 512)) {
+        if (entry?.userInvocable === false) continue;
+        const name = typeof entry === 'string' ? entry : entry?.name;
+        if (!validSlashName(name)) continue;
+        const aliases = Array.isArray(entry?.aliases) ? entry.aliases.slice(0, 16).filter(validSlashName) : [];
+        for (const value of [name, ...aliases]) {
+          if (names.size < 512) names.add('/' + value.replace(/^\//, ''));
+        }
+      }
+      parser.state.slashCommands = [...names];
+    }
     // A permission question taken back is no longer waited for.
     if (frame.type === 'control_cancel_request') approvals.delete(frame.request_id);
     if (frame.type === 'control_request' && field(frame.request, 'subtype') === 'can_use_tool') {

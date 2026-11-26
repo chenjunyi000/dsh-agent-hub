@@ -1779,6 +1779,7 @@ export function createEngine({
           adapter: harness,
           connectionKey,
           connectionEpoch,
+          ...(scopedClaude && Array.isArray(state.slashCommands) ? { slashCommands: state.slashCommands, slashCwd: cwd } : {}),
           ...(scopedClaude ? { claudeTurnBriefing: claudeTurnBriefing || (!ok && delivery?.claudeTurnBriefing === true) } : {}),
           ...(harness === 'codex' ? {
             ...(Object.hasOwn(state, 'goal') ? { goal: state.goal } : {}),
@@ -2123,6 +2124,15 @@ export function createEngine({
       scope = scopeValue ?? null;
     },
     /** The binding of one DSH session (diagnostics; tests). */
+    recipeSlashCommands(sessionId, harness) {
+      const binding = bindings.get(sessionId);
+      const assigned = connections?.find(sessionId, harness);
+      const key = assigned ? `${assigned.id}#${assigned.revision}` : null;
+      if (binding?.adapter !== harness || binding.slashCwd !== sessionCwd(sessionId)
+        || (binding.connectionKey ?? null) !== key
+        || (binding.connectionEpoch ?? null) !== (connections?.contextEpoch?.(sessionId) ?? null)) return null;
+      return Array.isArray(binding.slashCommands) ? binding.slashCommands : null;
+    },
     bindingOf: (sessionId) => bindings.get(cleanId(sessionId)) ?? null,
   };
 }

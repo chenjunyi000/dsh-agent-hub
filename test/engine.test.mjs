@@ -360,6 +360,26 @@ test('changing the named connection starts a fresh native thread and sends the p
   assert.doesNotMatch(calls[2].prompt, /original answer/);
 });
 
+test('Claude recipe commands belong to one session, harness, project and connection revision', async () => {
+  const session = fakeSession();
+  let connection = null;
+  const connections = { find: () => connection, contextEpoch: () => null, launch: () => null };
+  const { engine } = makeEngine({ session, connections, drivers: { claude() { return {
+    state: { decoded: 1, sessionId: 'native', slashCommands: ['/project:build'] },
+    events: { next: async () => ({ done: true, value: { result: { ok: true } } }) },
+    stdout: () => '', cancel() {},
+  }; } } });
+  await collect(engine.stream({ provider: 'agent-hub:claude', model: 'sonnet', sessionId: 'sess-1', messages: [user('q', 'test')] }));
+  assert.deepEqual(engine.recipeSlashCommands('sess-1', 'claude'), ['/project:build']);
+  assert.equal(engine.recipeSlashCommands('other', 'claude'), null);
+  assert.equal(engine.recipeSlashCommands('sess-1', 'glm'), null);
+  connection = { id: 'another', revision: 2 };
+  assert.equal(engine.recipeSlashCommands('sess-1', 'claude'), null);
+  connection = null;
+  session.header.cwd += '-changed';
+  assert.equal(engine.recipeSlashCommands('sess-1', 'claude'), null);
+});
+
 test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

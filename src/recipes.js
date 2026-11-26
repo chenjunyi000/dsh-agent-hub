@@ -49,13 +49,13 @@ async function readDirectory(directory, scope) {
 // recipes.rs::dry_run resolves declared requirements before any step is queued.
 const steeringHarnesses = new Set(['claude', 'glm', 'mimo', 'codex', 'pi', 'omp', 'muse', 'opencode', 'devin']);
 
-function preflight(step, harness) {
+function preflight(step, harness, commands) {
   const offers = (name) => {
     const command = '/' + name.replace(/^\/+/, '');
-    return harness === 'codex' && codexSlashCommand(command)?.command === command;
+    return commands?.has(command) || (harness === 'codex' && codexSlashCommand(command)?.command === command);
   };
   const required = step.requires ?? [];
-  if (harness !== 'codex' && (step.kind === 'slash' || required.some((need) => need.startsWith('slash:')))) {
+  if (harness !== 'codex' && !commands && (step.kind === 'slash' || required.some((need) => need.startsWith('slash:')))) {
     return ['待发现', `尚未读取 ${harness} 在此项目的命令目录。`];
   }
   const missing = required.find((need) => need.startsWith('slash:') && !offers(need.slice(6)));
@@ -71,7 +71,7 @@ function preflight(step, harness) {
   return ['支持', (step.kind === 'slash' ? step.command : step.text).trim()];
 }
 
-export function recipeCommand(stateDir, ctx) {
+export function recipeCommand(stateDir, ctx, engine) {
   return {
     name: 'recipes', description: '查看项目和全局任务流程', input: { hint: '流程名称，或 check 流程名称' }, recordInput: false,
     async handler({ agent, rawInput = '' }) {
@@ -93,7 +93,9 @@ export function recipeCommand(stateDir, ctx) {
           const selection = projection?.pending ?? agent.session.requestHeader?.()?.config ?? agent.options;
           const harness = engineHarnessOf(selection?.provider);
           if (!harness) return { kind: 'error', text: '请先为当前会话选择 CLI 模型。' };
-          const reports = recipe.steps.map((step) => preflight(step, harness));
+          const catalog = engine?.recipeSlashCommands?.(agent.id, harness);
+          const commands = catalog ? new Set(catalog) : null;
+          const reports = recipe.steps.map((step) => preflight(step, harness, commands));
           const heading = reports.some(([status]) => status === '阻断') ? '流程受阻'
             : reports.some(([status]) => status === '待发现') ? '待核对命令' : '可执行';
           const rows = reports.map(([status, reason], i) => `${i + 1}. [${status}] ${reason}`);
