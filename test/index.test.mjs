@@ -179,9 +179,13 @@ test('Token Saver adds context only to claimed human messages and preserves nati
   // the last registration, so the Token Saver listener is registered last.
   const first = await run([slash, user]);
   assert.equal(first.messages[0], slash);
-  assert.equal(first.messages[2], synthetic);
-  assert.match(first.messages[1].content.at(-1).text, /Limit tool output/);
-  assert.deepEqual((await run([user])).messages[0].content, first.messages[1].content);
+  assert.equal(first.messages[1], user);
+  assert.equal(first.messages[3], synthetic);
+  const notice = first.messages[2];
+  assert.equal(notice.source.messageId, user.id);
+  assert.equal(notice.source.form, 'notice');
+  assert.match(notice.content[0].text, /Limit tool output/);
+  assert.deepEqual((await run([user])).messages[1], notice);
   assert.equal((await run([{ ...user, id: 'second' }])).messages[0].content.length, 1);
   fixture.events.get('dispose')();
 });

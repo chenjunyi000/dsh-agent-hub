@@ -51,7 +51,7 @@ import { createRouteHandler, serveHttp } from './routes.js';
 import { createHarnessSettings } from './harness-settings.js';
 import { TELEMETRY_OPT_OUT_ENV, telemetryArguments } from './harness-privacy.js';
 import { createRtk } from './rtk.js';
-import { createTokenSaver } from './token-saver.js';
+import { createTokenSaver, tokenSaverNotice } from './token-saver.js';
 import { createTaskLimits } from './task-limits.js';
 import { createTurnChecks } from './turn-checks.js';
 import { recipeCommand, recipeEditor } from './recipes.js';
@@ -669,13 +669,10 @@ export function apply(ctx, _config = {}, overrides = {}) {
       await rtk.get().catch(() => {});
       if (payload.signal?.aborted) return result;
     }
-    const messages = result.messages.map(message => {
+    const messages = result.messages.flatMap(message => {
       const original = claimed.get(message.id);
-      if (!original) return message;
-      const guidance = tokenSaverContext(payload.agent, original);
-      if (!guidance) return message;
-      const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content ?? [];
-      return { ...message, content: [...content, { type: 'text', text: '\n\n' + guidance }] };
+      const guidance = original ? tokenSaverContext(payload.agent, original) : '';
+      return guidance ? [message, tokenSaverNotice(message.id, guidance)] : [message];
     });
     return { ...result, messages };
   });

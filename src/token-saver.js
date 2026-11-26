@@ -4,6 +4,8 @@ export const TOKEN_SAVER_PACKS = Object.freeze(['caveman', 'lean-code', 'quiet-t
 export const TOKEN_SAVER_LEVELS = Object.freeze(['lite', 'full', 'ultra']);
 
 const SECTION = 'tokenSaver';
+export const TOKEN_SAVER_NOTICE_KIND = 'token-saver';
+
 const HEADER = 'Response style (PandaCode token saver';
 const REMIND_EVERY = 8;
 const HISTORY_LIMIT = 16;
@@ -57,6 +59,16 @@ function render(delivery) {
 
 function hash(value) {
   return createHash('sha256').update(value).digest('hex');
+}
+
+// Keep generated guidance separate from the human message in the host transcript.
+export function tokenSaverNotice(messageId, text) {
+  return {
+    id: 'agent-hub-token-saver-' + hash(messageId).slice(0, 32),
+    role: 'user',
+    source: { kind: TOKEN_SAVER_NOTICE_KIND, form: 'notice', summary: 'Token Saver', messageId },
+    content: [{ type: 'text', text }],
+  };
 }
 
 export function createTokenSaver({ store, now = Date.now }) {

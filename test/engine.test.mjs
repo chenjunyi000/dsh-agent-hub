@@ -131,6 +131,22 @@ function makeEngine({ runner = fakeRunner(async () => []), installed, session, s
   return { engine, dir, state };
 }
 
+test('Token Saver notices reach only their associated fresh native CLI prompt', () => {
+  const previous = user('u1', 'Prior question');
+  const current = user('u2', 'Current question');
+  const notice = (id, messageId, text) => ({
+    id, role: 'user', source: { kind: 'token-saver', form: 'notice', messageId }, content: [{ type: 'text', text }],
+  });
+  const messages = [previous, notice('n1', 'u1', 'Old guidance'), current, notice('n2', 'u2', 'Fresh guidance')];
+  const turn = turnInput(messages, { lastMessageId: 'u1' });
+  assert.equal(turn.lastMessageId, 'u2');
+  assert.equal(turn.fresh.length, 1);
+  assert.match(enginePrompt(turn), /Current question\n\nFresh guidance$/);
+  assert.doesNotMatch(turn.transcript, /Old guidance/);
+  assert.equal(current.content.length, 1);
+  assert.equal(turnInput([previous, notice('loose', 'other', 'Unpaired guidance')]).lastMessageId, 'u1');
+});
+
 test('native context pressure stays scoped to its sampled model and selection', async () => {
   const session = fakeSession();
   session.seq = 4;

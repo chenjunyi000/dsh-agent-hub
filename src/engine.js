@@ -55,6 +55,7 @@
  * as an ordinary turn, and a message queued in follow-up mode is never
  * steered: DSH runs it as a turn of its own.
  */
+import { TOKEN_SAVER_NOTICE_KIND } from './token-saver.js';
 import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import os from 'node:os';
@@ -556,6 +557,25 @@ function messageText(message, notes = { images: 0, files: 0 }) {
   return parts.join('');
 }
 
+const isTokenSaverNotice = (message) => message?.source?.kind === TOKEN_SAVER_NOTICE_KIND;
+
+function tokenSaverGuidanceByMessage(messages) {
+  const byMessage = new Map();
+  for (const notice of messages) {
+    if (!isTokenSaverNotice(notice) || typeof notice.source.messageId !== 'string') continue;
+    const text = messageText(notice);
+    if (text) byMessage.set(notice.source.messageId, text);
+  }
+  return byMessage;
+}
+
+function withTokenSaverGuidance(message, guidanceByMessage) {
+  const guidance = guidanceByMessage.get(message.id);
+  if (!guidance || !isHuman(message)) return message;
+  const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content ?? [];
+  return { ...message, content: [...content, { type: 'text', text: '\n\n' + guidance }] };
+}
+
 /**
  * turnInput(messages, binding) -> { fresh, transcript, first, lastMessageId }
  *
@@ -568,7 +588,9 @@ function messageText(message, notes = { images: 0, files: 0 }) {
  * message is taken as new and the rest is sent again as context.
  */
 export function turnInput(messages, binding = null, recovering = false, session = null) {
-  const list = Array.isArray(messages) ? messages.filter((message) => !isStepNotice(message)) : [];
+  const original = Array.isArray(messages) ? messages : [];
+  const guidance = tokenSaverGuidanceByMessage(original);
+  const list = original.filter(message => !isStepNotice(message) && !isTokenSaverNotice(message));
   const humans = list.filter(isHuman);
   const pool = humans.length > 0 ? humans : list.filter((message) => message?.role === 'user');
   const known = cleanId(binding?.lastMessageId) || null;
@@ -579,7 +601,7 @@ export function turnInput(messages, binding = null, recovering = false, session 
   const firstFresh = pool[start];
   const cut = firstFresh ? list.indexOf(firstFresh) : list.length;
   return {
-    fresh: pool.slice(start),
+    fresh: pool.slice(start).map(message => withTokenSaverGuidance(message, guidance)),
     transcript: recovering
       ? contextRecoveryHistory(savedRecoveryHistory(session, firstFresh) ?? list.slice(0, cut).map(recoveryRow))
       : transcriptOf(list.slice(0, cut)),
@@ -706,6 +728,7 @@ export function auxiliaryPrompt(options = {}) {
   const list = Array.isArray(options.messages) ? options.messages : [];
   const lines = [];
   for (const message of list) {
+    if (isTokenSaverNotice(message)) continue;
     const role = message?.role;
     if (role !== 'system' && role !== 'user' && role !== 'assistant') continue;
     const body = messageText(message).trim();
@@ -2046,7 +2069,9 @@ export function createEngine({
       if (current.provider === options.provider && current.model === options.model
         && position?.turn === current.position.turn && position.step === current.position.step + 1) {
         current = takeSuspended(sessionId);
-        const messages = humanMessages.filter((message) => !current.seen.has(message.id));
+        const guidance = tokenSaverGuidanceByMessage(options.messages ?? []);
+        const messages = humanMessages.filter(message => !current.seen.has(message.id))
+          .map(message => withTokenSaverGuidance(message, guidance));
         for (const message of messages) {
           current.seen.add(message.id);
           current.claimed.add(message.id);
