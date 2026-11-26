@@ -390,7 +390,7 @@ async function runCliExchange(spawnProcess, command, args, {
       try { child.kill?.(); } catch { /* already gone */ }
       resolve(result);
     };
-    const timer = setTimeout(() => finish({ error: `${label} timed out` }), timeoutMs);
+    let timer = setTimeout(() => finish({ error: `${label} timed out` }), timeoutMs);
     timer.unref?.();
     let lingerTimer = null;
 
@@ -401,6 +401,11 @@ async function runCliExchange(spawnProcess, command, args, {
       : lingering.result));
 
     const handle = {
+      waitForCatalog(ms) {
+        clearTimeout(timer);
+        timer = setTimeout(() => finish({ error: `${label} did not publish a command catalog` }), ms);
+        timer.unref?.();
+      },
       write(line) {
         try {
           child.stdin?.write?.(line);
@@ -1664,12 +1669,15 @@ export function createModelDiscovery(options = {}) {
   }
 
   async function readAcpCommands(harness, { cwd, connection }) {
-    if (!cwd || !['kimi', 'opencode', 'kilo'].includes(harness)) return null;
-    const executable = connection?.executable ?? pathOfProbe(harness) ?? harness;
-    const spawnOptions = { cwd, env: { ...ACP_AGENTS[harness]?.env, ...connection?.env } };
+    if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot'].includes(harness)) return null;
+    const spec = ACP_AGENTS[harness] ?? { command: harness, args: ['acp'] };
+    const executable = connection?.executable ?? pathOfProbe(harness) ?? spec.command;
+    const baseEnv = { ...env, ...environmentFor?.(harness), ...connection?.env };
+    const given = acpDiscoveryEnvironment(harness, { baseEnv });
+    const spawnOptions = spawnOptionsFor(spec, given, { cwd, env: { ...spec.env, ...given.env, ...connection?.env } });
     const exchange = await probing.run({ harness, executable }, () => acpExchange(executable,
-      ['acp', ...(connection?.args ?? [])], { label: `${harness} command discovery`, timeoutMs: 20_000,
-        commandCatalog: true, spawnOptions }));
+      [...spec.args, ...(connection?.args ?? [])], { label: `${harness} command discovery`, timeoutMs: 20_000,
+        commandCatalog: true, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions }));
     return exchange.commands ?? null;
   }
 
@@ -1804,6 +1812,7 @@ export function createModelDiscovery(options = {}) {
     timeoutMs = ACP_TIMEOUT_MS,
     session = true,
     commandCatalog = false,
+    commandGraceMs = null,
     authenticate = false,
     spawnOptions,
   }) {
@@ -1891,7 +1900,9 @@ export function createModelDiscovery(options = {}) {
           }
           if (commandCatalog) {
             owner = sessionId;
-            return earlyCatalogs.has(owner) ? { commands: earlyCatalogs.get(owner) } : undefined;
+            if (earlyCatalogs.has(owner)) return { commands: earlyCatalogs.get(owner) };
+            if (commandGraceMs !== null) handle.waitForCatalog(commandGraceMs);
+            return undefined;
           }
           return { initialize, session: frame.result };
         }

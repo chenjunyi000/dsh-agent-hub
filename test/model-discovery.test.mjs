@@ -1176,11 +1176,11 @@ test('muse: serve argv, MUSE_LOGIN=0 and the model/list projection', async () =>
   assert.ok(entry.models.every((model) => model.source === 'muse'));
 });
 
-for (const harness of ['kimi', 'opencode', 'kilo']) {
+for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
   test(`cold ${harness} command discovery waits for the matching session catalog in either response order`, async () => {
     for (const early of [true, false]) {
       const writes = [];
-      const script = scriptedSpawn({ [harness]: () => ({ onWrite(line, emit) {
+      const script = scriptedSpawn({ [harness === 'github-copilot' ? 'copilot' : harness]: () => ({ onWrite(line, emit) {
         const frame = JSON.parse(line);
         writes.push(frame.method);
         if (frame.method === 'initialize') emit({ id: 1, result: { protocolVersion: 1 } });
@@ -1195,6 +1195,8 @@ for (const harness of ['kimi', 'opencode', 'kilo']) {
       } }) });
       const models = makeDiscovery({ spawnProcess: script.spawnProcess });
       assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project' }), early ? ['/status'] : []);
+      if (harness === 'github-copilot') assert.deepEqual(script.calls[0].args, ['--no-auto-update', '--acp', '--stdio']);
+      if (harness === 'cline') assert.deepEqual(script.calls[0].args, ['--acp']);
       assert.deepEqual(writes, ['initialize', 'session/new']);
     }
   });
