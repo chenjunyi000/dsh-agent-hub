@@ -147,6 +147,7 @@ const MAX_STEERED = 32;
 const MAX_SESSIONS = 200;
 const MAX_USAGE_SESSIONS = 1_000;
 const MAX_USAGE_LINKS = 32;
+const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 /** Bounds on what a tool card and a context transcript carry into the session log. */
 const MAX_TOOL_FIELD_CHARS = 32 * 1024;
@@ -828,6 +829,7 @@ export function createEngine({
   const active = new Map();
   const activeCodex = new Map();
   const recipeProbes = new Map();
+  const selectingConnections = new Set();
   const pausingCodexTurns = new WeakSet();
   const suspended = new Map();
   const privateQuestions = createPrivateQuestions();
@@ -1052,7 +1054,46 @@ export function createEngine({
 
   /* -------------------------------------------------------------- catalog */
 
-  async function scopedModels(sessionId) {
+  function connectionSelectionError(message, code = 'AGENT_HUB_INVALID') {
+    return Object.assign(new Error(message), { code });
+  }
+
+  function checkConnectionSession(sessionId) {
+    if (scope?.get?.('remoteAccess')?.allows?.({ kind: 'session', id: sessionId }) === false) {
+      throw connectionSelectionError('Unknown conversation.', 'AGENT_HUB_NOT_FOUND');
+    }
+  }
+
+  function connectionChoice(sessionId, connectionId, harness) {
+    const snapshot = connections?.list?.();
+    if (!snapshot || (connectionId !== null && !CONNECTION_UUID.test(connectionId))) {
+      throw connectionSelectionError('Choose a saved connection or its default configuration.');
+    }
+    const row = connectionId === null ? null : snapshot.connections.find(item => item.id === connectionId);
+    if (connectionId !== null && (!row || row.provider !== harness)) {
+      throw connectionSelectionError('The chosen connection is unavailable for this harness.');
+    }
+    return {
+      row,
+      current: Object.hasOwn(snapshot.tasks, sessionId) ? snapshot.tasks[sessionId] : null,
+      epoch: connections.contextEpoch?.(sessionId) ?? null,
+    };
+  }
+
+  async function previewPiConnection(sessionId, connectionId) {
+    checkConnectionSession(sessionId);
+    const { row } = connectionChoice(sessionId, connectionId, 'pi');
+    const cwd = sessionCwd(sessionId);
+    const catalog = await models.readPiAvailableModels({ cwd, connection: row ? connections.launch(row) : undefined });
+    const latest = connectionChoice(sessionId, connectionId, 'pi').row;
+    if (row?.revision !== latest?.revision || cwd !== sessionCwd(sessionId)) {
+      throw connectionSelectionError('The Pi connection changed during discovery. Refresh its models.', 'AGENT_HUB_CONFLICT');
+    }
+    return catalog;
+  }
+
+  async function scopedModels(sessionId, connectionId) {
+    if (connectionId !== undefined) return previewPiConnection(sessionId, connectionId);
     const assigned = connections?.find(sessionId, 'pi');
     if (!assigned) return null;
     const epoch = connections.contextEpoch?.(sessionId);
@@ -1069,6 +1110,85 @@ export function createEngine({
   // which has no session argument. Only this controller call sees the named list.
   const piSelection = new AsyncLocalStorage();
   const modelRequestSessions = new WeakMap();
+
+  async function selectConnectionModel(sessionId, selection, isConnectionActive) {
+    const { provider, model, reasoningEffort, connectionId } = selection;
+    const harness = engineHarnessOf(provider);
+    if (!routes.includes(harness)) throw connectionSelectionError('Choose an available CLI model.');
+    checkConnectionSession(sessionId);
+    if (selectingConnections.has(sessionId) || active.has(sessionId) || isConnectionActive?.(sessionId)) {
+      throw connectionSelectionError('Wait for the current operation to finish.', 'AGENT_HUB_CONFLICT');
+    }
+    const choice = connectionChoice(sessionId, connectionId, harness);
+    const controller = scope?.get?.('sessionController');
+    if (!controller?.resolveAgent || !controller?.selectModel) throw connectionSelectionError('Host model selection is unavailable.');
+    selectingConnections.add(sessionId);
+    try {
+      const { agent } = await controller.resolveAgent(sessionId);
+      if (!agent?.session) throw connectionSelectionError('Unknown conversation.', 'AGENT_HUB_NOT_FOUND');
+      if (agent.status !== 'idle' || typeof agent.runMaintenance !== 'function' || isConnectionActive?.(sessionId)) {
+        throw connectionSelectionError('Wait for the conversation to become idle.', 'AGENT_HUB_CONFLICT');
+      }
+      return await agent.runMaintenance(async signal => {
+        const assertChoice = () => {
+          const latest = connectionChoice(sessionId, connectionId, harness);
+          if (latest.current !== choice.current || latest.epoch !== choice.epoch || latest.row?.revision !== choice.row?.revision) {
+            throw connectionSelectionError('The connection changed while selecting a model. Reopen the selector.', 'AGENT_HUB_CONFLICT');
+          }
+          signal?.throwIfAborted();
+        };
+        const select = (request, catalog) => {
+          const args = { sessionId, provider: request.provider, model: request.model,
+            ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}) };
+          return catalog ? piSelection.run(catalog.models, () => controller.selectModel(args)) : controller.selectModel(args);
+        };
+        assertChoice();
+        const catalog = harness === 'pi' ? await previewPiConnection(sessionId, connectionId) : null;
+        if (harness === 'pi' && (!catalog?.ok || !catalog.models.some(item => item.id === model))) {
+          throw connectionSelectionError(catalog?.error || 'The selected model is unavailable in this Pi configuration.');
+        }
+        assertChoice();
+        const previous = selectedModel(agent);
+        const answer = await select({ provider, model, reasoningEffort }, catalog);
+        if (!answer?.selected || answer.ok === false) throw connectionSelectionError('The host rejected this model.');
+        let writing = false;
+        try {
+          assertChoice();
+          if (choice.current !== connectionId) {
+            writing = true;
+            connections.assign(sessionId, connectionId);
+          }
+        } catch (error) {
+          // Model selection and connection persistence use separate stores. The
+          // maintenance lease keeps sends out while a failed change is repaired.
+          try {
+            if (writing) {
+              const { tasks } = connections.list();
+              if ((Object.hasOwn(tasks, sessionId) ? tasks[sessionId] : null) === connectionId) {
+                try {
+                  connections.assign(sessionId, choice.current, undefined, true);
+                } catch (restoreError) {
+                  const { tasks: currentTasks } = connections.list();
+                  if ((Object.hasOwn(currentTasks, sessionId) ? currentTasks[sessionId] : null) !== choice.current) throw restoreError;
+                }
+              }
+            }
+            if (!previous?.provider || !previous.model) throw new Error('Previous model unavailable.');
+            const previousCatalog = previous.provider === engineProviderId('pi') ? await scopedModels(sessionId) : null;
+            const restored = await select(previous, previousCatalog);
+            if (!restored?.selected || restored.ok === false) throw new Error('Model rollback refused.');
+          } catch {
+            throw connectionSelectionError('Could not finish changing the connection or restore the model. Check the current selection before sending.', 'AGENT_HUB_CONFLICT');
+          }
+          if (error?.code?.startsWith('AGENT_HUB_')) throw error;
+          throw connectionSelectionError('The connection could not be saved. The previous model was restored.', 'AGENT_HUB_CONFLICT');
+        }
+        return { ...answer, connectionId };
+      });
+    } finally {
+      selectingConnections.delete(sessionId);
+    }
+  }
 
   function discovered(adapter) {
     if (adapter === 'pi' && piSelection.getStore()) return piSelection.getStore();
@@ -2254,12 +2374,15 @@ export function createEngine({
     codexTaskState,
     codexGoalAction,
     scopedModels,
+    selectConnectionModel,
+    isSelectingConnection: sessionId => selectingConnections.has(sessionId),
     trackModelRequest(event, next) {
       // prepareCall receives this same request signal, without a session id.
       if (event.signal && event.agent?.id) modelRequestSessions.set(event.signal, event.agent.id);
       return next();
     },
     async selectScopedPi(sessionId, selection) {
+      if (selectingConnections.has(sessionId)) throw connectionSelectionError('Wait for the connection selection to finish.', 'AGENT_HUB_CONFLICT');
       const catalog = await scopedModels(sessionId);
       if (!catalog?.ok || !catalog.models.some((row) => row.id === selection.model)) {
         throw new Error('The selected model is unavailable in this Pi connection.');

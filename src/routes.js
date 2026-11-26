@@ -628,7 +628,15 @@ export function createRouteHandler({
         if (method === 'PUT') {
           if (typeof body.model !== 'string' || !body.model || body.model.length > 256
             || (body.reasoningEffort !== undefined && typeof body.reasoningEffort !== 'string')) {
-            return fail(400, 'INVALID_BODY', 'Choose a Pi model.');
+            return fail(400, 'INVALID_BODY', 'Choose a model.');
+          }
+          if (Object.hasOwn(body, 'connectionId')) {
+            if (typeof body.provider !== 'string' || !body.provider.startsWith('agent-hub:')
+              || (body.connectionId !== null && (typeof body.connectionId !== 'string' || body.connectionId.length !== 36))) {
+              return fail(400, 'INVALID_BODY', 'Choose a CLI model and connection.');
+            }
+            if (!engine?.selectConnectionModel) throw missing('connection model selection', false);
+            return result(200, { ok: true, ...await engine.selectConnectionModel(sessionId, body, isConnectionActive) });
           }
           if (!engine?.selectScopedPi) throw missing('session model selection', false);
           const value = await engine.selectScopedPi(sessionId, body);
@@ -636,7 +644,9 @@ export function createRouteHandler({
         }
         if (method !== 'GET') return methodNotAllowed(method);
         if (!engine?.scopedModels) throw missing('session model catalog', false);
-        return result(200, { ok: true, pi: await engine.scopedModels(sessionId) });
+        const connectionId = query.has('connectionId') ? query.get('connectionId') : undefined;
+        return result(200, { ok: true, pi: await engine.scopedModels(sessionId, connectionId === 'default' ? null : connectionId),
+          ...(engine.selectConnectionModel ? { connectionSelection: true } : {}) });
       }
       if (pathname === '/codex-settings') {
         const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
@@ -662,6 +672,7 @@ export function createRouteHandler({
         }
         let snapshot;
         if (pathname === '/connections/assignment' && method === 'PUT') {
+          if (engine?.isSelectingConnection?.(body.sessionId)) return fail(409, 'CONFLICT', 'Wait for the model selection to finish.');
           snapshot = connections.assign(body.sessionId, body.connectionId ?? null, isConnectionActive);
         } else if (pathname === '/connections' && ['GET', 'HEAD'].includes(method)) {
           const logins = accounts?.namedLogins?.() ?? [];
@@ -669,7 +680,7 @@ export function createRouteHandler({
         } else if (pathname === '/connections' && method === 'PUT') {
           snapshot = connections.save(body);
         } else if (pathname === '/connections' && method === 'DELETE') {
-          snapshot = connections.remove(idIn(body), isConnectionActive);
+          snapshot = connections.remove(idIn(body), id => engine?.isSelectingConnection?.(id) || isConnectionActive?.(id));
         } else {
           return methodNotAllowed(method);
         }

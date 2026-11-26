@@ -3944,6 +3944,50 @@ test('the session picker uses named Pi models on both tabs and keeps global mode
   }
 });
 
+test('named Pi previews stay read-only and select the model together with the explicit connection', async () => {
+  const runtime = hookRuntime();
+  const { probe, window } = probeClient(runtime.hooks);
+  const data = pickerFixture();
+  data.agents.push({ ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' });
+  const previews = [], selected = [];
+  const render = props => probe.ModelPicker(props);
+  runtime.mount(render, {
+    data,
+    conversation: {
+      snapshot: directorySnapshot(), connectionSelection: true,
+      namedConnections: [{ id: 'north', name: 'North link', provider: 'pi' }],
+      previewPi: async key => {
+        previews.push(key);
+        return { ok: true, models: [{ id: key + '-model', name: key + ' display' }] };
+      },
+      select: async selection => { selected.push(plain(selection)); return true; },
+    },
+  });
+  const nodeWith = (attribute, value) => walkTree(runtime.tree, runtime.run).nodes.find(node => node[1]?.[attribute] === value);
+  const browse = async stop => {
+    runtime.flushEffects();
+    nodeWith('data-stop', stop)[1].onClick();
+    runtime.flushEffects();
+    await flushAsync();
+  };
+  await browse('connection:north');
+  assert.deepEqual(selected, []);
+  assert.equal(nodeWith('data-option-key', 'default:default-model'), undefined);
+  nodeWith('data-option-key', 'north:north-model')[1].onClick();
+  await flushAsync();
+  await browse('pi');
+  assert.equal(nodeWith('data-option-key', 'north:north-model'), undefined);
+  nodeWith('data-option-key', 'default:default-model')[1].onClick();
+  await flushAsync();
+  assert.ok(previews.includes('north') && previews.at(-1) === 'default');
+  assert.deepEqual(selected, [
+    { provider: 'agent-hub:pi', model: 'north-model', connectionId: 'north' },
+    { provider: 'agent-hub:pi', model: 'default-model', connectionId: null },
+  ]);
+  const recent = JSON.parse(window.localStorage.getItem('ah:recent-models'));
+  assert.deepEqual(recent.map(entry => [entry.modelName, entry.connectionId]), [['default display', null], ['north display', 'north']]);
+});
+
 test('Pi picker on older hosts refreshes the default CLI and verifies the connection again on selection', async () => {
   const data = pickerFixture();
   data.agents.push({ ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' });

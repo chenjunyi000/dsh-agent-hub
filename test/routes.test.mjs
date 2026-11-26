@@ -285,6 +285,32 @@ test('session model catalogs require a session id and return only that sessionâ€
   assert.deepEqual((await get('other')).body, { ok: true, pi: null });
 });
 
+test('the model route addresses candidate Pi catalogs and dispatches model and connection together', async () => {
+  const { store, detector, runner } = fixture();
+  const id = '5adf3788-7b53-48fc-a7b2-d9f6a3f63cfb';
+  const options = [];
+  const handler = createRouteHandler({ store, detector, runner, engine: {
+    async scopedModels(sessionId, connectionId) {
+      options.push([sessionId, connectionId]);
+      return { ok: true, models: [{ id: 'example' }] };
+    },
+    async selectConnectionModel(sessionId, selection) {
+      const { provider, model, connectionId } = selection;
+      return { selected: { sessionId, model, provider }, connectionId };
+    },
+  } });
+  const get = (connectionId) => handler(request('GET', '/models/session', {}, new URLSearchParams({ sessionId: 'task', connectionId })));
+  assert.equal((await get(id)).status, 200);
+  assert.equal((await get('default')).status, 200);
+  assert.deepEqual(options, [['task', id], ['task', null]]);
+
+  const selection = { sessionId: 'task', provider: 'agent-hub:codex', model: 'example', connectionId: id };
+  const selected = await handler(request('PUT', '/models/session', selection));
+  assert.deepEqual(selected.body, { ok: true, selected: { sessionId: 'task', provider: 'agent-hub:codex', model: 'example' }, connectionId: id });
+  assert.equal((await handler(request('PUT', '/models/session', { ...selection, connectionId: null }))).body.connectionId, null);
+  assert.equal((await handler(request('PUT', '/models/session', { ...selection, connectionId: 'bad' }))).status, 400);
+});
+
 test('Codex task settings serialize acknowledgements per session and reject stale saves after context changes', async () => {
   const { store, detector, runner } = fixture();
   const epochs = new Map();

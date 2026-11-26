@@ -988,6 +988,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-picker-scopes .ah-picker-side-item span:not(.ah-picker-side-count){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ah-picker-rail{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--ah-line-2) transparent;padding-bottom:8px}
 .ah-picker-rail.has-more{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent)}
+.ah-picker-harness.is-connection{padding-inline-start:14px}
+.ah-picker.is-anchored .ah-picker-harness.is-connection{padding-inline-start:14px}
+.ah-picker-harness.is-connection svg{flex:none;width:15px;height:15px;color:var(--ah-muted)}
 .ah-picker-side-head{display:flex;align-items:center;gap:6px;min-height:26px;padding:8px 8px 2px;color:var(--ah-faint);font-size:12px}
 .ah-picker-side-item{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--ah-text);font-size:13px;text-align:left;cursor:pointer}
 .ah-picker-side-item:hover{background:var(--ah-hover)}
@@ -1879,7 +1882,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
 
     /** One recent row's identity: a harness pick, or `conversation:<provider>:<model>` for the conversation's own model. */
     const recentKeyOf = (item) => (item.conversation
-      ? `conversation:${item.provider}:${item.model}`
+      ? `conversation:${item.provider}:${item.model}` + (Object.hasOwn(item, 'connectionId') ? ':' + (item.connectionId ?? 'default') : '')
       : `${item.agent}:${item.providerId ?? ''}:${item.model}`);
 
     /** localStorage is optional (older host, private mode, tests); never throw. */
@@ -1899,6 +1902,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               provider: item.provider,
               model: item.model,
               effort: typeof item.effort === 'string' && item.effort.length > 0 ? item.effort : null,
+              ...(Object.hasOwn(item, 'connectionId') && (item.connectionId === null || typeof item.connectionId === 'string')
+                ? { connectionId: item.connectionId, modelName: typeof item.modelName === 'string' ? item.modelName : '' } : {}),
             }
             : {
               agent: item.agent,
@@ -1920,6 +1925,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           provider: selection.provider,
           model: selection.model || 'default',
           effort: selection.effort ?? null,
+          ...(Object.hasOwn(selection, 'connectionId') ? { connectionId: selection.connectionId, modelName: selection.modelName } : {}),
         }
         : {
           agent: selection.agent,
@@ -2300,6 +2306,29 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const [query, setQuery] = useState('');
       const [side, setSide] = useState(teamSelected ? 'teams' : (directory ? 'conversation' : 'harness'));
       const [agentId, setAgentId] = useState(seedAgent);
+      const [connectionView, setConnectionView] = useState('');
+      const [connectionPreview, setConnectionPreview] = useState(null);
+      const [previewRevision, setPreviewRevision] = useState(0);
+      const namedConnections = conversationOnly ? [] : (conversation?.namedConnections ?? []);
+      const connectionFor = id => namedConnections.find(row => row.id === id);
+      const railHarnesses = catalog.harnesses.filter(item => listed(item)
+        || namedConnections.some(row => row.provider === item.id));
+      const connectionChoice = side === 'connection' ? connectionFor(connectionView)
+        : side === 'harness' && namedConnections.some(row => row.provider === agentId)
+          ? { id: null, provider: agentId, name: '默认配置' } : null;
+      const previewKey = connectionChoice?.provider === 'pi' ? connectionChoice.id ?? 'default' : null;
+      const previewPi = conversation?.previewPi;
+      useEffect(() => {
+        if (!previewKey || !previewPi) return undefined;
+        const controller = new AbortController();
+        setConnectionPreview(null);
+        void previewPi(previewKey, controller.signal).then(entry => {
+          if (!controller.signal.aborted) setConnectionPreview({ key: previewKey, entry });
+        }).catch(error => {
+          if (!controller.signal.aborted) setConnectionPreview({ key: previewKey, entry: { ok: false, error: messageOf(error) } });
+        });
+        return () => controller.abort();
+      }, [previewKey, previewPi, connectionChoice?.revision, previewRevision]);
       // A saved provider (GLM/MiMo) keeps the harness agent and rides along as
       // its own selectable row; an unknown or mismatched id seeds as none.
       const seedProviderId = providerOf(catalog, seedAgent, initial?.providerId)?.id ?? null;
@@ -2371,6 +2400,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       // 最近使用 lists the conversation's own picks only where they can be applied again.
       const recent = recentAll.filter((entry) => {
         if (!directory && entry.conversation) return false;
+        if (Object.hasOwn(entry, 'connectionId')) {
+          return conversation?.connectionSelection === true
+            && (entry.connectionId === null || Boolean(connectionFor(entry.connectionId)));
+        }
         if (conversation?.scopedPi && (entry.provider === 'agent-hub:pi' || entry.agent === 'pi')) {
           return conversation.scopedPi.models.some((model) => model.id === entry.model);
         }
@@ -2453,7 +2486,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         // Keep the selected row above the 34px scroll fade.
         if (tab.bottom > bounds.bottom - 36) rail.scrollTop += tab.bottom - bounds.bottom + 36;
         else if (tab.top < bounds.top + 6) rail.scrollTop += tab.top - bounds.top - 6;
-      }, [anchored, anchorPos?.height, agentId, side]);
+      }, [anchored, anchorPos?.height, agentId, side, connectionView]);
 
 
       const harness = catalog.harnesses.find((item) => item.id === agentId) ?? catalog.harnesses[0] ?? null;
@@ -2797,14 +2830,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const railStops = [
         ...(directory ? ['conversation'] : []),
         ...(conversationOnly ? [] : ['recent', 'teams']),
-        ...catalog.harnesses.filter(listed).map((item) => item.id),
+        ...railHarnesses.flatMap(item => [
+          item.id, ...namedConnections.filter(connection => connection.provider === item.id).map(connection => 'connection:' + connection.id),
+        ]),
       ];
       /** `showView`: another stop, the search and the active row cleared. */
       const showStop = (stop, focusSearch = false) => {
         setActiveKey('');
         setQuery('');
         if (stop === 'conversation' || stop === 'recent' || stop === 'teams') setSide(stop);
-        else {
+        else if (stop.startsWith('connection:')) {
+          const row = connectionFor(stop.slice('connection:'.length));
+          if (!row) return;
+          setConnectionView(row.id);
+          setAgentId(row.provider);
+          setSide('connection');
+        } else {
           setSide('harness');
           setAgentId(stop);
         }
@@ -2812,7 +2853,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       };
       const stepSide = (step, focusTab = false) => {
         if (railStops.length === 0) return;
-        const index = railStops.indexOf(side === 'harness' ? (harness?.id ?? '') : side);
+        const activeStop = side === 'connection' ? 'connection:' + connectionView : side === 'harness' ? (harness?.id ?? '') : side;
+        const index = railStops.indexOf(activeStop);
         const next = step === 'first' ? 0 : step === 'last' ? railStops.length - 1 : (index + step + railStops.length) % railStops.length;
         const stop = railStops[next];
         showStop(stop);
@@ -3217,27 +3259,32 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             if (entry.conversation) {
               const owner = directory?.providers.find((item) => item.id === entry.provider) ?? null;
               const row = owner?.models.find((item) => item.id === entry.model) ?? null;
-              const inUse = directory?.current?.provider === entry.provider && directory.current.model === entry.model;
-              const route = routeHarness(owner);
+              const hasConnection = Object.hasOwn(entry, 'connectionId');
+              const savedConnection = hasConnection && entry.connectionId ? connectionFor(entry.connectionId) : null;
+              const inUse = directory?.current?.provider === entry.provider && directory.current.model === entry.model
+                && (!hasConnection || (conversation?.currentConnectionId ?? null) === entry.connectionId);
+              const route = routeHarness(owner) ?? routeHarnessOf(catalog, entry.provider);
               return optionRow({
-                key: `conversation:${entry.provider}:${entry.model}`,
-                optionKey: `recent:conversation:${entry.provider}:${entry.model}`,
+                key: recentKeyOf(entry),
+                optionKey: 'recent:' + recentKeyOf(entry),
                 optionCurrent: inUse,
                 type: 'button',
                 className: `ah-picker-model${inUse ? ' is-active' : ''}`,
-                disabled: seatBusy || !conversation?.select,
+                disabled: seatBusy || !conversation?.select || (hasConnection && entry.connectionId !== null && !savedConnection),
                 onClick: () => {
                   void selectConversation(
-                    { provider: entry.provider, model: entry.model, ...(entry.effort ? { reasoningEffort: entry.effort } : {}) },
+                    { provider: entry.provider, model: entry.model, ...(entry.effort ? { reasoningEffort: entry.effort } : {}),
+                      ...(hasConnection ? { connectionId: entry.connectionId } : {}) },
                     entry,
                   );
                 },
               },
               route ? avatar(route) : null,
               h('span', { className: 'ah-picker-model-main' },
-                h('span', { className: 'ah-picker-model-name' }, row?.name ?? entry.model),
+                h('span', { className: 'ah-picker-model-name' }, entry.modelName || row?.name || entry.model),
                 h('span', { className: 'ah-picker-model-id' },
-                  ['当前对话', row?.name ? entry.model : '', entry.effort ? effortLabelOf(entry.effort) : '']
+                  [hasConnection ? savedConnection?.name ?? (entry.connectionId === null ? '默认配置' : '连接不可用') : '当前对话',
+                    row?.name ? entry.model : '', entry.effort ? effortLabelOf(entry.effort) : '']
                     .filter(Boolean).join(' · '))),
               inUse ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null);
             }
@@ -3337,15 +3384,54 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           ]);
       };
 
+      const connectionPanel = target => {
+        const item = catalog.harnesses.find(row => row.id === target.provider);
+        const provider = ENGINE_PROVIDER_PREFIX + target.provider;
+        const scoped = target.provider === 'pi';
+        const entry = connectionPreview?.key === previewKey ? connectionPreview?.entry : null;
+        const fallback = item?.models ?? [];
+        const models = scoped ? entry?.ok ? entry.models : [] : directory?.providers.find(row => row.id === provider)?.models ?? fallback;
+        const active = conversation?.currentConnectionId ?? null;
+        const current = directory?.current;
+        const connectionCurrent = active === target.id && current?.provider === provider && !teamSelected;
+        return [
+          h('div', { key: 'head', className: 'ah-picker-main-head' }, avatar(item),
+            h('strong', null, target.name), h('span', { className: 'ah-picker-main-state' }, item?.name)),
+          h('p', { key: 'hint', className: 'ah-picker-note' }, connectionCurrent ? '当前对话正在使用此连接' : '选择模型后应用此连接'),
+          scoped && !entry ? h('p', { key: 'pending', role: 'status', className: 'ah-picker-live' }, '正在读取此连接的模型…')
+            : entry?.ok === false ? h('div', { key: 'error', className: 'ah-picker-live' },
+              h('span', { role: 'alert' }, entry.error || '无法读取此连接的模型。'),
+              h('button', { type: 'button', className: 'ah-link-btn', onClick: () => setPreviewRevision(value => value + 1) }, '重试'))
+              : !models.length ? h('p', { key: 'empty', className: 'ah-picker-note' }, '此连接暂无可选模型。') : null,
+          ...models.map(model => {
+            const chosen = connectionCurrent && current.model === model.id;
+            return optionRow({
+              key: model.id, optionKey: (target.id ?? 'default') + ':' + model.id, optionCurrent: chosen,
+              type: 'button', className: 'ah-picker-model' + (chosen ? ' is-active' : ''), disabled: seatBusy,
+              title: model.id,
+              onClick: () => void selectConversation({ provider, model: model.id, connectionId: target.id }, {
+                conversation: true, provider, model: model.id, modelName: model.name, effort: null, connectionId: target.id,
+              }),
+            }, h('span', { className: 'ah-picker-glyph', 'aria-hidden': true }, pickerSymbols.model),
+            h('span', { className: 'ah-picker-model-main' }, h('span', { className: 'ah-picker-model-name' }, model.name || model.id)),
+            chosen ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null);
+          }),
+        ];
+      };
+      const connectionMatches = q ? namedConnections.filter(row => row.name.toLowerCase().includes(q)) : [];
       const panel = q.length > 0
-        ? searchPanel()
+        ? [...connectionMatches.map(row => optionRow({
+          key: 'connection:' + row.id, optionKey: 'connection:' + row.id, type: 'button', className: 'ah-picker-model',
+          onClick: () => showStop('connection:' + row.id, true),
+        }, h('span', { className: 'ah-picker-glyph', 'aria-hidden': true }, pickerSymbols.model),
+        h('span', { className: 'ah-picker-model-main' }, row.name))), ...searchPanel()]
         : side === 'conversation' && directory
           ? conversationPanel()
           : side === 'teams'
             ? teamsPanel()
             : side === 'recent'
               ? recentPanel()
-              : harnessPanel(harness);
+              : connectionChoice ? connectionPanel(connectionChoice) : harnessPanel(harness);
 
       // On 当前对话 the row follows the host's contract for that exact model:
       // the levels its adapter published, and a 默认 level only when the model
@@ -3358,12 +3444,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           ...seatEfforts.map((level) => ({ value: level.id, label: level.name })),
         ];
       const seatEffortOn = directory !== null && side === 'conversation';
-      const rowOptions = seatEffortOn ? seatEffortOptions : effortOptions;
+      const rowOptions = connectionChoice ? [] : seatEffortOn ? seatEffortOptions : effortOptions;
       const rowActive = seatEffortOn ? directory.effort : (effort ?? null);
       const rowEnabled = seatEffortOn
         ? seatEfforts.length > 0 && !seatBusy && Boolean(directory.current)
         : effortOn && !seatBusy;
-      const rowHint = (seatEffortOn ? seatEfforts.length === 0 : !effortOn) ? '当前模型不提供推理强度。' : null;
+      const rowHint = connectionChoice ? '选择模型后可调整推理强度。'
+        : (seatEffortOn ? seatEfforts.length === 0 : !effortOn) ? '当前模型不提供推理强度。' : null;
       const floating = anchorRef !== null;
       const shownError = seatError || error;
       const panelStyle = floating
@@ -3463,7 +3550,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             // (`has-current`) marks the one the saved selection uses, whoever is
             // being viewed; `is-dim` is one that cannot be picked from right now
             // (model-picker.ts `railItem`).
-            catalog.harnesses.filter(listed).map((item) => h('button', {
+            railHarnesses.flatMap((item) => [h('button', {
               key: item.id,
               'data-stop': item.id,
               type: 'button',
@@ -3480,7 +3567,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
                 item.stale ? '读取失败'
                   : item.adapter ? (item.installed ? '已安装' : '未安装') : '需配置')),
             (directory ? routeHarnessOf(catalog, directory.current?.provider)?.id === item.id : item.id === seedAgent)
-              ? h(Dot, { tone: 'is-on' }) : null)))),
+              && !namedConnections.some(row => row.provider === item.id && row.id === conversation?.currentConnectionId)
+              ? h(Dot, { tone: 'is-on' }) : null),
+            ...namedConnections.filter(row => row.provider === item.id).map(row => {
+              const active = q.length === 0 && side === 'connection' && connectionView === row.id;
+              return h('button', {
+                key: row.id, 'data-stop': 'connection:' + row.id, type: 'button', role: 'tab',
+                'aria-selected': active, tabIndex: active ? 0 : -1,
+                className: 'ah-picker-harness is-connection' + (active ? ' is-active' : ''),
+                title: row.name, onClick: () => showStop('connection:' + row.id, true),
+              }, icon(h('path', { d: 'M4 4v4a4 4 0 0 0 4 4h3m-2-2 2 2-2 2' })),
+              h('span', { className: 'ah-picker-harness-name' }, row.name),
+              conversation?.currentConnectionId === row.id && directory?.current?.provider === ENGINE_PROVIDER_PREFIX + row.provider
+                ? h(Dot, { tone: 'is-on' }) : null);
+            }),
+          ]))),
           h('section', { className: 'ah-picker-main', id: listId, ref: listRef, role: 'listbox', 'aria-label': '模型' }, panel)),
         h('div', { className: 'ah-picker-effort' },
           h('span', { className: 'ah-picker-effort-label' }, pickerSymbols.effort, '推理强度'),
@@ -10447,6 +10548,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const [saveError, setSaveError] = useState('');
       const triggerRef = useRef(null);
       const [piScope, setPiScope] = useState(null);
+      const [connectionInventory, setConnectionInventory] = useState(null);
+      const previewPi = useCallback(async (connectionId, signal) => {
+        const result = await api('/models/session?sessionId=' + encodeURIComponent(sessionId) +
+          '&connectionId=' + encodeURIComponent(connectionId), { signal });
+        return result.pi ?? { ok: false, error: '此宿主无法读取命名连接的 Pi 模型目录。' };
+      }, [sessionId]);
+      async function refreshConnections() {
+        try { setConnectionInventory({ sessionId, ...await api('/connections') }); }
+        catch { setConnectionInventory(null); }
+      }
       const piRequest = useRef(0);
       const refreshPi = async () => {
         if (!sessionId) return;
@@ -10457,6 +10568,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         try {
           const result = await api(`/models/session?sessionId=${encodeURIComponent(sessionId)}`);
           entry = result.pi ?? null;
+          if (result.connectionSelection === true) void refreshConnections();
         } catch (failure) {
           entry = { ok: false, models: [], error: messageOf(failure) };
           if (failure.status === 404 && messageOf(failure) === 'unknown route /models/session') {
@@ -10556,6 +10668,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       }
 
       const selectConversation = async (selection) => {
+        if (Object.hasOwn(selection, 'connectionId')) {
+          const result = await api('/models/session', { method: 'PUT', body: { ...selection, sessionId } });
+          if (result?.ok !== false) await refreshPi();
+          return result;
+        }
         checkScopedPi(selection);
         if (selection.provider !== 'agent-hub:pi' || !piEntry) return selectModel(selection);
         if (!piScope?.legacy) return api('/models/session', { method: 'PUT', body: { ...selection, sessionId } });
@@ -10655,10 +10772,20 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             model: view.current?.model ?? 'default',
             effort: harnessRouteOf(view.current?.provider) ? view.current?.reasoningEffort ?? null : null,
           },
-          conversation: { snapshot: pickerSnapshot, select: seatSelect, load: loadModel, scopedPi: piEntry, refreshPi },
+          conversation: {
+            snapshot: pickerSnapshot, select: seatSelect, load: loadModel, scopedPi: piEntry, refreshPi, previewPi,
+            connectionSelection: connectionInventory?.sessionId === sessionId,
+            namedConnections: connectionInventory?.sessionId === sessionId
+              ? (connectionInventory?.connections ?? []).filter(row => catalog.harnesses.some(item =>
+                item.id === row.provider && (item.installed || row.executable) && item.adapter)) : [],
+            currentConnectionId: connectionInventory?.sessionId === sessionId ? connectionInventory?.tasks?.[sessionId] : null,
+          },
           connectionControl: sessionId && answering.id !== CONVERSATION_AGENT.id
             ? h(React.Fragment, null,
-              h(SessionConnection, { sessionId, harness: answering.id, onAssigned: refreshPi }),
+              h(SessionConnection, { sessionId, harness: answering.id, onAssigned: () => {
+                void refreshPi();
+                void refreshConnections();
+              } }),
               answering.id === 'codex' ? h(React.Fragment, null,
                 h(CodexTaskSettings, { sessionId }), h(CodexTaskActivity, {
                   key: sessionId, sessionId, sessionRunning: sessionState?.running,

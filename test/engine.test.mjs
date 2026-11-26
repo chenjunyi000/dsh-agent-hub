@@ -225,6 +225,91 @@ test('host validation of a named-only Pi model sees it only within the selection
   await assert.rejects(engine.selectScopedPi('sess-1', { model: 'pi-model' }), /unavailable/);
 });
 
+test('named model selection previews a Pi connection without assigning it and commits only after host validation', async (t) => {
+  const name = '5adf3788-7b53-48fc-a7b2-d9f6a3f63cfb';
+  const previous = { provider: 'agent-hub:codex', model: 'old-model' };
+  const session = fakeSession();
+  let withinMaintenance = false;
+  let activeSelection = previous;
+  let assigned = null;
+  let refuse = false;
+  let failWrite = false;
+  const pending = Promise.withResolvers();
+  const validating = Promise.withResolvers();
+  const agent = {
+    session, status: 'idle',
+    get options() { return activeSelection; },
+    async runMaintenance(operation) {
+      withinMaintenance = true;
+      try {
+        return await operation(new AbortController().signal);
+      } finally {
+        withinMaintenance = false;
+      }
+    },
+  };
+  const named = { id: name, provider: 'pi', revision: 1 };
+  const catalog = { ok: true, models: [{ id: 'named-only' }] };
+  const { engine, dir } = makeEngine({
+    session, drivers: { pi() {} },
+    connections: {
+      list: () => ({ connections: [named], tasks: assigned ? { 'sess-1': assigned } : {} }),
+      find: (id, harness) => id === 'sess-1' && harness === 'pi' && assigned === name ? named : null,
+      launch: (row) => ({ id: row.id }),
+      assign(sessionId, next) {
+        assert.equal(sessionId, 'sess-1');
+        assert.equal(withinMaintenance, true);
+        assigned = next;
+        if (failWrite) throw new Error('disk full');
+      },
+    },
+    models: { ...fakeModels(), async readPiAvailableModels({ connection }) {
+      return connection ? catalog : { ok: true, models: [{ id: 'pi-model' }] };
+    } },
+    services: { sessionController: {
+      resolveAgent: async () => ({ agent }),
+      async selectModel(request) {
+        assert.equal(withinMaintenance, true);
+        if (request.provider === 'agent-hub:pi') {
+          assert.deepEqual((await engine.adapter.listModels(request.provider)).map(({ id }) => id), ['named-only']);
+          if (refuse) throw new Error('host rejected model');
+          validating.resolve();
+          await pending.promise;
+        }
+        activeSelection = request;
+        return { selected: request };
+      },
+    } },
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.deepEqual(await engine.scopedModels('sess-1', name), catalog);
+  assert.equal(assigned, null);
+  const pick = { provider: 'agent-hub:pi', model: 'named-only', connectionId: name };
+  refuse = true;
+  await assert.rejects(engine.selectConnectionModel('sess-1', pick), /host rejected model/);
+  assert.equal(assigned, null);
+  assert.deepEqual(activeSelection, previous);
+
+  refuse = false;
+  failWrite = true;
+  const selected = engine.selectConnectionModel('sess-1', pick);
+  await validating.promise;
+  assert.equal(assigned, null);
+  await assert.rejects(engine.selectConnectionModel('sess-1', pick), /current operation/);
+  assert.deepEqual((await engine.adapter.listModels(pick.provider)).map(({ id }) => id), ['pi-model']);
+  pending.resolve();
+  await assert.rejects(selected, /previous model was restored/);
+  assert.equal(assigned, null);
+  assert.equal(activeSelection.provider, previous.provider);
+  assert.equal(activeSelection.model, previous.model);
+
+  failWrite = false;
+  assert.equal((await engine.selectConnectionModel('sess-1', pick)).connectionId, name);
+  assert.equal(assigned, name);
+  assert.equal(activeSelection.model, pick.model);
+});
+
 async function collect(iterable) {
   const chunks = [];
   for await (const chunk of iterable) chunks.push(chunk);
