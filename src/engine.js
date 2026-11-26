@@ -2125,11 +2125,13 @@ export function createEngine({
     },
     /** The binding of one DSH session (diagnostics; tests). */
     recipeSlashCommands(sessionId, harness) {
-      if (harness === 'pi' || harness === 'omp') {
+      if (['pi', 'omp', 'muse'].includes(harness)) {
         const cwd = sessionCwd(sessionId);
         const assigned = connections?.find(sessionId, harness);
         const epoch = connections?.contextEpoch?.(sessionId);
-        return models.readPiCommands?.(harness, { cwd, connection: connections?.launch(assigned) })?.then((commands) => {
+        const options = { cwd, connection: connections?.launch(assigned) };
+        const pending = harness === 'muse' ? models.readMuseCommands?.(options) : models.readPiCommands?.(harness, options);
+        return pending?.then((commands) => {
           const current = connections?.find(sessionId, harness);
           if (cwd !== sessionCwd(sessionId) || current?.id !== assigned?.id || current?.revision !== assigned?.revision
             || epoch !== connections?.contextEpoch?.(sessionId)) return null;

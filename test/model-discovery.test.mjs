@@ -1129,6 +1129,32 @@ test('muse: serve argv, MUSE_LOGIN=0 and the model/list projection', async () =>
   assert.ok(entry.models.every((model) => model.source === 'muse'));
 });
 
+test('Muse command discovery binds skill selectors to the project using a memory-only UUIDv7 session', async () => {
+  const writes = [];
+  const script = scriptedSpawn({ muse: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    writes.push(frame.method);
+    if (frame.method === 'initialize') emit({ id: 1, result: {} });
+    if (frame.method === 'session/start') {
+      assert.match(frame.params.commandId, /^[0-9a-f-]{14}7[0-9a-f-]{21}$/);
+      assert.equal(frame.params.workspaceRoot, '/project');
+      emit({ id: 2, result: { session: { sessionId: 'native' } } });
+    }
+    if (frame.method === 'skill/list') {
+      assert.equal(frame.params.sessionId, 'native');
+      emit({ id: 3, result: { skills: [{ selector: 'review' }, { selector: 'bad name' }, { selector: 'review' }] } });
+    }
+  } }) });
+  const models = makeDiscovery({ spawnProcess(command, args, options) {
+    assert.deepEqual(args, ['serve', '--no-session-log']);
+    assert.equal(options.cwd, '/project');
+    assert.equal(options.env.MUSE_LOGIN, '0');
+    return script.spawnProcess(command, args, options);
+  } });
+  assert.deepEqual(await models.readMuseCommands({ cwd: '/project' }), ['/review']);
+  assert.deepEqual(writes, ['initialize', 'initialized', 'session/start', 'skill/list']);
+});
+
 test('muse: an error result is a short failure', async () => {
   const script = scriptedSpawn({
     muse: () => ({

@@ -203,7 +203,7 @@ function appendPreview(target, fragment, limit) {
 }
 
 /** `muse.rs::command_id`: MSP commands carry a client-minted UUIDv7; Muse refuses any other version. */
-function commandId() {
+export function museCommandId() {
   const value = randomBytes(16);
   // The millisecond timestamp fills the first six bytes; the clock stays under 48 bits until year 8921.
   value.writeUIntBE(Date.now(), 0, 6);
@@ -560,7 +560,7 @@ export function createMuseProtocol(config = {}) {
   const model = field(config, 'model');
   const resumeId = text(config.resumeId).length > 0 ? text(config.resumeId) : null;
   const clientInfo = isRecord(config.clientInfo) ? config.clientInfo : MUSE_CLIENT_INFO;
-  const mint = typeof config.commandId === 'function' ? config.commandId : commandId;
+  const mint = typeof config.commandId === 'function' ? config.commandId : museCommandId;
   const newRequestId = typeof config.requestId === 'function' ? config.requestId : randomUUID;
   const mcpServer = isRecord(config.mcpServer) ? config.mcpServer : null;
   const mcpUnavailable = "This Muse Code version cannot attach PandaCode's agent tools. Update Muse Code and retry.";

@@ -42,7 +42,7 @@ import { CATALOG, getAgent } from './catalog.js';
 import { mapLimit, launchEnv, launchFailure, resolveCommandPath, toSpawnTarget } from './detect.js';
 import { widenPath } from './launch.js';
 import { acpDiscoveryEnvironment } from './acp-harnesses.js';
-import { MUSE_CLIENT_INFO } from './muse-driver.js';
+import { MUSE_CLIENT_INFO, museCommandId } from './muse-driver.js';
 import { codexFastTier, readGoalState } from './codex-appserver-driver.js';
 
 const SECTION = 'modelCatalog';
@@ -1590,13 +1590,13 @@ export function createModelDiscovery(options = {}) {
 
   /* ----------------------------------------------------------- Muse Code */
 
-  async function probeMuse() {
-    const exchange = await runCliExchange(spawnProcess, 'muse', ['serve', '--no-session-log'], {
-      label: 'Muse model discovery',
+  function exchangeMuseCatalog(executable, args, cwd, env, onReady, onResponse) {
+    return runCliExchange(spawnProcess, executable, ['serve', '--no-session-log', ...args], {
+      label: cwd ? 'Muse command discovery' : 'Muse model discovery',
       timeoutMs: MUSE_TIMEOUT_MS,
       maxBytes: 4 * 1024 * 1024,
       // A memory-only host: no session log and no sign-in prompt.
-      spawnOptions: { env: { MUSE_LOGIN: '0' } },
+      spawnOptions: { ...(cwd ? { cwd } : {}), env: { ...env, MUSE_LOGIN: '0' } },
       start: (handle) => {
         handle.write(jsonLine({
           jsonrpc: '2.0',
@@ -1614,23 +1614,50 @@ export function createModelDiscovery(options = {}) {
           handle.write(jsonLine({
             jsonrpc: '2.0',
             id: frame.id,
-            error: { code: -32601, message: 'Model discovery does not execute requests' },
+            error: { code: -32601, message: 'Catalog discovery does not execute requests' },
           }));
           return undefined;
         }
         if (frame.id === 1) {
           if (frame.error) return { error: 'Muse refused model discovery' };
           handle.write(jsonLine({ jsonrpc: '2.0', method: 'initialized' }));
-          handle.write(jsonLine({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} }));
+          onReady(handle);
           return undefined;
         }
-        if (frame.id === 2) {
-          if (frame.error) return { error: 'Muse could not list its models' };
-          return parseMuseModels(frame.result);
-        }
-        return undefined;
+        return onResponse(frame, handle);
       },
     });
+  }
+
+  async function readMuseCommands({ cwd, connection }) {
+    if (!cwd) return null;
+    const executable = connection?.executable ?? pathOfProbe('muse') ?? 'muse';
+    const exchange = await probing.run({ harness: 'muse', executable }, () => exchangeMuseCatalog(
+      executable, connection?.args ?? [], cwd, connection?.env,
+      (handle) => handle.write(jsonLine({ jsonrpc: '2.0', id: 2, method: 'session/start',
+        params: { commandId: museCommandId(), workspaceRoot: cwd } })),
+      (frame, handle) => {
+        if (frame.id === 2) {
+          const sessionId = frame.result?.session?.sessionId;
+          if (frame.error || typeof sessionId !== 'string' || !sessionId) return { error: 'Muse could not open a discovery session' };
+          handle.write(jsonLine({ jsonrpc: '2.0', id: 3, method: 'skill/list', params: { sessionId } }));
+        }
+        if (frame.id !== 3) return undefined;
+        const skills = frame.result?.skills;
+        return !frame.error && Array.isArray(skills) ? { commands: slashCommandNames(skills.map((skill) => skill?.selector)) }
+          : { error: 'Muse could not list its skills' };
+      },
+    ));
+    return exchange.commands ?? null;
+  }
+
+  async function probeMuse() {
+    const exchange = await exchangeMuseCatalog('muse', [], null, null,
+      (handle) => handle.write(jsonLine({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} })),
+      (frame) => {
+        if (frame.id !== 2) return undefined;
+        return frame.error ? { error: 'Muse could not list its models' } : parseMuseModels(frame.result);
+      });
     if (exchange.error) return failEntry(exchange.error);
     if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
       return failEntry('Muse did not return a model catalog');
@@ -2202,5 +2229,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands, readMuseCommands };
 }
