@@ -1629,6 +1629,15 @@ export function createModelDiscovery(options = {}) {
     });
   }
 
+  async function readKimiCommands({ cwd, connection }) {
+    if (!cwd) return null;
+    const executable = connection?.executable ?? pathOfProbe('kimi') ?? 'kimi';
+    const exchange = await probing.run({ harness: 'kimi', executable }, () => acpExchange(executable,
+      ['acp', ...(connection?.args ?? [])], { label: 'Kimi command discovery', timeoutMs: 20_000,
+        commandCatalog: true, spawnOptions: { cwd, env: connection?.env } }));
+    return exchange.commands ?? null;
+  }
+
   async function readMuseCommands({ cwd, connection }) {
     if (!cwd) return null;
     const executable = connection?.executable ?? pathOfProbe('muse') ?? 'muse';
@@ -1759,6 +1768,7 @@ export function createModelDiscovery(options = {}) {
     label,
     timeoutMs = ACP_TIMEOUT_MS,
     session = true,
+    commandCatalog = false,
     authenticate = false,
     spawnOptions,
   }) {
@@ -1766,9 +1776,11 @@ export function createModelDiscovery(options = {}) {
       jsonrpc: '2.0',
       id: 2,
       method: 'session/new',
-      params: { cwd: os.tmpdir(), mcpServers: [] },
+      params: { cwd: commandCatalog ? spawnOptions.cwd : os.tmpdir(), mcpServers: [] },
     });
     let initialize = null;
+    let owner = null;
+    const earlyCatalogs = new Map();
     return runCliExchange(spawnProcess, command, args, {
       label,
       timeoutMs,
@@ -1793,6 +1805,16 @@ export function createModelDiscovery(options = {}) {
             id: frame.id,
             error: { code: -32601, message: 'Model discovery does not execute requests' },
           }));
+          return undefined;
+        }
+        if (commandCatalog && frame.method === 'session/update') {
+          const { update, sessionId } = frame.params ?? {};
+          if (!initialize || typeof sessionId !== 'string' || !sessionId || sessionId.length > 256
+            || update?.sessionUpdate !== 'available_commands_update' || !Array.isArray(update.availableCommands)) return undefined;
+          if (owner === sessionId) return { commands: slashCommandNames(update.availableCommands) };
+          if (!owner && (earlyCatalogs.has(sessionId) || earlyCatalogs.size < 16)) {
+            earlyCatalogs.set(sessionId, slashCommandNames(update.availableCommands));
+          }
           return undefined;
         }
         if (frame.id === 1) {
@@ -1831,6 +1853,10 @@ export function createModelDiscovery(options = {}) {
           const sessionId = frame.result?.sessionId;
           if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 256) {
             return { error: `${label} did not return a session ID` };
+          }
+          if (commandCatalog) {
+            owner = sessionId;
+            return earlyCatalogs.has(owner) ? { commands: earlyCatalogs.get(owner) } : undefined;
           }
           return { initialize, session: frame.result };
         }
@@ -2229,5 +2255,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands, readMuseCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands, readMuseCommands, readKimiCommands };
 }

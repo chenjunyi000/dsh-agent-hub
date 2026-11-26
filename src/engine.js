@@ -2126,30 +2126,27 @@ export function createEngine({
     },
     /** The binding of one DSH session (diagnostics; tests). */
     recipeSlashCommands(sessionId, harness) {
-      if (['pi', 'omp', 'muse', 'deepseek'].includes(harness)) {
-        const cwd = sessionCwd(sessionId);
-        const assigned = connections?.find(sessionId, harness);
-        const epoch = connections?.contextEpoch?.(sessionId);
-        const options = { cwd, connection: connections?.launch(assigned) };
-        let pending;
-        if (harness === 'deepseek') {
-          pending = deepseekCommands(cwd, { ...process.env, ...harnessEnvironment(harness).env, ...options.connection?.env });
-        } else if (harness === 'muse') pending = models.readMuseCommands?.(options);
-        else pending = models.readPiCommands?.(harness, options);
-        return pending?.then((commands) => {
-          const current = connections?.find(sessionId, harness);
-          if (cwd !== sessionCwd(sessionId) || current?.id !== assigned?.id || current?.revision !== assigned?.revision
-            || epoch !== connections?.contextEpoch?.(sessionId)) return null;
-          return commands;
-        }) ?? null;
-      }
       const binding = bindings.get(sessionId);
+      const cwd = sessionCwd(sessionId);
       const assigned = connections?.find(sessionId, harness);
+      const epoch = connections?.contextEpoch?.(sessionId);
       const key = assigned ? `${assigned.id}#${assigned.revision}` : null;
-      if (binding?.adapter !== harness || binding.slashCwd !== sessionCwd(sessionId)
-        || (binding.connectionKey ?? null) !== key
-        || (binding.connectionEpoch ?? null) !== (connections?.contextEpoch?.(sessionId) ?? null)) return null;
-      return Array.isArray(binding.slashCommands) ? binding.slashCommands : null;
+      if (binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
+        && (binding.connectionEpoch ?? null) === (epoch ?? null) && Array.isArray(binding.slashCommands)) return binding.slashCommands;
+      if (!['pi', 'omp', 'muse', 'deepseek', 'kimi'].includes(harness)) return null;
+      const options = { cwd, connection: connections?.launch(assigned) };
+      let pending;
+      if (harness === 'deepseek') {
+        pending = deepseekCommands(cwd, { ...process.env, ...harnessEnvironment(harness).env, ...options.connection?.env });
+      } else if (harness === 'muse') pending = models.readMuseCommands?.(options);
+      else if (harness === 'kimi') pending = models.readKimiCommands?.(options);
+      else pending = models.readPiCommands?.(harness, options);
+      return pending?.then((commands) => {
+        const current = connections?.find(sessionId, harness);
+        if (cwd !== sessionCwd(sessionId) || current?.id !== assigned?.id || current?.revision !== assigned?.revision
+          || epoch !== connections?.contextEpoch?.(sessionId)) return null;
+        return commands;
+      }) ?? null;
     },
     bindingOf: (sessionId) => bindings.get(cleanId(sessionId)) ?? null,
   };

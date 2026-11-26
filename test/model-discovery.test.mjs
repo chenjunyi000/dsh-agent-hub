@@ -1129,6 +1129,28 @@ test('muse: serve argv, MUSE_LOGIN=0 and the model/list projection', async () =>
   assert.ok(entry.models.every((model) => model.source === 'muse'));
 });
 
+test('cold Kimi command discovery waits for the matching session catalog in either response order', async () => {
+  for (const early of [true, false]) {
+    const writes = [];
+    const script = scriptedSpawn({ kimi: () => ({ onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      writes.push(frame.method);
+      if (frame.method === 'initialize') emit({ id: 1, result: { protocolVersion: 1 } });
+      if (frame.method !== 'session/new') return;
+      assert.deepEqual(frame.params, { cwd: '/project', mcpServers: [] });
+      const notify = (id, commands) => emit({ method: 'session/update', params: { sessionId: id,
+        update: { sessionUpdate: 'available_commands_update', availableCommands: commands } } });
+      if (early) notify('current', [{ name: 'status' }]);
+      notify('foreign', [{ name: 'wrong' }]);
+      emit({ id: 2, result: { sessionId: 'current' } });
+      if (!early) notify('current', []);
+    } }) });
+    const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+    assert.deepEqual(await models.readKimiCommands({ cwd: '/project' }), early ? ['/status'] : []);
+    assert.deepEqual(writes, ['initialize', 'session/new']);
+  }
+});
+
 test('Muse command discovery binds skill selectors to the project using a memory-only UUIDv7 session', async () => {
   const writes = [];
   const script = scriptedSpawn({ muse: () => ({ onWrite(line, emit) {
