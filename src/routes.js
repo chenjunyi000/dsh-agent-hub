@@ -131,7 +131,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, usageActivity, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, usageActivity, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, sessionExport, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -480,6 +480,11 @@ export function createRouteHandler({
           return result(200, { ok: true, recipes: rows });
         }
         return methodNotAllowed(method);
+      }
+      if (pathname === '/session-export') {
+        if (method !== 'GET') return methodNotAllowed(method);
+        if (!sessionExport) return missing('conversation export', false);
+        return result(200, { ok: true, ...await sessionExport.exportSession(query.get('sessionId')) });
       }
       if (pathname === '/thread-find') {
         if (method !== 'POST') return methodNotAllowed(method);

@@ -555,6 +555,12 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-thread-find-status{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-thread-find-more{justify-self:end}
 .ah-thread-find :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
+.ah-export.ah-pop{width:min(560px,calc(100vw - 36px));border-radius:20px;padding:14px;gap:10px;background:linear-gradient(148deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 46%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
+@media(prefers-reduced-transparency:reduce){.ah-export.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-export .ah-pop-head{margin:0}.ah-export .ah-pop-title svg{color:var(--ah-accent)}
+.ah-export-meta{margin:0;color:var(--ah-muted);font-size:12px;overflow-wrap:anywhere}
+.ah-export-preview{box-sizing:border-box;width:100%;min-width:0;height:min(350px,45vh);padding:10px;resize:vertical;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner);color:var(--ah-text);font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-export :focus-visible{outline:2px solid var(--ah-accent);outline-offset:1px}
 .ah-rewind-list{min-height:0;max-height:54vh;overflow:auto;display:grid;gap:7px}
 .ah-rewind-item{width:100%;padding:9px 10px;text-align:left;white-space:normal;overflow-wrap:anywhere;justify-content:flex-start}
 .ah-pop-title{display:flex;align-items:center;gap:8px;min-width:0}
@@ -9876,6 +9882,90 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           onClick: () => void find(result.cursor) }, '更多匹配') : null) : null);
     }
 
+    const exportGlyph = icon(h('path', { d: 'M9.5 2H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5L9.5 2v3.5H13M8 6.5v5m-2-2 2 2 2-2' }));
+
+    function SessionExportAction({ sessionId }) {
+      const [open, setOpen] = useState(false);
+      const [preview, setPreview] = useState(null);
+      const [error, setError] = useState('');
+      const [feedback, setFeedback] = useState('');
+      const [reload, setReload] = useState(0);
+      const trigger = useRef(null);
+      useEffect(() => {
+        if (!open || !sessionId) return undefined;
+        const request = new AbortController();
+        setPreview(null);
+        setError('');
+        void api('/session-export?sessionId=' + encodeURIComponent(sessionId), { signal: request.signal }).then(result => {
+          if (!request.signal.aborted) setPreview(result);
+        }).catch(failure => {
+          if (!request.signal.aborted) setError(messageOf(failure));
+        });
+        return () => request.abort();
+      }, [open, sessionId, reload]);
+
+      function close() {
+        setOpen(false);
+        setPreview(null);
+        setError('');
+        setFeedback('');
+        trigger.current?.focus();
+      }
+
+      function save() {
+        const url = URL.createObjectURL(new Blob([preview.markdown], { type: 'text/markdown;charset=utf-8' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = preview.filename;
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } catch {
+          setFeedback('无法启动下载。可以先复制 Markdown。');
+        } finally {
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 30_000);
+        }
+      }
+
+      async function copy() {
+        try {
+          await navigator.clipboard.writeText(preview.markdown);
+          setFeedback('已复制 Markdown。');
+        } catch {
+          setFeedback('无法访问剪贴板。可以在预览中选中文字后复制。');
+        }
+      }
+
+      if (!sessionId) return null;
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-trigger ah-tool-trigger',
+          title: '导出会话', 'aria-label': '导出会话', 'aria-expanded': open,
+          onClick: () => { if (open) close(); else setOpen(true); },
+        }, exportGlyph, h('span', { className: 'ah-tool-label' }, '导出')),
+        open ? h('section', { className: 'ah-root ah-pop ah-btw ah-export', role: 'region', 'aria-label': '导出会话',
+          onKeyDown: event => {
+            if (event.key === 'Escape' && !isImeKey(event.nativeEvent ?? event)) {
+              event.stopPropagation();
+              close();
+            }
+          },
+        },
+          h('div', { className: 'ah-pop-head' },
+            h('div', { className: 'ah-pop-title' }, exportGlyph, h('strong', null, '导出会话')),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭导出', onClick: close }, icons.close)),
+          error ? h(React.Fragment, null, errorBox(error),
+            h('button', { type: 'button', className: 'ah-btn', onClick: () => setReload(value => value + 1) }, '重试')) :
+            !preview ? h('p', { className: 'ah-export-meta', role: 'status' }, '正在准备 Markdown…') :
+              h(React.Fragment, null,
+                h('p', { className: 'ah-export-meta' }, preview.filename, ' · ', preview.messages, ' 条消息'),
+                h('textarea', { className: 'ah-export-preview', 'aria-label': '会话 Markdown', readOnly: true, spellCheck: false, value: preview.markdown }),
+                h('div', { className: 'ah-btw-actions' },
+                  h('button', { type: 'button', className: 'ah-btn', onClick: copy }, '复制 Markdown'),
+                  h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: save }, '保存 Markdown')),
+                feedback ? h('p', { className: 'ah-export-meta', role: 'status' }, feedback) : null)) : null);
+    }
+
     function RewindAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [rows, setRows] = useState([]);
@@ -10841,6 +10931,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           label: '任务流程', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, RecipeAction));
         ctx.effect?.(() => disposeRecipes, 'dsh-agent-hub: recipe editor');
+        const disposeExport = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities', id: 'agent-hub-session-export', order: -2,
+          label: '导出会话', inject: (sessionId) => ({ sessionId, key: sessionId }),
+        }, SessionExportAction));
+        ctx.effect?.(() => disposeExport, 'dsh-agent-hub: conversation export');
         const disposeThreadFind = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-thread-find', order: -3,
           label: '在当前会话中查找', inject: (sessionId) => ({ sessionId, key: sessionId }),
