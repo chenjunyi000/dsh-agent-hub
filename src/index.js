@@ -45,7 +45,7 @@ import { createHarnessSettings } from './harness-settings.js';
 import { TELEMETRY_OPT_OUT_ENV, telemetryArguments } from './harness-privacy.js';
 import { createTaskLimits } from './task-limits.js';
 import { createTurnChecks } from './turn-checks.js';
-import { recipeCommand } from './recipes.js';
+import { recipeCommand, recipeEditor } from './recipes.js';
 import { createBtw } from './btw.js';
 import { createPromptRewind } from './rewind.js';
 import { createWorkerReviews } from './worker-reviews.js';
@@ -557,6 +557,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       connectionPool,
       btw,
       rewind,
+      recipes: recipeEditor(stateDir, ctx),
       taskLimits,
       isConnectionActive: (id) => engine.isActive?.(id) || pooled.isActive(id) || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
     });

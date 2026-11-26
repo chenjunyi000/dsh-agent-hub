@@ -133,6 +133,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
     'conversation.session.header.utilities',
     'conversation.session.header.utilities',
     'conversation.session.header.utilities',
+    'conversation.session.header.utilities',
     'settings.section',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
@@ -794,7 +795,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 6, 'six slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 7, 'seven slot registrations through the official slots');
   assert.equal(apply.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
 });
 
@@ -4109,7 +4110,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   // told their session: the team dialog shows and changes that conversation.
   assert.deepEqual(
     taken.registered.map((entry) => entry.options.name).filter((name) => name !== 'conversation.input.model'),
-    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
+    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
@@ -4124,11 +4125,11 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(kept.registered.some((entry) => entry.options.name === 'conversation.input.model'), false);
   assert.equal(kept.probe.seatStore.getSnapshot(), false);
   assert.equal(kept.probe.hostServices.conversationFor, null, 'no service, nothing to resolve');
-  assert.equal(kept.registered.length, 6);
+  assert.equal(kept.registered.length, 7);
   const noRemoteSession = run(['slots', 'modelDirectories', 'sessions']);
   assert.equal(noRemoteSession.probe.seatStore.getSnapshot(), false);
   const older = run(false);
-  assert.equal(older.registered.length, 6);
+  assert.equal(older.registered.length, 7);
   assert.equal(older.probe.seatStore.getSnapshot(), false);
 
   // An occupant already shadowing at the same priority makes the host throw: the plugin absorbs it.

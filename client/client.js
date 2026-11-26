@@ -7898,6 +7898,63 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       return '';
     }
 
+    function RecipeAction({ sessionId }) {
+      const [open, setOpen] = useState(false);
+      const [rows, setRows] = useState([]);
+      const [draft, setDraft] = useState(null);
+      const [scope, setScope] = useState('项目');
+      const [selected, setSelected] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const button = (label, onClick) => h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick }, label);
+      async function request(method, body) {
+        setBusy(true);
+        setError('');
+        try {
+          const response = method === 'GET' ? await api(`/recipes?sessionId=${encodeURIComponent(sessionId)}`)
+            : await api('/recipes', { method, body: { sessionId, ...body } });
+          setRows(response.recipes);
+          setDraft(null);
+          setSelected(null);
+        } catch (failure) { setError(messageOf(failure)); }
+        finally { setBusy(false); }
+      }
+      function edit(row) {
+        setSelected(row);
+        setScope(row?.scope ?? '项目');
+        setDraft(JSON.stringify(row ? { name: row.name, description: row.description, steps: row.steps }
+          : { name: 'new-recipe', description: '', steps: [{ kind: 'prompt', text: '' }] }, null, 2));
+        setError('');
+      }
+      function save() {
+        try {
+          const recipe = JSON.parse(draft);
+          void request('PUT', { scope, name: recipe?.name, recipe });
+        } catch { setError('JSON 格式无效，请检查后再保存。'); }
+      }
+      if (!sessionId) return null;
+      return h(React.Fragment, null,
+        h('button', { type: 'button', className: 'ah-root ah-trigger', 'aria-expanded': open, disabled: busy,
+          onClick: () => { if (!open) void request('GET'); setOpen(!open); } }, '任务流程'),
+        open ? h('section', { className: 'ah-root ah-pop ah-btw', role: 'region', 'aria-label': '任务流程',
+          onKeyDown: (event) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); } } },
+          h('div', { className: 'ah-pop-head' }, h('strong', null, '任务流程'),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭流程编辑器', onClick: () => setOpen(false) }, icons.close)),
+          errorBox(error),
+          draft === null ? h(React.Fragment, null,
+            h('div', { className: 'ah-btw-transcript' }, rows.map((row) => h('button', {
+              key: row.name, type: 'button', className: 'ah-btn', disabled: busy, onClick: () => edit(row),
+            }, `${row.name}（${row.scope}，${row.steps.length} 步）`))),
+            button('新建流程', () => edit(null))) : h('div', { className: 'ah-btw-form' },
+            h('label', null, '保存位置 ', h('select', { value: scope, disabled: busy, onChange: (event) => setScope(event.target.value) },
+              ['项目', '全局'].map((value) => h('option', { key: value, value }, value)))),
+            h('textarea', { className: 'ah-input', 'aria-label': '流程 JSON', rows: 12, value: draft,
+              spellCheck: false, disabled: busy, onChange: (event) => setDraft(event.target.value) }),
+            h('div', { className: 'ah-btw-actions' },
+              selected ? button(`删除${selected.scope}流程`, () => void request('DELETE', { scope: selected.scope, name: selected.name })) : null,
+              button('取消', () => { setDraft(null); setError(''); }), button('保存流程', save)))) : null);
+    }
+
     function RewindAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [rows, setRows] = useState([]);
@@ -8771,6 +8828,11 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
             }
           };
         });
+        const disposeRecipes = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities', id: 'agent-hub-recipes', order: -7,
+          label: '任务流程', inject: (sessionId) => ({ sessionId, key: sessionId }),
+        }, RecipeAction));
+        ctx.effect?.(() => disposeRecipes, 'dsh-agent-hub: recipe editor');
         const disposeRewind = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities',
           id: 'agent-hub-rewind',

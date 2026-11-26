@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { recipeCommand } from '../src/recipes.js';
+import { recipeCommand, recipeEditor } from '../src/recipes.js';
 
 test('recipe catalog prefers valid project entries and previews steps without running them', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-recipes-'));
@@ -78,4 +78,22 @@ test('recipe execution preflights every step and resumes a partially submitted c
     'Run this check and report the result, including any failures:\nRun tests',
   ]);
   assert.equal(new Set(messages.map(m => m.id)).size, 4);
+});
+
+test('recipe editor validates before replacing a file and exposes the global fallback after project deletion', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-recipe-edit-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const state = path.join(root, 'state');
+  const session = { header: { cwd: root } };
+  const editor = recipeEditor(state, { get: () => ({ get: () => ({ session }) }) });
+  const recipe = { name: 'review', steps: [{ kind: 'prompt', text: 'global' }] };
+  await editor.change('s', '全局', 'review', recipe, false);
+  await editor.change('s', '项目', 'review', { ...recipe, steps: [{ kind: 'check', text: 'project' }] }, false);
+  await assert.rejects(editor.change('s', '项目', '../review', null, true));
+  await assert.rejects(editor.change('s', '项目', 'review', { ...recipe, steps: [] }, false));
+  const rows = await editor.list('s');
+  assert.deepEqual(rows.map(r => [r.scope, r.steps[0].text]), [['项目', 'project']]);
+  const restored = await editor.change('s', '项目', 'review', null, true);
+  assert.deepEqual(restored.map(r => [r.scope, r.steps[0].text]), [['全局', 'global']]);
+  assert.deepEqual(await editor.change('s', '全局', 'review', null, true), []);
 });

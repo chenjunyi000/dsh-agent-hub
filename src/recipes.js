@@ -22,6 +22,13 @@ function validStep(step) {
     && (need === 'steer' || need === 'mcp' || (need.startsWith('slash:') && need.slice(6).trim().length > 0)));
 }
 
+function validRecipe(recipe) {
+  return typeof recipe?.name === 'string' && validName.test(recipe.name)
+    && typeof (recipe.description === undefined ? '' : recipe.description) === 'string'
+    && [...(recipe.description ?? '')].length <= 500 && Array.isArray(recipe.steps)
+    && recipe.steps.length > 0 && recipe.steps.length <= 50 && recipe.steps.every(validStep);
+}
+
 async function readDirectory(directory, scope) {
   const found = [];
   let entries;
@@ -38,13 +45,62 @@ async function readDirectory(directory, scope) {
       if (data.length > maxBytes) continue;
       const recipe = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
       const { description = '', steps } = recipe;
-      if (recipe.name !== name || typeof description !== 'string' || [...description].length > 500
-        || !Array.isArray(steps) || !steps.length || steps.length > 50 || !steps.every(validStep)) continue;
+      if (recipe.name !== name || !validRecipe(recipe)) continue;
       found.push({ name, description, steps, scope });
       if (found.length === 200) break;
     } catch { /* An unreadable or invalid recipe leaves other entries available. */ }
   }
   return found.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+}
+
+async function listRecipes(root, stateDir) {
+  const [project, global] = await Promise.all([
+    root ? readDirectory(path.join(root, '.pandacode', 'recipes'), '项目') : [],
+    readDirectory(path.join(stateDir, 'recipes'), '全局'),
+  ]);
+  const names = new Set(project.map((row) => row.name));
+  return [...project, ...global.filter((row) => !names.has(row.name))];
+}
+
+function invalidRecipe(message) {
+  return Object.assign(new Error(message), { code: 'AGENT_HUB_INVALID_RECIPE' });
+}
+
+export function recipeEditor(stateDir, ctx) {
+  async function projectRoot(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) throw invalidRecipe('请选择项目会话。');
+    const agent = ctx.get('agents')?.get(sessionId) ?? (await ctx.get('sessionController')?.resolveAgent(sessionId))?.agent;
+    if (!agent) throw invalidRecipe('会话不存在。');
+    return agent.session?.header?.cwd;
+  }
+  let writing = Promise.resolve();
+  return {
+    async list(sessionId) { return listRecipes(await projectRoot(sessionId), stateDir); },
+    async change(sessionId, scope, name, recipe, remove) {
+      const root = await projectRoot(sessionId);
+      if (!['项目', '全局'].includes(scope) || (scope === '项目' && !root)) throw invalidRecipe('请选择可用的保存位置。');
+      if (typeof name !== 'string' || !validName.test(name)) throw invalidRecipe('名称限 64 个小写字母、数字、短横线或下划线，首字符须为字母或数字。');
+      if (!remove && (!validRecipe(recipe) || recipe.name !== name)) throw invalidRecipe('流程格式无效，请检查名称、描述及 1–50 个步骤的内容和依赖。');
+      const directory = scope === '项目' ? path.join(root, '.pandacode', 'recipes') : path.join(stateDir, 'recipes');
+      const file = path.join(directory, name + '.json');
+      const operation = writing.then(async () => {
+        if (remove) return fs.rm(file, { force: true });
+        const data = JSON.stringify({ name, description: recipe.description ?? '', steps: recipe.steps }, null, 2) + '\n';
+        if (Buffer.byteLength(data) > maxBytes) throw invalidRecipe('流程文件不能超过 64 KiB。');
+        await fs.mkdir(directory, { recursive: true });
+        const exists = await fs.lstat(file).then(() => true, (error) => { if (error.code === 'ENOENT') return false; throw error; });
+        if (!exists && (await readDirectory(directory, scope)).length >= 200) throw invalidRecipe('此位置最多保存 200 个流程。');
+        const temp = path.join(directory, '.' + randomUUID() + '.tmp');
+        try {
+          await fs.writeFile(temp, data, { flag: 'wx', mode: 0o600 });
+          await fs.rename(temp, file);
+        } finally { await fs.rm(temp, { force: true }); }
+      });
+      writing = operation.catch(() => {});
+      await operation;
+      return listRecipes(root, stateDir);
+    },
+  };
 }
 
 // recipes.rs::dry_run resolves declared requirements before any step is queued.
@@ -105,12 +161,7 @@ export function recipeCommand(stateDir, ctx, engine) {
     name: 'recipes', description: '查看、预检和运行任务流程', input: { hint: '流程名称、check 名称或 run 名称' }, recordInput: false,
     async handler({ agent, rawInput = '', commandId, signal }) {
       const root = agent?.session?.header?.cwd;
-      const [project, global] = await Promise.all([
-        root ? readDirectory(path.join(root, '.pandacode', 'recipes'), '项目') : [],
-        readDirectory(path.join(stateDir, 'recipes'), '全局'),
-      ]);
-      const names = new Set(project.map((row) => row.name));
-      const recipes = [...project, ...global.filter((row) => !names.has(row.name))];
+      const recipes = await listRecipes(root, stateDir);
       const input = rawInput.trim();
       const action = /^(check|run)\s+(.+)$/.exec(input);
       const name = action ? action[2].trim() : input;

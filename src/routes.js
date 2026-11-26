@@ -130,7 +130,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -351,6 +351,15 @@ export function createRouteHandler({
     const query = request.query ?? new URLSearchParams();
 
     try {
+      if (pathname === '/recipes') {
+        if (!recipes) throw missing('recipe editor', false);
+        if (method === 'GET') return result(200, { ok: true, recipes: await recipes.list(query.get('sessionId')) });
+        if (method === 'PUT' || method === 'DELETE') {
+          const rows = await recipes.change(body.sessionId, body.scope, body.name, body.recipe, method === 'DELETE');
+          return result(200, { ok: true, recipes: rows });
+        }
+        return methodNotAllowed(method);
+      }
       if (pathname === '/rewind') {
         if (!rewind) throw missing('edit sent prompt', false);
         if (method === 'GET') {
