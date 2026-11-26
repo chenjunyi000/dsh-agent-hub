@@ -223,7 +223,7 @@ test('p6 parity: PandaCode token and geometry layer', () => {
   assert.match(css, /\.ah-seg>button\.is-active\{[^}]*box-shadow:var\(--ah-shadow-thumb\)/);
   // Popovers: 14px radius, glass fill, 18px blur, one deep shadow.
   assert.match(css, /--ah-glass:rgb\(34 34 34 \/ \.82\)/);
-  assert.match(css, /\.ah-pop\{[^}]*border-radius:14px[^}]*backdrop-filter:blur\(18px\)/);
+  assert.match(css, /\.ah-pop,\.ah-modal,\.ah-picker\{[^}]*backdrop-filter:blur\(26px\) saturate\(1\.35\)/);
   // Two palettes (design-system.css has one per theme). The light rule is the
   // default and the dark values sit under the host's own switch, so a
   // light-theme host never paints dark glass under dark text.

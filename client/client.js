@@ -33,12 +33,12 @@ window.__ModuleLoader__.load({
 [class*="_panel"]:has(.ah-settings){width:min(1240px,calc(100vw - 48px))!important}
 [class*="_panel"]:has(.ah-settings)>[class*="_content"]{width:auto!important;min-width:0}
 [class*="_panel"]:has(.ah-settings) [class*="_options"]{width:auto!important;max-width:none!important}
-.ah-root{--ah-text:var(--dsw-alias-label-primary,#f3f4f6);--ah-muted:color-mix(in srgb,var(--ah-text) 60%,transparent);--ah-faint:color-mix(in srgb,var(--ah-text) 66%,transparent);--ah-page:var(--dsw-alias-bg-layer-1,#151515);--ah-avatar-ink:#fff;--ah-glass:rgb(255 254 250 / .82);--ah-card:color-mix(in srgb,var(--ah-text) 2%,transparent);--ah-card-inner:color-mix(in srgb,var(--ah-text) 3.5%,transparent);--ah-card-2:var(--ah-card-inner);--ah-raised:color-mix(in srgb,var(--ah-text) 6%,transparent);--ah-line:color-mix(in srgb,var(--ah-text) 7%,transparent);--ah-line-2:color-mix(in srgb,var(--ah-text) 16%,transparent);--ah-accent:var(--dsw-alias-state-business-primary,#15a0ec);--ah-accent-soft:color-mix(in srgb,var(--ah-accent) 14%,transparent);--ah-success:var(--dsw-alias-state-success-primary,#3fba50);--ah-danger:var(--dsw-alias-state-error-primary,#d93025);--ah-warn:#a8700a;--ah-info:#2f6fc7;--ah-team:#b897fb;--ah-worktree:#f27fb2;--ah-plan:#85aeff;--ah-full:#a8700a;--ah-hover:color-mix(in srgb,var(--ah-text) 5%,transparent);--ah-press:color-mix(in srgb,var(--ah-text) 8%,transparent);--ah-radius-card:16px;--ah-radius-inner:10px;--ah-radius-control:8px;--ah-shadow-card:0 1px 2px rgb(0 0 0 / .04),0 2px 8px rgb(0 0 0 / .04);--ah-shadow-raised:0 1px 2px rgb(0 0 0 / .08),0 1px 1px rgb(0 0 0 / .04);--ah-shadow-pop:0 10px 40px rgb(0 0 0 / .14);--ah-shadow-track:inset 0 1px 1px rgb(0 0 0 / .04);--ah-shadow-thumb:inset 0 0 0 1px var(--ah-line-2),var(--ah-shadow-raised);color:var(--ah-text);font-family:var(--dsh-font-family-text-default,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif);font-size:14px;line-height:1.45}
+.ah-root{--ah-text:var(--dsw-alias-label-primary,#f3f4f6);--ah-muted:color-mix(in srgb,var(--ah-text) 60%,transparent);--ah-faint:color-mix(in srgb,var(--ah-text) 66%,transparent);--ah-page:var(--dsw-alias-bg-layer-1,#151515);--ah-avatar-ink:#fff;--ah-glass:rgb(255 254 250 / .82);--ah-glass-solid:#fffefa;--ah-card:color-mix(in srgb,var(--ah-text) 2%,transparent);--ah-card-inner:color-mix(in srgb,var(--ah-text) 3.5%,transparent);--ah-card-2:var(--ah-card-inner);--ah-raised:color-mix(in srgb,var(--ah-text) 6%,transparent);--ah-line:color-mix(in srgb,var(--ah-text) 7%,transparent);--ah-line-2:color-mix(in srgb,var(--ah-text) 16%,transparent);--ah-accent:var(--dsw-alias-state-business-primary,#15a0ec);--ah-accent-soft:color-mix(in srgb,var(--ah-accent) 14%,transparent);--ah-success:var(--dsw-alias-state-success-primary,#3fba50);--ah-danger:var(--dsw-alias-state-error-primary,#d93025);--ah-warn:#a8700a;--ah-info:#2f6fc7;--ah-team:#b897fb;--ah-worktree:#f27fb2;--ah-plan:#85aeff;--ah-full:#a8700a;--ah-hover:color-mix(in srgb,var(--ah-text) 5%,transparent);--ah-press:color-mix(in srgb,var(--ah-text) 8%,transparent);--ah-radius-card:16px;--ah-radius-inner:10px;--ah-radius-control:8px;--ah-shadow-card:0 1px 2px rgb(0 0 0 / .04),0 2px 8px rgb(0 0 0 / .04);--ah-shadow-raised:0 1px 2px rgb(0 0 0 / .08),0 1px 1px rgb(0 0 0 / .04);--ah-shadow-pop:0 10px 40px rgb(0 0 0 / .14);--ah-shadow-track:inset 0 1px 1px rgb(0 0 0 / .04);--ah-shadow-thumb:inset 0 0 0 1px var(--ah-line-2),var(--ah-shadow-raised);color:var(--ah-text);font-family:var(--dsh-font-family-text-default,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif);font-size:14px;line-height:1.45}
 /* Dark palette. The rule above is PandaCode's light one (design-system.css
    :root, tokens.css): warm white glass, ink hairlines, shadows that barely
    show. The host switches palettes with body[data-ds-dark-theme], the selector
    its own packages theme by; under it these are the dark values. */
-body[data-ds-dark-theme] .ah-root{--ah-faint:color-mix(in srgb,var(--ah-text) 55%,transparent);--ah-glass:rgb(34 34 34 / .82);--ah-success:#3fba50;--ah-danger:#fa524a;--ah-warn:#f5a524;--ah-info:#15a0ec;--ah-full:#f5a524;--ah-shadow-card:0 1px 2px rgb(0 0 0 / .3),0 2px 6px rgb(0 0 0 / .25);--ah-shadow-raised:0 1px 2px rgb(0 0 0 / .45),0 1px 1px rgb(0 0 0 / .25);--ah-shadow-pop:0 10px 40px rgb(0 0 0 / .45);--ah-shadow-track:inset 0 1px 1px rgb(0 0 0 / .12);--ah-shadow-thumb:inset 0 1px 0 var(--ah-line-2),0 1px 2px rgb(0 0 0 / .4)}
+body[data-ds-dark-theme] .ah-root{--ah-faint:color-mix(in srgb,var(--ah-text) 55%,transparent);--ah-glass:rgb(34 34 34 / .82);--ah-glass-solid:#222;--ah-success:#3fba50;--ah-danger:#fa524a;--ah-warn:#f5a524;--ah-info:#15a0ec;--ah-full:#f5a524;--ah-shadow-card:0 1px 2px rgb(0 0 0 / .3),0 2px 6px rgb(0 0 0 / .25);--ah-shadow-raised:0 1px 2px rgb(0 0 0 / .45),0 1px 1px rgb(0 0 0 / .25);--ah-shadow-pop:0 10px 40px rgb(0 0 0 / .45);--ah-shadow-track:inset 0 1px 1px rgb(0 0 0 / .12);--ah-shadow-thumb:inset 0 1px 0 var(--ah-line-2),0 1px 2px rgb(0 0 0 / .4)}
 .ah-root *{box-sizing:border-box}
 .ah-root button{font:inherit}
 .ah-root input,.ah-root select,.ah-root textarea{font:inherit;color:inherit}
@@ -308,8 +308,10 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-tab{appearance:none;flex:0 0 auto;height:24px;padding:0 12px;border:0;border-radius:7px;background:transparent;color:var(--ah-muted);font-size:14px;white-space:nowrap;cursor:pointer}
 .ah-tab:hover{color:var(--ah-text)}
 .ah-tab.is-active{background:var(--ah-card-inner);color:var(--ah-text);font-weight:500;box-shadow:var(--ah-shadow-thumb)}
-/* Panels and popovers: 14px radius, glass fill, hairline, 18px blur, one deep shadow. */
-.ah-pop{position:fixed;z-index:1100;width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 32px);overflow:auto;padding:14px 16px 12px;border:1px solid var(--ah-line-2);border-radius:14px;background:var(--ah-glass);box-shadow:var(--ah-shadow-pop);backdrop-filter:blur(18px)}
+/* Shared glass surface for session panels, team dialogs and model pickers. */
+.ah-pop,.ah-modal,.ah-picker{background:var(--ah-glass);backdrop-filter:blur(26px) saturate(1.35);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),inset 1px 0 0 rgb(255 255 255 / .07),var(--ah-shadow-pop)}
+
+.ah-pop{position:fixed;z-index:1100;width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 32px);overflow:auto;padding:14px 16px 12px;border:1px solid var(--ah-line-2);border-radius:18px}
 .ah-pop *{box-sizing:border-box}
 .ah-pop-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .ah-btw{top:68px;right:18px;width:min(432px,calc(100vw - 36px));max-height:calc(100vh - 86px);display:flex;flex-direction:column;gap:12px}
@@ -319,7 +321,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-btw-entry p{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
 .ah-btw-form{display:grid;gap:8px}
 .ah-btw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
-.ah-recipes.ah-pop{width:min(408px,calc(100vw - 32px));padding:18px;border-radius:20px;color:var(--ah-text);background:color-mix(in srgb,var(--ah-page) 83%,transparent);border-color:var(--ah-line-2);backdrop-filter:blur(26px) saturate(1.35);box-shadow:inset 0 1px 0 rgb(255 255 255 / .23),inset 1px 0 0 rgb(255 255 255 / .08),var(--ah-shadow-pop)}
+.ah-recipes.ah-pop{width:min(408px,calc(100vw - 32px));padding:18px;border-radius:20px;color:var(--ah-text)}
 .ah-recipes .ah-pop-head{margin-bottom:6px;font-size:17px}
 .ah-recipes.ah-pop .ah-btn{border-radius:999px;box-shadow:none}
 .ah-recipes .ah-recipe-new{margin-inline-start:auto}
@@ -333,7 +335,6 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-recipe-report{background:var(--ah-card-inner);border:1px solid var(--ah-line);border-radius:12px;padding:12px;margin:10px 0;overflow-wrap:anywhere}
 .ah-recipe-report p{display:flex;align-items:baseline;justify-content:space-between;margin:0 0 8px}.ah-recipe-report ol{margin:0;padding-inline-start:22px}.ah-recipe-report li{padding:3px 0;font-size:13px;line-height:1.55}
 .ah-recipes :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
-@media(prefers-reduced-transparency:reduce){.ah-recipes.ah-pop{background:var(--ah-page);backdrop-filter:none}}
 
 .ah-rewind-list{min-height:0;max-height:54vh;overflow:auto;display:grid;gap:7px}
 .ah-rewind-item{width:100%;padding:9px 10px;text-align:left;white-space:normal;overflow-wrap:anywhere;justify-content:flex-start}
@@ -368,7 +369,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-pop-footer .ah-btn{min-height:30px;font-size:13px}
 /* Team popover (Architect & workers) modal shell. */
 .ah-overlay{position:fixed;inset:0;z-index:1200;display:flex;align-items:center;justify-content:center;padding:22px;background:color-mix(in srgb,var(--ah-page) 60%,transparent);backdrop-filter:blur(2px)}
-.ah-modal{--ah-modal-px:18px;--ah-modal-pb:14px;position:relative;width:min(560px,100%);max-height:min(92vh,940px);overflow:auto;padding:16px var(--ah-modal-px) var(--ah-modal-pb);border:1px solid var(--ah-line-2);border-radius:14px;background:var(--ah-glass);box-shadow:var(--ah-shadow-pop);backdrop-filter:blur(18px)}
+.ah-modal{--ah-modal-px:18px;--ah-modal-pb:14px;position:relative;width:min(560px,100%);max-height:min(92vh,940px);overflow:auto;padding:16px var(--ah-modal-px) var(--ah-modal-pb);border:1px solid var(--ah-line-2);border-radius:18px}
 .ah-modal::-webkit-scrollbar{width:8px}
 .ah-modal::-webkit-scrollbar-thumb{background:var(--ah-line-2);border-radius:4px}
 .ah-private-question.ah-modal{color:var(--ah-text);background:var(--ah-card);margin:auto;width:min(560px,calc(100% - 32px))}
@@ -731,7 +732,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 /* Searchable model picker (p7 spec §1). Above the board (1300) and the team
    modal (1200); same glass, hairline and token system as every other surface. */
 .ah-picker-overlay{position:fixed;inset:0;z-index:1500;display:flex;align-items:center;justify-content:center;padding:22px;background:color-mix(in srgb,var(--ah-page) 62%,transparent);backdrop-filter:blur(3px)}
-.ah-picker{position:relative;display:flex;flex-direction:column;width:min(760px,94vw);height:min(720px,90vh);overflow:hidden;border:1px solid var(--ah-line-2);border-radius:16px;background:var(--ah-glass);box-shadow:var(--ah-shadow-pop);backdrop-filter:blur(18px)}
+.ah-picker{position:relative;display:flex;flex-direction:column;width:min(760px,94vw);height:min(720px,90vh);overflow:hidden;border:1px solid var(--ah-line-2);border-radius:18px}
 .ah-picker-search{display:flex;align-items:center;gap:10px;flex:0 0 auto;padding:14px 16px;border-bottom:1px solid var(--ah-line)}
 .ah-picker-search-icon{display:inline-flex;color:var(--ah-faint)}
 .ah-picker-search-input{flex:1;min-width:0;height:30px;padding:0;border:0;background:transparent;color:var(--ah-text);font-size:15px}
@@ -822,7 +823,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 /* Anchored above the composer trigger like PandaCode's .model-menu (model-picker.ts):
    no scrim, a 160px rail, and the model list as the one inset panel beside it. */
 .ah-picker-overlay.is-anchor{display:block;padding:0;background:transparent;backdrop-filter:none}
-.ah-picker.is-anchored{position:fixed;border-radius:12px}
+.ah-picker.is-anchored{position:fixed;border-radius:18px}
+@media(prefers-reduced-transparency:reduce){.ah-pop,.ah-modal,.ah-picker{background:var(--ah-glass-solid);backdrop-filter:none}.ah-picker-overlay,.ah-overlay{backdrop-filter:none}}
 .ah-picker.is-anchored .ah-picker-search{padding:6px 10px}
 .ah-picker.is-anchored .ah-picker-body{grid-template-columns:minmax(120px,160px) minmax(0,1fr);gap:8px;padding:0 8px}
 .ah-picker.is-anchored .ah-picker-side{border-right:0;padding:6px 0}
