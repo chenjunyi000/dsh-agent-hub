@@ -396,6 +396,15 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-change-file span{overflow-wrap:anywhere}.ah-change-file small{color:var(--ah-muted);margin-inline-start:auto}
 .ah-change-authors{margin:4px 0;color:var(--ah-muted);font-size:12px;overflow-wrap:anywhere}
 .ah-change-view{padding:12px 14px}.ah-change-view strong{overflow-wrap:anywhere}
+.ah-change-layout{width:max-content;margin-top:9px}
+.ah-change-split{width:100%;min-width:500px;margin-top:8px;border-collapse:collapse;border:1px solid var(--ah-line);font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
+.ah-change-split :is(td,th){white-space:pre;text-align:start;padding:0 8px;border-inline-end:1px solid var(--ah-line)}
+.ah-change-split th{width:50%;padding-block:5px;background:var(--ah-card-inner);color:var(--ah-muted);font-family:inherit}
+.ah-change-split .ah-change-meta,.ah-change-split .ah-change-hunk{background:var(--ah-card)}
+.ah-change-split .ah-change-meta{color:var(--ah-muted)}
+.ah-change-cell{display:inline-flex;gap:9px}
+.ah-change-line-number{min-width:3ch;text-align:end;color:var(--ah-muted);font-variant-numeric:tabular-nums;user-select:none}
+.ah-change-cell code{font:inherit}
 .ah-change-code{margin:10px 0 0;min-width:max-content;font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
 .ah-change-code span{display:block;white-space:pre}.ah-change-add{background:color-mix(in srgb,var(--ah-success) 11%,transparent)}.ah-change-del{background:color-mix(in srgb,var(--ah-danger) 11%,transparent)}.ah-change-hunk{color:var(--ah-accent)}
 .ah-change-status{padding:10px 16px;margin:0;color:var(--ah-muted)}
@@ -8567,6 +8576,70 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
 
     // Walk the original snapshots in conversation order. A deletion ends a
     // file identity even if a later turn creates another file at that path.
+    function parseTurnChangePatch(patch) {
+      if (typeof patch !== 'string' || !patch) return null;
+      const input = patch.split(/\r?\n/);
+      if (input.at(-1) === '') input.pop();
+      const rows = [];
+      const removed = [];
+      const added = [];
+      const markers = [];
+      let hunk = null;
+      let canMark = false;
+      let hasHeader = false;
+      const flush = () => {
+        for (let index = 0; index < Math.max(removed.length, added.length); index++) {
+          rows.push({ kind: 'lines', old: removed[index] ?? null, new: added[index] ?? null });
+        }
+        rows.push(...markers);
+        removed.length = added.length = markers.length = 0;
+      };
+      const complete = () => !hunk || hunk.oldLeft === 0 && hunk.newLeft === 0;
+      for (const line of input) {
+        if (line.startsWith('@@')) {
+          const range = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(line);
+          if (!range || !complete()) return null;
+          const [oldNumber, oldLeft, newNumber, newLeft] = [range[1], range[2] ?? '1', range[3], range[4] ?? '1'].map(Number);
+          if (![oldNumber + oldLeft, newNumber + newLeft].every(Number.isSafeInteger)
+            || (!oldNumber && oldLeft) || (!newNumber && newLeft) || (!oldLeft && !newLeft)) return null;
+          flush();
+          hunk = { oldNumber, oldLeft, newNumber, newLeft };
+          canMark = false;
+          hasHeader = true;
+          rows.push({ kind: 'hunk', text: line });
+        } else if (line === '\\ No newline at end of file') {
+          if (!canMark) return null;
+          const marker = { kind: 'meta', text: line };
+          if (removed.length || added.length) markers.push(marker);
+          else rows.push(marker);
+          canMark = false;
+        } else if (hunk && !complete()) {
+          const op = line[0];
+          if (!line || !' -+'.includes(op)) return null;
+          const text = line.slice(1);
+          const old = op === '+' ? null : { number: hunk.oldNumber++, text, changed: op === '-' };
+          const next = op === '-' ? null : { number: hunk.newNumber++, text, changed: op === '+' };
+          if (old && --hunk.oldLeft < 0 || next && --hunk.newLeft < 0) return null;
+          if (op === ' ') {
+            flush();
+            rows.push({ kind: 'lines', old, new: next });
+          } else if (old) removed.push(old);
+          else added.push(next);
+          canMark = true;
+        } else {
+          if (line !== '' && !/^(?:diff --git |index |--- |\+\+\+ |(?:new file|deleted file|old|new) mode |(?:dis)?similarity index |(?:rename|copy) (?:from|to) )/.test(line)) return null;
+          flush();
+          hunk = null;
+          canMark = false;
+          if (line) hasHeader = true;
+          rows.push({ kind: 'meta', text: line });
+        }
+      }
+      if (!hasHeader || !complete()) return null;
+      flush();
+      return rows;
+    }
+
     function groupTurnChangesByFile(turns) {
       const ordered = turns.slice().reverse();
       if (ordered.every(row => Number.isSafeInteger(row.turn))) ordered.sort((a, b) => a.turn - b.turn);
@@ -8825,11 +8898,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
     function TurnChangesAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [mode, setMode] = useState('turn');
+      const [layout, setLayout] = useState('unified');
       const [list, setList] = useState({});
       const [diff, setDiff] = useState(null);
       const generation = useRef(0);
       const trigger = useRef(null);
       const grouped = useMemo(() => groupTurnChangesByFile(list.turns ?? []), [list.turns]);
+      const splitRows = useMemo(() => layout === 'split' && diff?.patch ? parseTurnChangePatch(diff.patch) : null, [layout, diff?.patch]);
       const query = '?sessionId=' + encodeURIComponent(sessionId);
       async function refresh() {
         const request = ++generation.current;
@@ -8863,6 +8938,29 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         setOpen(false);
         trigger.current?.focus();
       }
+      function textPatch(patch) {
+        const diffCell = (side, changeClass) => h('td', { className: side?.changed ? changeClass : undefined },
+          side ? h('span', { className: 'ah-change-cell' },
+            h('span', { className: 'ah-change-line-number' }, side.number), h('code', null, side.text || ' ')) : null);
+        return h(React.Fragment, null,
+          h('div', { className: 'ah-change-segments ah-change-layout', role: 'group', 'aria-label': '差异布局' },
+            h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': layout === 'unified', onClick: () => setLayout('unified') }, '统一'),
+            h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': layout === 'split', onClick: () => setLayout('split') }, '并排')),
+          layout === 'split' && splitRows
+            ? h('table', { className: 'ah-change-split', 'aria-label': '并排差异' },
+                h('thead', null, h('tr', null, h('th', { scope: 'col' }, '修改前'), h('th', { scope: 'col' }, '修改后'))),
+                h('tbody', null, splitRows.map((row, i) => row.kind === 'lines'
+                  ? h('tr', { key: i }, diffCell(row.old, 'ah-change-del'), diffCell(row.new, 'ah-change-add'))
+                  : h('tr', { key: i, className: row.kind === 'hunk' ? 'ah-change-hunk' : 'ah-change-meta' },
+                    h('td', { colSpan: 2 }, row.text || ' ')))))
+            : h(React.Fragment, null,
+                layout === 'split' ? h('p', { role: 'status' }, '这份补丁无法按行对齐，以下显示原始差异。') : null,
+                h('pre', { className: 'ah-change-code', 'aria-label': '统一差异' }, patch.split(/\r?\n/).map((line, i) => {
+                  const style = line.startsWith('@@') ? 'ah-change-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'ah-change-add' :
+                    line.startsWith('-') && !line.startsWith('---') ? 'ah-change-del' : '';
+                  return h('span', { key: i, className: style }, line || ' ');
+                }))));
+      }
       function patchView() {
         if (!diff) return h('p', { className: 'ah-change-status' },
           list.turns?.some(turn => turn.files.length) ? '选择文件查看补丁' : '本次记录没有可查看的补丁。');
@@ -8884,11 +8982,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           !loaded ? h('p', { role: 'status' }, '正在读取补丁…') :
           binary ? h('p', null, '二进制文件没有文本补丁。') :
           !patch ? h('p', null, '此文件没有可显示的文本补丁。') :
-          h('pre', { className: 'ah-change-code', 'aria-label': '统一差异' }, patch.split(/\r?\n/).map((line, i) => {
-            const style = line.startsWith('@@') ? 'ah-change-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'ah-change-add' :
-              line.startsWith('-') && !line.startsWith('---') ? 'ah-change-del' : '';
-            return h('span', { key: i, className: style }, line || ' ');
-          })));
+          textPatch(patch));
       }
       if (!sessionId) return null;
       return h(React.Fragment, null,

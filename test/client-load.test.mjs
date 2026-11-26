@@ -1202,7 +1202,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -5572,6 +5572,42 @@ test('Token Saver detects and installs RTK explicitly without discarding session
   assert.deepEqual(JSON.parse(calls.find(call => call.init.method === 'PUT').init.body).packs, ['caveman', 'rtk']);
 });
 
+test('saved patch comparison aligns source lines and rejects incomplete hunks', () => {
+  const { probe } = probeClient(hookRuntime().hooks);
+  const marker = '\\ No newline at end of file';
+  const patch = [
+    'diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt',
+    '@@ -10,3 +20,4 @@ heading', '  common', '-old', '+new', '+extra', ' tail',
+    '@@ -36 +47 @@', '-last old', marker, '+last new', marker, '',
+    'diff --git a/b.txt b/b.txt', 'new file mode 100644', '--- /dev/null', '+++ b/b.txt',
+    '@@ -0,0 +1,2 @@', '+line one', '+line two',
+    'diff --git a/c.txt b/c.txt', 'deleted file mode 100644', '--- a/c.txt', '+++ /dev/null',
+    '@@ -1 +0,0 @@', '-gone', '',
+  ].join('\r\n');
+  const line = (number, text, changed = false) => ({ number, text, changed });
+  const rows = JSON.parse(JSON.stringify(probe.parseTurnChangePatch(patch)));
+  assert.deepEqual(rows.filter(row => row.kind === 'lines').map(row => [row.old, row.new]), [
+    [line(10, ' common'), line(20, ' common')],
+    [line(11, 'old', true), line(21, 'new', true)],
+    [null, line(22, 'extra', true)],
+    [line(12, 'tail'), line(23, 'tail')],
+    [line(36, 'last old', true), line(47, 'last new', true)],
+    [null, line(1, 'line one', true)], [null, line(2, 'line two', true)],
+    [line(1, 'gone', true), null],
+  ]);
+  assert.deepEqual(rows.filter(row => row.kind === 'hunk').map(row => row.text), [
+    '@@ -10,3 +20,4 @@ heading', '@@ -36 +47 @@', '@@ -0,0 +1,2 @@', '@@ -1 +0,0 @@',
+  ]);
+  assert.equal(rows.filter(row => row.kind === 'meta' && row.text === marker).length, 2);
+  assert.equal(rows.filter(row => row.kind === 'meta' && row.text?.startsWith('diff --git')).length, 3);
+  assert.equal(probe.parseTurnChangePatch('diff --git a/a b/a\n@@ -1,2 +1 @@\n-old\n+new\n'), null);
+  assert.equal(probe.parseTurnChangePatch('@@ -1 +1 @@\n-old\n-new\n'), null);
+  assert.equal(probe.parseTurnChangePatch('@@ -oops +1 @@\n+x\n'), null);
+  assert.equal(probe.parseTurnChangePatch('@@ -0 +1 @@\n-x\n+y\n'), null);
+  assert.equal(probe.parseTurnChangePatch('unavailable'), null);
+  assert.equal(probe.parseTurnChangePatch('diff --git a/a b/b\nrename from a\nrename to b\n').length, 3);
+});
+
 test('file view selects the matching original patch across a rename', async () => {
   const runtime = hookRuntime();
   const oldPatch = Promise.withResolvers();
@@ -5601,6 +5637,11 @@ test('file view selects the matching original patch across a rename', async () =
   const text = view().nodes.map(([, , value]) => value).join(' ');
   assert.match(text, /\+new file/);
   assert.doesNotMatch(text, /\+stale/);
+  click('并排');
+  assert.ok(view().texts.includes('这份补丁无法按行对齐，以下显示原始差异。'));
+  assert.ok(view().nodes.some(([tag, props]) => tag === 'pre' && props['aria-label'] === '统一差异'));
+  click('统一');
+  assert.ok(!view().texts.includes('这份补丁无法按行对齐，以下显示原始差异。'));
 });
 
 test('Codex account quota confirms the specific account, prevents duplicate use and renders returned windows', async () => {
