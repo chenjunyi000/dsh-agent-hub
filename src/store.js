@@ -124,6 +124,7 @@ export const SECTION_NAMES = Object.freeze([
   'btwLinks',
   'workerReviewBatches',
   'taskLimits',
+  'tokenSaver',
 ]);
 
 /** Per-section caps; also used by `normalizeState`. */
@@ -408,6 +409,7 @@ export function normalizeSections(input = {}) {
     ...(isPlainObject(source.connections) ? { connections: source.connections } : {}),
     ...(isPlainObject(source.codexSettings) ? { codexSettings: source.codexSettings } : {}),
     ...(Array.isArray(source.btwLinks) ? { btwLinks: source.btwLinks.slice(-200) } : {}),
+    ...(isPlainObject(source.tokenSaver) ? { tokenSaver: source.tokenSaver } : {}),
     ...(Array.isArray(source.taskLimits) ? { taskLimits: source.taskLimits.filter((row) => row && typeof row.id === 'string' && typeof row.sessionId === 'string') } : {}),
     ...(Array.isArray(source.workerReviewBatches) ? { workerReviewBatches: source.workerReviewBatches.slice(-40) } : {}),
   };

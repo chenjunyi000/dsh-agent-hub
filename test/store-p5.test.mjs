@@ -25,7 +25,7 @@ test('defaultState carries every P5 section', () => {
   assert.deepEqual(state.dispatches, []);
   assert.deepEqual(state.modelCatalog, { updatedAt: 0, providers: {}, agents: {} });
   assert.deepEqual(state.updates, { checkedAt: 0, agents: {} }, 'updates is an object section, not a list');
-  assert.deepEqual(SECTION_NAMES, ['tasks', 'worktrees', 'approvals', 'teamNotes', 'teamMessages', 'subagents', 'dispatches', 'modelCatalog', 'updates', 'harnessSettings', 'connections', 'codexSettings', 'btwLinks', 'workerReviewBatches', 'taskLimits']);
+  assert.deepEqual(SECTION_NAMES, ['tasks', 'worktrees', 'approvals', 'teamNotes', 'teamMessages', 'subagents', 'dispatches', 'modelCatalog', 'updates', 'harnessSettings', 'connections', 'codexSettings', 'btwLinks', 'workerReviewBatches', 'taskLimits', 'tokenSaver']);
   // The per-harness settings (`src/harness-settings.js`) are kept as written: it validates them as it reads.
   assert.equal(state.harnessSettings, undefined, 'nothing saved yet');
   const kept = normalizeState({ harnessSettings: { executablePaths: { zcode: 'C:/Apps/ZCode/resources/glm/zcode.cjs' } } });

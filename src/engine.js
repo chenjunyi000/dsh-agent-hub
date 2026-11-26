@@ -743,6 +743,7 @@ export function auxiliaryPrompt(options = {}) {
  * for itself comes after it and wins.
  */
 export function createEngine({
+  tokenSaverContext,
   store,
   detector,
   runner,
@@ -1316,7 +1317,11 @@ export function createEngine({
         taken.add(id);
         if (body !== '') {
           try {
-            if (driver.steer({ id, text: body })?.ok === true) statuses.set(id, 'pending');
+            const agent = scope?.get?.('agents')?.get?.(sessionId);
+            const guidance = tokenSaverContext?.(agent, message);
+            const suffix = guidance ? '\n\n' + guidance : '';
+            const text = suffix && !body.endsWith(suffix) ? body + suffix : body;
+            if (driver.steer({ id, text })?.ok === true) statuses.set(id, 'pending');
           } catch { /* An undelivered message keeps its ordinary turn. */ }
         }
       }

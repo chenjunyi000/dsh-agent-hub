@@ -399,6 +399,22 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-change-code{margin:10px 0 0;min-width:max-content;font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
 .ah-change-code span{display:block;white-space:pre}.ah-change-add{background:color-mix(in srgb,var(--ah-success) 11%,transparent)}.ah-change-del{background:color-mix(in srgb,var(--ah-danger) 11%,transparent)}.ah-change-hunk{color:var(--ah-accent)}
 .ah-change-status{padding:10px 16px;margin:0;color:var(--ah-muted)}
+.ah-token-saver.ah-pop{width:min(424px,calc(100vw - 36px));gap:12px;padding:15px}
+.ah-token-saver .ah-pop-head{margin:0;padding:0 1px 3px}
+.ah-token-saver .ah-pop-title>svg{color:var(--ah-accent)}
+.ah-token-packs{display:grid;gap:4px;margin:0;padding:0;border:0}
+.ah-token-pack{display:grid;grid-template-columns:18px minmax(0,1fr);align-items:start;gap:9px;padding:8px 10px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card);cursor:pointer}
+.ah-token-pack:has(input:checked){background:var(--ah-accent-soft);border-color:var(--ah-line-2)}
+.ah-token-pack input{margin:2px 0 0;accent-color:var(--ah-accent)}
+.ah-token-pack strong,.ah-token-pack small{display:block}
+.ah-token-pack small{color:var(--ah-muted);line-height:1.4;font-size:12px}
+.ah-token-level{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) minmax(155px,1fr);gap:8px;padding:2px 1px}
+.ah-token-saver-actions,.ah-token-defaults{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:7px}
+.ah-token-saver-actions{padding-top:10px;border-top:1px solid var(--ah-line)}
+.ah-token-defaults{color:var(--ah-muted);font-size:12px}
+.ah-token-defaults span{min-width:0;overflow-wrap:anywhere}
+.ah-token-defaults button{min-height:26px;padding:3px 7px;font-size:12px}
+.ah-token-feedback{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-recipes.ah-pop{width:min(408px,calc(100vw - 32px));padding:18px;border-radius:20px;color:var(--ah-text)}
 .ah-recipes .ah-pop-head{margin-bottom:6px;font-size:17px}
 .ah-recipes.ah-pop .ah-btn{border-radius:999px;box-shadow:none}
@@ -8602,6 +8618,138 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       return { files, omitted };
     }
 
+    const tokenSaverPacks = [
+      { id: 'caveman', label: 'Caveman', description: '减少回答中的铺垫，保留技术细节。' },
+      { id: 'lean-code', label: 'Lean code', description: '优先复用现有实现，控制代码改动范围。' },
+      { id: 'quiet-tools', label: 'Quiet tools', description: '缩小搜索和读取范围，减少工具输出。' },
+    ];
+    const tokenSaverLevels = [
+      { id: 'lite', label: '简短 · 完整句' },
+      { id: 'full', label: '精简 · 短句' },
+      { id: 'ultra', label: '极简 · 电报式' },
+    ];
+    const tokenSaverIcon = icon(h('path', { d: 'M8.8 1.8 4.2 8.6H8l-.8 5.6 4.6-6.8H8z' }));
+
+    function TokenSaverAction({ sessionId }) {
+      const [open, setOpen] = useState(false);
+      const [loading, setLoading] = useState(false);
+      const [saving, setSaving] = useState(false);
+      const [error, setError] = useState('');
+      const [notice, setNotice] = useState('');
+      const [saved, setSaved] = useState(null);
+      const [defaults, setDefaults] = useState(null);
+      const [draft, setDraft] = useState(null);
+      const trigger = useRef(null);
+      const revision = useRef(0);
+      const pending = useRef(null);
+      const query = '?sessionId=' + encodeURIComponent(sessionId);
+      const dirty = Boolean(draft && saved && (draft.level !== saved.level || draft.packs.join(',') !== saved.packs.join(',')));
+
+      useEffect(() => () => { revision.current++; }, [sessionId]);
+
+      async function read() {
+        const version = ++revision.current;
+        setError('');
+        setNotice('');
+        setLoading(true);
+        setDraft(null);
+        try {
+          await pending.current?.catch(() => {});
+          if (version !== revision.current) return;
+          const answer = await api('/token-saver' + query);
+          if (version !== revision.current) return;
+          setSaved(answer.settings);
+          setDraft(answer.settings);
+          setDefaults(answer.defaults ?? null);
+        } catch (failure) {
+          if (version === revision.current) setError(messageOf(failure));
+        } finally {
+          if (version === revision.current) setLoading(false);
+        }
+      }
+
+      async function save(target, clear = false) {
+        if (pending.current || !draft) return;
+        const version = revision.current;
+        setSaving(true);
+        setError('');
+        setNotice('');
+        try {
+          const updatingDefaults = target === 'defaults';
+          const request = api(updatingDefaults ? '/token-saver/defaults' + query : '/token-saver', {
+            method: 'PUT',
+            body: updatingDefaults ? (clear ? { clear: true } : draft) : { sessionId, ...draft },
+          });
+          pending.current = request;
+          const answer = await request;
+          if (version !== revision.current) return;
+          setDefaults(answer.defaults ?? null);
+          if (answer.settings) {
+            setSaved(answer.settings);
+            if (!updatingDefaults || !dirty) setDraft(answer.settings);
+          }
+          setNotice(updatingDefaults ? (clear ? '已清除默认提示包' : '已设为默认提示包') : '已保存到当前会话');
+        } catch (failure) {
+          if (version === revision.current) setError(messageOf(failure));
+        } finally {
+          pending.current = null;
+          setSaving(false);
+        }
+      }
+
+      function toggle(pack, enabled) {
+        setNotice('');
+        setDraft(current => ({
+          ...current,
+          packs: tokenSaverPacks.map(item => item.id).filter(id => id === pack ? enabled : current.packs.includes(id)),
+        }));
+      }
+
+      function close() {
+        revision.current++;
+        setOpen(false);
+        trigger.current?.focus();
+      }
+
+      if (!sessionId) return null;
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-trigger ah-tool-trigger',
+          title: 'Token Saver', 'aria-label': 'Token Saver', 'aria-expanded': open,
+          onClick: () => { if (open) close(); else { setOpen(true); void read(); } },
+        }, tokenSaverIcon, h('span', { className: 'ah-tool-label' }, 'Token Saver')),
+        open ? h('section', { className: 'ah-root ah-pop ah-btw ah-token-saver', role: 'region', 'aria-label': 'Token Saver 设置',
+          onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); close(); } },
+        },
+        h('div', { className: 'ah-pop-head' },
+          h('div', { className: 'ah-pop-title' }, tokenSaverIcon, h('strong', null, 'Token Saver')),
+          h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 Token Saver', onClick: close }, icons.close)),
+        errorBox(error),
+        loading ? h('p', { className: 'ah-token-feedback', role: 'status' }, '正在读取会话设置…') :
+          !draft ? h('button', { type: 'button', className: 'ah-btn', onClick: read }, '重新读取') :
+            h(React.Fragment, null,
+              h('fieldset', { className: 'ah-token-packs', 'aria-label': '会话提示包', disabled: saving },
+                tokenSaverPacks.map(pack => h('label', { key: pack.id, className: 'ah-token-pack' },
+                  h('input', { type: 'checkbox', checked: draft.packs.includes(pack.id),
+                    onChange: event => toggle(pack.id, event.target.checked) }),
+                  h('span', null, h('strong', null, pack.label), h('small', null, pack.description))))),
+              draft.packs.includes('caveman') ? h('label', { className: 'ah-token-level' }, '回答精简程度',
+                h('select', { className: 'ah-select', value: draft.level, disabled: saving,
+                  onChange: event => { const level = event.target.value; setNotice(''); setDraft(current => ({ ...current, level })); } },
+                tokenSaverLevels.map(level => h('option', { key: level.id, value: level.id }, level.label)))) : null,
+              h('div', { className: 'ah-token-saver-actions' },
+                h('button', { type: 'button', className: 'ah-btn', disabled: saving || !draft.packs.length,
+                  onClick: () => save('defaults') }, '设为默认'),
+                h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: saving || !dirty,
+                  onClick: () => save('session') }, '保存到当前会话')),
+              h('div', { className: 'ah-token-defaults' },
+                h('span', null, defaults?.packs?.length
+                  ? '默认 · ' + tokenSaverPacks.filter(pack => defaults.packs.includes(pack.id)).map(pack => pack.label).join('、')
+                  : '尚未设置默认提示包'),
+                defaults ? h('button', { type: 'button', className: 'ah-btn', disabled: saving,
+                  onClick: () => save('defaults', true) }, '清除默认') : null),
+              notice ? h('p', { className: 'ah-token-feedback', role: 'status' }, notice) : null)) : null);
+    }
+
     function TurnChangesAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [mode, setMode] = useState('turn');
@@ -9712,6 +9860,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             }
           };
         });
+        const disposeTokenSaver = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities', id: 'agent-hub-token-saver', order: -4,
+          label: 'Token Saver', inject: (sessionId) => ({ sessionId, key: sessionId }),
+        }, TokenSaverAction));
+        ctx.effect?.(() => disposeTokenSaver, 'dsh-agent-hub: token saver');
         const disposeMoodboards = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-moodboards', order: -5,
           label: '参考图板', inject: (sessionId) => ({ sessionId, key: sessionId }),

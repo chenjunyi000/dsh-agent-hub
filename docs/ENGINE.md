@@ -510,7 +510,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **独立架构师参考图**。对照原版 `architect.rs` 领队图片输入，任务看板可选图或粘贴，图片只随首轮显式目标进入原生会话。在正式隔离 Electron 中选取 PNG 后，真实 Codex 请求包含目标与一张逐字节相同的图片，桌面显示预期回复与成功状态（`dsh-architect-reference-desktop-6rNEw2/proof.json`）。取消、失败和结束时清理临时图片。运行失败会保留表单供手动重试。参考图先写入本地草稿，领取时原子清除草稿图片。领取前异常退出，重开可点「继续发送」；领取后中断则显示「发送状态未知」。正式 Electron 分别在后端收到启动请求前与本地模型收到 PNG 后中断，两案目标请求各一次，原图字节一致（`dsh-architect-attachment-recovery-L0XzPt/proof.json`、`dsh-architect-attachment-recovery-APaAW4/proof.json`）。
 - **参考图恢复时核对领队**。保存时记录团队、领队模型、有效提供方、程序与环境设置，以及命名连接 ID 和修订。继续发送时先校验，调用原生 CLI 前再校验一次。配置不一致时保留草稿。正式 Electron 使用隔离的 Codex 模型端点，修改领队模型后收到零次请求，恢复原设置后只收到一次目标和原 PNG（`dsh-architect-attachment-destination-bxps1T/proof.json`）。
 - **团队改动按文件浏览**。沿用原版 `turn-activity.ts::combineChanges` 的重命名追踪及原始补丁选择。DSH 的入口位于会话面板，范围为当前会话的已保存快照。跨回合行数按各次改动累计，新增后又删除的文件仍可按回合查看。隔离正式 Electron 深浅主题实测同一文件可切换改名前、重命名和改名后的三份补丁（`dsh-turn-file-history-desktop-KTAaUj/proof.json`、`dsh-turn-file-history-desktop-spXKC7/proof.json`）。
-- 本轮全量测试 1574 项，1571 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 158 个文件。
+- **Token Saver 提示包**。按原版 `src/token-saver.ts` 接入 Caveman、Lean code、Quiet tools 与会话默认设置。首次、变更、换路由和每八条消息附上简短提示，关闭时附一次恢复普通风格的提示。原生命令不受影响。正式 Electron 的真实 Codex 使用本地端点，验收启用、后续无重复提示、重开保留和关闭只发送一次（`dsh-token-saver-desktop-5wQCwr/proof.json`）。
+- 本轮全量测试 1580 项，1577 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 160 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。
@@ -551,4 +552,4 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 | 已实现 | **按回合查看团队改动**。原版按写工具保存快照，按需读取补丁，并通过持久化的父子关系汇总已结算 worker。见 `src-tauri/src/turn_changes.rs`、`src-tauri/src/turn_changes/team.rs` 和 `src/turn-changes.ts`。 | `src/turn-file-tools.js` 接收显式写入边界及具名编辑工具事件。`src/turn-changes.js` 保存限量快照和补丁，遇到同一路径的并发编辑会标记归属不确定。父会话只汇总有持久化关系、已结算的 worker 记录，晚于父回合结束的 worker 可在下一次父回合结算时汇入。桌面验证见 §9。 |
 | 已实现并完成桌面验收 | **项目参考图板**。原版按项目管理图像与图注，模型分页检索后按 ID 取图。见 `src-tauri/src/moodboards.rs` 和 `src/moodboards.ts`。 | SQLite 按项目保存图板和图注。桌面完成建板、粘贴、预览、附到下一条消息、取消和删除。真实 Codex 的主会话和两轮持久 worker 均通过工具读取了与数据库渲染结果逐字节一致的 JPEG。删除已附加的图板时保留原消息，提供方收到零请求。 |
 
-原版 Token Saver 会探测并安装外部工具，带来跨平台分发依赖，优先级低于前三项。见原版 `src-tauri/src/token_saver.rs`。
+Token Saver 的三组纯提示包已支持。RTK 命令输出压缩仍需对应的外部程序、探测与安装流程，见原版 `src-tauri/src/token_saver.rs`。

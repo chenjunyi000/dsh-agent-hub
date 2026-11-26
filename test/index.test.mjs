@@ -164,6 +164,28 @@ test('turn settlement attributes only terminal workers linked to the host sessio
   fixture.events.get('dispose')();
 });
 
+test('Token Saver adds context only to claimed human messages and preserves native slash commands', async () => {
+  const fixture = makeFixture();
+  apply(fixture.ctx, {}, { store: fixture.store, detector: fixture.detector, runner: fixture.runner });
+  const hook = fixture.events.get('agent/pre-step');
+  const tokenSaver = (await import('../src/token-saver.js')).createTokenSaver({ store: fixture.store });
+  tokenSaver.update('lead', { packs: ['quiet-tools'] });
+  const agent = { session: { id: 'lead' }, options: { provider: 'agent-hub:codex', model: 'default' } };
+  const user = { id: 'human', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Check the project' }] };
+  const slash = { ...user, id: 'native', content: [{ type: 'text', text: '/compact' }] };
+  const synthetic = { ...user, id: 'context', source: { kind: 'runtime' } };
+  const run = messages => hook({ agent, messages }, async () => ({ kind: 'enter', messages: [...messages, synthetic] }));
+  // The installed host allows multiple waterfall listeners. This fixture keeps
+  // the last registration, so the Token Saver listener is registered last.
+  const first = await run([slash, user]);
+  assert.equal(first.messages[0], slash);
+  assert.equal(first.messages[2], synthetic);
+  assert.match(first.messages[1].content.at(-1).text, /Limit tool output/);
+  assert.deepEqual((await run([user])).messages[0].content, first.messages[1].content);
+  assert.equal((await run([{ ...user, id: 'second' }])).messages[0].content.length, 1);
+  fixture.events.get('dispose')();
+});
+
 test('the round check hooks only run after a completed project turn when enabled', async () => {
   const fixture = makeFixture();
   const checked = [];

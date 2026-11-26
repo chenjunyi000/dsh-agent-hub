@@ -131,7 +131,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, architectDrafts, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, tokenSaver, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -353,6 +353,22 @@ export function createRouteHandler({
     const query = request.query ?? new URLSearchParams();
 
     try {
+      if (pathname === '/token-saver' || pathname === '/token-saver/defaults') {
+        if (!tokenSaver) return missing('Token Saver', false);
+        if (pathname.endsWith('/defaults')) {
+          if (method !== 'PUT') return methodNotAllowed(method);
+          const sessionId = query.get('sessionId');
+          if (sessionId !== null) tokenSaver.get(sessionId);
+          const defaults = tokenSaver.setDefaults(body.clear === true ? null : body);
+          return result(200, { ok: true, defaults, ...(sessionId === null ? {} : { settings: tokenSaver.get(sessionId) }) });
+        }
+        if (method !== 'GET' && method !== 'PUT') return methodNotAllowed(method);
+        const settings = method === 'GET'
+          ? tokenSaver.get(query.get('sessionId'))
+          : tokenSaver.update(body.sessionId, { packs: body.packs, level: body.level });
+        return result(200, { ok: true, settings, defaults: tokenSaver.defaults() });
+      }
+
       if (pathname === '/architect/drafts') {
         if (!architectDrafts) return missing('architect drafts');
         if (method === 'GET') return result(200, { ok: true, drafts: architectDrafts.list() });

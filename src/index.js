@@ -50,6 +50,7 @@ import { recordFailure, recordSuccess, sameModelAlternatives } from './model-hea
 import { createRouteHandler, serveHttp } from './routes.js';
 import { createHarnessSettings } from './harness-settings.js';
 import { TELEMETRY_OPT_OUT_ENV, telemetryArguments } from './harness-privacy.js';
+import { createTokenSaver } from './token-saver.js';
 import { createTaskLimits } from './task-limits.js';
 import { createTurnChecks } from './turn-checks.js';
 import { recipeCommand, recipeEditor } from './recipes.js';
@@ -467,10 +468,21 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const architect = overrides.architect ?? createArchitect({ store, runner, detector, executableOverride, mcp: mcpProxy, connections, workers: toolWorkers, coordination });
   // The session engine: every harness whose output can be read becomes a DSH
   // provider route, so the conversation itself can run on that CLI.
+  const tokenSaver = createTokenSaver({ store });
+  const tokenSaverContext = (agent, message) => {
+    const id = agent?.session?.id ?? agent?.id;
+    if (!id || !message?.id || message.source?.kind !== 'user') return '';
+    const blocks = typeof message.content === 'string' ? [message.content] : Array.isArray(message.content) ? message.content : [];
+    const body = blocks.map(block => typeof block === 'string' ? block : block?.type === 'text' ? block.text : '').join('');
+    if (/^\s*\//.test(body)) return '';
+    const route = agent.options ?? agent.session?.requestHeader?.()?.config;
+    const routeKey = JSON.stringify([route?.provider ?? null, route?.model ?? null, connections.contextEpoch(id)]);
+    return tokenSaver.context(id, { routeKey, messageId: message.id });
+  };
   const taskLimits = createTaskLimits({ ctx, store, connections, isActive: (id) => engine.isActive?.(id),
     onError: (error) => warn(ctx, `task limit recovery: ${error?.message ?? error}`) });
   const engine = overrides.engine ?? createEngine({
-    taskLimits, turnChanges,
+    taskLimits, turnChanges, tokenSaverContext,
     store,
     detector,
     runner,
@@ -582,7 +594,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       rewind,
       turnChanges,
       recipes: recipeEditor(stateDir, ctx, engine),
-      taskLimits,
+      taskLimits, tokenSaver,
       isConnectionActive: (id) => engine.isActive?.(id) || pooled.isActive(id) || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
     });
     const wrapped = async (request) => {
@@ -627,6 +639,21 @@ export function apply(ctx, _config = {}, overrides = {}) {
     }
   });
   ctx.on('agent/pre-step', boardAttachments.preStep);
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const result = await next();
+    if (result.kind !== 'enter' || payload.signal?.aborted || !payload.messages?.length) return result;
+    const claimed = new Map(payload.messages.filter(message => message?.source?.kind === 'user').map(message => [message.id, message]));
+    if (claimed.size === 0) return result;
+    const messages = result.messages.map(message => {
+      const original = claimed.get(message.id);
+      if (!original) return message;
+      const guidance = tokenSaverContext(payload.agent, original);
+      if (!guidance) return message;
+      const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content ?? [];
+      return { ...message, content: [...content, { type: 'text', text: '\n\n' + guidance }] };
+    });
+    return { ...result, messages };
+  });
   ctx.on('agent/request', engine.trackModelRequest);
   ctx.on('agent/created', workerReviews.created);
   ctx.on('agent/status', (event) => { turnChecks.status(event); workerReviews.status(event); });

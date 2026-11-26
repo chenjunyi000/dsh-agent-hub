@@ -136,6 +136,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
     'conversation.session.header.utilities',
     'conversation.session.header.utilities',
     'conversation.session.header.utilities',
+    'conversation.session.header.utilities',
     'settings.section',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
@@ -797,7 +798,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 9, 'nine slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 10, 'slot registrations through the official slots');
   assert.equal(apply.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
 });
 
@@ -1201,7 +1202,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { MoodboardsAction, CodexAccountQuota, TurnChangesAction, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -4182,7 +4183,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   // told their session: the team dialog shows and changes that conversation.
   assert.deepEqual(
     taken.registered.map((entry) => entry.options.name).filter((name) => name !== 'conversation.input.model'),
-    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
+    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
@@ -4197,11 +4198,11 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(kept.registered.some((entry) => entry.options.name === 'conversation.input.model'), false);
   assert.equal(kept.probe.seatStore.getSnapshot(), false);
   assert.equal(kept.probe.hostServices.conversationFor, null, 'no service, nothing to resolve');
-  assert.equal(kept.registered.length, 9);
+  assert.equal(kept.registered.length, 10);
   const noRemoteSession = run(['slots', 'modelDirectories', 'sessions']);
   assert.equal(noRemoteSession.probe.seatStore.getSnapshot(), false);
   const older = run(false);
-  assert.equal(older.registered.length, 9);
+  assert.equal(older.registered.length, 10);
   assert.equal(older.probe.seatStore.getSnapshot(), false);
 
   // An occupant already shadowing at the same priority makes the host throw: the plugin absorbs it.
@@ -5385,6 +5386,87 @@ test('turn changes loads attributed files on open and ignores late patch respons
   assert.equal(button('团队改动')[1]['aria-expanded'], false);
 });
 
+
+test('Token Saver keeps unsaved edits local and writes the session or defaults explicitly', async () => {
+  const runtime = hookRuntime();
+  let settings = { packs: ['lean-code'], level: 'full' };
+  let defaults = null;
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (init.method === 'PUT') {
+      const data = JSON.parse(init.body);
+      if (url.includes('/token-saver/defaults?')) {
+        defaults = data.clear ? null : { packs: data.packs, level: data.level };
+      } else {
+        settings = { packs: data.packs, level: data.level };
+      }
+    }
+    return JSON.stringify({ ok: true, settings, defaults });
+  } });
+  runtime.mount(probe.TokenSaverAction, { sessionId: 'thread/a' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(([tag, props, text]) =>
+    tag === 'button' && (props['aria-label'] === label || text === label))?.[1];
+  const writes = () => calls.filter(call => call.init.method === 'PUT');
+  button('Token Saver').onClick();
+  await flushAsync();
+  assert.ok(calls[0].url.endsWith('/token-saver?sessionId=thread%2Fa'));
+  const choices = view().nodes.filter(([tag, props]) => tag === 'input' && props.type === 'checkbox');
+  assert.deepEqual(choices.map(([, props]) => props.checked), [false, true, false]);
+  assert.equal(button('保存到当前会话').disabled, true);
+  choices[0][1].onChange({ target: { checked: true } });
+  view().nodes.find(([tag]) => tag === 'select')[1].onChange({ target: { value: 'ultra' } });
+  assert.equal(writes().length, 0);
+
+  button('保存到当前会话').onClick();
+  await flushAsync();
+  assert.deepEqual(JSON.parse(writes()[0].init.body), { sessionId: 'thread/a', packs: ['caveman', 'lean-code'], level: 'ultra' });
+  assert.equal(button('保存到当前会话').disabled, true);
+
+  button('设为默认').onClick();
+  await flushAsync();
+  assert.ok(writes()[1].url.endsWith('/token-saver/defaults?sessionId=thread%2Fa'));
+  assert.deepEqual(JSON.parse(writes()[1].init.body), { packs: ['caveman', 'lean-code'], level: 'ultra' });
+
+  button('清除默认').onClick();
+  await flushAsync();
+  assert.deepEqual(JSON.parse(writes()[2].init.body), { clear: true });
+  assert.equal(button('清除默认'), undefined);
+  assert.deepEqual(settings, { packs: ['caveman', 'lean-code'], level: 'ultra' });
+});
+
+test('Token Saver reopening waits for a pending write and reads the committed settings', async () => {
+  const runtime = hookRuntime();
+  const write = Promise.withResolvers();
+  let settings = { packs: [], level: 'full' };
+  const { probe, calls } = probeClient(runtime.hooks, { respond(_url, init) {
+    if (init.method === 'PUT') return write.promise.then(() => {
+      const body = JSON.parse(init.body);
+      settings = { packs: body.packs, level: body.level };
+      return JSON.stringify({ settings, defaults: null });
+    });
+    return JSON.stringify({ settings, defaults: null });
+  } });
+  runtime.mount(probe.TokenSaverAction, { sessionId: 'session' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(([tag, props, text]) =>
+    tag === 'button' && (props['aria-label'] === label || text === label))?.[1];
+  const open = () => button('Token Saver').onClick();
+  open();
+  await flushAsync();
+  view().nodes.find(([tag]) => tag === 'input')[1].onChange({ target: { checked: true } });
+  const save = button('保存到当前会话').onClick;
+  save();
+  save();
+  button('关闭 Token Saver').onClick();
+  open();
+  await flushAsync();
+  assert.deepEqual(calls.map(call => call.init.method ?? 'GET'), ['GET', 'PUT']);
+  write.resolve();
+  await flushAsync();
+  assert.deepEqual(calls.map(call => call.init.method ?? 'GET'), ['GET', 'PUT', 'GET']);
+  assert.equal(view().nodes.find(([tag]) => tag === 'input')[1].checked, true);
+  assert.equal(button('保存到当前会话').disabled, true);
+});
 
 test('file view selects the matching original patch across a rename', async () => {
   const runtime = hookRuntime();
