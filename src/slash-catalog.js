@@ -47,7 +47,7 @@ export function isClaudeLocalSlash(name) {
 }
 
 /** The stream-invocable part of Claude's initialize or commands_changed metadata. */
-export function claudePromptCommands(data) {
+export function claudePromptCommands(data, { includeMcp = false } = {}) {
   const entries = data?.commands ?? data?.slash_commands;
   if (!Array.isArray(entries)) return null;
   const terminals = new Set(CLAUDE_LOCAL_COMMANDS);
@@ -55,15 +55,34 @@ export function claudePromptCommands(data) {
     if (validSlashName(name)) terminals.add(name.replace(/^\//, ''));
   }
   const commands = new Map();
+  const mcpOrigins = new Map();
+  const ambiguous = new Set();
   for (const entry of entries.slice(0, 512)) {
     const primary = typeof entry === 'string' ? entry : entry?.name;
-    if (!validSlashName(primary) || terminals.has(primary.replace(/^\//, ''))) continue;
+    if (typeof primary !== 'string' || entry?.userInvocable === false) continue;
     const description = typeof entry.description === 'string'
       ? entry.description.replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '').trim().slice(0, 600) : '';
+    const decorated = /^\/?([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+) \(MCP\)$/u.exec(primary);
+    const canonical = /^\/?mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.-]+$/u.test(primary);
+    if (decorated || canonical) {
+      if (!includeMcp) continue;
+      const name = decorated ? `mcp__${decorated[1].replaceAll('.', '_')}__${decorated[2]}` : primary.replace(/^\//, '');
+      if (!validSlashName(name) || terminals.has(name) || ambiguous.has(name)) continue;
+      const origin = decorated?.[0].replace(/^\//, '');
+      if (origin && mcpOrigins.has(name) && mcpOrigins.get(name) !== origin) {
+        ambiguous.add(name);
+        commands.delete(name);
+        continue;
+      }
+      if (origin) mcpOrigins.set(name, origin);
+      if (commands.size < 512 && (origin || !commands.has(name))) commands.set(name, { name, description, skill: false, mcpPrompt: true });
+      continue;
+    }
+    if (!validSlashName(primary) || terminals.has(primary.replace(/^\//, ''))) continue;
     const skill = entry.source === 'skill' || /\((?:user|project)\)$/u.test(description);
     for (const spelling of slashCommandNames([entry])) {
       const name = spelling.slice(1);
-      if (!terminals.has(name) && !commands.has(name) && commands.size < 512) {
+      if (!name.startsWith('mcp__') && !terminals.has(name) && !commands.has(name) && commands.size < 512) {
         commands.set(name, { name, description, skill, maintenance: claudeMaintenanceCommands.has(name) || claudeMaintenanceCommands.has(primary.replace(/^\//, '')) });
       }
     }

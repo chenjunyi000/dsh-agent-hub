@@ -11207,7 +11207,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
                 opencode: 'OpenCode', kilo: 'Kilo', kimi: 'Kimi Code', 'github-copilot': 'GitHub Copilot CLI',
                 deepseek: 'DeepSeek', muse: 'Muse Code', antigravity: 'Antigravity', grok: 'Grok Build', hermes: 'Hermes Agent' }[harness] ?? 'Codex';
               return (commands ?? []).filter(row => row.name.toLowerCase().includes(token) || row.description.toLowerCase().includes(token))
-                .map(row => ({ name: row.name, description: row.description, section: `${label} ${row.skill ? '技能' : '命令'}` }));
+                .map(row => ({ name: row.name, description: row.description,
+                  section: row.mcpPrompt ? 'Claude Code MCP 提示' : `${label} ${row.skill ? '技能' : '命令'}` }));
             } catch (error) {
               if (signal?.aborted || error.status === 404 && messageOf(error) === 'unknown route /codex-completions') return [];
               throw error;

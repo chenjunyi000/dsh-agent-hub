@@ -172,6 +172,8 @@ export function createClaudeProtocol(config = {}) {
   const images = Array.isArray(config.images) ? config.images.filter(isRecord) : [];
   // 0 until the opening prompt is written (`Protocol::phase`).
   let phase = 0;
+  let initialized = false;
+  let mcpPromptReady = false;
   let promptReplayed = false;
   /** `steering.rs` `Steers`. */
   const steers = {
@@ -569,12 +571,28 @@ export function createClaudeProtocol(config = {}) {
     return into;
   };
 
+  const sendOpeningPrompt = into => {
+    const content = images.length === 0 ? prompt : [...images, { type: 'text', text: prompt }];
+    into.write.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: remoteId });
+    prompt = '';
+    phase = 1;
+    claudeSendHeld(into);
+  };
+
+  const mcpPromptOffered = data => claudePromptCommands(data, { includeMcp: true })
+    ?.some(row => row.mcpPrompt && row.name === config.slashName);
+
   /** `Protocol::claude`'s handshake: the initialize answer, then the prompt goes out. */
   const controlResponse = (value, into) => {
     const response = at(value, 'response');
-    if (phase !== 0 || field(response, 'request_id') !== INIT_REQUEST) return;
+    if (phase !== 0 || initialized || field(response, 'request_id') !== INIT_REQUEST) return;
     if (field(response, 'subtype') === 'error') {
       into.failure = field(response, 'error') || 'Claude Code could not start';
+      return;
+    }
+    initialized = true;
+    if (config.mcpPrompt) {
+      if (mcpPromptReady || mcpPromptOffered(response.response)) sendOpeningPrompt(into);
       return;
     }
     const commands = config.slashName ? claudePromptCommands(response?.response) : null;
@@ -582,11 +600,7 @@ export function createClaudeProtocol(config = {}) {
       into.failure = `Claude Code 当前会话不再提供 /${config.slashName}，请重新选择命令。`;
       return;
     }
-    const content = images.length === 0 ? prompt : [...images, { type: 'text', text: prompt }];
-    into.write.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: remoteId });
-    prompt = '';
-    phase = 1;
-    claudeSendHeld(into);
+    sendOpeningPrompt(into);
   };
 
   const systemFrame = (value) => {
@@ -631,6 +645,10 @@ export function createClaudeProtocol(config = {}) {
         break;
       case 'system':
         systemFrame(frame);
+        if (config.mcpPrompt && phase === 0 && ['init', 'commands_changed'].includes(frame.subtype)) {
+          mcpPromptReady = mcpPromptOffered(frame) ?? mcpPromptReady;
+          if (initialized && mcpPromptReady) sendOpeningPrompt(into);
+        }
         break;
       case 'user':
         // A hand-back inside the turn, and the echo of a steer.
@@ -658,6 +676,7 @@ export function createClaudeProtocol(config = {}) {
     claudeWaitOver,
     claudeEndIdle,
     steersEnded,
+    get waitingForMcpPrompt() { return config.mcpPrompt === true && initialized && phase === 0; },
     get claudeIdle() { return steers.idle; },
     get phase() { return phase; },
     /** The session's own id (`Protocol::remote_id`): the resume id until Claude reports one. */
@@ -700,7 +719,7 @@ export function startClaudeTurn(options = {}) {
   const stream = createEventStream();
   const id = typeof options.id === 'string' && options.id.length > 0 ? options.id : `claude-turn-${Date.now().toString(36)}`;
   const protocol = createClaudeProtocol({ prompt: options.prompt ?? '', images: options.images ?? [],
-    resumeSessionId: options.resumeSessionId ?? '', slashName: options.slashName });
+    resumeSessionId: options.resumeSessionId ?? '', slashName: options.slashName, mcpPrompt: options.mcpPrompt });
   let stdout = '';
   /** The program's input, once the runner handed it over. */
   let input = null;
@@ -709,6 +728,7 @@ export function startClaudeTurn(options = {}) {
   let ended = false;
   let graceTimer = null;
   let exitTimer = null;
+  let mcpPromptTimer = null;
   // A stdout line that is not complete yet.
   let pending = '';
   const finishGraceMs = Number.isFinite(options.finishGraceMs) && options.finishGraceMs > 0 ? options.finishGraceMs : FINISH_GRACE_MS;
@@ -733,6 +753,7 @@ export function startClaudeTurn(options = {}) {
     closed = true;
     clearTimeout(graceTimer);
     clearTimeout(exitTimer);
+    clearTimeout(mcpPromptTimer);
     for (const event of protocol.steersEnded(value?.ok === true).events) stream.push(event);
     stream.close(error === null ? { result: value } : { error });
   };
@@ -829,6 +850,13 @@ export function startClaudeTurn(options = {}) {
       return;
     }
     apply(protocol.receive(frame));
+    if (closed || !protocol.waitingForMcpPrompt) {
+      clearTimeout(mcpPromptTimer);
+      mcpPromptTimer = null;
+    } else if (mcpPromptTimer === null) {
+      mcpPromptTimer = setTimeout(() => fail(`Claude Code 当前会话未公布 /${options.slashName}，请检查命名连接的 MCP 配置。`), 12_000);
+      mcpPromptTimer.unref?.();
+    }
   };
 
   /**

@@ -1782,6 +1782,7 @@ export function createEngine({
     }
     let slashPrompt = '';
     let slashName;
+    let mcpPrompt = false;
     let museSkill;
     const slashInvocation = nativePromptHarness && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
     const slashCwd = slashInvocation ? sessionCwd(sessionId) : null;
@@ -1794,12 +1795,18 @@ export function createEngine({
         yield* turn.finish({ kind: 'error', failure: failureOf('此命令由桌面控件或 Claude Code 终端处理。可在 / 菜单中选择当前会话支持的命令。', 'AGENT_HUB_ENGINE_COMMAND') });
         return;
       }
-      const cached = acpSlash ? slashCompletionCatalogs.get(sessionId) : null;
+      const requestedMcpPrompt = scopedClaude && slashInvocation[1].startsWith('mcp__');
+      const cached = acpSlash || requestedMcpPrompt ? slashCompletionCatalogs.get(sessionId) : null;
       const entries = await Promise.resolve().then(() => cached?.expires > Date.now()
         && cached.key === slashCatalogKey(sessionId, harness, slashCwd)
-        ? cached.pending : readSlashPromptCatalog(harness, slashCwd, connection)).catch(() => null);
+        ? cached.pending : readSlashPromptCatalog(harness, slashCwd, connection, requestedMcpPrompt)).catch(() => null);
       const command = entries?.find(row => row.name === slashInvocation[1]);
+      if (requestedMcpPrompt && !command?.mcpPrompt) {
+        yield* turn.finish({ kind: 'error', failure: failureOf('当前命名连接未公布该 MCP 提示，请从斜杠菜单重新选择。', 'AGENT_HUB_ENGINE_COMMAND') });
+        return;
+      }
       if (command) {
+        mcpPrompt = command.mcpPrompt === true;
         if (recovering || (input.needsTranscript && input.transcript)) {
           yield* turn.finish({ kind: 'error', failure: failureOf('请先发送一条普通消息恢复对话，再执行此命令。', 'AGENT_HUB_ENGINE_CONNECTION') });
           return;
@@ -1936,6 +1943,7 @@ export function createEngine({
         }),
         ...(piHarness && slashInstructions ? { instructions: slashInstructions } : {}),
         ...((scopedClaude || acpSlash) && slashName ? { slashName } : {}),
+        ...(mcpPrompt ? { mcpPrompt } : {}),
         ...(museSkill ? { museSkill } : {}),
         model: text(options.model),
         effort,
@@ -2432,11 +2440,11 @@ export function createEngine({
 
   const deepseekEnvironment = connection => ({ ...process.env, ...harnessEnvironment('deepseek').env, ...connection?.env });
 
-  function readSlashPromptCatalog(harness, cwd, connection) {
+  function readSlashPromptCatalog(harness, cwd, connection, includeMcp = true) {
     const options = { cwd, connection, forCompletion: true };
     if (harness === 'deepseek') return deepseekSkillCompletions(cwd, deepseekEnvironment(connection));
     if (harness === 'muse') return models.readMuseCommands?.(options);
-    if (baseOf(harness) === 'claude') return models.readClaudeCommands?.(options, harness);
+    if (baseOf(harness) === 'claude') return models.readClaudeCommands?.({ ...options, includeMcp }, harness);
     if (ACP_SLASH_HARNESSES.has(harness)) return models.readAcpCommands?.(harness, options);
     return models.readPiCommands?.(harness, options);
   }

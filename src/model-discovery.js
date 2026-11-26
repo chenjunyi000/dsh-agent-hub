@@ -116,6 +116,7 @@ const CLAUDE_MODEL_ARGS = Object.freeze([
 ]);
 
 const CLAUDE_REQUEST_ID = 'agent-hub-models';
+const CLAUDE_MCP_STATUS_ID = 'agent-hub-mcp-prompt-status';
 const CLAUDE_REQUEST = `${JSON.stringify({
   type: 'control_request',
   request_id: CLAUDE_REQUEST_ID,
@@ -1298,7 +1299,12 @@ export function createModelDiscovery(options = {}) {
     return ['Sonnet', 'Opus', 'Haiku', 'Fable'].includes(name) ? `Claude ${name}` : name;
   }
 
-  function exchangeClaude(executable, args, spawnOptions, parse) {
+  function exchangeClaude(executable, args, spawnOptions, parse, waitForMcp = false) {
+    let initialized = false;
+    let latest;
+    let receivedUpdate = false;
+    const probeEnd = Date.now() + 20_000;
+    const askMcpStatus = handle => handle.write(jsonLine({ type: 'control_request', request_id: CLAUDE_MCP_STATUS_ID, request: { subtype: 'mcp_status' } }));
     return runCliExchange(spawnProcess, executable, args, {
       label: spawnOptions ? 'Claude command discovery' : 'Claude model discovery',
       timeoutMs: spawnOptions ? 20_000 : CLAUDE_TIMEOUT_MS,
@@ -1310,29 +1316,53 @@ export function createModelDiscovery(options = {}) {
             error: 'Catalog discovery does not execute requests' } }));
           return undefined;
         }
-        if (frame?.type !== 'control_response' || frame.response?.request_id !== CLAUDE_REQUEST_ID) return undefined;
+        if (waitForMcp && frame?.type === 'system' && frame.subtype === 'commands_changed') {
+          const updated = parse(frame);
+          if (!updated.error) {
+            latest = updated;
+            receivedUpdate = true;
+            if (initialized) askMcpStatus(handle);
+          }
+          return undefined;
+        }
+        if (waitForMcp && initialized && frame?.type === 'control_response' && frame.response?.request_id === CLAUDE_MCP_STATUS_ID) {
+          const servers = frame.response.response?.mcpServers;
+          if (Array.isArray(servers) && !servers.some(server => server?.status === 'pending')
+            && (receivedUpdate || !servers.some(server => server?.status === 'connected'))) return latest;
+          return undefined;
+        }
+        if (frame?.type !== 'control_response' || frame.response?.request_id !== CLAUDE_REQUEST_ID || initialized) return undefined;
         if (frame.response.subtype !== 'success') return { error: spawnOptions ? 'Claude could not load its command catalog' : 'Claude could not load its model catalog' };
-        return parse(frame.response.response);
+        const catalog = parse(frame.response.response);
+        if (!waitForMcp || catalog.error) return catalog;
+        initialized = true;
+        latest ??= catalog;
+        handle.onDeadline(Math.max(0, Math.min(12_000, probeEnd - Date.now())), () => latest);
+        askMcpStatus(handle);
+        return undefined;
       },
     });
   }
 
-  async function readClaudeCommands({ cwd, connection, forCompletion = false }, harness = 'claude') {
+  async function readClaudeCommands({ cwd, connection, forCompletion = false, includeMcp = false }, harness = 'claude') {
     if (!cwd || !['claude', 'glm', 'mimo'].includes(harness)) return null;
     const executable = connection?.executable ?? pathOfProbe(harness) ?? pathOfProbe('claude') ?? 'claude';
     const family = harness !== 'claude';
     const endpoint = harness === 'mimo' ? normalizeProviders(store?.get?.()?.providers).find((row) => row.id === 'mimo')?.baseUrl : null;
     const settings = family ? familyDiscoverySettings(harness, endpoint) : ['--settings', '{"disableAllHooks":true}'];
-    const args = [...CLAUDE_STREAM_ARGS, ...(connection?.args ?? []), ...settings];
+    const connectionArgs = connection?.args ?? [];
+    const waitForMcp = !family && forCompletion && includeMcp && connectionArgs.some(arg => arg === '--mcp-config' || arg.startsWith('--mcp-config='));
+    const args = [...CLAUDE_STREAM_ARGS, ...connectionArgs,
+      ...(waitForMcp && !connectionArgs.includes('--strict-mcp-config') ? ['--strict-mcp-config'] : []), ...settings];
     const envRemove = ['CLAUDECODE'];
     if (family) envRemove.push('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ZAI_API_KEY',
       'MIMO_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY');
     const result = await probing.run({ harness, executable }, () => exchangeClaude(executable, args,
       { cwd, env: connection?.env, envRemove }, (data) => {
         const entries = data?.commands ?? data?.slash_commands;
-        return Array.isArray(entries) ? { commands: forCompletion ? claudePromptCommands(data) : slashCommandNames(entries) }
+        return Array.isArray(entries) ? { commands: forCompletion ? claudePromptCommands(data, { includeMcp: waitForMcp }) : slashCommandNames(entries) }
           : { error: 'Missing command catalog' };
-      }));
+      }, waitForMcp));
     return result.commands ?? null;
   }
 

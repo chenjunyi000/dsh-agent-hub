@@ -634,6 +634,36 @@ test('cold Claude command discovery waits for its initialize reply and declines 
   ]);
 });
 
+test('Claude waits for all configured MCP prompts, resolves native spelling and drops ambiguous commands', async () => {
+  const writes = [];
+  let queries = 0;
+  const script = scriptedSpawn({ 'named-claude': () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    writes.push(frame);
+    const answer = response => emit({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response } });
+    if (frame.request.subtype === 'initialize') answer({ commands: [{ name: 'review' }] });
+    if (frame.request.subtype !== 'mcp_status') return;
+    queries += 1;
+    if (queries < 3) {
+      answer({ mcpServers: [{ status: 'connected' }, { status: 'pending' }] });
+      const first = [{ name: 'review' }, { name: 'test.catalog:brief.item (MCP)', description: 'Server brief' }];
+      const commands = queries === 1 ? first : [...first, { name: 'notes:recent (MCP)' },
+        { name: 'collision.one:topic (MCP)' }, { name: 'collision_one:topic (MCP)' }];
+      emit({ type: 'system', subtype: 'commands_changed', commands });
+    } else answer({ mcpServers: [{ status: 'connected' }, { status: 'connected' }] });
+  } }) });
+  const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+  const connection = { executable: 'named-claude', args: ['--mcp-config', 'mcp.json'] };
+  const rows = await models.readClaudeCommands({ cwd: '/project', connection, forCompletion: true, includeMcp: true });
+  assert.deepEqual(rows.filter(row => row.mcpPrompt), [
+    { name: 'mcp__test_catalog__brief.item', description: 'Server brief', skill: false, mcpPrompt: true },
+    { name: 'mcp__notes__recent', description: '', skill: false, mcpPrompt: true },
+  ]);
+  assert.equal(queries, 3);
+  assert.ok(writes.every(frame => frame.type === 'control_request'));
+  assert.ok(script.calls[0].args.includes('--strict-mcp-config'));
+});
+
 for (const family of ['glm', 'mimo']) {
   test(`${family} command discovery uses its provider settings without credential-bearing environment or hooks`, async () => {
     const cluster = 'https://token-plan-sgp.xiaomimimo.com/anthropic';
