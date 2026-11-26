@@ -4168,6 +4168,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       const [error, setError] = useState('');
       const endpoint = `/codex-task-state?sessionId=${encodeURIComponent(sessionId)}`;
       useEffect(() => {
+        if (working) return undefined;
         let live = true;
         let timer;
         async function refresh() {
@@ -4186,7 +4187,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         }
         void refresh();
         return () => { live = false; clearTimeout(timer); };
-      }, [endpoint, expanded, sessionRunning]);
+      }, [endpoint, expanded, sessionRunning, working]);
       useEffect(() => {
         if (!selected) return undefined;
         let live = true;
