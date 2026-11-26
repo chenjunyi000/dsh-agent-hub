@@ -1224,6 +1224,38 @@ for (const [harness, binary, prefix] of [
   });
 }
 
+for (const harness of ['grok', 'commandcode']) {
+  test(`cold ${harness} command discovery applies its authentication before reading the catalog`, async () => {
+    const grok = harness === 'grok';
+    const command = grok ? 'grok' : 'command-code';
+    const methods = [];
+    const script = scriptedSpawn({ [command]: () => ({ onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      methods.push(frame.method);
+      if (frame.method === 'initialize') emit({ id: 1, result: { protocolVersion: 1, authMethods: [{ id: 'cached_token' }] } });
+      if (frame.method === 'authenticate') {
+        assert.equal(frame.params.methodId, 'cached_token');
+        emit({ id: 7, result: {} });
+      }
+      if (frame.method === 'session/new') {
+        emit({ id: 2, result: { sessionId: 'own' } });
+        emit({ method: 'session/update', params: { sessionId: 'own',
+          update: { sessionUpdate: 'available_commands_update', availableCommands: ['compact'] } } });
+      }
+    } }) });
+    const models = makeDiscovery({
+      secrets: { source: name => name === 'COMMAND_CODE_API_KEY' ? 'saved' : null, get: () => 'fixture-key' },
+      spawnProcess(executable, args, options) {
+        assert.deepEqual(args, grok ? ['--no-auto-update', 'agent', 'stdio'] : ['acp']);
+        if (!grok) assert.equal(options.env.COMMAND_CODE_API_KEY, 'fixture-key');
+        return script.spawnProcess(executable, args, options);
+      },
+    });
+    assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project' }), ['/compact']);
+    assert.deepEqual(methods, grok ? ['initialize', 'authenticate', 'session/new'] : ['initialize', 'session/new']);
+  });
+}
+
 test('Muse command discovery binds skill selectors to the project using a memory-only UUIDv7 session', async () => {
   const writes = [];
   const script = scriptedSpawn({ muse: () => ({ onWrite(line, emit) {

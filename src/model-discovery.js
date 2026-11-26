@@ -754,6 +754,8 @@ function parseGrokModels(state) {
  * `argv` is the exact discovery argv of each harness, `candidates` the
  * executable names its launcher accepts (hermes/hermes-acp, agy_acp_server/agy).
  */
+const GROK_ACP_ARGS = Object.freeze(['--no-auto-update', 'agent', 'stdio']);
+
 const ACP_AGENTS = Object.freeze({
   deepseek: { label: 'DeepSeek', command: 'dsh', args: ['--profile', 'acp'] },
   commandcode: { label: 'Command Code', command: 'command-code', args: ['acp'] },
@@ -1669,17 +1671,17 @@ export function createModelDiscovery(options = {}) {
   }
 
   async function readAcpCommands(harness, { cwd, connection }) {
-    if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot', 'hermes', 'antigravity'].includes(harness)) return null;
-    const spec = ACP_AGENTS[harness] ?? { command: harness, args: ['acp'] };
+    if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode'].includes(harness)) return null;
+    const spec = ACP_AGENTS[harness] ?? { command: harness, args: harness === 'grok' ? GROK_ACP_ARGS : ['acp'] };
     const executable = connection?.executable ?? pathOfProbe(harness);
     const baseEnv = { ...env, ...environmentFor?.(harness), ...connection?.env };
-    const given = acpDiscoveryEnvironment(harness, { baseEnv });
+    const given = acpDiscoveryEnvironment(harness, { baseEnv, keys: harness === 'commandcode' ? savedKeys() : undefined });
     const spawnOptions = spawnOptionsFor(spec, given, { cwd, env: { ...spec.env, ...given.env, ...connection?.env } });
     const exchange = await probing.run({ harness, executable }, async () => {
       const target = await acpArgv(spec);
       return acpExchange(executable || target.command, [...target.args, ...(connection?.args ?? [])], {
         label: `${harness} command discovery`, timeoutMs: harness === 'kimi' ? 20_000 : 60_000,
-        commandCatalog: true, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
+        authenticate: harness === 'grok', commandCatalog: true, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
       });
     });
     return exchange.commands ?? null;
@@ -2168,7 +2170,7 @@ export function createModelDiscovery(options = {}) {
   /* ------------------------------------------------------------- Grok Build */
 
   async function probeGrok() {
-    const args = ['--no-auto-update', 'agent', 'stdio'];
+    const args = GROK_ACP_ARGS;
     const label = 'Grok model discovery';
     const handshake = await acpExchange('grok', args, { label, session: false });
     if (handshake.error) return failEntry(handshake.error);
