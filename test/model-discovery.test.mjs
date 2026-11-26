@@ -1256,6 +1256,39 @@ for (const harness of ['grok', 'commandcode']) {
   });
 }
 
+for (const mode of ['early', 'late', 'silent', 'refused']) {
+  test(`Devin command discovery cleans up its own temporary session: ${mode}`, async () => {
+    const methods = [];
+    const commands = (sessionId) => ({ method: 'session/update', params: { sessionId, update: {
+      sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'review' }, { name: 'login' }, { name: 'bypass' }],
+    } } });
+    const script = scriptedSpawn({ devin: () => ({ onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      methods.push(frame.method);
+      if (frame.method === 'initialize') emit({ id: 1, result: { protocolVersion: 1 } });
+      if (frame.method === 'session/new') {
+        if (mode === 'refused') { emit({ id: 2, error: { code: -32000, message: 'Authentication required' } }); return; }
+        if (mode === 'early') emit(commands('own'));
+        emit(commands('unrelated'));
+        emit({ id: 2, result: { sessionId: 'own' } });
+        if (mode === 'late') emit(commands('own'));
+      }
+      if (frame.method === 'session/delete') {
+        assert.equal(frame.params.sessionId, 'own');
+        emit({ id: 3, result: {} });
+      }
+    } }) });
+    // The fake pipe has no OS handle to keep Node alive while the grace timer runs.
+    const keepAlive = setTimeout(() => {}, 5000);
+    try {
+      const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+      const list = await models.readAcpCommands('devin', { cwd: '/project' });
+      assert.deepEqual(list, ['early', 'late'].includes(mode) ? ['/review'] : null);
+      assert.deepEqual(methods, mode === 'refused' ? ['initialize', 'session/new'] : ['initialize', 'session/new', 'session/delete']);
+    } finally { clearTimeout(keepAlive); }
+  });
+}
+
 test('Muse command discovery binds skill selectors to the project using a memory-only UUIDv7 session', async () => {
   const writes = [];
   const script = scriptedSpawn({ muse: () => ({ onWrite(line, emit) {

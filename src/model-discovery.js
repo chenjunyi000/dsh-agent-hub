@@ -43,7 +43,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { CATALOG, getAgent } from './catalog.js';
 import { mapLimit, launchEnv, launchFailure, resolveCommandPath, toSpawnTarget } from './detect.js';
 import { widenPath } from './launch.js';
-import { acpDiscoveryEnvironment } from './acp-harnesses.js';
+import { ACP_LAUNCH, acpDiscoveryEnvironment } from './acp-harnesses.js';
 import { MUSE_CLIENT_INFO, museCommandId } from './muse-driver.js';
 import { codexFastTier, readGoalState } from './codex-appserver-driver.js';
 
@@ -401,9 +401,12 @@ async function runCliExchange(spawnProcess, command, args, {
       : lingering.result));
 
     const handle = {
-      waitForCatalog(ms) {
+      onDeadline(ms, callback) {
         clearTimeout(timer);
-        timer = setTimeout(() => finish({ error: `${label} did not publish a command catalog` }), ms);
+        timer = setTimeout(() => {
+          const result = callback();
+          if (result !== undefined) finish(result);
+        }, ms);
         timer.unref?.();
       },
       write(line) {
@@ -1671,7 +1674,7 @@ export function createModelDiscovery(options = {}) {
   }
 
   async function readAcpCommands(harness, { cwd, connection }) {
-    if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode'].includes(harness)) return null;
+    if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin'].includes(harness)) return null;
     const spec = ACP_AGENTS[harness] ?? { command: harness, args: harness === 'grok' ? GROK_ACP_ARGS : ['acp'] };
     const executable = connection?.executable ?? pathOfProbe(harness);
     const baseEnv = { ...env, ...environmentFor?.(harness), ...connection?.env };
@@ -1681,7 +1684,8 @@ export function createModelDiscovery(options = {}) {
       const target = await acpArgv(spec);
       return acpExchange(executable || target.command, [...target.args, ...(connection?.args ?? [])], {
         label: `${harness} command discovery`, timeoutMs: harness === 'kimi' ? 20_000 : 60_000,
-        authenticate: harness === 'grok', commandCatalog: true, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
+        authenticate: harness === 'grok', commandCatalog: true, deleteAfterCatalog: harness === 'devin',
+        hiddenCommands: ACP_LAUNCH[harness]?.hiddenCommands, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
       });
     });
     return exchange.commands ?? null;
@@ -1818,6 +1822,8 @@ export function createModelDiscovery(options = {}) {
     timeoutMs = ACP_TIMEOUT_MS,
     session = true,
     commandCatalog = false,
+    deleteAfterCatalog = false,
+    hiddenCommands,
     commandGraceMs = null,
     authenticate = false,
     spawnOptions,
@@ -1831,6 +1837,14 @@ export function createModelDiscovery(options = {}) {
     let initialize = null;
     let owner = null;
     const earlyCatalogs = new Map();
+    let cleanupResult;
+    const finishCatalog = (handle, result) => {
+      if (!deleteAfterCatalog) return result;
+      cleanupResult = result;
+      handle.onDeadline(DEVIN_CLEANUP_MS, () => result);
+      handle.write(jsonLine({ jsonrpc: '2.0', id: 3, method: 'session/delete', params: { sessionId: owner } }));
+      return undefined;
+    };
     return runCliExchange(spawnProcess, command, args, {
       label,
       timeoutMs,
@@ -1857,13 +1871,14 @@ export function createModelDiscovery(options = {}) {
           }));
           return undefined;
         }
+        if (cleanupResult) return frame.id === 3 ? cleanupResult : undefined;
         if (commandCatalog && frame.method === 'session/update') {
           const { update, sessionId } = frame.params ?? {};
           if (!initialize || typeof sessionId !== 'string' || !sessionId || sessionId.length > 256
             || update?.sessionUpdate !== 'available_commands_update' || !Array.isArray(update.availableCommands)) return undefined;
-          if (owner === sessionId) return { commands: slashCommandNames(update.availableCommands) };
+          if (owner === sessionId) return finishCatalog(handle, { commands: slashCommandNames(update.availableCommands, hiddenCommands) });
           if (!owner && (earlyCatalogs.has(sessionId) || earlyCatalogs.size < 16)) {
-            earlyCatalogs.set(sessionId, slashCommandNames(update.availableCommands));
+            earlyCatalogs.set(sessionId, slashCommandNames(update.availableCommands, hiddenCommands));
           }
           return undefined;
         }
@@ -1906,8 +1921,10 @@ export function createModelDiscovery(options = {}) {
           }
           if (commandCatalog) {
             owner = sessionId;
-            if (earlyCatalogs.has(owner)) return { commands: earlyCatalogs.get(owner) };
-            if (commandGraceMs !== null) handle.waitForCatalog(commandGraceMs);
+            if (earlyCatalogs.has(owner)) return finishCatalog(handle, { commands: earlyCatalogs.get(owner) });
+            if (commandGraceMs !== null) handle.onDeadline(commandGraceMs, () => finishCatalog(handle, {
+              error: `${label} did not publish a command catalog`,
+            }));
             return undefined;
           }
           return { initialize, session: frame.result };
