@@ -356,7 +356,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 ## 9. 2026-11-26 本轮验证
 
-- **会话浮层的玻璃材质**。模型选择器、会话弹层和团队对话框共用半透明背景、柔化和边缘高光。安装版 Electron 在浅色桌面打开模型选择器，核对面板完整位于视口内；模拟减少透明度时，同一面板切成不透明底色并关闭模糊，Escape 可关闭。截图与计算样式保存在 `dsh-glass-picker-desktop-UirfYO/{picker.png,proof.json}`。
+- **会话浮层的玻璃材质**。模型选择器、会话弹层和团队对话框共用半透明背景、柔化和边缘高光。安装版 Electron 在浅色桌面打开模型选择器，核对面板完整位于视口内；模拟减少透明度时，同一面板切成不透明底色并关闭模糊，Escape 可关闭。截图与计算样式保存在 `dsh-glass-picker-desktop-UirfYO/{picker.png,proof.json}`。 隔离安装版 Electron 模拟系统深色偏好后，宿主切换至深色主题。模型选择器与团队对话框均显示深色半透明底和浅色正文，减少透明度时采用不透明 #222，Escape 可关闭。团队设置的工作智能体模型按钮已修正缩进后右边缘溢出，并在桌面逐行核对边界。深色两组截图及计算样式见 `dsh-glass-dark-desktop-Se45Ea/{picker.png,team.png,proof.json}`。
 
 - 独立 DSH Electron 实例加载本地插件，修复了团队按钮与右侧栏争用单占位的问题。团队按钮移到官方 `conversation.session.header.utilities` 列表插槽。真实会话验证了 CLI 模型分组、Claude Code 回答与续接、命令审批、PNG 附件、停止生成、插话在当轮被接收，以及设置页保存和对话选择命名连接。Codex 计划协作设置生效后，问题卡片显示两项并正确回传选择。
 - `tools/e2e/engine-turn.mjs <harness> --host-tool` 给独立 DSH Session 提供单个验证工具。真实 Pi、OpenCode、Codex 都返回了工具标记，且会话日志中有 `tool/call` / `tool/result`。OpenCode 覆盖拒绝和放行两条审批路径。

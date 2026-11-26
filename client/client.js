@@ -409,7 +409,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-worker-model{display:flex;gap:7px;margin:8px 0 0 26px}
 .ah-worker-model .ah-select{flex:0 0 38%;min-width:0}
 .ah-worker-model .ah-input{flex:1;min-width:0}
-.ah-worker-model-btn{display:flex;align-items:center;gap:6px;width:100%;padding:5px 8px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card);color:var(--ah-text);font-size:12px;text-align:left;cursor:pointer}
+.ah-worker-model-btn{box-sizing:border-box;display:flex;align-items:center;gap:6px;width:calc(100% - 26px);padding:5px 8px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card);color:var(--ah-text);font-size:12px;text-align:left;cursor:pointer}
 .ah-worker-model-btn:hover{border-color:var(--ah-line-2);background:var(--ah-raised)}
 .ah-worker-model-btn .ah-worker-model-name{flex:0 0 auto;font-size:12px}
 .ah-worker-model-btn .ah-worker-model-sep{color:var(--ah-faint)}
