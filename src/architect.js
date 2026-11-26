@@ -425,6 +425,7 @@ export function createArchitect({
     maxRetries,
     force = false,
     signal: callerSignal,
+    onDispatch,
   } = {}, previousRun = null) {
     const signal = callerSignal ? AbortSignal.any([lifetime.signal, callerSignal]) : lifetime.signal;
     if (signal.aborted) throw fail('The architect was stopped.');
@@ -739,6 +740,7 @@ export function createArchitect({
             await fs.promises.writeFile(image.path, image.data, { flag: 'wx', mode: 0o600, signal: reviewSignal ?? signal });
           }
         }
+        if (index === 1) onDispatch?.();
         result = await runner.run({
           id,
           entry: target,

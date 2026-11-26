@@ -200,6 +200,20 @@ test('the Codex architect rotates on a typed limit and retains its selected acco
   assert.doesNotMatch(calls[4].prompt, /Earlier conversation/);
 });
 
+test('a limited image request is not sent again on the alternate account', async t => {
+  const f = fixture(t, 'codex');
+  const calls = [];
+  const response = await f.pooled.run({
+    id: 'image-request', connectionTaskId: 'image-request', entry: { id: 'codex' }, prompt: 'Describe the picture', images: [{ type: 'localImage' }],
+  }, 'codex', async input => {
+    calls.push(input);
+    input.onAccountEvent({ type: 'account-limit', resetsAt: Date.now() + 60_000 });
+    return { ok: false, error: 'limited' };
+  });
+  assert.equal(response.ok, false);
+  assert.equal(calls.length, 1);
+});
+
 test('removing a worker connection sends prior history to a fresh session until recovery succeeds', async (t) => {
   const f = fixture(t, 'claude');
   f.connections.setPool('claude', false);

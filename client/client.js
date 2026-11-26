@@ -607,6 +607,10 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-architect-photos .ah-btn{display:inline-flex;align-items:center;gap:5px;font-size:12px;min-height:28px}
 .ah-architect-photo{max-width:210px;background:var(--ah-card)}
 .ah-architect-photo span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ah-architect-drafts{display:grid;gap:6px;margin:6px 0 10px}
+.ah-architect-draft{display:flex;align-items:center;gap:6px;padding:7px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card);font-size:12px}
+.ah-architect-draft-title{flex:1;min-width:0}
+.ah-architect-draft-title span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ah-muted)}
 .ah-architect-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;color:var(--ah-faint);font-size:12px}
 .ah-architect-actions .ah-btn{min-height:30px;font-size:13px}
 .ah-architect-runs{display:flex;flex-direction:column;gap:5px;padding:0 0 8px}
@@ -4849,6 +4853,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
     function ArchitectPanel({ overview }) {
       const [goal, setGoal] = useState('');
       const [photos, setPhotos] = useState([]);
+      const [drafts, setDrafts] = useState([]);
+      const requestInFlight = useRef(false);
+      const formDraft = useRef(null);
+      const listVersion = useRef(0);
+      async function readDrafts() {
+        const version = ++listVersion.current;
+        const answer = await api('/architect/drafts');
+        const rows = answer.drafts ?? [];
+        if (version === listVersion.current) {
+          if (formDraft.current && !rows.some(row => row.id === formDraft.current.id)) formDraft.current = null;
+          setDrafts(rows);
+        }
+      }
+      useEffect(() => {
+        void readDrafts().catch(() => {});
+        return () => { listVersion.current += 1; };
+      }, []);
       const photoInput = useRef(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
@@ -4882,18 +4903,25 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       };
 
       const launch = async (body, { done, route = '/architect/start' } = {}) => {
-        if (busy) return;
+        if (requestInFlight.current) return;
+        requestInFlight.current = true;
         setBusy(true);
         setError('');
         try {
-          if (route === '/architect/start' && photos.length) {
+          const previous = formDraft.current;
+          if (route === '/architect/start' && !body.draftId && previous && previous.goal === body.goal && previous.photos === photos) {
+            body = { draftId: previous.id };
+          }
+          if (route === '/architect/start' && !body.draftId && photos.length) {
             const images = await Promise.all(photos.map(file => new Promise((resolve, reject) => {
               const reader = new FileReader();
               reader.onload = () => resolve({ mediaType: file.type, data: String(reader.result).split(',', 2)[1], name: file.name });
               reader.onerror = () => reject(new Error('图片读取失败。'));
               reader.readAsDataURL(file);
             })));
-            body = { ...body, images };
+            const staged = await api('/architect/drafts', { method: 'POST', body: { ...body, images } });
+            formDraft.current = { id: staged.draft.id, goal: body.goal, photos };
+            body = { draftId: staged.draft.id };
           }
           const answer = await api(route, { method: 'POST', body });
           if (answer.architect?.ok === false) setError(answer.architect.error || '架构师运行未完成。');
@@ -4902,6 +4930,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         } catch (failure) {
           setError(messageOf(failure));
         } finally {
+          await readDrafts().catch(() => {});
+          requestInFlight.current = false;
           setBusy(false);
         }
       };
@@ -4917,6 +4947,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       }
       const start = () => (goal.trim() ? launch({ goal: goal.trim() }, { done: () => { setGoal(''); setPhotos([]); } }) : undefined);
       const resume = () => launch({ id: latest.id }, { route: '/architect/resume' });
+      async function discardDraft(id) {
+        if (requestInFlight.current) return;
+        requestInFlight.current = true;
+        setBusy(true);
+        setError('');
+        try {
+          await api('/architect/drafts', { method: 'DELETE', body: { id } });
+          await readDrafts();
+        } catch (failure) {
+          setError(messageOf(failure));
+        } finally {
+          requestInFlight.current = false;
+          setBusy(false);
+        }
+      }
 
       return h('section', { className: 'ah-card' },
         h('div', { className: 'ah-card-head' },
@@ -4956,6 +5001,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               : null,
             h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: busy || !goal.trim(), onClick: () => void start() }, busy ? '运行中…' : '启动外部架构师'))),
         errorBox(error),
+        drafts.length ? h('div', { className: 'ah-architect-drafts' }, drafts.map(draft => {
+          const status = draft.status === 'pending' ? '参考图待发送' : draft.status === 'dispatching' ? '正在发送' : '发送状态未知';
+          return h('div', { key: draft.id, className: 'ah-architect-draft' },
+            icons.gallery, h('div', { className: 'ah-architect-draft-title', title: draft.goal }, status, h('span', null, draft.goal)),
+            draft.status === 'pending' ? h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+              onClick: () => void launch({ draftId: draft.id }) }, '继续发送') : null,
+            draft.status !== 'dispatching' ? h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: busy,
+              onClick: () => void discardDraft(draft.id) }, '清除记录') : null);
+        })) : null,
         h('div', { className: 'ah-architect-runs' }, runs.length === 0
           ? h('div', { className: 'ah-empty' }, '还没有外部架构师运行记录。')
           : runs.map((run) => {

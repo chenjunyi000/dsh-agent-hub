@@ -130,7 +130,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -142,6 +142,7 @@ export function createRouteHandler({
   const idIn = (body) => (typeof body.id === 'string' && body.id.trim().length > 0 ? body.id.trim() : '');
   const codexPreferenceWrites = new Map();
   const resumingArchitectRuns = new Set();
+  const startingArchitectDrafts = new Set();
 
   /** `task_controls.rs::preference_gate`: serialize acknowledgement and persistence for each task. */
   async function saveCodexPreference(sessionId, action, enabled, connectionEpoch) {
@@ -351,6 +352,20 @@ export function createRouteHandler({
     const query = request.query ?? new URLSearchParams();
 
     try {
+      if (pathname === '/architect/drafts') {
+        if (!architectDrafts) return missing('architect drafts');
+        if (method === 'GET') return result(200, { ok: true, drafts: architectDrafts.list() });
+        if (method === 'POST') return result(201, { ok: true, draft: architectDrafts.stage({
+          goal: body.goal, images: body.images, profileId: store.get().activeProfileId,
+        }) });
+        if (method === 'DELETE') {
+          if (typeof body.id !== 'string' || !body.id) return fail(400, 'INVALID_BODY', 'An architect draft ID is required.');
+          if (startingArchitectDrafts.has(body.id)) return fail(409, 'CONFLICT', 'This architect draft is already starting.');
+          return result(200, { ok: true, removed: architectDrafts.remove(body.id) });
+        }
+        return methodNotAllowed(method);
+      }
+
       if (pathname === '/moodboards') {
         if (method !== 'GET' && method !== 'POST') return methodNotAllowed(method);
         if (!moodboards || !boardSession) return missing('moodboards');
@@ -1373,29 +1388,43 @@ export function createRouteHandler({
       }
 
       if (pathname === '/architect/start') {
+        if (method !== 'POST') return methodNotAllowed(method);
         if (!architect) return fail(500, 'INTERNAL', 'external architect is unavailable');
-        if (typeof body.goal !== 'string' || body.goal.trim().length === 0) {
+        let input = body;
+        let onDispatch;
+        let claimed = false;
+        const draftId = body.draftId;
+        if (draftId !== undefined) {
+          if (typeof draftId !== 'string' || !draftId) return fail(400, 'INVALID_BODY', 'An architect draft ID is required.');
+          if (startingArchitectDrafts.has(draftId)) return fail(409, 'CONFLICT', 'This architect draft is already starting.');
+          const draft = architectDrafts?.read(draftId);
+          if (draft?.status !== 'pending') return fail(409, 'CONFLICT', 'This architect draft is no longer available to send.');
+          input = draft.input;
+          onDispatch = () => { architectDrafts.claim(draft.id); claimed = true; };
+        }
+        if (typeof input.goal !== 'string' || input.goal.trim().length === 0) {
           return fail(400, 'INVALID_BODY', 'goal is required');
         }
-        // The harness, model, effort and provider the caller names win; what it
-        // leaves out comes from the setup's architect (architect.js `start`).
-        if (body.images !== undefined && (!Array.isArray(body.images) || body.images.length > 4)) {
+        if (input.images !== undefined && (!Array.isArray(input.images) || input.images.length > 4)) {
           return fail(400, 'INVALID_BODY', 'Attach up to four images.');
         }
-        const answer = await architect.start({
-          goal: body.goal,
-          ...(body.images === undefined ? {} : { images: body.images }),
-          agent: body.agent,
-          profileId: body.profile_id ?? body.profileId,
-          model: body.model,
-          effort: body.effort,
-          providerId: body.providerId ?? body.provider_id,
-          force: body.force === true,
-          cwd: body.cwd,
-          timeout_seconds: body.timeout_seconds,
-        });
-        store.recordArchitectRun({ ...answer, goal: body.goal });
-        return result(200, { ok: true, architect: answer });
+        if (draftId) startingArchitectDrafts.add(draftId);
+        try {
+          const answer = await architect.start({
+            goal: input.goal, ...(input.images === undefined ? {} : { images: input.images }),
+            agent: input.agent, profileId: input.profile_id ?? input.profileId,
+            model: input.model, effort: input.effort, providerId: input.providerId ?? input.provider_id,
+            force: input.force === true, cwd: input.cwd, timeout_seconds: input.timeout_seconds, onDispatch,
+          });
+          store.recordArchitectRun({ ...answer, goal: input.goal });
+          if (claimed) architectDrafts.finish(draftId);
+          return result(200, { ok: true, architect: answer });
+        } catch (error) {
+          if (claimed) architectDrafts.markUncertain(draftId);
+          throw error;
+        } finally {
+          if (draftId) startingArchitectDrafts.delete(draftId);
+        }
       }
 
       // `model_routing_route` (`model_routing.rs:855-869`): the Settings preview, on the same
@@ -1521,7 +1550,7 @@ export async function serveHttp(req, res, handler) {
   if (method !== 'GET' && method !== 'HEAD') {
     try {
       const uploading = method === 'POST' && url.pathname === ROUTE_PREFIX + '/moodboards' && url.searchParams.get('action') === 'add';
-      const architectUpload = method === 'POST' && url.pathname === ROUTE_PREFIX + '/architect/start';
+      const architectUpload = method === 'POST' && ['/architect/start', '/architect/drafts'].some(route => url.pathname === ROUTE_PREFIX + route);
       const uploadLimit = uploading ? 128 * 1024 * 1024 : architectUpload ? 16 * 1024 * 1024 : 0;
       body = await readJsonBody(req, uploadLimit + JSON_LIMIT);
     } catch (error) {

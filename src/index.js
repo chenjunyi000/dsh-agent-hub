@@ -31,6 +31,7 @@ import { createMcp, WORKER_ALLOWED_TOOLS, workerMcpConfig } from './mcp.js';
 import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
 import { createConnections } from './connections.js';
 import { createConnectionPool } from './connection-pool.js';
+import { createArchitectDrafts } from './architect-drafts.js';
 import { createArchitect } from './architect.js';
 import { createSubagents } from './subagents.js';
 import { createSubagentScheduler } from './subagent-scheduler.js';
@@ -117,6 +118,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   // Beside state.json, like architects/workers.js do (an injected store may sit
   // in another directory than DSH_AGENT_HUB_STATE names).
   const stateDir = path.dirname(typeof store.file === 'string' && store.file.length > 0 ? store.file : stateFile);
+  const architectDrafts = createArchitectDrafts({ directory: stateDir });
   const moodboards = overrides.moodboards ?? createMoodboards({ directory: stateDir });
   const boardAttachments = createMoodboardAttachments({ moodboards, directory: stateDir });
   async function boardSession(id) {
@@ -561,6 +563,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       accounts,
       workers: toolWorkers,
       architect,
+      architectDrafts,
       tasks,
       worktrees,
       approvals,
@@ -654,6 +657,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     if (disposed) return;
     disposed = true;
     void turnChanges.close?.().catch(error => warn(ctx, String(error)));
+    architectDrafts.close();
     void moodboards.close();
     boardAttachments.close?.();
     taskLimits.dispose();

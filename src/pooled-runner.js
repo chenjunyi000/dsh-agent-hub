@@ -142,7 +142,7 @@ export function createPooledRunner({ connections, pool, now = Date.now }) {
         usage = addUsage(usage, result.usage);
         resumeId = result.sessionId ?? resumeId;
         const elapsed = now() - start;
-        const change = limited && !result.ok && !result.cancelled && !result.timedOut
+        const change = !input.images?.length && limited && !result.ok && !result.cancelled && !result.timedOut
           && !controller.signal.aborted && elapsed < budget
           && pool.choose(harness, connection, resumeId, { failed: true, attempted });
         if (result.output && (!change || result.output !== failure)) output.push(redact(result.output));

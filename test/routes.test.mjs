@@ -590,6 +590,46 @@ test('architect start forwards image data to the lead and rejects an invalid att
   assert.equal(received.length, 1);
 });
 
+test('queued architect attachments remain available after preflight failure and dispatch only once', async t => {
+  const { dir, store, detector, runner } = fixture();
+  const { createArchitectDrafts } = await import('../src/architect-drafts.js');
+  const architectDrafts = createArchitectDrafts({ directory: dir });
+  t.after(() => { architectDrafts.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const release = Promise.withResolvers();
+  const dispatched = Promise.withResolvers();
+  let shouldDispatch = false;
+  const image = { mediaType: 'image/png', data: 'AQID', name: 'a.png' };
+  const architect = { async start(input) {
+    assert.deepEqual(input.images, [image]);
+    assert.equal(input.goal, 'reference');
+    if (!shouldDispatch) throw Object.assign(new Error('Not ready'), { code: 'AGENT_HUB_INVALID' });
+    input.onDispatch();
+    dispatched.resolve();
+    return release.promise;
+  } };
+  const handle = createRouteHandler({ store, detector, runner, architect, architectDrafts });
+  const post = (path, body) => handle(request('POST', path, body));
+  const staged = await post('/architect/drafts', { goal: 'reference', images: [image] });
+  assert.equal(staged.status, 201);
+  assert.equal(staged.body.draft.images, undefined);
+  const { id: draftId } = staged.body.draft;
+  const listed = await handle(request('GET', '/architect/drafts'));
+  assert.deepEqual(listed.body.drafts, [staged.body.draft]);
+  assert.equal((await post('/architect/start', { draftId })).status, 400);
+  assert.equal(architectDrafts.read(draftId).status, 'pending');
+
+  shouldDispatch = true;
+  const first = post('/architect/start', { draftId });
+  await dispatched.promise;
+  assert.equal(architectDrafts.read(draftId).input, null);
+  assert.equal((await post('/architect/start', { draftId })).status, 409);
+  assert.equal((await handle(request('DELETE', '/architect/drafts', { id: draftId }))).status, 409);
+  release.resolve({ ok: true, output: 'completed' });
+  assert.equal((await first).status, 200);
+  assert.deepEqual(architectDrafts.list(), []);
+  assert.equal((await post('/architect/start', { draftId })).status, 409);
+});
+
 test('architect resume loads the selected run after restart and rejects a stale or duplicate click', async () => {
   const { dir, store, detector, runner, secrets } = fixture();
   const cwd = path.join(dir, 'project');
