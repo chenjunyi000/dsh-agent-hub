@@ -989,7 +989,6 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-picker-rail{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--ah-line-2) transparent;padding-bottom:8px}
 .ah-picker-rail.has-more{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent)}
 .ah-picker-harness.is-connection{padding-inline-start:14px}
-.ah-picker.is-anchored .ah-picker-harness.is-connection{padding-inline-start:14px}
 .ah-picker-harness.is-connection svg{flex:none;width:15px;height:15px;color:var(--ah-muted)}
 .ah-picker-side-head{display:flex;align-items:center;gap:6px;min-height:26px;padding:8px 8px 2px;color:var(--ah-faint);font-size:12px}
 .ah-picker-side-item{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--ah-text);font-size:13px;text-align:left;cursor:pointer}
@@ -1070,12 +1069,23 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 /* Anchored above the composer trigger like PandaCode's .model-menu (model-picker.ts):
    no scrim, a 160px rail, and the model list as the one inset panel beside it. */
 .ah-picker-overlay.is-anchor{display:block;padding:0;background:transparent;backdrop-filter:none}
-.ah-picker.is-anchored{position:fixed;isolation:isolate;border-radius:22px;border-color:color-mix(in srgb,var(--ah-text) 13%,transparent);background:color-mix(in srgb,var(--ah-glass-solid) 86%,transparent);backdrop-filter:blur(30px) saturate(1.45);box-shadow:inset 0 1px 0 rgb(255 255 255 / .50),inset 0 -1px 0 rgb(255 255 255 / .09),0 18px 50px -12px rgb(0 0 0 / .22),0 3px 10px -3px rgb(0 0 0 / .12)}
-body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .16);box-shadow:inset 0 1px 0 rgb(255 255 255 / .15),inset 0 -1px 0 rgb(255 255 255 / .045),0 18px 50px -12px rgb(0 0 0 / .50),0 3px 10px -3px rgb(0 0 0 / .24)}
+.ah-picker.is-anchored{
+  --ah-picker-surface:rgb(237 243 250 / .68);--ah-picker-edge:rgb(66 94 129 / .23);
+  --ah-picker-glint:rgb(255 255 255 / .90);--ah-picker-well:rgb(255 255 255 / .52);
+  --ah-picker-shadow:rgb(22 44 76 / .32);
+  position:fixed;isolation:isolate;border-radius:20px;border-color:var(--ah-picker-edge);
+  background:var(--ah-picker-surface);backdrop-filter:blur(34px) saturate(1.55);
+  box-shadow:inset 0 1px 0 var(--ah-picker-glint),inset 1px 0 0 var(--ah-picker-well),0 20px 48px -12px var(--ah-picker-shadow),0 3px 12px -4px var(--ah-picker-shadow)
+}
+body[data-ds-dark-theme] .ah-picker.is-anchored{
+  --ah-picker-surface:rgb(23 35 50 / .76);--ah-picker-edge:rgb(192 215 244 / .24);
+  --ah-picker-glint:rgb(229 241 255 / .26);--ah-picker-well:rgb(145 174 211 / .09);
+  --ah-picker-shadow:rgb(0 0 0 / .60)
+}
 .ah-picker-query{flex:1;min-width:0;display:flex;align-items:center;gap:9px}
-.ah-picker.is-anchored .ah-picker-search{padding:10px 12px 8px;border:0;gap:8px}
-.ah-picker.is-anchored .ah-picker-query{padding:0 11px;border:1px solid var(--ah-line);border-radius:11px;background:var(--ah-raised);transition:border-color .15s}
-.ah-picker.is-anchored .ah-picker-query:focus-within{border-color:color-mix(in srgb,var(--ah-accent) 58%,var(--ah-line))}
+.ah-picker.is-anchored .ah-picker-search{padding:10px 12px 9px;border:0;gap:8px}
+.ah-picker.is-anchored .ah-picker-query{gap:8px;padding:0 10px;border:1px solid var(--ah-picker-edge);border-radius:10px;background:var(--ah-picker-well);transition:border-color .15s}
+.ah-picker.is-anchored .ah-picker-query:focus-within{border-color:var(--ah-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--ah-accent) 17%,transparent)}
 .ah-picker.is-anchored .ah-picker-search-input{height:34px;border:0;border-radius:0;background:transparent;font-size:14px;outline:none;box-shadow:none}
 .ah-picker.is-anchored .ah-picker-search-input:focus,.ah-picker.is-anchored .ah-picker-search-input:focus-visible{outline:none;box-shadow:none}
 .ah-picker.is-anchored .ah-icon-btn{flex:none;border-radius:50%}
@@ -1087,54 +1097,49 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
 .ah-picker.is-anchored .ah-picker-tools input[type=checkbox]{accent-color:var(--ah-accent);margin:0}
 .ah-picker.is-anchored .ah-codex-activity{flex:1 0 100%;min-width:0;max-height:25vh;padding:0;font-size:12px}
 .ah-picker.is-anchored .ah-codex-activity>summary{color:var(--ah-muted);width:fit-content}
-.ah-picker.is-anchored .ah-picker-body{grid-template-columns:clamp(112px,28%,164px) minmax(0,1fr);gap:0;border-top:1px solid var(--ah-line)}
-.ah-picker.is-anchored .ah-picker-side{gap:6px;padding:8px 6px 8px 9px;background:var(--ah-card);border-right:1px solid var(--ah-line)}
-.ah-picker.is-anchored .ah-picker-main{padding:8px 10px 12px;border:0;border-radius:0;background:transparent;box-shadow:none}
-.ah-picker.is-anchored .ah-picker-main-head,.ah-picker.is-anchored .ah-picker-live{min-height:23px;padding:1px 7px}
+.ah-picker.is-anchored .ah-picker-body{grid-template-columns:clamp(112px,32%,184px) minmax(0,1fr);gap:0;border-top:1px solid var(--ah-line)}
+.ah-picker.is-anchored .ah-picker-side{position:relative;gap:6px;padding:8px 8px 12px;background:var(--ah-picker-well);border-inline-end:1px solid var(--ah-line)}
+.ah-picker.is-anchored .ah-picker-rail.has-more{mask-image:none}
+.ah-picker-rail-cue{display:none}
+.ah-picker.is-anchored .ah-picker-rail.has-more+.ah-picker-rail-cue{display:flex;position:absolute;inset:auto 0 0;justify-content:center;height:12px;pointer-events:none;color:var(--ah-muted)}
+.ah-picker-rail-cue svg{width:13px;height:12px}
+.ah-picker.is-anchored .ah-picker-main{padding:10px 11px 12px;border:0;border-radius:0;background:transparent;box-shadow:none;scrollbar-width:thin;scrollbar-color:var(--ah-line-2) transparent}
 .ah-picker.is-anchored .ah-picker-side-item,.ah-picker.is-anchored .ah-picker-harness{min-height:32px;padding:0 8px;gap:7px}
 .ah-picker.is-anchored .ah-picker-side-head,.ah-picker.is-anchored .ah-picker-group{font-size:11px;font-weight:550;color:var(--ah-muted)}
 .ah-picker.is-anchored .ah-picker-harness-state{display:none}
-.ah-picker.is-anchored .ah-picker-model{padding:3px 8px;min-height:33px;gap:7px;border-radius:9px}
-.ah-picker.is-anchored .ah-picker-model.is-active{background:color-mix(in srgb,var(--ah-accent) 12%,transparent);color:var(--ah-text);font-weight:550}
+.ah-picker.is-anchored .ah-picker-harness.is-connection{padding-inline-start:12px;gap:6px}
+.ah-picker.is-anchored .ah-picker-harness.is-connection .ah-dot{margin-inline-start:2px}
+.ah-picker.is-anchored .ah-picker-side-count{font-variant-numeric:tabular-nums}
 .ah-picker.is-anchored .ah-picker-model-check{height:19px;width:19px;flex:0 0 auto;align-items:center;justify-content:center;border-radius:50%;color:var(--ah-accent);background:color-mix(in srgb,var(--ah-accent) 11%,transparent)}
 .ah-picker.is-anchored .ah-picker-model-check svg{width:13px;height:13px}
 .ah-picker.is-anchored .ah-picker-group{margin-top:7px}
-.ah-picker.is-anchored .ah-picker-effort{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;min-height:40px;padding:7px 12px;border-top:1px solid var(--ah-line);overflow:visible}
-.ah-picker.is-anchored .ah-picker-effort-options{height:auto;min-height:29px;flex:1 1 auto;max-width:100%;border-radius:999px;background:var(--ah-raised);box-shadow:none}
-.ah-picker.is-anchored .ah-picker-effort-option{flex:1 1 auto;padding:2px 5px;line-height:1.25;white-space:normal;overflow:visible;overflow-wrap:anywhere;border-radius:999px}
-.ah-picker.is-anchored .ah-seg-thumb{border-radius:999px;background:var(--ah-glass-solid)}
+.ah-picker.is-anchored .ah-picker-effort{flex-wrap:wrap;gap:6px 8px;min-height:40px;padding:8px 12px;background:var(--ah-picker-well);overflow:visible}
+.ah-picker.is-anchored .ah-picker-effort-options{height:auto;min-height:29px;flex:1 1 auto;max-width:100%;border-radius:10px;background:var(--ah-hover);box-shadow:none}
+.ah-picker.is-anchored .ah-picker-effort-option{flex:1 1 auto;padding:2px 6px;line-height:1.25;white-space:normal;overflow:visible;overflow-wrap:anywhere;border-radius:7px}
+.ah-picker.is-anchored .ah-seg-thumb{border-radius:7px;background:var(--ah-glass-solid)}
 .ah-picker.is-anchored .ah-picker-effort-hint{font-size:11px}
-.ah-picker .ah-picker-glyph,.ah-picker-effort-label>svg{display:none}
-.ah-picker.is-anchored{--ah-picker-ice:color-mix(in srgb,var(--ah-glass-solid) 95%,#a9c9ee);background:color-mix(in srgb,var(--ah-picker-ice) 78%,transparent);backdrop-filter:blur(34px) saturate(1.55);border-radius:20px;border-color:color-mix(in srgb,var(--ah-text) 14%,transparent);box-shadow:inset 0 1px 0 rgb(255 255 255 / .65),inset 1px 0 0 rgb(255 255 255 / .17),0 16px 48px -12px rgb(12 25 52 / .25),0 3px 10px rgb(12 25 52 / .07)}
-body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-color:rgb(221 234 255 / .22);background:rgb(34 39 48 / .78);box-shadow:inset 0 1px 0 rgb(234 242 255 / .20),inset 1px 0 0 rgb(225 236 255 / .07),0 20px 48px -10px rgb(0 0 0 / .55)}
-.ah-picker.is-anchored>.ah-picker-search{padding:10px 11px 9px 12px}
-.ah-picker.is-anchored .ah-picker-query{gap:8px;padding:0 10px;border-radius:10px;background:color-mix(in srgb,var(--ah-page) 47%,transparent);box-shadow:inset 0 0 0 1px var(--ah-line-2)}
-.ah-picker.is-anchored .ah-picker-query:focus-within{border-color:color-mix(in srgb,var(--ah-accent) 70%,var(--ah-line-2));box-shadow:none}
+.ah-picker:not(.is-anchored) :is(.ah-picker-glyph,.ah-picker-effort-label>svg){display:none}
 .ah-picker.is-anchored .ah-picker-search-icon svg{width:16px;height:16px}
-.ah-picker.is-anchored .ah-picker-side{background:color-mix(in srgb,var(--ah-page) 21%,transparent);padding:8px 7px 4px}
-.ah-picker.is-anchored .ah-picker-main{padding:10px 11px 12px;scrollbar-width:thin;scrollbar-color:var(--ah-line-2) transparent}
 .ah-picker.is-anchored .ah-picker-side-item,.ah-picker.is-anchored .ah-picker-harness{border-radius:9px}
 .ah-picker.is-anchored .ah-picker-harness .ah-picker-mark,.ah-picker.is-anchored .ah-picker-side-item .ah-picker-mark{width:19px;height:19px}
 .ah-picker.is-anchored .ah-picker-harness.is-active,.ah-picker.is-anchored .ah-picker-side-item.is-active{background:color-mix(in srgb,var(--ah-accent) 13%,var(--ah-card));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ah-accent) 17%,transparent)}
 .ah-picker.is-anchored .ah-picker-main-head{min-height:32px;padding:0 5px}
 .ah-picker.is-anchored .ah-picker-main-head strong{font-size:15px}.ah-picker.is-anchored .ah-picker-main-head .ah-picker-mark{width:24px;height:24px}
 .ah-picker.is-anchored .ah-picker-live{padding:2px 5px 7px;min-height:28px;color:var(--ah-muted)}
-.ah-picker.is-anchored .ah-picker-model{padding:5px 9px;min-height:37px;border-radius:9px}
+.ah-picker.is-anchored .ah-picker-model{padding:5px 9px;min-height:37px;gap:7px;border-radius:9px}
 .ah-picker.is-anchored .ah-picker-glyph{display:inline-flex;align-items:center;justify-content:center;flex:0 0 21px;height:21px;color:var(--ah-muted)}
 .ah-picker.is-anchored .ah-picker-glyph svg{width:15px;height:15px}
-.ah-picker.is-anchored .ah-picker-model.is-active{background:color-mix(in srgb,var(--ah-accent) 16%,var(--ah-card));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ah-accent) 22%,transparent)}
+.ah-picker.is-anchored .ah-picker-model.is-active{background:color-mix(in srgb,var(--ah-accent) 15%,var(--ah-picker-well));font-weight:550;box-shadow:inset 2px 0 var(--ah-accent)}
+.ah-picker.is-anchored .ah-picker-model.is-current-summary{background:var(--ah-picker-well);box-shadow:none}
+.ah-picker.is-anchored .ah-picker-model.is-cursor{outline:1px solid var(--ah-accent);outline-offset:-2px}
 .ah-picker.is-anchored .ah-picker-context{padding:1px 5px;line-height:1.35;border-radius:5px;background:var(--ah-hover);font-variant-numeric:tabular-nums}
 .ah-picker.is-anchored .ah-picker-live>.ah-link-btn{display:inline-flex;align-items:center;gap:3px;margin-inline-start:auto}
 .ah-picker.is-anchored .ah-picker-live>.ah-link-btn svg{width:12px;height:12px}
 .ah-picker.is-anchored .ah-picker-effort-options[data-segment-ready]>.ah-picker-effort-option.is-active{background:color-mix(in srgb,var(--ah-glass-solid) 90%,var(--ah-accent));box-shadow:inset 0 0 0 1px var(--ah-line-2),0 1px 2px rgb(0 0 0 / .08)}
 .ah-picker.is-anchored .ah-picker-model.is-active .ah-picker-glyph,.ah-picker.is-anchored .ah-picker-model-check{color:var(--ah-accent)}
 .ah-picker.is-anchored .ah-picker-model:focus-visible,.ah-picker.is-anchored .ah-picker-side button:focus-visible,.ah-picker.is-anchored .ah-picker-effort-option:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
-.ah-picker.is-anchored .ah-picker-effort{background:color-mix(in srgb,var(--ah-page) 35%,transparent);padding:8px 12px;gap:6px 8px}
 .ah-picker.is-anchored .ah-picker-effort-label{display:inline-flex;align-items:center;gap:5px}
 .ah-picker.is-anchored .ah-picker-effort-label>svg{display:block;width:14px;height:14px}
-.ah-picker.is-anchored .ah-picker-effort-options{border-radius:10px;background:var(--ah-hover)}
-.ah-picker.is-anchored .ah-seg-thumb,.ah-picker.is-anchored .ah-picker-effort-option{border-radius:7px}
-@media(prefers-reduced-transparency:reduce){body[data-ds-dark-theme] .ah-picker.is-anchored{background:var(--ah-glass-solid);backdrop-filter:none}}
 @media(prefers-reduced-transparency:reduce){.ah-pop,.ah-modal,.ah-picker,.ah-picker.is-anchored{background:var(--ah-glass-solid);backdrop-filter:none}.ah-picker-overlay,.ah-overlay{backdrop-filter:none}}
 .ah-picker-error{flex:0 0 auto;margin:0;padding:6px 12px 0;color:var(--ah-danger);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .ah-picker-note{margin:0;padding:0 8px 6px;color:var(--ah-faint);font-size:12px;line-height:1.5}
@@ -2387,6 +2392,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       }, [shown]);
       // The keyboard cursor (model-picker.ts `activeKey`) and the level the pointer rests on (`hoveredEffort`).
       const [activeKey, setActiveKey] = useState('');
+      const movedCursor = useRef(false);
       const [hoveredEffort, setHoveredEffort] = useState(undefined);
       const panelRef = useRef(null);
       const sideRef = useRef(null);
@@ -2446,6 +2452,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       useEffect(() => {
         const onKey = (event) => {
           if (event.key !== 'Escape') return;
+          movedCursor.current = false;
           setActiveKey('');
           if (query) { setQuery(''); return; }
           close('escape');
@@ -2459,14 +2466,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         if (!activeKey) return;
         listRef.current?.querySelector?.('.is-cursor')?.scrollIntoView?.({ block: 'nearest' });
       }, [activeKey]);
-      /** A fade at the rail's bottom edge while more harnesses sit below the fold (model-picker.ts `syncRailFade`). */
-      const syncRailFade = () => {
+      /** The rail shows an overflow cue while more harnesses sit below the fold. */
+      const syncRailOverflow = () => {
         const rail = sideRef.current;
         if (!rail?.classList) return;
         rail.classList.toggle('has-more', rail.scrollTop + rail.clientHeight < rail.scrollHeight - 1);
       };
       // After every render, as the rail's rows come and go; and as it scrolls.
-      useLayout(syncRailFade);
+      useLayout(syncRailOverflow);
 
       // The thumb of the segmented effort track sits under the chosen level (motion.ts `trackSegment`): measured
       // after layout on every render, never guessed; with nothing to measure the chosen level keeps its own fill.
@@ -2836,7 +2843,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         // The row in use, for the keyboard to start on (model-picker.ts `aria-current`).
         ...(optionCurrent && props['aria-current'] === undefined ? { 'aria-current': 'true' } : {}),
         onPointerMove: (event) => {
-          if (!props.disabled && activeKey !== optionKey) setActive(optionKey);
+          if (!props.disabled && !seatBusy) {
+            movedCursor.current = true;
+            if (activeKey !== optionKey) setActive(optionKey);
+          }
           props.onPointerMove?.(event);
         },
       }, ...children);
@@ -2855,6 +2865,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const moveActive = (step) => {
         const options = enabledOptions();
         if (options.length === 0) return;
+        movedCursor.current = true;
         const index = options.findIndex((node) => optionKeyOf(node) === activeKey);
         const next = step === 'first'
           ? 0
@@ -2863,17 +2874,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             : index < 0 ? (step > 0 ? 0 : options.length - 1) : (index + step + options.length) % options.length;
         setActive(optionKeyOf(options[next]));
       };
-      // The active row survives while it is still there; when it is gone (the
-      // list changed, or the search was typed into) one is picked again: the
-      // first match, else the row in use, else the first (model-picker.ts `renderChoices`).
+      // A current model can arrive after the initial directory. Follow it until
+      // the user moves the cursor, then keep their position while it is usable.
       useEffect(() => {
-        const all = Array.from(listRef.current?.querySelectorAll?.('button[data-option-key]') ?? []);
-        if (all.some((node) => optionKeyOf(node) === activeKey && !node.disabled)) return;
-        const enabled = all.filter((node) => !node.disabled);
-        const next = enabled[0] === undefined
-          ? ''
-          : optionKeyOf(enabled.find((node) => optionKeyOf(node) === activeKey)
-            ?? (q ? enabled[0] : enabled.find((node) => node.getAttribute?.('aria-current') === 'true') ?? enabled[0]));
+        const enabled = enabledOptions();
+        const active = enabled.find((node) => optionKeyOf(node) === activeKey);
+        const current = q ? undefined : enabled.find((node) => node.getAttribute?.('aria-current') === 'true');
+        const next = optionKeyOf((movedCursor.current ? active : current) ?? active ?? current ?? enabled[0]);
         if (next !== activeKey) setActiveKey(next);
       });
 
@@ -2887,6 +2894,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       ];
       /** `showView`: another stop, the search and the active row cleared. */
       const showStop = (stop, focusSearch = false) => {
+        movedCursor.current = false;
         setActiveKey('');
         setQuery('');
         if (stop === 'conversation' || stop === 'recent' || stop === 'teams') setSide(stop);
@@ -3094,9 +3102,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
        * applies that model's default effort); the row already in use only closes.
        * `mixed` names the provider under the model, as the host's menu groups do.
        */
-      const conversationRow = (provider, model, mixed = false) => {
+      const conversationRow = (provider, model, mixed = false, hasConnectionResult = false) => {
         const current = directory.current?.provider === provider.id && directory.current.model === model.id;
         const waiting = seatBusy && directory.pending?.provider === provider.id && directory.pending.model === model.id;
+        const summary = current && hasConnectionResult;
         // A mixed list names the provider at the right, as the host's menu groups
         // do; the model id stays in the tooltip.
         const detail = mixed ? provider.name : '';
@@ -3106,7 +3115,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           optionKey: `conversation:${provider.id}:${model.id}`,
           optionCurrent: current,
           type: 'button',
-          className: `ah-picker-model ah-picker-conversation-model${current ? ' is-active' : ''}`,
+          className: `ah-picker-model ah-picker-conversation-model${current ? ' is-active' : ''}${summary ? ' is-current-summary' : ''}`,
           disabled: seatBusy,
           'aria-current': current ? 'true' : undefined,
           title: [model.description, model.name !== model.id ? model.id : ''].filter(Boolean).join(' · ') || undefined,
@@ -3124,7 +3133,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           detail ? h('span', { className: 'ah-picker-model-id' }, detail) : null),
         waiting
           ? h('span', { className: 'ah-spinner', 'aria-hidden': 'true' })
-          : current ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null);
+          : current && !summary ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null);
       };
 
       /** 当前对话: the host's provider groups, a read state, and every failed provider by name. */
@@ -3420,6 +3429,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             h('span', { className: 'ah-picker-model-check' }, icons.plus)),
           ];
         }
+        const hasCurrentConnectionResult = groups.some(group => group.target
+          && isCurrentConnection(group.target) && group.models.some(model => model.id === directory.current.model));
         return groups.length === 0 && !searchingPi
           ? h('div', { className: 'ah-picker-empty' }, `没有匹配“${query.trim()}”的模型。`)
           : groups.map((group) => [
@@ -3429,7 +3440,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             ...(group.teams
               ? group.teams.map(teamRow)
               : group.conversation
-              ? group.models.map((row) => conversationRow(row.provider, row.model, true))
+              ? group.models.map((row) => conversationRow(row.provider, row.model, true, hasCurrentConnectionResult))
               : group.target
               ? group.models.length ? group.models.map(model => connectionModelRow(group.target, model))
                 : [connectionSearchStatus(group.target)]
@@ -3618,7 +3629,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             className: `ah-picker-side-item${q.length === 0 && side === 'teams' ? ' is-active' : ''}`,
             onClick: () => showStop('teams', true),
           }, icons.team, h('span', null, '团队'), h('span', { className: 'ah-picker-side-count' }, String(catalog.teams.length)))),
-          h('div', { className: 'ah-picker-rail', ref: sideRef, onScroll: syncRailFade },
+          h('div', { className: 'ah-picker-rail', ref: sideRef, onScroll: syncRailOverflow },
           h('div', {
             key: 'head',
             className: 'ah-picker-side-head',
@@ -3659,7 +3670,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               conversation?.currentConnectionId === row.id && directory?.current?.provider === ENGINE_PROVIDER_PREFIX + row.provider
                 ? h(Dot, { tone: 'is-on' }) : null);
             }),
-          ]))),
+          ])),
+          h('span', { className: 'ah-picker-rail-cue', 'aria-hidden': true },
+            icon(h('path', { d: 'm5 7 3 3 3-3' })))),
           h('section', { className: 'ah-picker-main', id: listId, ref: listRef, role: 'listbox', 'aria-label': '模型' }, panel)),
         h('div', { className: 'ah-picker-effort' },
           h('span', { className: 'ah-picker-effort-label' }, pickerSymbols.effort, '推理强度'),

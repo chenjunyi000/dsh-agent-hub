@@ -4030,7 +4030,10 @@ test('picker search uses each named connection catalog and shares the bounded Pi
   runtime.mount(props => probe.ModelPicker(props), {
     data,
     conversation: {
-      snapshot: directorySnapshot({ current: { provider: 'agent-hub:pi', model: 'shared' } }),
+      snapshot: directorySnapshot({
+        current: { provider: 'agent-hub:pi', model: 'shared' },
+        groups: [{ id: 'agent-hub:pi', name: 'Pi', models: [{ id: 'shared', name: 'Shared widget' }] }],
+      }),
       namedConnections: connections, currentConnectionId: 'north', connectionSelection: true,
       previewPi: key => {
         reads.push(key);
@@ -4054,14 +4057,21 @@ test('picker search uses each named connection catalog and shares the bounded Pi
   };
   const models = (...rows) => ({ ok: true, models: rows.map(([id, name]) => ({ id, name })) });
   assert.deepEqual(reads, []);
+  const currentRow = () => find('data-option-key', 'conversation:agent-hub:pi:shared');
+  const showsCheck = row => walkTree(row, runtime.run).nodes.some(node => classesOfNode(node).includes('ah-picker-model-check'));
   search('shared');
   assert.deepEqual(reads, ['default', 'north']);
   assert.ok(view().texts.includes('正在读取 Pi 连接的模型…'));
+  assert.equal(showsCheck(currentRow()), true, 'the conversation row carries the check while the connection is loading');
   search('shared widget');
   assert.deepEqual(reads, ['default', 'north']);
   await finish('north', models(['shared', 'Shared widget'], ['private', 'North-only model']));
   assert.deepEqual(reads, ['default', 'north', 'south']);
   assert.equal(find('data-option-key', 'north:shared')[1]['aria-current'], 'true');
+  assert.equal(currentRow()[1]['aria-current'], 'true');
+  assert.ok(classesOfNode(currentRow()).includes('is-current-summary'));
+  assert.equal(showsCheck(currentRow()), false, 'the conversation row keeps its semantics without a duplicate check');
+  assert.equal(showsCheck(find('data-option-key', 'north:shared')), true);
   await finish('default', models(['home', 'Default-only model']));
   assert.deepEqual(reads, ['default', 'north', 'south', 'offline']);
   await finish('south', models(['shared', 'Shared widget']));
@@ -4412,7 +4422,7 @@ test('p15 model seat: the seat follows the host compact contract and the anchore
   assert.match(css, /\.ah-model-trigger \.ah-cli-avatar\{display:var\(--dsh-composer-model-icon-display,block\)\}/);
   assert.match(css, /\.ah-model-trigger \.ah-model-label,\.ah-model-trigger \.ah-model-effort\{display:var\(--dsh-composer-model-text-display,inline\)\}/);
   assert.match(css, /\.ah-picker-overlay\.is-anchor\{[^}]*background:transparent/);
-  assert.match(css, /\.ah-picker\.is-anchored\{position:fixed/);
+  assert.match(css, /\.ah-picker\.is-anchored\{[^}]*position:fixed/);
   assert.match(css, /\.ah-picker-error\{/);
   const picker = source.slice(source.indexOf('function ModelPicker('), source.indexOf('function effortLabelOf('));
   // The first Esc clears the query, the next closes (model-picker.ts onEscape).
@@ -5500,16 +5510,42 @@ test('p19 seat: a save takes the focus off its disabled control, and gives it ba
   assert.deepEqual(focused, [], 'nothing is pulled back');
 });
 
-test('p19 picker: scope buttons stay outside the scrolling harness rail and its fade', async () => {
+test('picker follows a late current model until the user moves the keyboard cursor', async () => {
+  for (const manual of [false, true]) {
+    const runtime = hookRuntime();
+    const seat = seatClient(runtime);
+    await seat.open();
+    const view = () => seat.snapshotOf();
+    const input = () => seat.byClass(view(), 'ah-picker-search-input')[0][1];
+    const keys = ['conversation:relay:kimi-k2', 'conversation:relay:deepseek-v4.1-flash'];
+    let lateCurrent = false;
+    const rows = keys.map((key, index) => ({
+      dataset: { optionKey: key },
+      getAttribute: (name) => name === 'aria-current' && index === 1 && lateCurrent ? 'true' : null,
+    }));
+    seat.byClass(view(), 'ah-picker-main')[0][1].ref.current = { querySelectorAll: () => rows };
+    input().ref.current = {};
+    runtime.flushEffects();
+    assert.equal(view().nodes.find(node => node[1]?.id === input()['aria-activedescendant'])[1]['data-option-key'], keys[0]);
+    if (manual) seat.picker(view())[1].onKeyDown({ key: 'Home', target: input().ref.current, preventDefault() {} });
+    lateCurrent = true;
+    runtime.flushEffects();
+    assert.equal(view().nodes.find(node => node[1]?.id === input()['aria-activedescendant'])[1]['data-option-key'], keys[manual ? 0 : 1]);
+  }
+});
+
+test('p19 picker: scope buttons stay outside the scrolling harness rail and its overflow cue', async () => {
   // model-picker.ts `syncRailFade`: `has-more` while `scrollTop + clientHeight < scrollHeight - 1`; `renderChoices` and
   // the rail's own scroll event are what call it.
   const seat = seatClient(hookRuntime());
   await seat.open();
   const css = cssSource();
   assert.match(css, /\.ah-picker-rail\.has-more\{[^}]*mask-image:linear-gradient\(to bottom,#000 calc\(100% - 34px\),transparent\)/);
+  assert.match(css, /\.ah-picker\.is-anchored \.ah-picker-rail\.has-more\{mask-image:none\}/);
   const picker = seat.snapshotOf();
   const scopes = seat.byClass(picker, 'ah-picker-scopes')[0];
   const view = seat.byClass(picker, 'ah-picker-rail')[0];
+  assert.equal(seat.byClass(picker, 'ah-picker-rail-cue')[0][1]['aria-hidden'], true);
   assert.equal(scopes[1].onScroll, undefined);
   assert.deepEqual(walkTree(scopes, seat.runtime.run).nodes
     .filter(([tag, props]) => tag === 'button' && props.role === 'tab').map(([, props]) => props['data-stop']),

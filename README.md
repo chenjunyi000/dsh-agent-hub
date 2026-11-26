@@ -68,6 +68,7 @@ PandaCode 的 composer 只有一个模型选择器，选中即 `configure_sessio
 - **显示的就是会话实际在用的模型和推理强度**，读的是宿主 `ctx.modelDirectories.directoryFor(sessionId).store`——与 `/model` 命令同一份状态，所以在 `/model` 里切换后这里同步变化。
 - 点开是锚定在按钮上方的面板，顶部「当前对话」分组按提供方列出可用模型；选中即调用宿主 `session.selectModel`，**下一条消息起生效**，运行中的一步保留它启动时的模型。推理强度按该模型公布的档位显示，点一下立即保存。
 - 侧栏「当前对话 · CLI 智能体」按 CLI 展示模型。选择模型后，当前会话下一条消息由对应的 CLI 和模型回答。新建任务的默认模型可在「智能体框架」设置。
+- 模型面板使用深浅两套磨砂玻璃样式。左栏用 SVG 箭头提示还有更多框架，模型勾选和键盘光标分别显示。当前模型稍晚载入时，只在用户尚未移动光标的情况下自动定位。
 - Pi 从本机配置读取可用模型。示例中的两个模型均来自本机 Pi 目录，另有一个「默认」选项。[深色桌面截图](docs/picker-pi-dark.png)
 - 宿主的规则原样保留：模型已不在目录中时按钮显示保存的 `provider/model` id；被别的 DSH 实例占用时显示宿主自己的那句提示；子智能体会话没有模型位。
 - 插件停用即把模型位还给宿主（宿主对遮蔽类插槽有“崩溃即退位”：插件的组件若渲染出错，宿主自动换回原生选择器）。宿主没有 `modelDirectories` 服务时不会接管，composer 保持原样（原生选择器 + 插件的 CLI 按钮）。
@@ -548,7 +549,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1650 项，1647 通过，0 失败，3 跳过（79 个测试文件）
+npm test          # 2026-11-27 本机实测：1651 项，1648 通过，0 失败，3 跳过（79 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -671,7 +672,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1650 项，1647 通过，0 失败，3 跳过**（79 个测试文件，2026-11-27 本机实测）
+- `npm test` **1651 项，1648 通过，0 失败，3 跳过**（79 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 
