@@ -584,14 +584,14 @@ export function createWorkers({
     const failover = retry
       ? `Failover: ${worker.model} via ${worker.agent} failed (${(error || 'the run failed').slice(0, 200)}); retried on ${retry.agent}. ${worker.failover ?? ''}`.trim().slice(0, 1024)
       : null;
-    const transcript = [
-      ...(store.getWorker(worker.id)?.transcript ?? []),
-      { role: 'assistant', text: output || error || '(no output)', at: now() },
-    ].slice(-40);
     if (tracking && !retry) {
       try { await turnChanges.finish({ sessionId: worker.id, turn: changeContext.turn }); }
       catch { /* Capture availability must not change the outcome of the work. */ }
     }
+    const transcript = [
+      ...(store.getWorker(worker.id)?.transcript ?? []),
+      { role: 'assistant', text: output || error || '(no output)', at: now() },
+    ].slice(-40);
     const next = store.updateWorker(worker.id, {
       status: retry ? 'running' : status,
       runId: null,
@@ -850,6 +850,21 @@ export function createWorkers({
     steer(id, message) {
       const worker = store.getWorker(id);
       return worker?.status === 'running' && Boolean(worker.runId) && runner.steer?.(worker.runId, message) === true;
+    },
+    steerReply(id, { id: messageId, text, onDelivered, onRejected, onUncertain }) {
+      const worker = store.getWorker(id);
+      if (worker?.status !== 'running' || !worker.runId) return false;
+      return runner.steer?.(worker.runId, { id: messageId, text, onRejected, onUncertain, onDelivered() {
+        try {
+          const current = store.getWorker(id);
+          if (current) {
+            const at = now();
+            store.updateWorker(id, {
+              transcript: [...current.transcript, { role: 'user', text, at }].slice(-40), updatedAt: at,
+            });
+          }
+        } finally { onDelivered?.(); }
+      } }) === true;
     },
     read,
     list,

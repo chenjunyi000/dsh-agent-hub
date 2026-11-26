@@ -1207,16 +1207,33 @@ export function createRouteHandler({
         return result(200, { ok: true, task });
       }
 
-      if (pathname === '/tasks/queue' || pathname === '/tasks/queue/resume') {
+      if (pathname === '/tasks/steer') {
         if (!tasks) return missing('tasks');
-        const resume = pathname.endsWith('/resume');
-        if (method !== 'POST' && (resume || method !== 'DELETE')) return methodNotAllowed(method);
+        if (method !== 'POST') return methodNotAllowed(method);
         const id = idIn(body);
         if (!id) return fail(400, 'INVALID_BODY', 'id is required');
         if (!tasks.get(id)) return fail(404, 'NOT_FOUND', 'unknown task');
-        const task = resume ? await tasks.resumeQueue(id)
-          : method === 'DELETE' ? await tasks.removeQueuedReply(id, body.entryId)
-            : await tasks.queueReply(id, body.prompt);
+        if (Object.hasOwn(body, 'entryId') === Object.hasOwn(body, 'prompt')) {
+          return fail(400, 'INVALID_BODY', '请选择一条排队回复，或输入插话内容。');
+        }
+        return result(200, { ok: true, ...await tasks.steerReply(id, { entryId: body.entryId, prompt: body.prompt }) });
+      }
+
+      if (pathname === '/tasks/queue' || pathname === '/tasks/queue/resume' || pathname === '/tasks/queue/edit') {
+        if (!tasks) return missing('tasks');
+        const resume = pathname.endsWith('/resume');
+        const edit = pathname.endsWith('/edit');
+        const allowed = resume ? ['POST'] : edit ? ['POST', 'DELETE'] : ['POST', 'PUT', 'DELETE'];
+        if (!allowed.includes(method)) return methodNotAllowed(method);
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        if (!tasks.get(id)) return fail(404, 'NOT_FOUND', 'unknown task');
+        let task;
+        if (resume) task = await tasks.resumeQueue(id);
+        else if (edit) task = method === 'POST' ? await tasks.beginQueuedEdit(id, body.entryId) : await tasks.cancelQueuedEdit(id, body.entryId);
+        else if (method === 'PUT') task = await tasks.updateQueuedReply(id, body.entryId, body.prompt);
+        else if (method === 'DELETE') task = await tasks.removeQueuedReply(id, body.entryId);
+        else task = await tasks.queueReply(id, body.prompt);
         return result(200, { ok: true, task });
       }
 
@@ -1236,7 +1253,7 @@ export function createRouteHandler({
         if (queued && (!task.queue?.length || body.entryId !== task.queue[0].id)) {
           return fail(409, 'CONFLICT', '队列已更新，请重新选择。');
         }
-        if (queued && (task.queueClaim || task.runs?.at?.(-1)?.status === 'running')) {
+        if (queued && (task.queueClaim || task.queueEditing === body.entryId || task.runs?.at?.(-1)?.status === 'running')) {
           return fail(409, 'CONFLICT', '此任务已有回复正在处理。');
         }
         if (reply && task.queue?.length) return fail(409, 'CONFLICT', '请先处理已排队的回复。');

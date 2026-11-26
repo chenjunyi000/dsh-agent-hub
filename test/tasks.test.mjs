@@ -569,6 +569,77 @@ test('queued replies wait for worker binding and drain FIFO once across simultan
   assert.equal(calls.followup.length, 2);
 });
 
+test('the editor pauses the matching queued reply and preserves its place on save', async () => {
+  const { tasks, workers, state, calls } = fixture();
+  const task = tasks.create({ title: 'Queue editor', description: 'Initial turn' });
+  const started = await tasks.start(task.id, { wait: false });
+  const first = tasks.queueReply(task.id, 'First draft').queue[0];
+  const second = tasks.queueReply(task.id, 'Second draft').queue[1];
+  assert.equal(tasks.beginQueuedEdit(task.id, first.id).queueEditing, first.id);
+  assert.equal(tasks.beginQueuedEdit(task.id, first.id).queueEditing, first.id);
+  assert.throws(() => tasks.beginQueuedEdit(task.id, second.id), /current queued reply/);
+  workers.steerReply = () => assert.fail('an editing entry cannot be steered');
+  assert.throws(() => tasks.steerReply(task.id, { entryId: first.id }), /Finish editing/);
+  state.records.get(started.workerId).status = 'idle';
+  await tasks.drainQueuedReplies();
+  assert.deepEqual(calls.followup, []);
+  await assert.rejects(tasks.sendQueuedReply(task.id, first.id), /Finish editing/);
+  assert.equal(tasks.cancelQueuedEdit(task.id, second.id).queueEditing, first.id);
+
+  const saved = tasks.updateQueuedReply(task.id, first.id, ' Edited first draft ');
+  assert.deepEqual(saved.queue, [{ ...first, prompt: 'Edited first draft' }, second]);
+  assert.equal(saved.queueEditing, null);
+  await tasks.drainQueuedReplies();
+  assert.equal(calls.followup[0].prompt, 'Edited first draft');
+  assert.deepEqual(tasks.get(task.id).queue, [second]);
+  tasks.beginQueuedEdit(task.id, second.id);
+  assert.equal(tasks.removeQueuedReply(task.id, second.id).queueEditing, null);
+});
+
+test('board steering retains a durable claim until the existing worker confirms delivery', async () => {
+  const { tasks, workers, state, calls } = fixture();
+  const task = tasks.create({ title: 'Live reply', description: 'Initial turn' });
+  const started = await tasks.start(task.id, { wait: false });
+  const queued = tasks.queueReply(task.id, 'Already queued').queue[0];
+  const admitted = [];
+  workers.steerReply = (id, incoming) => {
+    assert.equal(id, started.workerId);
+    assert.ok(tasks.get(task.id).queueClaim);
+    admitted.push(incoming);
+    return true;
+  };
+
+  const direct = tasks.steerReply(task.id, { prompt: ' Live addition ' });
+  assert.equal(direct.delivery, 'steering');
+  assert.deepEqual(direct.task.queue.map(entry => entry.prompt), ['Already queued', 'Live addition']);
+  assert.equal(direct.task.queueClaim, direct.task.queue[1].id);
+  assert.throws(() => tasks.removeQueuedReply(task.id, direct.task.queueClaim), /being sent/);
+  assert.equal(tasks.steerReply(task.id, { entryId: queued.id }).delivery, 'retained');
+  admitted[0].onDelivered();
+  admitted[0].onUncertain();
+  assert.deepEqual(tasks.get(task.id).queue, [queued]);
+  assert.equal(tasks.get(task.id).queueClaim, null);
+  assert.equal(tasks.get(task.id).queueHold, null);
+
+  assert.equal(tasks.steerReply(task.id, { entryId: queued.id }).delivery, 'steering');
+  admitted[1].onRejected({ mode: 'next-turn' });
+  assert.deepEqual(tasks.get(task.id).queue, [queued]);
+  assert.equal(tasks.get(task.id).queueClaim, null);
+  workers.steerReply = () => false;
+  assert.equal(tasks.steerReply(task.id, { prompt: 'Keep after refusal' }).delivery, 'queued');
+  assert.equal(tasks.get(task.id).queue.at(-1).prompt, 'Keep after refusal');
+
+  workers.steerReply = (_id, incoming) => { admitted.push(incoming); return true; };
+  assert.equal(tasks.steerReply(task.id, { entryId: queued.id }).delivery, 'steering');
+  admitted[2].onRejected({ mode: 'live' });
+  assert.equal(tasks.get(task.id).queueHold, 'uncertain');
+  assert.equal(tasks.get(task.id).queueClaim, queued.id);
+  state.records.get(started.workerId).status = 'idle';
+  await tasks.drainQueuedReplies();
+  assert.deepEqual(calls.followup, []);
+  assert.equal(tasks.removeQueuedReply(task.id, queued.id).queueHold, 'restart');
+});
+
 test('stop, failure and restart hold queued replies until resume, while uncertain delivery is never replayed', async () => {
   const { tasks, store, workers, calls, state } = fixture();
   const task = tasks.create({ title: 'Queue recovery', description: 'Initial turn' });

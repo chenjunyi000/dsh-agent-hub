@@ -259,6 +259,7 @@ export function normalizeTask(input, now = Date.now()) {
     queue: queuedReplies(input),
     queueHold: storedText(input.queueHold, MAX_ERROR_CHARS),
     queueClaim: storedText(input.queueClaim, MAX_ID_CHARS),
+    queueEditing: storedText(input.queueEditing, MAX_ID_CHARS),
   };
 }
 
@@ -306,8 +307,8 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
   // A reply claimed before a crash might already be in the worker transcript.
   const stored = readAll();
   const recovery = stored.map(task => queuedReplies(task).length
-    ? { ...task, queueHold: task.queueClaim ? 'uncertain' : 'restart' }
-    : task);
+    ? { ...task, queueHold: task.queueClaim ? 'uncertain' : 'restart', queueEditing: null }
+    : task.queueEditing ? { ...task, queueEditing: null } : task);
   if (recovery.some((task, index) => task !== stored[index])) writeAll(recovery);
 
   function clock() {
@@ -398,6 +399,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       queue: [],
       queueHold: null,
       queueClaim: null,
+      queueEditing: null,
     };
     const list = readAll();
     list.push(task);
@@ -495,11 +497,83 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       const queue = queuedReplies(task);
       if (!queue.some(entry => entry.id === entryId)) throw fail('Unknown queued reply.');
       const claimed = entryId === task.queueClaim;
-      if (claimed && inflight.has(id)) throw fail('This queued reply is being sent.');
+      if (claimed && (inflight.has(id) || task.queueHold !== 'uncertain')) throw fail('This queued reply is being sent.');
       const remaining = queue.filter(entry => entry.id !== entryId);
       return { ...task, queue: remaining, queueClaim: claimed ? null : task.queueClaim ?? null,
+        queueEditing: task.queueEditing === entryId ? null : task.queueEditing ?? null,
         queueHold: claimed ? (remaining.length ? 'restart' : null) : task.queueHold ?? null };
     });
+  }
+
+  function beginQueuedEdit(id, entryId) {
+    return updateQueue(id, (task) => {
+      if (!queuedReplies(task).some(entry => entry.id === entryId)) throw fail('Unknown queued reply.');
+      if (task.queueClaim === entryId) throw fail('This queued reply cannot be edited while its delivery is unresolved.');
+      if (task.queueEditing && task.queueEditing !== entryId) throw fail('Finish editing the current queued reply first.');
+      return task.queueEditing === entryId ? task : { ...task, queueEditing: entryId };
+    });
+  }
+
+  function cancelQueuedEdit(id, entryId) {
+    return updateQueue(id, task => task.queueEditing === entryId ? { ...task, queueEditing: null } : task);
+  }
+
+  function updateQueuedReply(id, entryId, prompt) {
+    const value = textOf(prompt, 'prompt', MAX_PROMPT_CHARS, true);
+    return updateQueue(id, (task) => {
+      const queue = queuedReplies(task);
+      if (!queue.some(entry => entry.id === entryId)) throw fail('Unknown queued reply.');
+      if (task.queueClaim === entryId) throw fail('This queued reply cannot be edited while its delivery is unresolved.');
+      if (task.queueEditing !== entryId) throw fail('Open this queued reply for editing first.');
+      return { ...task, queue: queue.map(entry => entry.id === entryId ? { ...entry, prompt: value } : entry), queueEditing: null };
+    });
+  }
+
+  function steerReply(id, { prompt, entryId } = {}) {
+    const task = get(id);
+    if (!task) throw fail('unknown task');
+    if (task.stage === 'completed') throw fail('Reopen the task before sending a reply.');
+    const queue = queuedReplies(task);
+    const queued = entryId !== undefined && entryId !== null;
+    const entry = queued ? queue.find(item => item.id === entryId)
+      : { id: randomUUID(), prompt: textOf(prompt, 'prompt', MAX_PROMPT_CHARS, true) };
+    if (!entry) throw fail('Unknown queued reply.');
+    if (queued && task.queueEditing === entry.id) throw fail('Finish editing this queued reply first.');
+    const worker = readWorker(task.workerId);
+    if (task.queueClaim || task.stage !== 'in_progress' || task.runs?.at?.(-1)?.status !== 'running'
+      || worker?.status !== 'running' || typeof workers?.steerReply !== 'function') {
+      return queued ? { task, delivery: 'retained' } : { task: queueReply(id, entry.prompt), delivery: 'queued' };
+    }
+    if (!queued && queue.length >= MAX_QUEUED_REPLIES) throw fail(`At most ${MAX_QUEUED_REPLIES} replies can be queued.`);
+    // Record the text and claim before sending anything to the worker. A crash
+    // during native delivery must not make timer recovery replay the reply.
+    updateQueue(id, current => ({ ...current, queue: queued ? queue : [...queue, entry], queueClaim: entry.id,
+      queueHold: current.queueHold ?? (requiresFullApproval(current, worker) ? 'approval' : null) }));
+    let delivery = 'steering';
+    function receipt(outcome) {
+      if (delivery !== 'steering') return;
+      delivery = outcome === 'confirmed' ? 'steered' : outcome === 'rejected' && !queued ? 'queued' : 'retained';
+      if (!get(id)) return;
+      updateQueue(id, current => {
+        if (current.queueClaim !== entry.id) return current;
+        if (outcome === 'uncertain') return { ...current, queueHold: 'uncertain' };
+        const pending = queuedReplies(current);
+        const remaining = outcome === 'confirmed' ? pending.filter(item => item.id !== entry.id) : pending;
+        return { ...current, queue: remaining, queueClaim: null, queueHold: remaining.length ? current.queueHold : null };
+      });
+    }
+    try {
+      const accepted = workers.steerReply(task.workerId, {
+        id: `board-reply-${entry.id}`, text: entry.prompt,
+        onDelivered: () => receipt('confirmed'),
+        onRejected: event => receipt(event?.mode === 'next-turn' ? 'rejected' : 'uncertain'),
+        onUncertain: () => receipt('uncertain'),
+      });
+      if (!accepted) receipt('rejected');
+    } catch {
+      receipt('uncertain');
+    }
+    return { task: get(id), delivery };
   }
 
   function remove(id) {
@@ -611,6 +685,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
         if (!resumable) throw fail('This task has no resumable worker session.');
         if (task.queueClaim || task.queueHold === 'uncertain') throw fail('Resolve the uncertain delivery before sending more replies.');
         if (queue[0]?.id !== queued.id) throw fail('Only the first queued reply can be sent.');
+        if (task.queueEditing === queued.id) throw fail('Finish editing this queued reply first.');
         if (requiresFullApproval(task, linked) && !queued.approved) throw fail('Full access requires approval.');
         reply = queue[0].prompt;
       }
@@ -729,7 +804,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       const queueHold = requiresFullApproval(current, worker) ? 'approval' : null;
       return current.queueHold === queueHold ? current : { ...current, queueHold };
     });
-    if (!queuedReplies(task).length || task.queueHold || inflight.has(id)) return task;
+    if (!queuedReplies(task).length || task.queueHold || inflight.has(id) || queuedReplies(task)[0]?.id === task.queueEditing) return task;
     const worker = readWorker(task.workerId);
     if (['running', 'parked'].includes(worker?.status)) return task;
     if (!hasResumableWorker(worker)) return holdQueue(id, 'unavailable');
@@ -756,6 +831,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       if (candidate.stage === 'completed' || (!running && !queuedReplies(candidate).length) || inflight.has(candidate.id)) continue;
       const task = sync(candidate.id);
       if (!task || !queuedReplies(task).length || task.queueHold || task.queueClaim) continue;
+      if (queuedReplies(task)[0]?.id === task.queueEditing) continue;
       const worker = readWorker(task.workerId);
       if (requiresFullApproval(task, worker)) holdQueue(task.id, 'approval');
       else if (['running', 'parked'].includes(worker?.status)) continue;
@@ -844,6 +920,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(next);
   }
 
-  return { create, update, list, get, remove, start, followup, queueReply, removeQueuedReply, sendQueuedReply, queuedReplyRequiresApproval,
+  return { create, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
+    updateQueuedReply, steerReply, sendQueuedReply, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

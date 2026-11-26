@@ -156,9 +156,10 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
         } else if (event.type === 'steer') {
           const receipt = deliveries.get(event.id);
           if (event.status === 'delivered' || event.status === 'failed') deliveries.delete(event.id);
-          if (event.status === 'delivered') {
-            try { receipt?.(); } catch { /* the mailbox still has the message */ }
-          }
+          try {
+            if (event.status === 'delivered') receipt?.onDelivered?.(event);
+            else if (event.status === 'failed') receipt?.onRejected?.(event);
+          } catch { /* the persisted message remains available */ }
         } else {
           if (event.type === 'account-usage' || event.type === 'account-limit') {
             input.onAccountEvent?.(event);
@@ -170,6 +171,10 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
     } finally {
       cancelledRace.dispose();
       active.delete(id);
+      for (const receipt of deliveries.values()) {
+        try { receipt.onUncertain?.(); } catch { /* the persisted message remains available */ }
+      }
+      deliveries.clear();
       if (outcome === null || input.signal?.aborted) driver.cancel?.();
     }
     const result = outcome.result && typeof outcome.result === 'object' ? outcome.result : {};
@@ -235,14 +240,17 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
       }
       return runner.cancel ? runner.cancel(id) : false;
     },
-    steer(id, { id: messageId, text, onDelivered }) {
+    steer(id, { id: messageId, text, onDelivered, onRejected, onUncertain }) {
       const entry = active.get(id);
       if (typeof entry?.driver.steer !== 'function' || entry.deliveries.has(messageId)) return false;
       try {
         if (entry.driver.steer({ id: messageId, text })?.ok !== true) return false;
-        entry.deliveries.set(messageId, onDelivered);
+        entry.deliveries.set(messageId, { onDelivered, onRejected, onUncertain });
         return true;
-      } catch { return false; }
+      } catch {
+        try { onUncertain?.(); } catch { /* the persisted message remains available */ }
+        return false;
+      }
     },
     activeRuns() {
       const own = [...active.keys()];

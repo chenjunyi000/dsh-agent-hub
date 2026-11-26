@@ -541,6 +541,35 @@ test('a full-access start is gated until an approval is approved and consumed', 
   assert.ok(f.approvals.get(pendingReply.body.pendingApproval.id).usedAt > 0);
 });
 
+test('board reply edits and steering are dispatched only for the addressed task', async () => {
+  const f = fixture();
+  f.tasks.seed({ id: 'task-board', stage: 'in_progress' });
+  const calls = [];
+  for (const method of ['beginQueuedEdit', 'updateQueuedReply', 'cancelQueuedEdit']) {
+    f.tasks[method] = (id, ...args) => {
+      calls.push([method, id, ...args]);
+      return f.tasks.get(id);
+    };
+  }
+  f.tasks.steerReply = (id, options) => {
+    calls.push(['steerReply', id, options.entryId ?? options.prompt]);
+    return { task: f.tasks.get(id), delivery: options.entryId ? 'retained' : 'steering' };
+  };
+  const call = (method, route, data) => f.handler(request(method, '/tasks/' + route, data));
+  const entry = { id: 'task-board', entryId: 'queue-entry' };
+  assert.equal((await call('POST', 'queue/edit', entry)).status, 200);
+  assert.equal((await call('PUT', 'queue', { ...entry, prompt: 'Edited reply' })).status, 200);
+  assert.equal((await call('DELETE', 'queue/edit', entry)).status, 200);
+  assert.equal((await call('POST', 'steer', { ...entry, prompt: 'Ambiguous' })).status, 400);
+  assert.equal((await call('POST', 'steer', { ...entry, id: 'unknown' })).status, 404);
+  assert.equal((await call('POST', 'steer', entry)).body.delivery, 'retained');
+  assert.equal((await call('POST', 'steer', { id: entry.id, prompt: 'Live note' })).body.delivery, 'steering');
+  assert.deepEqual(calls, [
+    ['beginQueuedEdit', entry.id, entry.entryId], ['updateQueuedReply', entry.id, entry.entryId, 'Edited reply'],
+    ['cancelQueuedEdit', entry.id, entry.entryId], ['steerReply', entry.id, entry.entryId], ['steerReply', entry.id, 'Live note'],
+  ]);
+});
+
 test('queued full-access replies consume approval only when admitting the current head', async () => {
   const f = fixture();
   const id = 'task-queue-approval';
