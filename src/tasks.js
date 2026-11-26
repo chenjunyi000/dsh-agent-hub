@@ -11,6 +11,7 @@
  * restarted instead of being archived.
  */
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { getAgent } from './catalog.js';
 import { permissionSupported } from './approvals.js';
 import { DEFAULT_PROVIDERS, resolveProviderId } from './providers.js';
@@ -226,6 +227,25 @@ function queuedReplies(task) {
   return queue.filter(entry => typeof entry?.id === 'string' && typeof entry?.prompt === 'string').slice(0, MAX_QUEUED_REPLIES);
 }
 
+function githubIssueOf(value) {
+  const number = value?.number;
+  const title = storedText(value?.title, MAX_TITLE_CHARS);
+  if (!Number.isSafeInteger(number) || number < 1 || !title || value.state !== 'open' || typeof value.url !== 'string' || value.url.length > 1024) return null;
+  try {
+    const url = new URL(value.url);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash
+      || !/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+$/.test(url.pathname)
+      || !url.pathname.endsWith(`/issues/${number}`)) return null;
+    return { number, title, url: url.href, state: 'open', updatedAt: storedText(value.updatedAt, 50) ?? '' };
+  } catch { return null; }
+}
+
+function issueProjectKey(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value)) return '';
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 function queuedPriority(value) {
   const id = storedText(value?.id, MAX_ID_CHARS);
   const workerId = storedText(value?.workerId, MAX_ID_CHARS);
@@ -243,6 +263,7 @@ function queuedPriority(value) {
 export function normalizeTask(input, now = Date.now()) {
   if (!isObject(input)) throw fail('task must be an object');
   const fields = resolveFields(input, { agent: DEFAULT_AGENT, model: DEFAULT_MODEL });
+  const githubIssue = githubIssueOf(input.githubIssue);
   const at = Number.isFinite(now) ? now : Date.now();
   const createdAt = Number.isFinite(input.createdAt) ? input.createdAt : at;
   return {
@@ -271,6 +292,7 @@ export function normalizeTask(input, now = Date.now()) {
     queueClaim: storedText(input.queueClaim, MAX_ID_CHARS),
     queueEditing: storedText(input.queueEditing, MAX_ID_CHARS),
     queuePriority: queuedPriority(input.queuePriority),
+    ...(githubIssue ? { githubIssue } : {}),
   };
 }
 
@@ -395,8 +417,16 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     if (!isObject(input)) throw fail('task must be an object');
     rejectUnknownFields(input, 'create');
     const fields = resolveFields(input, defaultsOf());
-    const at = clock();
-    const task = {
+    const task = newPendingTask(fields, clock());
+    const list = readAll();
+    list.push(task);
+    while (list.length > MAX_TASKS) list.shift();
+    writeAll(list);
+    return clone(task);
+  }
+
+  function newPendingTask(fields, at) {
+    return {
       id: newTaskId(),
       ...fields,
       stage: 'pending',
@@ -414,11 +444,45 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       queueEditing: null,
       queuePriority: null,
     };
+  }
+
+  function importGithubIssues(cwd, issues, { refresh = false } = {}) {
+    const project = issueProjectKey(cwd);
+    if (!project || !Array.isArray(issues) || issues.length === 0 || issues.length > 50) throw fail('请选择要导入的 GitHub 问题。');
     const list = readAll();
-    list.push(task);
-    while (list.length > MAX_TASKS) list.shift();
-    writeAll(list);
-    return clone(task);
+    const linked = new Map(list.filter(task => typeof task.githubIssue?.url === 'string' && issueProjectKey(task.cwd) === project)
+      .map(task => [task.githubIssue.url.toLowerCase(), task]));
+    const defaults = defaultsOf();
+    const at = clock();
+    const created = [], updated = [], skipped = [];
+    for (const issue of issues) {
+      const source = githubIssueOf(issue);
+      if (!source) throw fail('GitHub 问题信息不可用。');
+      const key = source.url.toLowerCase();
+      const previous = linked.get(key);
+      const suffix = `GitHub issue: ${source.url}`;
+      const body = typeof issue.body === 'string' ? issue.body.replace(/\0/g, '').trim() : '';
+      const description = body ? `${body.slice(0, MAX_DESCRIPTION_CHARS - suffix.length - 2).trimEnd()}\n\n${suffix}` : suffix;
+      if (refresh) {
+        if (!previous || previous.stage !== 'pending' || previous.workerId || previous.startedAt || previous.runs?.length) {
+          throw fail('只有尚未启动的已导入任务可以同步。');
+        }
+        const next = { ...previous, title: source.title, description, githubIssue: source, updatedAt: at };
+        list[list.indexOf(previous)] = next;
+        linked.set(key, next);
+        updated.push(next);
+      } else if (previous) skipped.push(previous.id);
+      else {
+        const fields = resolveFields({ cwd, title: source.title, description, approval: 'ask' }, defaults);
+        const task = { ...newPendingTask(fields, at), githubIssue: source };
+        list.push(task);
+        linked.set(key, task);
+        created.push(task);
+      }
+    }
+    if (list.length > MAX_TASKS) throw fail('看板已达到任务数量上限，请腾出空间后再导入。');
+    if (created.length || updated.length) writeAll(list);
+    return clone({ created, updated, skipped });
   }
 
   function update(id, patch) {
@@ -1056,7 +1120,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(next);
   }
 
-  return { create, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
+  return { create, importGithubIssues, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
     updateQueuedReply, reorderQueue, steerReply, sendQueuedReply, sendQueuedNow, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

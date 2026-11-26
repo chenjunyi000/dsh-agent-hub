@@ -112,6 +112,51 @@ test('task file mentions resolve project and task worktree scope on the server',
   assert.equal((await find({ taskId: 'draft' })).status, 404);
 });
 
+test('GitHub issues import atomically into an approved workspace and refresh only before starting', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'checked-out-project');
+  const repoUrl = 'https://github.com/fixture-labs/board-issues';
+  const issue = number => ({ number, title: `Issue ${number}`, body: 'Fixture issue body',
+    state: 'open', url: `${repoUrl}/issues/${number}`, updatedAt: '2026-11-27T01:00:00Z' });
+  const calls = [];
+  let issues = [issue(41), issue(42)];
+  const tasks = createTasks({ store });
+  const boardGithub = {
+    status: cwd => { calls.push(['status', cwd]); return { repo: { url: repoUrl }, authenticated: true }; },
+    list: (cwd, filters) => { calls.push(['list', cwd, filters]); return issues; },
+    read: (cwd, numbers, options) => { calls.push(['read', cwd, numbers, options]); return numbers.map(number => issues.find(row => row.number === number)); },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, boardGithub, workspaceRoots: () => [project] });
+  const browse = (route, projectPath, options = {}) => handle(request('GET', '/tasks/github/' + route, {}, new URLSearchParams({ projectPath, ...options })));
+  const save = (numbers, options = {}) => handle(request('POST', '/tasks/github/import', { projectPath: project, repoUrl, numbers, ...options }));
+  assert.equal((await browse('status', dir)).status, 404);
+  assert.equal((await save([41], { projectPath: dir })).status, 404);
+  assert.deepEqual(calls, []);
+  assert.equal((await browse('status', project)).body.status.authenticated, true);
+  assert.equal((await browse('issues', project, { mine: '1', label: 'docs', query: 'guide', repoUrl })).body.issues.length, 2);
+  assert.deepEqual(calls.at(-1), ['list', project, { mine: true, label: 'docs', query: 'guide', repoUrl }]);
+  assert.equal((await save([41, 99])).status, 400);
+  assert.deepEqual(tasks.list(), [], 'an invalid issue does not leave a partial batch');
+  const { created } = (await save([41, 42])).body;
+  assert.deepEqual(created.map(task => [task.githubIssue.number, task.stage, task.workerId, task.cwd]),
+    [[41, 'pending', null, project], [42, 'pending', null, project]]);
+  assert.match(created[0].description, /Fixture issue body\n\nGitHub issue: https:\/\/github\.com\//);
+  assert.deepEqual((await save([41, 42])).body.skipped, created.map(task => task.id));
+  assert.equal((await browse('issues', project)).body.linked.length, 2);
+  issues = [{ ...issue(41), title: 'Changed issue', body: 'Changed body' }, issue(42)];
+  const synced = (await save([41], { refresh: true })).body.updated[0];
+  assert.equal(synced.id, created[0].id);
+  assert.equal(synced.title, 'Changed issue');
+  assert.match(synced.description, /^Changed body/);
+  tasks.settle(synced.id);
+  assert.equal((await save([41], { refresh: true })).status, 400);
+  const reopened = createTasks({ store });
+  assert.equal(reopened.get(synced.id).githubIssue.url, issue(41).url);
+  assert.equal(reopened.list().length, 2);
+});
+
 test('Codex account quota and confirmed resets are scoped to the selected login', async (t) => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

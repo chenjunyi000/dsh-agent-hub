@@ -142,6 +142,7 @@ export function createRouteHandler({
   tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, usageActivity, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, sessionExport, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   workspaceRoots = () => [],
+  boardGithub,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
 } = {}) {
@@ -150,6 +151,10 @@ export function createRouteHandler({
   const missing = (label, plural = true) => fail(500, 'INTERNAL', `${label} ${plural ? 'are' : 'is'} unavailable`);
   const methodNotAllowed = (method) => fail(405, 'METHOD_NOT_ALLOWED', `${method} is not supported`);
   const idIn = (body) => (typeof body.id === 'string' && body.id.trim().length > 0 ? body.id.trim() : '');
+  const registeredProject = value => {
+    const key = taskProjectPathKey(value);
+    return key ? attempt(workspaceRoots, []).find(root => taskProjectPathKey(root) === key) : null;
+  };
   const codexPreferenceWrites = new Map();
   const resumingArchitectRuns = new Set();
   const startingArchitectDrafts = new Set();
@@ -790,6 +795,17 @@ export function createRouteHandler({
           if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
           return result(200, { ok: true, tasks: tasks.list(options) });
         }
+        if (pathname === '/tasks/github/status' || pathname === '/tasks/github/issues') {
+          if (!boardGithub || !tasks) return missing('GitHub issue import', false);
+          const cwd = registeredProject(query.get('projectPath'));
+          if (!cwd) return fail(404, 'NOT_FOUND', '请选择已登记的项目。');
+          if (pathname.endsWith('/status')) return result(200, { ok: true, status: await boardGithub.status(cwd) });
+          const issues = await boardGithub.list(cwd, { mine: query.get('mine') === '1', label: query.get('label'), query: query.get('query'), repoUrl: query.get('repoUrl') ?? undefined });
+          const linked = tasks.list({ limit: 200 }).filter(task => task.githubIssue && taskProjectPathKey(task.cwd) === taskProjectPathKey(cwd))
+            .map(task => ({ url: task.githubIssue.url, title: task.githubIssue.title, updatedAt: task.githubIssue.updatedAt,
+              canRefresh: task.stage === 'pending' && !task.workerId && !task.startedAt && !task.runs?.length }));
+          return result(200, { ok: true, issues, linked });
+        }
         if (pathname === '/tasks/files') {
           if (!tasks) return missing('tasks');
           const taskId = query.get('taskId');
@@ -1205,6 +1221,19 @@ export function createRouteHandler({
         if (method !== 'POST') return methodNotAllowed(method);
         const task = tasks.create(pickFields(body, TASK_FIELDS));
         return result(200, { ok: true, task });
+      }
+
+      if (pathname === '/tasks/github/import') {
+        if (!boardGithub || !tasks) return missing('GitHub issue import', false);
+        if (method !== 'POST') return methodNotAllowed(method);
+        const cwd = registeredProject(body.projectPath);
+        if (!cwd) return fail(404, 'NOT_FOUND', '请选择已登记的项目。');
+        if (typeof body.repoUrl !== 'string' || !body.repoUrl || body.repoUrl.length > 1024
+          || (body.refresh === true && (!Array.isArray(body.numbers) || body.numbers.length !== 1))) {
+          return fail(400, 'INVALID_BODY', '请选择要导入的 GitHub 问题。');
+        }
+        const issues = await boardGithub.read(cwd, body.numbers, { repoUrl: body.repoUrl });
+        return result(200, { ok: true, ...tasks.importGithubIssues(cwd, issues, { refresh: body.refresh === true }) });
       }
 
       if (pathname === '/tasks/steer') {
