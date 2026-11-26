@@ -521,6 +521,24 @@ test('a full-access start is gated until an approval is approved and consumed', 
   assert.ok(regated.body.pendingApproval);
   assert.notEqual(regated.body.pendingApproval.id, gated.body.pendingApproval.id);
   assert.equal(f.tasks.calls.start.length, 1);
+
+  // Task replies must use the same full-access admission gate as Start.
+  const replies = [];
+  f.tasks.followup = (taskId, prompt, options) => {
+    replies.push({ taskId, prompt, options });
+    return f.tasks.get(taskId);
+  };
+  assert.equal((await f.handler(request('POST', '/tasks/followup', { id, prompt: ' ' }))).status, 400);
+  const pendingReply = await f.handler(request('POST', '/tasks/followup', { id, prompt: 'Check the result' }));
+  assert.equal(pendingReply.body.pendingApproval.id, regated.body.pendingApproval.id);
+  assert.deepEqual(replies, []);
+  await f.handler(request('POST', '/approvals/decide', {
+    id: pendingReply.body.pendingApproval.id, decision: 'approved',
+  }));
+  const reply = await f.handler(request('POST', '/tasks/followup', { id, prompt: 'Check the result' }));
+  assert.equal(reply.status, 200);
+  assert.deepEqual(replies, [{ taskId: id, prompt: 'Check the result', options: { wait: false } }]);
+  assert.ok(f.approvals.get(pendingReply.body.pendingApproval.id).usedAt > 0);
 });
 
 test('task sync/settle/reopen/stop hit the board and reject unknown ids', async () => {

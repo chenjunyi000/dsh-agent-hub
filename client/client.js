@@ -935,6 +935,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-run-state.is-failed{color:var(--ah-danger)}
 .ah-board-run-out,.ah-board-live{margin:0;max-height:160px;overflow:auto;color:var(--ah-muted);font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .ah-board-live{padding:7px 8px;border:1px solid var(--ah-line-2);border-radius:8px;background:var(--ah-card)}
+.ah-board-reply{display:grid;gap:7px;margin-top:8px;padding:9px;border:1px solid var(--ah-line-2);border-radius:10px;background:var(--ah-card-inner)}
+.ah-board-reply .ah-textarea{min-height:66px}
+.ah-board-reply>.ah-btn{justify-self:end}
 .ah-board-dialog-wrap{position:fixed;inset:0;z-index:1320;display:flex;align-items:center;justify-content:center;padding:22px;background:color-mix(in srgb,var(--ah-page) 60%,transparent);backdrop-filter:blur(2px)}
 .ah-board-dialog{display:flex;flex-direction:column;gap:10px;width:min(520px,100%);max-height:min(88vh,760px);overflow:auto;padding:16px 18px 14px;border:1px solid var(--ah-line-2);border-radius:14px;background:var(--ah-glass);box-shadow:var(--ah-shadow-pop);backdrop-filter:blur(18px)}
 .ah-board-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -6248,9 +6251,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : null);
     }
 
-    function BoardDetail({ task, agent, worker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, onClose, onStart, onStop, onSettle, onReopen, onDelete }) {
+    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply }) {
+      const [storedWorker, setStoredWorker] = useState(null);
+      useEffect(() => {
+        if (overviewWorker || !task.workerId) return undefined;
+        const controller = new AbortController();
+        void api(`/workers/read?id=${encodeURIComponent(task.workerId)}`, { signal: controller.signal }).then(answer => {
+          if (!controller.signal.aborted) setStoredWorker(answer.worker ?? null);
+        }).catch(() => {});
+        return () => controller.abort();
+      }, [overviewWorker, task.workerId, task.updatedAt]);
+      const worker = overviewWorker ?? (storedWorker?.id === task.workerId ? storedWorker : null);
       const runs = Array.isArray(task.runs) ? task.runs : [];
       const live = boardLiveRun(task);
+      const workerBusy = ['running', 'parked'].includes(worker?.status);
+      const replyAvailable = task.stage !== 'completed' && (task.stage === 'pending' || Boolean(worker?.sessionId));
+      const replyLocked = busy || live || workerBusy;
       const stage = BOARD_STAGES.find((item) => item.id === task.stage);
       const primary = task.stage === 'completed'
         ? h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => onReopen(task) }, '重新打开')
@@ -6267,7 +6283,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             h('span', { className: 'ah-board-stage-dot' }),
             stage?.label ?? task.stage),
           h('span', { className: 'ah-board-detail-tools' },
-            h('button', { type: 'button', className: 'ah-icon-btn', ref: editRef, disabled: busy || live || ['running', 'parked'].includes(worker?.status),
+            h('button', { type: 'button', className: 'ah-icon-btn', ref: editRef, disabled: replyLocked,
               onClick: () => onEdit?.(task), 'aria-label': '编辑任务详情', title: '编辑任务详情' }, icons.editPrompt),
             h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务详情' }, icons.close))),
         h('h2', { className: 'ah-board-detail-title' }, task.title || '（未命名任务）'),
@@ -6319,7 +6335,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               h('b', null, turn.role === 'user' ? '你' : (worker.name || '工作智能体')),
               h('p', null, clip(turn.text, 1200)))),
               worker.liveOutput ? h('pre', { className: 'ah-board-live' }, clip(worker.liveOutput, 800)) : null)
-            : h('div', { className: 'ah-board-detail-empty' }, '还没有常驻工作智能体 · 启动任务后会创建')));
+            : h('div', { className: 'ah-board-detail-empty' }, '还没有常驻工作智能体 · 启动任务后会创建'),
+          replyAvailable && onReply ? h('form', {
+            className: 'ah-board-reply', onSubmit: event => {
+              event.preventDefault();
+              if (!replyLocked && draft.trim()) onReply(task, draft.trim());
+            },
+          }, h(BoardDescription, {
+            label: '任务回复', value: draft, onChange: value => onDraft(task.id, value),
+            source: `/tasks/files?taskId=${encodeURIComponent(task.id)}`,
+            placeholder: task.stage === 'pending' ? '发送回复将启动任务' : '继续向工作智能体提问…',
+            readOnly: replyLocked, maxLength: 20000,
+          }), h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: replyLocked || !draft.trim() }, '发送回复')) : null));
     }
 
     let boardMentionId = 0;
@@ -6340,7 +6367,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return query.length <= 256 ? { start, end, query } : null;
     }
 
-    function BoardDescription({ value, readOnly, source, onChange }) {
+    function BoardDescription({ value, readOnly, source, onChange, label = '描述', placeholder = '描述就是工作智能体的提示词；启动前必须填写。', maxLength }) {
       const input = useRef(null);
       const listRef = useRef(null);
       const id = useRef('');
@@ -6389,6 +6416,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const suffix = node.value.slice(current.end);
         const insertion = /^\s/.test(suffix) ? reference : reference + ' ';
         const next = node.value.slice(0, current.start) + insertion + suffix;
+        if (maxLength && next.length > maxLength) return;
         dismissed.current = next;
         restoreCaret.current = current.start + reference.length + 1;
         setToken(null);
@@ -6415,10 +6443,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       };
 
       return h('div', { className: 'ah-board-field' },
-        h('label', { htmlFor: `${id.current}-input` }, '描述'),
+        h('label', { htmlFor: `${id.current}-input` }, label),
         h('textarea', {
           id: `${id.current}-input`, className: 'ah-textarea', ref: input, value,
-          readOnly, placeholder: '描述就是工作智能体的提示词；启动前必须填写。',
+          readOnly, placeholder, maxLength,
           'aria-description': source ? '输入 @ 搜索项目文件。' : undefined,
           ...(path ? { role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': true, 'aria-controls': id.current,
             'aria-activedescendant': files.length ? optionId(files[active] ? active : 0) : undefined } : {}),
@@ -6789,6 +6817,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [edit, setEdit] = useState(null);
       const editRef = useRef(null);
       const restoreEditFocus = useRef(false);
+      const [replyDrafts, setReplyDrafts] = useState({});
       const [draft, setDraft] = useState({
         title: '',
         description: '',
@@ -6876,21 +6905,27 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }
       }, []);
 
-      const start = (task) => {
+      const changeReply = (id, value) => setReplyDrafts(previous => ({ ...previous, [id]: value }));
+      const startOrReply = (task, prompt = null) => {
+        const reply = prompt !== null;
+        if (reply && busy) return;
         selectTask(task.id);
-        return act(`start:${task.id}`, async () => {
+        return act(`${reply ? 'reply' : 'start'}:${task.id}`, async () => {
           setNotice(null);
-          const answer = await api('/tasks/start', { method: 'POST', body: { id: task.id, wait: false } });
+          const answer = await api(reply ? '/tasks/followup' : '/tasks/start', {
+            method: 'POST', body: { id: task.id, wait: false, ...(reply ? { prompt } : {}) },
+          });
           if (answer?.pendingApproval) {
             setNotice({
               taskId: task.id,
               title: `“${clip(task.title, 40)}”需要审批`,
-              detail: `${answer.pendingApproval.summary ?? '完全访问任务'} · 批准后再启动。`,
+              detail: `${answer.pendingApproval.summary ?? '完全访问任务'} · 批准后${reply ? '重新发送回复' : '再启动'}。`,
             });
-          }
+          } else if (reply) changeReply(task.id, '');
           await reload();
         });
       };
+      const start = task => startOrReply(task);
 
       const stop = (task) => act(`stop:${task.id}`, async () => {
         await api('/tasks/stop', { method: 'POST', body: { id: task.id } });
@@ -7046,6 +7081,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 : panel === 'messages' ? h(TeamMessagesSection, { overview: panelOverview })
                   : h(ArchitectPanel, { overview: panelOverview }))
           : selected ? h(BoardDetail, {
+            key: selected.id,
             task: selected,
             agent: agents.find((item) => item.id === selected.agent) ?? null,
             worker: workers.find((item) => item.id === selected.workerId) ?? null,
@@ -7056,6 +7092,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             notice: notice && notice.taskId === selected.id ? notice : null,
             editRef,
             onEdit: openEdit,
+            draft: replyDrafts[selected.id] ?? '',
+            onDraft: changeReply,
+            onReply: startOrReply,
             onClose: () => setSelectedId(null),
             onStart: start,
             onStop: stop,

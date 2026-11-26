@@ -114,7 +114,7 @@ Grok Build 和 Hermes Agent 已接入斜杠菜单。Grok 的私有技能和只�
 
 Command Code 项目命令已通过 Windows 安装版斜杠补全及真实 ACP 派发，原生展开命令模板和单行参数。Cline 3.0.75 的真实 ACP 实测未公布目录，收到的斜杠文本进入普通推理。见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
-当前工作区实测 1657 项测试，1654 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 176 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+当前工作区实测 1658 项测试，1655 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 176 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 
@@ -467,7 +467,7 @@ node tools/preview/serve.mjs        # http://127.0.0.1:4173/
 - 提供方页每一行都带一整条能力标签，密度很高；不确定原版是否这样。
 - 「主导指导」这个译法没有对照原版文案。
 
-看板项目筛选已接入宿主工作区，支持按名称和路径搜索、按项目展示各列数量和创建任务。任务详情支持编辑标题和描述，运行时禁用。新建和编辑描述支持输入 `@` 提及项目或工作树文件。评论、GitHub 导入、原生 Agent Teams roster 注册以及 DSH 外壳（侧栏、Changes inspector、终端）仍需单独核对。后台 worker 审查的后续进展见上条。
+看板项目筛选已接入宿主工作区，支持按名称和路径搜索、按项目展示各列数量和创建任务。任务详情支持编辑标题和描述，运行时禁用。新建和编辑描述支持输入 `@` 提及项目或工作树文件。看板已支持自定义首条消息和向空闲工作智能体回复，运行时排队与插话、GitHub 导入、原生 Agent Teams roster 注册以及 DSH 外壳（侧栏、Changes inspector、终端）仍需单独核对。后台 worker 审查的后续进展见上条。
 
 ## 8. 建议的下一步
 
@@ -480,4 +480,4 @@ node tools/preview/serve.mjs        # http://127.0.0.1:4173/
 
 正式桌面已验证 Claude、OpenCode ACP、Pi RPC 和 Codex app-server 命令审批的拒绝与允许一次。Claude 快照重放去重及各 CLI 的审批日志与文件核对，见 [ENGINE.md §8.2](./ENGINE.md#82-桌面验收记录) 第 9 项和 §9。
 
-最近一次全量结果为 `npm test` **1657 项，1654 通过，0 失败，3 跳过**，`npm run check` **176 个文件**通过。
+最近一次全量结果为 `npm test` **1658 项，1655 通过，0 失败，3 跳过**，`npm run check` **176 个文件**通过。

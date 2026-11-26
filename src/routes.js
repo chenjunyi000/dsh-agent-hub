@@ -9,7 +9,7 @@
 import path from 'node:path';
 import { architectDraftDestination } from './architect.js';
 import { CATALOG, publicAgent } from './catalog.js';
-import { PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
+import { MAX_PROMPT_CHARS, PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
 import { providerRows } from './providers.js';
 import { modelHealthClear } from './model-health.js';
 import { searchTaskFiles } from './task-file-search.js';
@@ -1207,12 +1207,18 @@ export function createRouteHandler({
         return result(200, { ok: true, task });
       }
 
-      if (pathname === '/tasks/start') {
+      if (pathname === '/tasks/start' || pathname === '/tasks/followup') {
         if (!tasks) return missing('tasks');
+        const reply = pathname === '/tasks/followup';
+        if (reply && method !== 'POST') return methodNotAllowed(method);
         const id = idIn(body);
         if (!id) return fail(400, 'INVALID_BODY', 'id is required');
         const task = tasks.get(id);
         if (!task) return fail(404, 'NOT_FOUND', 'unknown task');
+        if (reply && (typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.trim().length > MAX_PROMPT_CHARS)) {
+          return fail(400, 'INVALID_BODY', '任务回复为空或超出长度限制。');
+        }
+        if (reply && task.stage === 'completed') return fail(409, 'CONFLICT', '请先重新打开任务。');
         // A full-access task is a real gate: nothing starts until a user has
         // approved (and the approval is redeemed exactly once).
         if (task.approval === 'full') {
@@ -1233,7 +1239,7 @@ export function createRouteHandler({
         const options = {};
         if (typeof body.wait === 'boolean') options.wait = body.wait;
         if (body.timeout_seconds !== undefined) options.timeoutSeconds = body.timeout_seconds;
-        const started = await tasks.start(task.id, options);
+        const started = reply ? await tasks.followup(task.id, body.prompt, { wait: false, ...options }) : await tasks.start(task.id, options);
         return result(200, { ok: true, task: started });
       }
 

@@ -507,7 +507,10 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(next);
   }
 
-  async function start(id, options = {}) {
+  const start = (id, options) => run(id, options, null);
+  const followup = (id, prompt, options) => run(id, options, textOf(prompt, 'prompt', MAX_PROMPT_CHARS, true));
+
+  async function run(id, options = {}, reply) {
     const { wait = true, timeoutSeconds, signal, exec } = isObject(options) ? options : {};
     if (!workers || typeof workers.start !== 'function') throw fail('workers are not available');
     const list = readAll();
@@ -517,8 +520,14 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     if (inflight.has(task.id)) throw fail('task is already running');
     const linked = readWorker(task.workerId);
     if (linked && ['running', 'parked'].includes(linked.status)) throw fail('task is already running');
-    const description = typeof task.description === 'string' ? task.description.trim() : '';
-    if (description.length === 0) throw fail('task description is required to start');
+    const isReply = reply !== null;
+    const resumable = Boolean(task.workerId && typeof linked?.sessionId === 'string' && linked.sessionId
+      && (isReply || linked.status === 'idle'));
+    if (isReply) {
+      if (task.stage === 'completed') throw fail('Reopen the task before sending a reply.');
+      if (task.runs?.at?.(-1)?.status === 'running') throw fail('task is already running');
+      if (!resumable && task.stage !== 'pending') throw fail('This task has no resumable worker session.');
+    } else if (typeof task.description !== 'string' || !task.description.trim()) throw fail('task description is required to start');
     const agentEntry = getAgent(task.agent);
     const adapter = agentEntry?.adapter ?? task.agent;
     if (task.approval !== 'ask' && !permissionSupported(adapter)) {
@@ -527,7 +536,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     const cwd = cwdFor(task);
 
     const at = clock();
-    const prompt = promptOf(task);
+    const prompt = reply ?? promptOf(task);
     const run = {
       workerId: task.workerId ?? null,
       startedAt: at,
@@ -549,14 +558,6 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     // Persist the running state before any worker turn is awaited.
     writeAll(list);
     inflight.add(task.id);
-
-    const resumable = Boolean(
-      task.workerId
-      && linked
-      && linked.status === 'idle'
-      && typeof linked.sessionId === 'string'
-      && linked.sessionId.length > 0,
-    );
 
     let result;
     try {
@@ -619,7 +620,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     if (index < 0) return null;
     const task = list[index];
     const unchanged = clone(task);
-    if (task.stage !== 'in_progress' || !task.workerId) return unchanged;
+    if (task.stage !== 'in_progress' || !task.workerId || inflight.has(task.id)) return unchanged;
     const worker = readWorker(task.workerId);
     if (!worker) return unchanged;
     if (!['idle', 'failed', 'cancelled'].includes(worker.status)) return unchanged;
@@ -688,5 +689,5 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(next);
   }
 
-  return { create, update, list, get, remove, start, sync, settle, reopen, stop };
+  return { create, update, list, get, remove, start, followup, sync, settle, reopen, stop };
 }

@@ -485,6 +485,42 @@ test('task details are captured for the next run and immutable while it is runni
   assert.equal(tasks.update(task.id, { description: '' }).description, '');
 });
 
+test('task replies preserve the worker and wait for admission before settling', async () => {
+  const { tasks, calls, state } = fixture();
+  const task = tasks.create({ title: 'Board comments', description: 'Original task description' });
+  state.output = 'Prior output';
+  const first = await tasks.followup(task.id, ' Custom first message ');
+  assert.equal(first.stage, 'review');
+  assert.equal(first.description, task.description);
+  assert.equal(calls.start[0].prompt, 'Custom first message');
+
+  const gate = Promise.withResolvers();
+  state.gate = gate.promise;
+  const pending = tasks.followup(task.id, ' Next message ', { wait: false });
+  try {
+    const interim = tasks.sync(task.id);
+    assert.equal(interim.stage, 'in_progress');
+    assert.equal(interim.runs.at(-1).status, 'running');
+    assert.equal(interim.runs.at(-1).outputPreview, '');
+    await assert.rejects(tasks.followup(task.id, 'Duplicate message'), /already running/);
+  } finally {
+    gate.resolve();
+  }
+  const admitted = await pending;
+  assert.equal(admitted.workerId, first.workerId);
+  assert.equal(admitted.sessionId, first.sessionId);
+  assert.equal(calls.followup.length, 1);
+  assert.equal(calls.followup[0].prompt, 'Next message');
+
+  Object.assign(state.records.get(first.workerId), { status: 'idle', lastOutput: 'Reply output' });
+  const finished = tasks.sync(task.id);
+  assert.equal(finished.stage, 'review');
+  assert.deepEqual(finished.runs.map(run => run.outputPreview), ['Prior output', 'Reply output']);
+  tasks.settle(task.id);
+  await assert.rejects(tasks.followup(task.id, 'Too late'), /Reopen the task/);
+  assert.equal(calls.followup.length, 1);
+});
+
 test('start refuses empty descriptions and concurrent runs', async () => {
   const { tasks, calls, state } = fixture();
   const blank = tasks.create({ title: 'Blank' });
