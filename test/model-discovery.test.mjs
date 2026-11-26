@@ -620,6 +620,27 @@ test('cold Claude command discovery waits for its initialize reply and declines 
   assert.deepEqual(await models.readClaudeCommands({ cwd: '/project', connection: { executable: 'named-claude' } }), ['/project:brief', '/brief']);
 });
 
+for (const family of ['glm', 'mimo']) {
+  test(`${family} command discovery uses its provider settings without credential-bearing environment or hooks`, async () => {
+    const cluster = 'https://token-plan-sgp.xiaomimimo.com/anthropic';
+    const store = makeStore({ providers: [{ id: 'mimo', baseUrl: cluster }] });
+    const script = scriptedSpawn({ claude: () => ({ onWrite(line, emit) {
+      const request = JSON.parse(line);
+      emit({ type: 'control_response', response: { request_id: request.request_id, subtype: 'success', response: { commands: ['review'] } } });
+    } }) });
+    const models = makeDiscovery({ store, spawnProcess(command, args, options) {
+      assert.equal(args[args.indexOf('--setting-sources') + 1], '');
+      const settings = JSON.parse(args.at(-1));
+      assert.equal(settings.disableAllHooks, true);
+      assert.ok(family === 'mimo' ? settings.env.ANTHROPIC_BASE_URL === cluster : settings.env.ANTHROPIC_BASE_URL.includes('z.ai'));
+      for (const key of ['CLAUDECODE', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ZAI_API_KEY', 'MIMO_API_KEY',
+        'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY']) assert.ok(options.envRemove.includes(key));
+      return script.spawnProcess(command, args, options);
+    } });
+    assert.deepEqual(await models.readClaudeCommands({ cwd: '/project' }, family), ['/review']);
+  });
+}
+
 test('claude: the exact initialize request is written to stdin', async () => {
   const writes = [];
   const plan = {

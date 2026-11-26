@@ -123,11 +123,17 @@ const SHARED_BLANKED = Object.freeze({
   CLAUDE_CODE_USE_FOUNDRY: '',
 });
 
-function settingsPayload(family, endpoint) {
+function settingsPayload(family, endpoint, disableAllHooks = false) {
   const env = family === 'glm'
     ? { ANTHROPIC_BASE_URL: endpoint, ...SHARED_BLANKED, ANTHROPIC_DEFAULT_SONNET_MODEL: GLM_DEFAULT_MODEL, ANTHROPIC_DEFAULT_OPUS_MODEL: GLM_DEFAULT_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL: GLM_HAIKU_MODEL, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' }
     : { ANTHROPIC_BASE_URL: endpoint, ...SHARED_BLANKED, ANTHROPIC_DEFAULT_SONNET_MODEL: MIMO_DEFAULT_MODEL, ANTHROPIC_DEFAULT_OPUS_MODEL: MIMO_DEFAULT_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL: MIMO_FAST_MODEL, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
-  return JSON.stringify({ env });
+  return JSON.stringify(disableAllHooks ? { env, disableAllHooks: true } : { env });
+}
+
+/** Command metadata needs provider-specific settings but no account credentials. */
+export function familyDiscoverySettings(family, endpoint) {
+  const url = family === 'glm' ? GLM_ENDPOINT : resolveMimoEndpoint(endpoint);
+  return ['--setting-sources', '', '--settings', settingsPayload(family, url, true)];
 }
 
 /**

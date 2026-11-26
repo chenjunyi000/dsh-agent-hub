@@ -32,6 +32,8 @@
  *
  * Only `createModelDiscovery` is exported; the spawn/exec defaults stay internal.
  */
+import { familyDiscoverySettings } from './claude-family.js';
+import { normalizeProviders } from './providers.js';
 import { slashCommandNames } from './slash-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -323,7 +325,11 @@ async function defaultSpawnProcess(command, args, spawnOptions = {}) {
   if (extraEnv || (removedEnv && removedEnv.length > 0)) {
     childEnv = { ...process.env, ...(extraEnv ?? {}) };
     // Only fixed probe variables; a removed host variable must not leak in.
-    for (const name of removedEnv ?? []) delete childEnv[name];
+    for (const name of removedEnv ?? []) {
+      if (process.platform === 'win32') {
+        for (const key of Object.keys(childEnv)) if (key.toUpperCase() === name.toUpperCase()) delete childEnv[key];
+      } else delete childEnv[name];
+    }
   }
   // The child inherits this process's environment unless something is added or
   // taken out, as before; what the launch implies is applied on top.
@@ -1268,12 +1274,18 @@ export function createModelDiscovery(options = {}) {
     });
   }
 
-  async function readClaudeCommands({ cwd, connection }) {
-    if (!cwd) return null;
-    const executable = connection?.executable ?? pathOfProbe('claude') ?? 'claude';
-    const args = [...CLAUDE_STREAM_ARGS, ...(connection?.args ?? []), '--settings', '{"disableAllHooks":true}'];
-    const result = await probing.run({ harness: 'claude', executable }, () => exchangeClaude(executable, args,
-      { cwd, env: connection?.env, envRemove: ['CLAUDECODE'] }, (data) => {
+  async function readClaudeCommands({ cwd, connection }, harness = 'claude') {
+    if (!cwd || !['claude', 'glm', 'mimo'].includes(harness)) return null;
+    const executable = connection?.executable ?? pathOfProbe(harness) ?? pathOfProbe('claude') ?? 'claude';
+    const family = harness !== 'claude';
+    const endpoint = harness === 'mimo' ? normalizeProviders(store?.get?.()?.providers).find((row) => row.id === 'mimo')?.baseUrl : null;
+    const settings = family ? familyDiscoverySettings(harness, endpoint) : ['--settings', '{"disableAllHooks":true}'];
+    const args = [...CLAUDE_STREAM_ARGS, ...(connection?.args ?? []), ...settings];
+    const envRemove = ['CLAUDECODE'];
+    if (family) envRemove.push('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ZAI_API_KEY',
+      'MIMO_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY');
+    const result = await probing.run({ harness, executable }, () => exchangeClaude(executable, args,
+      { cwd, env: connection?.env, envRemove }, (data) => {
         const entries = data?.commands ?? data?.slash_commands;
         return Array.isArray(entries) ? { commands: slashCommandNames(entries) } : { error: 'Missing command catalog' };
       }));
