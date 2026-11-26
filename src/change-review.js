@@ -25,13 +25,18 @@ function evidenceJson(value) {
     .replace(/[\u0085\u2028\u2029]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
-function reviewDraft(path, patch, truncated) {
-  return INSTRUCTIONS + '\n\n' + (truncated ? '补丁只包含已保存的部分内容。\n\n' : '') +
+function snapshotNotice({ snapshotConcurrent, snapshotIncomplete }) {
+  return (snapshotConcurrent ? '该回合与其他写入存在重叠，改动归属可能不确定。\n\n' : '') +
+    (snapshotIncomplete ? '该回合的改动记录不完整，审查结论应限于已保存的证据。\n\n' : '');
+}
+
+function reviewDraft(path, patch, truncated, notice) {
+  return INSTRUCTIONS + '\n\n' + notice + (truncated ? '补丁只包含已保存的部分内容。\n\n' : '') +
     '```json\n' + evidenceJson({ path, truncated, patch }) + '\n```';
 }
 
-function boundedDraft(path, patch, alreadyTruncated) {
-  const draft = reviewDraft(path, patch, alreadyTruncated);
+function boundedDraft(path, patch, alreadyTruncated, notice) {
+  const draft = reviewDraft(path, patch, alreadyTruncated, notice);
   if (draft.length <= MAX_DRAFT_CHARS) return { draft, truncated: alreadyTruncated };
   let start = 0;
   let end = Math.min(patch.length, MAX_DRAFT_CHARS);
@@ -39,7 +44,7 @@ function boundedDraft(path, patch, alreadyTruncated) {
   while (start <= end) {
     const length = Math.floor((start + end) / 2);
     const candidate = patch.slice(0, length).replace(/[\ud800-\udbff]$/, '');
-    if (reviewDraft(path, candidate, true).length <= MAX_DRAFT_CHARS) {
+    if (reviewDraft(path, candidate, true, notice).length <= MAX_DRAFT_CHARS) {
       excerpt = candidate;
       start = length + 1;
     } else {
@@ -49,13 +54,13 @@ function boundedDraft(path, patch, alreadyTruncated) {
   const lineEnd = excerpt.lastIndexOf('\n') + 1;
   if (lineEnd > excerpt.length / 2) excerpt = excerpt.slice(0, lineEnd);
   if (!excerpt.trim()) throw invalid('文件路径或补丁过长，无法准备审查。');
-  return { draft: reviewDraft(path, excerpt, true), truncated: true };
+  return { draft: reviewDraft(path, excerpt, true, notice), truncated: true };
 }
 
-function bundleDraft(files, omitted, truncated) {
+function bundleDraft(files, omitted, truncated, snapshot) {
   const instruction = INSTRUCTIONS.replace('这个文件的已保存补丁', '同一回合中所选文件的已保存补丁');
   const notice = truncated ? '审查证据不完整。请留意截断的补丁以及无法纳入审查的文件。\n\n' : '';
-  return instruction + '\n\n' + notice + '```json\n' + evidenceJson({ files, omitted }) + '\n```';
+  return instruction + '\n\n' + snapshot + notice + '```json\n' + evidenceJson({ files, omitted }) + '\n```';
 }
 
 function escapedLength(patch) {
@@ -80,13 +85,13 @@ function patchWithin(patch, budget) {
   return lineEnd > excerpt.length / 2 ? excerpt.slice(0, lineEnd) : excerpt;
 }
 
-function boundedBundle(files, omitted) {
+function boundedBundle(files, omitted, notice) {
   const truncated = omitted.length > 0 || files.some(file => file.truncated);
-  const full = bundleDraft(files, omitted, truncated);
+  const full = bundleDraft(files, omitted, truncated, notice);
   if (full.length <= MAX_DRAFT_CHARS) return { draft: full, truncated };
 
   const bounded = files.map(file => ({ ...file, patch: '' }));
-  let remaining = MAX_DRAFT_CHARS - bundleDraft(bounded, omitted, true).length;
+  let remaining = MAX_DRAFT_CHARS - bundleDraft(bounded, omitted, true, notice).length;
   // Give every file a share of the escaped-text budget. Short patches return
   // their unused space to the remaining files, without changing display order.
   const bySize = files.map((file, index) => ({ file, index, size: escapedLength(file.patch) }))
@@ -98,7 +103,7 @@ function boundedBundle(files, omitted) {
     bounded[entry.index] = { ...entry.file, patch, truncated: entry.file.truncated || patch.length !== entry.file.patch.length };
     remaining -= escapedLength(patch);
   }
-  return { draft: bundleDraft(bounded, omitted, true), truncated: true };
+  return { draft: bundleDraft(bounded, omitted, true, notice), truncated: true };
 }
 
 export function createChangeReview({ turnChanges }) {
@@ -106,6 +111,14 @@ export function createChangeReview({ turnChanges }) {
     const detail = await turnChanges.detail({ sessionId, id: snapshotId, path });
     if (!detail || detail.path !== path) throw missing();
     return detail;
+  }
+
+  async function snapshotFlags(sessionId, id) {
+    const summary = await turnChanges.summary?.({ sessionId, id });
+    return {
+      ...(summary?.concurrent === true ? { snapshotConcurrent: true } : {}),
+      ...(summary?.truncated === true ? { snapshotIncomplete: true } : {}),
+    };
   }
 
   async function prepare({ sessionId, id, ids } = {}) {
@@ -128,9 +141,10 @@ export function createChangeReview({ turnChanges }) {
         }
       }
       if (!files.length) throw invalid('所选文件均没有可供审查的文本补丁。');
-      const { draft, truncated } = boundedBundle(files, omitted);
+      const flags = await snapshotFlags(sessionId, keys[0][0]);
+      const { draft, truncated } = boundedBundle(files, omitted, snapshotNotice(flags));
       const paths = files.map(file => file.path);
-      return { draft, path: paths[0], paths, truncated, characters: draft.length, ...(omitted.length ? { omitted } : {}) };
+      return { draft, path: paths[0], paths, truncated, characters: draft.length, ...(omitted.length ? { omitted } : {}), ...flags };
     }
 
     const key = parseKey(id);
@@ -139,8 +153,9 @@ export function createChangeReview({ turnChanges }) {
     const path = detail.path;
     if (detail.binary) throw invalid('二进制文件没有可供审查的文本补丁。');
     if (typeof detail.patch !== 'string' || !detail.patch.trim()) throw invalid('这份记录没有可供审查的文本补丁。');
-    const { draft, truncated } = boundedDraft(path, detail.patch, Boolean(detail.truncated || detail.error));
-    return { draft, path, truncated, characters: draft.length };
+    const flags = await snapshotFlags(sessionId, key[0]);
+    const { draft, truncated } = boundedDraft(path, detail.patch, Boolean(detail.truncated || detail.error), snapshotNotice(flags));
+    return { draft, path, truncated, characters: draft.length, ...flags };
   }
 
   return { prepare };

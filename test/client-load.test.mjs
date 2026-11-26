@@ -5621,8 +5621,8 @@ test('file view selects the matching original patch across a rename', async () =
   } });
   runtime.mount(probe.TurnChangesAction, { sessionId: 'same' });
   const view = () => walkTree(runtime.tree, runtime.run);
-  const click = label => view().nodes.find(([tag, props, text]) =>
-    tag === 'button' && (props['aria-label'] === label || text === label))[1].onClick();
+  const click = label => view().nodes.find(node =>
+    node[0] === 'button' && (node[1]['aria-label'] === label || textOfNode(node, runtime.run) === label))[1].onClick();
   click('团队改动');
   await flushAsync();
   click('按文件');
@@ -5637,17 +5637,25 @@ test('file view selects the matching original patch across a rename', async () =
   const text = view().nodes.map(([, , value]) => value).join(' ');
   assert.match(text, /\+new file/);
   assert.doesNotMatch(text, /\+stale/);
+  const patchRegion = () => view().nodes.find(([, props]) => props?.['aria-label'] === '补丁内容')[1];
+  assert.equal(patchRegion().tabIndex, 0);
+  assert.equal(patchRegion().className, 'ah-change-diff-scroll');
+  click('自动换行');
+  assert.equal(patchRegion().className, 'ah-change-diff-scroll ah-change-diff-wrap');
   click('并排');
+  assert.equal(patchRegion().className, 'ah-change-diff-scroll ah-change-diff-wrap');
   assert.ok(view().texts.includes('这份补丁无法按行对齐，以下显示原始差异。'));
   assert.ok(view().nodes.some(([tag, props]) => tag === 'pre' && props['aria-label'] === '统一差异'));
   click('统一');
   assert.ok(!view().texts.includes('这份补丁无法按行对齐，以下显示原始差异。'));
+  click('自动换行');
+  assert.equal(patchRegion().className, 'ah-change-diff-scroll');
 });
 
 test('change review previews a scoped draft and inserts it only on confirmation', async () => {
   const runtime = hookRuntime();
   const oldReview = Promise.withResolvers();
-  const prepared = { path: 'new.txt', characters: 42, truncated: true, draft: '审查摘录\n+keep' };
+  const prepared = { path: 'new.txt', characters: 42, truncated: true, snapshotConcurrent: true, snapshotIncomplete: true, draft: '审查摘录\n+keep' };
   const insertions = [];
   const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
     if (url.endsWith('/turn-changes/review')) {
@@ -5696,6 +5704,8 @@ test('change review previews a scoped draft and inserts it only on confirmation'
   assert.equal(preview[1].readOnly, true);
   assert.ok(view().texts.includes('42 字符'));
   assert.ok(view().texts.includes(' · 补丁不完整'));
+  assert.ok(view().texts.includes('回合涉及并发修改，部分改动归属不确定。'));
+  assert.ok(view().texts.includes('回合记录不完整，可能还有未记录的改动。'));
   click('加入输入框');
   assert.ok(view().texts.includes('输入框当前无法插入，请稍后重试。'));
   click('加入输入框');

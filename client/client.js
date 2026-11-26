@@ -372,9 +372,11 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-mood-meta{display:flex;align-items:center;gap:4px;margin:5px 0}.ah-mood-meta span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;flex:1}
 .ah-mood-card textarea{box-sizing:border-box;max-width:100%;width:100%;min-height:45px;resize:vertical}.ah-mood .ah-note{margin:8px 0}.ah-mood-foot{padding:9px 14px;border-top:1px solid var(--ah-line);color:var(--ah-muted);font-size:12px}
 .ah-mood-light{position:absolute;inset:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto;padding:12px;background:var(--ah-glass-solid);z-index:1}.ah-mood-light button{justify-self:end}.ah-mood-light p{margin:6px 0;overflow-wrap:anywhere;color:var(--ah-muted)}
-.ah-changes.ah-pop{width:min(800px,calc(100vw - 36px));padding:0;gap:0;overflow:hidden;border-radius:20px}
+.ah-changes.ah-pop{width:min(800px,calc(100vw - 36px));padding:0;gap:0;overflow:hidden;border-radius:20px;background:linear-gradient(148deg,color-mix(in srgb,var(--ah-accent) 9%,transparent),transparent 45%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
+@media(prefers-reduced-transparency:reduce){.ah-changes.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-changes .ah-pop-head{padding:12px 16px;margin:0;gap:8px;border-bottom:1px solid var(--ah-line)}
-.ah-changes .ah-pop-head strong{margin-inline-end:auto}
+.ah-changes .ah-pop-head strong{display:flex;align-items:center;gap:8px;margin-inline-end:auto}
+.ah-changes .ah-pop-head strong svg{width:17px;height:17px;color:var(--ah-accent)}
 .ah-change-toolbar{display:flex;align-items:center;padding:7px 14px;border-bottom:1px solid var(--ah-line)}
 .ah-change-segments{display:flex;flex-wrap:wrap;gap:3px;padding:3px;border-radius:10px;background:var(--ah-card-inner)}
 .ah-change-segments .ah-btn{min-height:26px;padding:3px 9px;border-color:transparent;background:transparent;box-shadow:none;font-size:12px}
@@ -411,8 +413,12 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-change-review-text{display:block;width:100%;min-width:0;box-sizing:border-box;margin:8px 0;padding:7px;border:1px solid var(--ah-line);border-radius:7px;resize:vertical;background:var(--ah-card);color:var(--ah-text);font:12px/1.5 var(--dsh-font-family-code-default,Consolas,monospace)}
 .ah-change-review-actions{flex-wrap:wrap}.ah-change-review-actions span{margin-inline-end:auto}
 .ah-change-review-error{margin:7px 0;color:var(--ah-danger)}
-.ah-change-layout{width:max-content;margin-top:9px}
-.ah-change-split{width:100%;min-width:500px;margin-top:8px;border-collapse:collapse;border:1px solid var(--ah-line);font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
+.ah-change-layout{width:fit-content;max-width:100%;margin-top:12px}
+.ah-change-layout .ah-btn{display:inline-flex;align-items:center;gap:5px}
+.ah-change-layout .ah-btn svg{width:14px;height:14px;flex:none}
+.ah-change-diff-scroll{box-sizing:border-box;min-width:0;max-width:100%;margin-top:7px;overflow:auto;overscroll-behavior-x:contain;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
+.ah-change-diff-scroll:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+.ah-change-split{width:100%;min-width:500px;border-collapse:collapse;font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
 .ah-change-split :is(td,th){white-space:pre;text-align:start;padding:0 8px;border-inline-end:1px solid var(--ah-line)}
 .ah-change-split th{width:50%;padding-block:5px;background:var(--ah-card-inner);color:var(--ah-muted);font-family:inherit}
 .ah-change-split .ah-change-meta,.ah-change-split .ah-change-hunk{background:var(--ah-card)}
@@ -420,8 +426,15 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-change-cell{display:inline-flex;gap:9px}
 .ah-change-line-number{min-width:3ch;text-align:end;color:var(--ah-muted);font-variant-numeric:tabular-nums;user-select:none}
 .ah-change-cell code{font:inherit}
-.ah-change-code{margin:10px 0 0;min-width:max-content;font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
-.ah-change-code span{display:block;white-space:pre}.ah-change-add{background:color-mix(in srgb,var(--ah-success) 11%,transparent)}.ah-change-del{background:color-mix(in srgb,var(--ah-danger) 11%,transparent)}.ah-change-hunk{color:var(--ah-accent)}
+.ah-change-code{margin:0;min-width:max-content;font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
+.ah-change-code span{display:block;white-space:pre;padding-inline:9px}
+.ah-change-diff-wrap .ah-change-code{min-width:0}
+.ah-change-diff-wrap .ah-change-split{min-width:0;table-layout:fixed}
+.ah-change-diff-wrap :is(.ah-change-code span,.ah-change-split td){white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-change-diff-wrap .ah-change-cell{display:flex;align-items:baseline}
+.ah-change-diff-wrap .ah-change-line-number{flex:none}
+.ah-change-diff-wrap .ah-change-cell code{min-width:0}
+.ah-change-add{background:color-mix(in srgb,var(--ah-success) 11%,transparent)}.ah-change-del{background:color-mix(in srgb,var(--ah-danger) 11%,transparent)}.ah-change-hunk{color:var(--ah-accent)}
 .ah-change-status{padding:10px 16px;margin:0;color:var(--ah-muted)}
 .ah-token-saver.ah-pop{width:min(424px,calc(100vw - 36px));gap:12px;padding:15px}
 .ah-token-saver .ah-pop-head{margin:0;padding:0 1px 3px}
@@ -8915,6 +8928,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const [open, setOpen] = useState(false);
       const [mode, setMode] = useState('turn');
       const [layout, setLayout] = useState('unified');
+      const [wrap, setWrap] = useState(false);
       const [list, setList] = useState({});
       const [diff, setDiff] = useState(null);
       const [review, setReview] = useState(null);
@@ -9035,6 +9049,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             h('span', { className: 'ah-change-review-meta' }, Number.isFinite(prepared.characters) ? prepared.characters + ' 字符' : '',
               omitted.length ? ' · 已略过 ' + omitted.length + ' 个文件' : '',
               prepared.truncated ? ' · 补丁不完整' : ''),
+            prepared.snapshotConcurrent || prepared.snapshotIncomplete ? h('ul', { className: 'ah-change-review-paths', 'aria-label': '回合记录提示' },
+              prepared.snapshotConcurrent ? h('li', null, '回合涉及并发修改，部分改动归属不确定。') : null,
+              prepared.snapshotIncomplete ? h('li', null, '回合记录不完整，可能还有未记录的改动。') : null) : null,
             omitted.length ? h('ul', { className: 'ah-change-review-paths', 'aria-label': '已略过的文件' },
               omitted.map(({ path, reason }) => h('li', { key: path }, path, reason === 'binary' ? '（二进制文件）' : '（补丁不可用）'))) : null,
             h('textarea', { className: 'ah-change-review-text', 'aria-label': '审查草稿正文', rows: 5, readOnly: true, value: prepared.draft }),
@@ -9049,21 +9066,26 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             h('span', { className: 'ah-change-line-number' }, side.number), h('code', null, side.text || ' ')) : null);
         return h(React.Fragment, null,
           h('div', { className: 'ah-change-segments ah-change-layout', role: 'group', 'aria-label': '差异布局' },
-            h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': layout === 'unified', onClick: () => setLayout('unified') }, '统一'),
-            h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': layout === 'split', onClick: () => setLayout('split') }, '并排')),
-          layout === 'split' && splitRows
-            ? h('table', { className: 'ah-change-split', 'aria-label': '并排差异' },
-                h('thead', null, h('tr', null, h('th', { scope: 'col' }, '修改前'), h('th', { scope: 'col' }, '修改后'))),
-                h('tbody', null, splitRows.map((row, i) => row.kind === 'lines'
-                  ? h('tr', { key: i }, diffCell(row.old, 'ah-change-del'), diffCell(row.new, 'ah-change-add'))
-                  : h('tr', { key: i, className: row.kind === 'hunk' ? 'ah-change-hunk' : 'ah-change-meta' },
-                    h('td', { colSpan: 2 }, row.text || ' ')))))
-            : h(React.Fragment, null,
-                layout === 'split' ? h('p', { role: 'status' }, '这份补丁无法按行对齐，以下显示原始差异。') : null,
-                h('pre', { className: 'ah-change-code', 'aria-label': '统一差异' }, patch.split(/\r?\n/).map((line, i) => {
-                  const style = line.startsWith('@@') ? 'ah-change-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'ah-change-add' :
-                    line.startsWith('-') && !line.startsWith('---') ? 'ah-change-del' : '';
-                  return h('span', { key: i, className: style }, line || ' ');
+            h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': layout === 'unified', onClick: () => setLayout('unified') },
+              icon(h('path', { d: 'M3 4h10M3 8h10M3 12h10' })), '统一'),
+            h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': layout === 'split', onClick: () => setLayout('split') },
+              icon(h('path', { d: 'M2 3h12v10H2zM8 3v10' })), '并排'),
+            h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': wrap, onClick: () => setWrap(!wrap) },
+              icon(h('path', { d: 'M2 3.5h12M2 7.5h9a2 2 0 0 1 0 4H6m2-2-2 2 2 2' })), '自动换行')),
+          layout === 'split' && !splitRows ? h('p', { role: 'status' }, '这份补丁无法按行对齐，以下显示原始差异。') : null,
+          h('div', { className: 'ah-change-diff-scroll' + (wrap ? ' ah-change-diff-wrap' : ''),
+            role: 'region', 'aria-label': '补丁内容', tabIndex: 0 },
+            layout === 'split' && splitRows
+              ? h('table', { className: 'ah-change-split', 'aria-label': '并排差异' },
+                  h('thead', null, h('tr', null, h('th', { scope: 'col' }, '修改前'), h('th', { scope: 'col' }, '修改后'))),
+                  h('tbody', null, splitRows.map((row, i) => row.kind === 'lines'
+                    ? h('tr', { key: i }, diffCell(row.old, 'ah-change-del'), diffCell(row.new, 'ah-change-add'))
+                    : h('tr', { key: i, className: row.kind === 'hunk' ? 'ah-change-hunk' : 'ah-change-meta' },
+                      h('td', { colSpan: 2 }, row.text || ' ')))))
+              : h('pre', { className: 'ah-change-code', 'aria-label': '统一差异' }, patch.split(/\r?\n/).map((line, i) => {
+                    const style = line.startsWith('@@') ? 'ah-change-hunk' : line.startsWith('+') && !line.startsWith('+++') ? 'ah-change-add' :
+                      line.startsWith('-') && !line.startsWith('---') ? 'ah-change-del' : '';
+                    return h('span', { key: i, className: style }, line || ' ');
                 }))));
       }
       function patchView() {
@@ -9097,7 +9119,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         } }, icons.changes, h('span', { className: 'ah-tool-label' }, '团队改动')),
         open ? h('section', { className: 'ah-root ah-pop ah-btw ah-changes', role: 'region', 'aria-label': '逐回合团队改动',
           onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); close(); } } },
-          h('div', { className: 'ah-pop-head' }, h('strong', null, '团队改动'),
+          h('div', { className: 'ah-pop-head' }, h('strong', null, icons.changes, '团队改动'),
             h('button', { type: 'button', className: 'ah-btn', onClick: refresh }, '刷新'),
             h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭团队改动', onClick: close }, icons.close)),
           h('div', { className: 'ah-change-toolbar' },

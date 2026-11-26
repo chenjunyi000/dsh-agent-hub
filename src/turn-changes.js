@@ -231,9 +231,12 @@ export function createTurnChanges({ directory }) {
     }
     return connection;
   }
-  function readDetail(sessionId, id, name) {
+  function readSummary(sessionId, id) {
     const row = db(false)?.prepare('SELECT summary FROM captures WHERE owner=? AND id=?').get(sessionId, id);
-    const file = JSON.parse(row?.summary ?? 'null')?.files.find((v) => v.path === name);
+    return JSON.parse(row?.summary ?? 'null');
+  }
+  function readDetail(sessionId, id, name) {
+    const file = readSummary(sessionId, id)?.files.find((v) => v.path === name);
     if (!file) return null;
     return patchFor(id, file);
   }
@@ -444,6 +447,7 @@ export function createTurnChanges({ directory }) {
     list: ({ sessionId }) => serialize(() => db(false)?.prepare(`SELECT summary FROM captures WHERE rowid IN
       (SELECT MAX(rowid) FROM captures WHERE owner=? AND visible=1 GROUP BY turn)
       AND summary IS NOT NULL ORDER BY rowid DESC`).all(sessionId).map((r) => JSON.parse(r.summary)) ?? []),
+    summary: ({ sessionId, id }) => serialize(() => readSummary(sessionId, id)),
     detail: ({ sessionId, id, path: name }) => serialize(() => readDetail(sessionId, id, name)),
     async close() {
       // Cordis disposes plugins synchronously. Release SQLite's file handle
