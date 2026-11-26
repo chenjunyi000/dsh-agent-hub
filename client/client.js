@@ -473,6 +473,21 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-recipe-report p{display:flex;align-items:baseline;justify-content:space-between;margin:0 0 8px}.ah-recipe-report ol{margin:0;padding-inline-start:22px}.ah-recipe-report li{padding:3px 0;font-size:13px;line-height:1.55}
 .ah-recipes :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
 
+.ah-thread-find.ah-pop{width:min(440px,calc(100vw - 36px));padding:14px;gap:10px;border-radius:20px;background:linear-gradient(150deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 46%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
+@media(prefers-reduced-transparency:reduce){.ah-thread-find.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-thread-find .ah-pop-head{margin:0}.ah-thread-find .ah-pop-title svg{width:16px;height:16px;color:var(--ah-accent)}
+.ah-thread-find-form{display:flex;align-items:stretch;gap:6px}
+.ah-thread-find-form .ah-input{flex:1;min-width:0}
+.ah-thread-find-results{display:grid;gap:1px;min-height:0;max-height:min(380px,48vh);margin:0;padding:3px;list-style:none;overflow:auto;overscroll-behavior:contain;border:1px solid var(--ah-line);border-radius:12px;background:var(--ah-card)}
+.ah-thread-find-result{padding:8px 9px;border-bottom:1px solid var(--ah-line)}
+.ah-thread-find-result:last-child{border-bottom:0}
+.ah-thread-find-byline{display:flex;gap:8px;align-items:baseline;color:var(--ah-muted);font-size:12px}
+.ah-thread-find-byline strong{color:var(--ah-text);font-weight:600}
+.ah-thread-find-result p{margin:4px 0 0;overflow-wrap:anywhere;white-space:pre-wrap;font-size:13px;line-height:1.5}
+.ah-thread-find-result mark{color:var(--ah-text);background:color-mix(in srgb,var(--ah-accent) 26%,var(--ah-card-inner));border-radius:2px}
+.ah-thread-find-status{margin:0;color:var(--ah-muted);font-size:12px}
+.ah-thread-find-more{justify-self:end}
+.ah-thread-find :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
 .ah-rewind-list{min-height:0;max-height:54vh;overflow:auto;display:grid;gap:7px}
 .ah-rewind-item{width:100%;padding:9px 10px;text-align:left;white-space:normal;overflow-wrap:anywhere;justify-content:flex-start}
 .ah-pop-title{display:flex;align-items:center;gap:8px;min-width:0}
@@ -9226,6 +9241,117 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               button('取消', () => { setDraft(null); setError(''); }), button('保存流程', save)))) : null);
     }
 
+    const threadFindTargets = new Set();
+
+    function ThreadFindAction({ sessionId }) {
+      const [open, setOpen] = useState(false);
+      const [query, setQuery] = useState('');
+      const [result, setResult] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const trigger = useRef(null);
+      const pending = useRef(null);
+      const field = useRef(null);
+      useEffect(() => {
+        if (!sessionId) return undefined;
+        const target = { sessionId, run() { setOpen(true); field.current?.focus(); } };
+        threadFindTargets.add(target);
+        return () => {
+          threadFindTargets.delete(target);
+          pending.current?.abort();
+        };
+      }, [sessionId]);
+
+      function reset() {
+        pending.current?.abort();
+        pending.current = null;
+        setBusy(false);
+        setResult(null);
+        setError('');
+      }
+
+      function close() {
+        reset();
+        setQuery('');
+        setOpen(false);
+        trigger.current?.focus();
+      }
+
+      async function find(cursor) {
+        const term = query.trim();
+        if (!term) return;
+        pending.current?.abort();
+        const request = new AbortController();
+        pending.current = request;
+        setBusy(true);
+        setError('');
+        if (!cursor) setResult(null);
+        try {
+          const found = await api('/thread-find', {
+            method: 'POST', body: { sessionId, query: term, ...(cursor ? { cursor } : {}) }, signal: request.signal,
+          });
+          if (pending.current !== request || request.signal.aborted) return;
+          setResult(previous => cursor ? { ...found, items: [...(previous?.items ?? []), ...found.items] } : found);
+        } catch (failure) {
+          if (pending.current === request && !request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (pending.current === request && !request.signal.aborted) {
+            pending.current = null;
+            setBusy(false);
+          }
+        }
+      }
+
+      function submit(event) {
+        event.preventDefault();
+        if (!busy) void find();
+      }
+
+      if (!sessionId) return null;
+      const items = result?.items ?? [];
+      const status = busy ? '正在查找…' : result?.available === false ? '当前宿主暂时无法读取此会话。'
+        : result && items.length === 0 ? '当前会话没有匹配。'
+        : result ? '已显示 ' + items.length + ' 处匹配' + (result.cursor ? '，还有更多。' : '。') : '';
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-trigger ah-tool-trigger',
+          'aria-label': '在当前会话中查找', title: '在当前会话中查找', 'aria-expanded': open,
+          onClick: () => { if (open) close(); else setOpen(true); },
+        }, icons.search, h('span', { className: 'ah-tool-label' }, '查找')),
+        open ? h('section', { className: 'ah-root ah-pop ah-btw ah-thread-find', role: 'search', 'aria-label': '当前会话',
+          onKeyDown: event => {
+            if (event.key === 'Escape' && !isImeKey(event.nativeEvent ?? event)) {
+              event.preventDefault();
+              event.stopPropagation();
+              close();
+            }
+          },
+        },
+        h('div', { className: 'ah-pop-head' },
+          h('div', { className: 'ah-pop-title' }, icons.search, h('strong', null, '在会话中查找')),
+          h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭会话查找', onClick: close }, icons.close)),
+        h('form', { className: 'ah-thread-find-form', onSubmit: submit },
+          h('input', { ref: field, type: 'search', className: 'ah-input', 'aria-label': '查找会话消息', placeholder: '在消息正文中查找',
+            autoFocus: true, autoComplete: 'off', spellCheck: false, maxLength: 200, value: query,
+            onChange: event => { setQuery(event.target.value); reset(); },
+            onKeyDown: event => {
+              if (event.key !== 'Enter' || isImeKey(event.nativeEvent ?? event)) return;
+              event.stopPropagation();
+              submit(event);
+            },
+          }),
+          h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: !query.trim() || busy }, '查找')),
+        errorBox(error),
+        h('p', { className: 'ah-thread-find-status', role: 'status', hidden: !status }, status),
+        items.length ? h('ol', { className: 'ah-thread-find-results', 'aria-label': '匹配的消息', tabIndex: 0 },
+          items.map(item => h('li', { key: item.seq + ':' + item.offset, className: 'ah-thread-find-result' },
+            h('div', { className: 'ah-thread-find-byline' },
+              h('strong', null, item.role === 'user' ? '你' : '智能体'),
+              Number.isSafeInteger(item.turn) ? h('span', null, '第 ', item.turn, ' 轮') : null),
+            h('p', null, item.prefixClipped ? '…' : '', item.before, h('mark', null, item.match), item.after, item.suffixClipped ? '…' : '')))) : null,
+        result?.cursor ? h('button', { type: 'button', className: 'ah-btn ah-thread-find-more', disabled: busy,
+          onClick: () => void find(result.cursor) }, '更多匹配') : null) : null);
+    }
+
     function RewindAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [rows, setRows] = useState([]);
@@ -10103,6 +10229,24 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
 
     function apply(ctx) {
       installStyle();
+      ctx.inject?.(['shortcuts', 'sessions', 'layout'], scope => {
+        const key = { code: 'KeyF', modifiers: ['primary'] };
+        if (typeof scope.shortcuts?.register !== 'function') return;
+        const dispose = scope.shortcuts.register({
+          id: 'agent-hub.conversation.find', label: () => '在当前会话中查找',
+          defaults: { 'desktop:windows': key, 'desktop:macos': key, 'desktop:linux': key },
+          regions: ['page', 'editable'], modals: [],
+          resolve: context => {
+            if (context.source || scope.layout?.panelInfo?.getSnapshot()?.activePanelId !== null) return { status: 'pass' };
+            const sessions = scope.sessions?.list?.getSnapshot()?.byId ?? {};
+            const current = Object.values(sessions).filter(session => (session.retainedBy?.mainView ?? 0) > 0);
+            if (current.length !== 1) return { status: 'pass' };
+            const targets = [...threadFindTargets].filter(target => target.sessionId === current[0].id);
+            return targets.length === 1 ? { status: 'handled', run: targets[0].run } : { status: 'pass' };
+          },
+        });
+        scope.effect?.(() => dispose, 'dsh-agent-hub: search shortcut');
+      });
       try {
         const dispose = ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
@@ -10173,6 +10317,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           label: '任务流程', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, RecipeAction));
         ctx.effect?.(() => disposeRecipes, 'dsh-agent-hub: recipe editor');
+        const disposeThreadFind = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities', id: 'agent-hub-thread-find', order: -3,
+          label: '在当前会话中查找', inject: (sessionId) => ({ sessionId, key: sessionId }),
+        }, ThreadFindAction));
+        ctx.effect?.(() => disposeThreadFind, 'dsh-agent-hub: conversation search');
         const disposeRewind = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities',
           id: 'agent-hub-rewind',

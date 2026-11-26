@@ -130,13 +130,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
   assert.equal(injected.sort().join(','), [
     'conversation.input.dock',
     'conversation.input.right',
-    'conversation.session.header.utilities',
-    'conversation.session.header.utilities',
-    'conversation.session.header.utilities',
-    'conversation.session.header.utilities',
-    'conversation.session.header.utilities',
-    'conversation.session.header.utilities',
-    'conversation.session.header.utilities',
+    ...Array(8).fill('conversation.session.header.utilities'),
     'settings.section',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
@@ -798,7 +792,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 10, 'slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 11, 'slot registrations through the official slots');
   assert.equal(apply.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
 });
 
@@ -1202,7 +1196,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -1230,6 +1224,7 @@ function probeClient(react, { respond } = {}) {
   const context = {
     window,
     document,
+    AbortController,
     navigator: { clipboard: { writeText: async () => {} } },
     fetch: (url, init) => {
       calls.push({ url, init });
@@ -4175,7 +4170,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.ok(seat, 'the model seat is registered');
   assert.equal(seat.options.priority, -10);
   assert.equal(seat.component, taken.probe.ComposerModelSeat);
-  assert.deepEqual(plain(taken.scopes), [['uiWorkspace'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
+  assert.deepEqual(plain(taken.scopes), [['shortcuts', 'sessions', 'layout'], ['uiWorkspace'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
   assert.equal(taken.probe.seatStore.getSnapshot(), true, 'the team control yields');
   // Its injected face fails soft for a session that resolves nothing.
   assert.equal(seat.options.inject('s1').available, false);
@@ -4183,12 +4178,15 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   // told their session: the team dialog shows and changes that conversation.
   assert.deepEqual(
     taken.registered.map((entry) => entry.options.name).filter((name) => name !== 'conversation.input.model'),
-    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
+    ['settings.section', ...Array(8).fill('conversation.session.header.utilities'), 'conversation.input.right', 'conversation.input.dock'],
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
     assert.deepEqual(plain(entry.options.inject('sess-9')), { sessionId: 'sess-9' }, `${name} is given its session`);
   }
+  const search = taken.registered.find((item) => item.options.id === 'agent-hub-thread-find');
+  assert.equal(search.component, taken.probe.ThreadFindAction);
+  assert.deepEqual(plain(search.options.inject('sess-9')), { sessionId: 'sess-9', key: 'sess-9' });
   // The session model directory is resolvable for any surface opened in a session.
   assert.equal(typeof taken.probe.hostServices.conversationFor, 'function');
   assert.equal(taken.probe.hostServices.conversationFor('s1').available, false, 'it fails soft too');
@@ -4198,11 +4196,11 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(kept.registered.some((entry) => entry.options.name === 'conversation.input.model'), false);
   assert.equal(kept.probe.seatStore.getSnapshot(), false);
   assert.equal(kept.probe.hostServices.conversationFor, null, 'no service, nothing to resolve');
-  assert.equal(kept.registered.length, 10);
+  assert.equal(kept.registered.length, 11);
   const noRemoteSession = run(['slots', 'modelDirectories', 'sessions']);
   assert.equal(noRemoteSession.probe.seatStore.getSnapshot(), false);
   const older = run(false);
-  assert.equal(older.registered.length, 10);
+  assert.equal(older.registered.length, 11);
   assert.equal(older.probe.seatStore.getSnapshot(), false);
 
   // An occupant already shadowing at the same priority makes the host throw: the plugin absorbs it.
@@ -5650,6 +5648,76 @@ test('file view selects the matching original patch across a rename', async () =
   assert.ok(!view().texts.includes('这份补丁无法按行对齐，以下显示原始差异。'));
   click('自动换行');
   assert.equal(patchRegion().className, 'ah-change-diff-scroll');
+});
+
+test('conversation search scopes requests, ignores stale results and appends more matches', async () => {
+  const runtime = hookRuntime();
+  const stale = Promise.withResolvers();
+  const item = (seq, match) => ({ seq, offset: 3, turn: 2, role: 'assistant', before: '前文 ', match, after: ' 后文' });
+  const { probe, calls, api } = probeClient(runtime.hooks, { respond(url, init) {
+    assert.ok(url.endsWith('/thread-find'));
+    const payload = JSON.parse(init.body);
+    if (payload.query === '旧词') return stale.promise;
+    if (payload.cursor) return JSON.stringify({ items: [item(5, '新词二')], cursor: null });
+    return JSON.stringify({ items: [item(6, '新词一')], cursor: '5:3' });
+  } });
+  let shortcut;
+  let activePanelId = null;
+  let currentId = 'other-conversation';
+  api.apply({
+    inject(dependencies, install) {
+      if (!dependencies.includes('shortcuts')) return;
+      install({
+        shortcuts: { register(command) { shortcut = command; return () => {}; } },
+        sessions: { list: { getSnapshot: () => ({ byId: { [currentId]: { id: currentId, retainedBy: { mainView: 1 } } } }) } },
+        layout: { panelInfo: { getSnapshot: () => ({ activePanelId }) } },
+      });
+    },
+  });
+  runtime.mount(probe.ThreadFindAction, { sessionId: 'this-conversation' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const node = tag => view().nodes.find(row => row[0] === tag);
+  const button = label => view().nodes.find(row => row[0] === 'button' &&
+    (row[1]['aria-label'] === label || textOfNode(row, runtime.run) === label));
+  const change = value => node('input')[1].onChange({ target: { value } });
+  const submit = () => node('form')[1].onSubmit({ preventDefault() {} });
+  assert.equal(shortcut.defaults['desktop:windows'].code, 'KeyF');
+  assert.equal(shortcut.resolve({}).status, 'pass');
+  currentId = 'this-conversation';
+  activePanelId = 'settings';
+  assert.equal(shortcut.resolve({}).status, 'pass');
+  activePanelId = null;
+  assert.equal(shortcut.resolve({ source: 'webview' }).status, 'pass');
+  const command = shortcut.resolve({});
+  assert.equal(command.status, 'handled');
+  command.run();
+  assert.equal(node('input')[1].autoFocus, true);
+  change('旧词');
+  const enter = (isComposing = false) => node('input')[1].onKeyDown({
+    key: 'Enter', isComposing, preventDefault() {}, stopPropagation() {},
+  });
+  enter(true);
+  assert.equal(calls.length, 0);
+  enter();
+  change(' 新词 ');
+  submit();
+  await flushAsync();
+  stale.resolve(JSON.stringify({ items: [item(10, '旧词')] }));
+  await flushAsync();
+  assert.ok(view().texts.includes('新词一'));
+  assert.ok(!view().texts.includes('旧词'));
+  assert.ok(view().texts.includes(' 轮'));
+  button('更多匹配')[1].onClick();
+  await flushAsync();
+  assert.deepEqual(view().nodes.filter(row => row[0] === 'mark').map(row => row[2]), ['新词一', '新词二']);
+  assert.deepEqual(calls.map(({ init }) => [init.method, JSON.parse(init.body)]), [
+    ['POST', { sessionId: 'this-conversation', query: '旧词' }],
+    ['POST', { sessionId: 'this-conversation', query: '新词' }],
+    ['POST', { sessionId: 'this-conversation', query: '新词', cursor: '5:3' }],
+  ]);
+  assert.equal(calls[0].init.signal.aborted, true);
+  node('section')[1].onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(button('在当前会话中查找')[1]['aria-expanded'], false);
 });
 
 test('change review previews a scoped draft and inserts it only on confirmation', async () => {

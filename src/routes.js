@@ -131,7 +131,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -480,6 +480,12 @@ export function createRouteHandler({
           return result(200, { ok: true, recipes: rows });
         }
         return methodNotAllowed(method);
+      }
+      if (pathname === '/thread-find') {
+        if (method !== 'POST') return methodNotAllowed(method);
+        if (!threadFind) return missing('conversation search', false);
+        const { sessionId, query, cursor } = body;
+        return result(200, { ok: true, ...await threadFind.search({ sessionId, query, cursor }) });
       }
       if (pathname === '/rewind') {
         if (!rewind) throw missing('edit sent prompt', false);

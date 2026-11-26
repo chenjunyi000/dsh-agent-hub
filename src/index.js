@@ -58,6 +58,7 @@ import { createTurnChecks } from './turn-checks.js';
 import { recipeCommand, recipeEditor } from './recipes.js';
 import { createBtw } from './btw.js';
 import { createPromptRewind } from './rewind.js';
+import { createThreadFind } from './thread-find.js';
 import { createWorkerReviews } from './worker-reviews.js';
 
 export const name = PLUGIN_ID;
@@ -554,6 +555,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   prompt.register(ctx);
   const btw = createBtw({ store, ctx });
   const rewind = createPromptRewind({ ctx, connections, store });
+  const threadFind = createThreadFind({ ctx });
   ctx.on('agent/assistant-stream', btw.stream);
   ctx.inject(['commands'], (commandCtx) => {
     if (typeof commandCtx.commands?.register === 'function') {
@@ -596,7 +598,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       connections,
       connectionPool,
       btw,
-      rewind,
+      rewind, threadFind,
       turnChanges, changeReview,
       recipes: recipeEditor(stateDir, ctx, engine),
       taskLimits, tokenSaver, rtk,
