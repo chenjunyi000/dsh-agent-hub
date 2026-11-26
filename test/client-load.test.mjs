@@ -1170,6 +1170,22 @@ function pickerFixture() {
   };
 }
 
+test('Codex goal summaries show native status, optional budget and elapsed time', () => {
+  const { probe } = probeClient(fakeReact());
+  const number = new Intl.NumberFormat();
+  for (const [status, label, seconds, duration] of [
+    ['active', '正在执行目标', 0, ''], ['paused', '已暂停', 59, ' · 59 秒'],
+    ['blocked', '需要处理', 60, ' · 1 分钟 0 秒'], ['usageLimited', '已达用量上限', 3599, ' · 59 分钟 59 秒'],
+    ['budgetLimited', '已达 Token 预算上限', 3600, ' · 1 小时 0 分钟'], ['complete', '目标已完成', 7325, ' · 2 小时 2 分钟'],
+  ]) {
+    for (const tokenBudget of [null, 5000]) {
+      const text = probe.goalSummary({ status, tokensUsed: 1234, tokenBudget, timeUsedSeconds: seconds });
+      const usage = number.format(1234) + (tokenBudget == null ? '' : ' / ' + number.format(tokenBudget));
+      assert.equal(text, `${label} · ${usage} tokens${duration}`);
+    }
+  }
+});
+
 function probeClient(react, { respond } = {}) {
   const marker = 'return { name: PLUGIN_ID, inject, apply };';
   assert.ok(source.includes(marker), 'factory return marker');
@@ -1182,7 +1198,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();

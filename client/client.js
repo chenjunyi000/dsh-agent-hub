@@ -4135,6 +4135,22 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         errorBox(error));
     }
 
+    const goalStatusLabels = {
+      active: '正在执行目标', paused: '已暂停', blocked: '需要处理',
+      usageLimited: '已达用量上限', budgetLimited: '已达 Token 预算上限', complete: '目标已完成',
+    };
+    const goalNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+
+    function goalSummary(goal) {
+      const budget = goal.tokenBudget == null ? '' : ` / ${goalNumber.format(goal.tokenBudget)}`;
+      const parts = [goalStatusLabels[goal.status] ?? goal.status, `${goalNumber.format(goal.tokensUsed)}${budget} tokens`];
+      const seconds = goal.timeUsedSeconds;
+      if (seconds >= 3600) parts.push(`${Math.floor(seconds / 3600)} 小时 ${Math.floor(seconds % 3600 / 60)} 分钟`);
+      else if (seconds >= 60) parts.push(`${Math.floor(seconds / 60)} 分钟 ${seconds % 60} 秒`);
+      else if (seconds > 0) parts.push(`${seconds} 秒`);
+      return parts.join(' · ');
+    }
+
     function CodexTaskActivity({ sessionId, sessionRunning }) {
       const [state, setState] = useState(null);
       const [expanded, setExpanded] = useState(false);
@@ -4287,7 +4303,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         }),
         goal ? h('div', null,
           h('strong', null, goal.objective),
-          h('p', null, `${goal.status} · ${goal.tokensUsed} token${goal.tokenBudget ? ` / ${goal.tokenBudget}` : ''}`))
+          h('p', { role: 'status' }, goalSummary(goal)))
           : h('span', null, '当前没有目标'),
         h('textarea', {
           className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Codex 目标', rows: 3, maxLength: 16384,
