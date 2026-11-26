@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { deepseekCommands } from '../src/deepseek-skills.js';
 import { recipeCommand, recipeEditor } from '../src/recipes.js';
 
 test('recipe catalog prefers valid project entries and previews steps without running them', async (t) => {
@@ -117,4 +118,30 @@ test('desktop recipe runs use the reviewed plan and keep one queue identity acro
   run.revision = (await editor.act(check)).revision;
   await Promise.all([editor.act(run), editor.act(run)]);
   assert.deepEqual(queued.map(m => m.content[0].text), ['after']);
+});
+
+test('DeepSeek discovers only invocable skill metadata in the nearest repository and configured user roots', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-dsh-skills-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const cwd = path.join(root, 'repo', 'subdir');
+  await fs.mkdir(cwd, { recursive: true });
+  await fs.writeFile(path.join(root, 'repo', '.git'), 'gitdir: worktree');
+  const env = { DSH_HOME: path.join(root, 'custom'), DSH_AGENTS_HOME: path.join(root, 'agents') };
+  const write = async (dir, file, fields) => {
+    const target = path.join(dir, 'skills', file);
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, ['---', fields, '---', 'body'].join('\r\n'));
+  };
+  const project = path.join(root, 'repo', '.dsh');
+  await Promise.all([
+    write(project, 'renamed/SKILL.md', 'name: brief\ndescription: >-\n  Project brief'),
+    write(path.join(root, 'repo', '.agents'), 'other.MD', 'name: Other.v2\ndescription: Other'),
+    write(env.DSH_HOME, 'duplicate.md', 'name: brief\ndescription: Global brief'),
+    write(env.DSH_AGENTS_HOME, 'yes.md', 'name: visible\ndescription: User brief\nuser-invocable: YES'),
+    write(project, 'no.md', 'name: hidden\ndescription: Hidden\nuser-invocable: OFF'),
+    write(project, 'invalid.md', 'name: repeated\nname: invalid\ndescription: Duplicate'),
+    write(project, 'oversize.md', 'name: large\ndescription: ' + 'x'.repeat(8200)),
+    write(path.join(cwd, '.agents'), 'nested.md', 'name: wrong-root\ndescription: ignored'),
+  ]);
+  assert.deepEqual(await deepseekCommands(cwd, env), ['/Other.v2', '/brief', '/visible']);
 });

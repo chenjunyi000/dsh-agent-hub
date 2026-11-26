@@ -59,6 +59,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { deepseekCommands } from './deepseek-skills.js';
 import { ACP_LAUNCH, removeAgentTemp } from './acp-harnesses.js';
 import { MAX_TIMEOUT_MS } from './constants.js';
 import { contextRecoveryHistory, HISTORY_MESSAGES } from './context-recovery.js';
@@ -2125,12 +2126,16 @@ export function createEngine({
     },
     /** The binding of one DSH session (diagnostics; tests). */
     recipeSlashCommands(sessionId, harness) {
-      if (['pi', 'omp', 'muse'].includes(harness)) {
+      if (['pi', 'omp', 'muse', 'deepseek'].includes(harness)) {
         const cwd = sessionCwd(sessionId);
         const assigned = connections?.find(sessionId, harness);
         const epoch = connections?.contextEpoch?.(sessionId);
         const options = { cwd, connection: connections?.launch(assigned) };
-        const pending = harness === 'muse' ? models.readMuseCommands?.(options) : models.readPiCommands?.(harness, options);
+        let pending;
+        if (harness === 'deepseek') {
+          pending = deepseekCommands(cwd, { ...process.env, ...harnessEnvironment(harness).env, ...options.connection?.env });
+        } else if (harness === 'muse') pending = models.readMuseCommands?.(options);
+        else pending = models.readPiCommands?.(harness, options);
         return pending?.then((commands) => {
           const current = connections?.find(sessionId, harness);
           if (cwd !== sessionCwd(sessionId) || current?.id !== assigned?.id || current?.revision !== assigned?.revision
