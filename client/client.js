@@ -408,6 +408,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-token-pack input{margin:2px 0 0;accent-color:var(--ah-accent)}
 .ah-token-pack strong,.ah-token-pack small{display:block}
 .ah-token-pack small{color:var(--ah-muted);line-height:1.4;font-size:12px}
+.ah-token-tool-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:1px 1px 2px 37px}
+.ah-token-tool-actions .ah-btn{min-height:26px;padding:3px 7px;font-size:12px}
+.ah-token-pack:has(input:disabled){cursor:default}
 .ah-token-level{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) minmax(155px,1fr);gap:8px;padding:2px 1px}
 .ah-token-saver-actions,.ah-token-defaults{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:7px}
 .ah-token-saver-actions{padding-top:10px;border-top:1px solid var(--ah-line)}
@@ -8622,6 +8625,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       { id: 'caveman', label: 'Caveman', description: '减少回答中的铺垫，保留技术细节。' },
       { id: 'lean-code', label: 'Lean code', description: '优先复用现有实现，控制代码改动范围。' },
       { id: 'quiet-tools', label: 'Quiet tools', description: '缩小搜索和读取范围，减少工具输出。' },
+      { id: 'rtk', label: 'RTK', description: '让智能体通过 RTK 压缩支持的命令输出。' },
     ];
     const tokenSaverLevels = [
       { id: 'lite', label: '简短 · 完整句' },
@@ -8639,10 +8643,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const [saved, setSaved] = useState(null);
       const [defaults, setDefaults] = useState(null);
       const [draft, setDraft] = useState(null);
+      const [rtk, setRtk] = useState(null);
+      const [toolAction, setToolAction] = useState('');
       const trigger = useRef(null);
       const revision = useRef(0);
       const pending = useRef(null);
       const query = '?sessionId=' + encodeURIComponent(sessionId);
+      const busy = saving || Boolean(toolAction);
       const dirty = Boolean(draft && saved && (draft.level !== saved.level || draft.packs.join(',') !== saved.packs.join(',')));
 
       useEffect(() => () => { revision.current++; }, [sessionId]);
@@ -8661,6 +8668,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           setSaved(answer.settings);
           setDraft(answer.settings);
           setDefaults(answer.defaults ?? null);
+          setRtk(answer.rtk ?? null);
         } catch (failure) {
           if (version === revision.current) setError(messageOf(failure));
         } finally {
@@ -8697,7 +8705,29 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         }
       }
 
+      async function updateTools(install = false) {
+        if (pending.current || (install && !rtk?.canInstall)) return;
+        const version = revision.current;
+        setToolAction(install ? 'install' : 'refresh');
+        setError('');
+        setNotice('');
+        const request = install
+          ? api('/token-saver/tools', { method: 'POST' })
+          : api('/token-saver/tools?refresh=1');
+        pending.current = request;
+        try {
+          const answer = await request;
+          if (version === revision.current) setRtk(answer.rtk);
+        } catch (failure) {
+          if (version === revision.current) setError(messageOf(failure));
+        } finally {
+          pending.current = null;
+          setToolAction('');
+        }
+      }
+
       function toggle(pack, enabled) {
+        if (pending.current || (pack === 'rtk' && enabled && !rtk?.available)) return;
         setNotice('');
         setDraft(current => ({
           ...current,
@@ -8727,25 +8757,36 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         loading ? h('p', { className: 'ah-token-feedback', role: 'status' }, '正在读取会话设置…') :
           !draft ? h('button', { type: 'button', className: 'ah-btn', onClick: read }, '重新读取') :
             h(React.Fragment, null,
-              h('fieldset', { className: 'ah-token-packs', 'aria-label': '会话提示包', disabled: saving },
-                tokenSaverPacks.map(pack => h('label', { key: pack.id, className: 'ah-token-pack' },
-                  h('input', { type: 'checkbox', checked: draft.packs.includes(pack.id),
-                    onChange: event => toggle(pack.id, event.target.checked) }),
-                  h('span', null, h('strong', null, pack.label), h('small', null, pack.description))))),
+              h('fieldset', { className: 'ah-token-packs', 'aria-label': '会话提示包', disabled: busy },
+                tokenSaverPacks.filter(pack => pack.id !== 'rtk' || rtk).map(pack => h(React.Fragment, { key: pack.id },
+                  h('label', { className: 'ah-token-pack' },
+                    h('input', { type: 'checkbox', checked: draft.packs.includes(pack.id),
+                      disabled: busy || (pack.id === 'rtk' && !rtk.available && !draft.packs.includes(pack.id)),
+                      onChange: event => toggle(pack.id, event.target.checked) }),
+                    h('span', null, h('strong', null, pack.label), h('small', null, pack.description),
+                      pack.id === 'rtk' ? h('small', { role: 'status' }, rtk.available
+                        ? (rtk.version ? '已安装 · ' + rtk.version : '已安装') : rtk.canInstall
+                          ? '未检测到 RTK，可通过 Homebrew 安装。'
+                          : '未检测到 RTK。安装后将其加入 PATH，再重新检测。') : null)),
+                  pack.id === 'rtk' ? h('div', { className: 'ah-token-tool-actions' },
+                    h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+                      onClick: () => updateTools() }, toolAction === 'refresh' ? '正在检测…' : '重新检测 RTK'),
+                    !rtk.available && rtk.canInstall ? h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+                      onClick: () => updateTools(true) }, toolAction === 'install' ? '正在安装…' : '通过 Homebrew 安装 RTK') : null) : null))),
               draft.packs.includes('caveman') ? h('label', { className: 'ah-token-level' }, '回答精简程度',
-                h('select', { className: 'ah-select', value: draft.level, disabled: saving,
-                  onChange: event => { const level = event.target.value; setNotice(''); setDraft(current => ({ ...current, level })); } },
+                h('select', { className: 'ah-select', value: draft.level, disabled: busy,
+                  onChange: event => { if (pending.current) return; const level = event.target.value; setNotice(''); setDraft(current => ({ ...current, level })); } },
                 tokenSaverLevels.map(level => h('option', { key: level.id, value: level.id }, level.label)))) : null,
               h('div', { className: 'ah-token-saver-actions' },
-                h('button', { type: 'button', className: 'ah-btn', disabled: saving || !draft.packs.length,
+                h('button', { type: 'button', className: 'ah-btn', disabled: busy || !draft.packs.length,
                   onClick: () => save('defaults') }, '设为默认'),
-                h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: saving || !dirty,
+                h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: busy || !dirty,
                   onClick: () => save('session') }, '保存到当前会话')),
               h('div', { className: 'ah-token-defaults' },
                 h('span', null, defaults?.packs?.length
                   ? '默认 · ' + tokenSaverPacks.filter(pack => defaults.packs.includes(pack.id)).map(pack => pack.label).join('、')
                   : '尚未设置默认提示包'),
-                defaults ? h('button', { type: 'button', className: 'ah-btn', disabled: saving,
+                defaults ? h('button', { type: 'button', className: 'ah-btn', disabled: busy,
                   onClick: () => save('defaults', true) }, '清除默认') : null),
               notice ? h('p', { className: 'ah-token-feedback', role: 'status' }, notice) : null)) : null);
     }

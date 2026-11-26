@@ -131,7 +131,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, tokenSaver, architectDrafts, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, tokenSaver, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -353,6 +353,13 @@ export function createRouteHandler({
     const query = request.query ?? new URLSearchParams();
 
     try {
+      if (pathname === '/token-saver/tools') {
+        if (!rtk) return missing('RTK', false);
+        if (method === 'GET') return result(200, { ok: true, rtk: await rtk.get({ refresh: query.get('refresh') === '1' }) });
+        if (method === 'POST') return result(200, { ok: true, rtk: await rtk.install() });
+        return methodNotAllowed(method);
+      }
+
       if (pathname === '/token-saver' || pathname === '/token-saver/defaults') {
         if (!tokenSaver) return missing('Token Saver', false);
         if (pathname.endsWith('/defaults')) {
@@ -366,7 +373,7 @@ export function createRouteHandler({
         const settings = method === 'GET'
           ? tokenSaver.get(query.get('sessionId'))
           : tokenSaver.update(body.sessionId, { packs: body.packs, level: body.level });
-        return result(200, { ok: true, settings, defaults: tokenSaver.defaults() });
+        return result(200, { ok: true, settings, defaults: tokenSaver.defaults(), rtk: await rtk?.get() });
       }
 
       if (pathname === '/architect/drafts') {

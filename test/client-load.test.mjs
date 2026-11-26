@@ -5468,6 +5468,50 @@ test('Token Saver reopening waits for a pending write and reads the committed se
   assert.equal(button('保存到当前会话').disabled, true);
 });
 
+test('Token Saver detects and installs RTK explicitly without discarding session edits', async () => {
+  const runtime = hookRuntime();
+  const detected = Promise.withResolvers();
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (url.endsWith('/token-saver/tools?refresh=1')) return detected.promise;
+    if (url.endsWith('/token-saver/tools') && init.method === 'POST') {
+      return JSON.stringify({ rtk: { available: true, canInstall: true, version: '1.2.3' } });
+    }
+    const settings = init.method === 'PUT' ? JSON.parse(init.body) : { packs: [], level: 'full' };
+    return JSON.stringify({ settings, defaults: null, rtk: { available: false, canInstall: false } });
+  } });
+  runtime.mount(probe.TokenSaverAction, { sessionId: 'session' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(([tag, props, text]) =>
+    tag === 'button' && (props['aria-label'] === label || text === label))?.[1];
+  const choices = () => view().nodes.filter(([tag, props]) => tag === 'input' && props.type === 'checkbox').map(([, props]) => props);
+  button('Token Saver').onClick();
+  await flushAsync();
+  assert.equal(choices().length, 4);
+  assert.equal(choices().at(-1).disabled, true);
+  assert.equal(button('通过 Homebrew 安装 RTK'), undefined);
+  choices()[0].onChange({ target: { checked: true } });
+
+  const refresh = button('重新检测 RTK').onClick;
+  refresh();
+  refresh();
+  assert.equal(choices().every(props => props.disabled), true);
+  assert.equal(button('保存到当前会话').disabled, true);
+  assert.equal(calls.filter(call => call.url.endsWith('/token-saver/tools?refresh=1')).length, 1);
+  detected.resolve(JSON.stringify({ rtk: { available: false, canInstall: true } }));
+  await flushAsync();
+  assert.equal(choices()[0].checked, true);
+  assert.equal(choices().at(-1).disabled, true);
+
+  button('通过 Homebrew 安装 RTK').onClick();
+  await flushAsync();
+  assert.equal(calls.filter(call => call.init.method === 'POST').length, 1);
+  assert.equal(choices().at(-1).disabled, false);
+  choices().at(-1).onChange({ target: { checked: true } });
+  button('保存到当前会话').onClick();
+  await flushAsync();
+  assert.deepEqual(JSON.parse(calls.find(call => call.init.method === 'PUT').init.body).packs, ['caveman', 'rtk']);
+});
+
 test('file view selects the matching original patch across a rename', async () => {
   const runtime = hookRuntime();
   const oldPatch = Promise.withResolvers();

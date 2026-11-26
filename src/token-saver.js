@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-export const TOKEN_SAVER_PACKS = Object.freeze(['caveman', 'lean-code', 'quiet-tools']);
+export const TOKEN_SAVER_PACKS = Object.freeze(['caveman', 'lean-code', 'quiet-tools', 'rtk']);
 export const TOKEN_SAVER_LEVELS = Object.freeze(['lite', 'full', 'ultra']);
 
 const SECTION = 'tokenSaver';
@@ -15,6 +15,7 @@ const STYLES = {
   ultra: 'Use a telegraphic style. Give the answer, reason and next step in that order. Keep one point per line, prefer diffs or commands to prose, and skip narration between routine tool calls. Never drop negation or qualifiers such as only. Preserve code, paths, numbers and errors verbatim.',
 };
 const GUIDANCE = {
+  rtk: 'RTK is installed. For compatible shell commands, use RTK to reduce output: rtk git status, rtk git diff, rtk git log, rtk ls, or rtk npm test. If RTK rejects a command, run the original command. Keep the workspace and approval rules for the underlying operation.',
   'lean-code': 'Write the least code that fully solves the task. Reuse existing helpers, standard libraries and platform features first. Avoid speculative abstractions and unrequested options. Show changed lines with enough context to understand the diff.',
   'quiet-tools': 'Limit tool output to what the task needs. Search with targeted patterns, read the relevant line ranges, use quiet options when available and cap long output. Reuse reads while the file is unchanged and start verification with the tests closest to the change.',
 };
@@ -103,7 +104,7 @@ export function createTokenSaver({ store, now = Date.now }) {
     return state.defaults;
   }
 
-  function context(id, { turn, routeKey = '', messageId } = {}) {
+  function context(id, { turn, routeKey = '', messageId, rtkAvailable = false } = {}) {
     if (!validId(id)) return '';
     const occurrence = validId(messageId) ? ['message', messageId] : Number.isSafeInteger(turn) && turn >= 0 ? ['turn', turn] : null;
     if (!occurrence) return '';
@@ -116,7 +117,8 @@ export function createTokenSaver({ store, now = Date.now }) {
     const seen = history.find(item => item?.admission === admission);
     if (seen) return render(seen.delivery);
 
-    const key = saved.packs.length ? saved.packs.join(',') + ':' + saved.level : '';
+    const effective = { ...saved, packs: saved.packs.filter(id => id !== 'rtk' || rtkAvailable) };
+    const key = effective.packs.length ? effective.packs.join(',') + ':' + saved.level : '';
     const changed = key !== (previous?.sentKey ?? '');
     // Freeze the defaults at first admission. A muted session with no pending
     // off transition does not need a disk write for every subsequent message.
@@ -126,7 +128,7 @@ export function createTokenSaver({ store, now = Date.now }) {
     }
     const switched = route !== (previous?.route ?? '');
     const turns = Number.isSafeInteger(previous?.turns) && previous.turns >= 0 ? previous.turns + 1 : 1;
-    const delivery = changed || (key && (switched || turns >= REMIND_EVERY)) ? saved : null;
+    const delivery = changed || (key && (switched || turns >= REMIND_EVERY)) ? effective : null;
     const next = {
       ...saved, sentKey: key, route, turns: delivery ? 0 : Math.min(turns, REMIND_EVERY),
       ...(changed ? { changedAt: now() } : Number.isFinite(previous?.changedAt) ? { changedAt: previous.changedAt } : {}),

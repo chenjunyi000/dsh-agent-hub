@@ -29,7 +29,7 @@ test('Token Saver stores defaults and session overrides separately', () => {
   const reopened = f.open();
   assert.deepEqual(reopened.get('new'), { packs: [], level: 'lite' });
   assert.deepEqual(reopened.get('another'), { packs: ['lean-code'], level: 'ultra' });
-  assert.throws(() => saver.update('new', { packs: ['rtk'] }), { code: 'AGENT_HUB_INVALID' });
+  assert.throws(() => saver.update('new', { packs: ['unknown'] }), { code: 'AGENT_HUB_INVALID' });
   assert.throws(() => saver.update('new', { level: 'unknown' }), { code: 'AGENT_HUB_INVALID' });
   assert.throws(() => saver.update('new', { text: 'arbitrary' }), { code: 'AGENT_HUB_INVALID' });
   assert.equal(saver.setDefaults(null), null);
@@ -70,4 +70,15 @@ test('changing verbosity can be sent immediately without changing a replayed adm
   assert.equal(saver.context('one', { turn: 1 }), original);
   assert.match(saver.context('one', { turn: 2 }), /telegraphic style/);
   assert.equal(saver.context('one', {}), '');
+});
+
+test('RTK guidance follows tool availability without dropping the saved preference', () => {
+  const saver = fixture().open();
+  saver.update('one', { packs: ['rtk'] });
+  assert.equal(saver.context('one', { turn: 1 }), '');
+  assert.match(saver.context('one', { turn: 2, rtkAvailable: true }), /rtk git status/);
+  assert.equal(saver.context('one', { turn: 3, rtkAvailable: true }), '');
+  assert.match(saver.context('one', { turn: 4 }), /off/);
+  assert.deepEqual(saver.get('one').packs, ['rtk']);
+  assert.match(saver.context('one', { turn: 5, rtkAvailable: true }), /rtk git status/);
 });

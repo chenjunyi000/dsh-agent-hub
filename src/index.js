@@ -50,6 +50,7 @@ import { recordFailure, recordSuccess, sameModelAlternatives } from './model-hea
 import { createRouteHandler, serveHttp } from './routes.js';
 import { createHarnessSettings } from './harness-settings.js';
 import { TELEMETRY_OPT_OUT_ENV, telemetryArguments } from './harness-privacy.js';
+import { createRtk } from './rtk.js';
 import { createTokenSaver } from './token-saver.js';
 import { createTaskLimits } from './task-limits.js';
 import { createTurnChecks } from './turn-checks.js';
@@ -469,6 +470,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
   // The session engine: every harness whose output can be read becomes a DSH
   // provider route, so the conversation itself can run on that CLI.
   const tokenSaver = createTokenSaver({ store });
+  const rtk = overrides.rtk ?? createRtk();
+  void rtk.get().catch(() => {});
   const tokenSaverContext = (agent, message) => {
     const id = agent?.session?.id ?? agent?.id;
     if (!id || !message?.id || message.source?.kind !== 'user') return '';
@@ -477,7 +480,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     if (/^\s*\//.test(body)) return '';
     const route = agent.options ?? agent.session?.requestHeader?.()?.config;
     const routeKey = JSON.stringify([route?.provider ?? null, route?.model ?? null, connections.contextEpoch(id)]);
-    return tokenSaver.context(id, { routeKey, messageId: message.id });
+    return tokenSaver.context(id, { routeKey, messageId: message.id, rtkAvailable: rtk.cached().available });
   };
   const taskLimits = createTaskLimits({ ctx, store, connections, isActive: (id) => engine.isActive?.(id),
     onError: (error) => warn(ctx, `task limit recovery: ${error?.message ?? error}`) });
@@ -594,7 +597,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       rewind,
       turnChanges,
       recipes: recipeEditor(stateDir, ctx, engine),
-      taskLimits, tokenSaver,
+      taskLimits, tokenSaver, rtk,
       isConnectionActive: (id) => engine.isActive?.(id) || pooled.isActive(id) || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
     });
     const wrapped = async (request) => {
@@ -644,6 +647,11 @@ export function apply(ctx, _config = {}, overrides = {}) {
     if (result.kind !== 'enter' || payload.signal?.aborted || !payload.messages?.length) return result;
     const claimed = new Map(payload.messages.filter(message => message?.source?.kind === 'user').map(message => [message.id, message]));
     if (claimed.size === 0) return result;
+    const sessionId = payload.agent?.session?.id ?? payload.agent?.id;
+    if (sessionId && tokenSaver.get(sessionId).packs.includes('rtk')) {
+      await rtk.get().catch(() => {});
+      if (payload.signal?.aborted) return result;
+    }
     const messages = result.messages.map(message => {
       const original = claimed.get(message.id);
       if (!original) return message;
