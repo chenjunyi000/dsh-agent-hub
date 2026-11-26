@@ -1,5 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { engineHarnessOf } from './engine.js';
+import { codexSlashCommand } from './codex-appserver-driver.js';
 
 const validName = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const stepKinds = new Set(['prompt', 'slash', 'check', 'approval']);
@@ -44,9 +46,34 @@ async function readDirectory(directory, scope) {
   return found.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 
-export function recipeCommand(stateDir) {
+// recipes.rs::dry_run resolves declared requirements before any step is queued.
+const steeringHarnesses = new Set(['claude', 'glm', 'mimo', 'codex', 'pi', 'omp', 'muse', 'opencode', 'devin']);
+
+function preflight(step, harness) {
+  const offers = (name) => {
+    const command = '/' + name.replace(/^\/+/, '');
+    return harness === 'codex' && codexSlashCommand(command)?.command === command;
+  };
+  const required = step.requires ?? [];
+  if (harness !== 'codex' && (step.kind === 'slash' || required.some((need) => need.startsWith('slash:')))) {
+    return ['待发现', `尚未读取 ${harness} 在此项目的命令目录。`];
+  }
+  const missing = required.find((need) => need.startsWith('slash:') && !offers(need.slice(6)));
+  if (missing) return ['阻断', `当前会话缺少所需命令 /${missing.slice(6).replace(/^\/+/, '')}。`];
+  if (step.kind === 'slash') {
+    const command = step.command.trim().split(/\s+/)[0];
+    if (!offers(command)) return step.text?.trim()
+      ? ['替代', `未发现 ${command}，使用提示：${step.text.trim()}`]
+      : ['阻断', `未发现 ${command}，且未提供替代提示。`];
+  }
+  if (step.kind === 'approval') return ['人工确认', step.text?.trim() || '要求模型询问用户，等待确认。'];
+  if (required.includes('steer') && !steeringHarnesses.has(harness)) return ['排队', '当前回合结束后发送。'];
+  return ['支持', (step.kind === 'slash' ? step.command : step.text).trim()];
+}
+
+export function recipeCommand(stateDir, ctx) {
   return {
-    name: 'recipes', description: '查看项目和全局任务流程', input: { hint: '可选：流程名称' }, recordInput: false,
+    name: 'recipes', description: '查看项目和全局任务流程', input: { hint: '流程名称，或 check 流程名称' }, recordInput: false,
     async handler({ agent, rawInput = '' }) {
       const root = agent?.session?.header?.cwd;
       const [project, global] = await Promise.all([
@@ -55,10 +82,23 @@ export function recipeCommand(stateDir) {
       ]);
       const names = new Set(project.map((row) => row.name));
       const recipes = [...project, ...global.filter((row) => !names.has(row.name))];
-      const name = rawInput.trim();
+      const input = rawInput.trim();
+      const check = /^check\s+(.+)$/.exec(input);
+      const name = check ? check[1].trim() : input;
       if (name) {
         const recipe = recipes.find((row) => row.name === name);
         if (!recipe) return { kind: 'error', text: '未找到该流程。使用 /recipes 查看可用流程。' };
+        if (check) {
+          const projection = ctx?.get?.('sessionProjections')?.stateOf?.(agent.session, 'modelSelection');
+          const selection = projection?.pending ?? agent.session.requestHeader?.()?.config ?? agent.options;
+          const harness = engineHarnessOf(selection?.provider);
+          if (!harness) return { kind: 'error', text: '请先为当前会话选择 CLI 模型。' };
+          const reports = recipe.steps.map((step) => preflight(step, harness));
+          const heading = reports.some(([status]) => status === '阻断') ? '流程受阻'
+            : reports.some(([status]) => status === '待发现') ? '待核对命令' : '可执行';
+          const rows = reports.map(([status, reason], i) => `${i + 1}. [${status}] ${reason}`);
+          return { kind: 'success', text: [`${recipe.name}（${harness} · ${heading}）`, ...rows].join('\n') };
+        }
         const steps = recipe.steps.map((step, index) => {
           const value = step.kind === 'slash' ? step.command : step.text;
           return `${index + 1}. [${step.kind}] ${value?.trim() || '等待确认'}`;

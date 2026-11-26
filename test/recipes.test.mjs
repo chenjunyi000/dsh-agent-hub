@@ -26,4 +26,23 @@ test('recipe catalog prefers valid project entries and previews steps without ru
   assert.equal((await invoke('check')).text, 'check\n1. [slash] /review\n2. [approval] 等待确认');
   assert.equal((await invoke('../check')).kind, 'error');
   assert.match((await command.handler({})).text, /check（全局/);
+  await write(project, 'plan', [
+    { kind: 'slash', command: '/review notes', requires: ['mcp'] },
+    { kind: 'slash', command: '/missing', text: 'Review manually' },
+    { kind: 'approval', text: 'Confirm the review' },
+    { kind: 'check', text: 'Run tests', requires: ['steer'] },
+    { kind: 'prompt', text: 'Run final check', requires: ['slash:unknown'] },
+  ]);
+  const agent = { session: { header: { cwd: root } }, options: { provider: 'agent-hub:kimi' } };
+  const precheck = { agent, rawInput: 'check plan' };
+  assert.match((await command.handler(precheck)).text, /kimi · 待核对命令/);
+  assert.match((await command.handler(precheck)).text, /4\. \[排队\]/);
+  const ctx = { get: () => ({ stateOf: () => ({ pending: { provider: 'agent-hub:codex' } }) }) };
+  const report = await recipeCommand(state, ctx).handler(precheck);
+  assert.match(report.text, /codex · 流程受阻/);
+  assert.match(report.text, /1\. \[支持\] \/review notes/);
+  assert.match(report.text, /2\. \[替代\].*Review manually/);
+  assert.match(report.text, /3\. \[人工确认\] Confirm the review/);
+  assert.match(report.text, /4\. \[支持\] Run tests/);
+  assert.match(report.text, /5\. \[阻断\].*\/unknown/);
 });
