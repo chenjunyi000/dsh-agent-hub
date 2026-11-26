@@ -608,7 +608,11 @@ test('cold Claude command discovery waits for its initialize reply and declines 
       assert.equal(frame.response.request_id, 'permission');
       assert.equal(frame.response.subtype, 'error');
       emit({ type: 'control_response', response: { subtype: 'success', request_id: initializeId,
-        response: { commands: [{ name: 'project:brief', aliases: ['brief'] }, { name: 'hidden', userInvocable: false }] } } });
+        response: { commands: [
+          { name: 'project:brief', aliases: ['brief'], description: 'Write a brief. (project)' },
+          { name: 'hidden', userInvocable: false }, { name: 'tty', aliases: ['also-tty'] }, { name: 'focus' },
+          { name: 'usage', aliases: ['cost'] },
+        ], terminal_slash_commands: ['tty'] } } });
     }
   } }) });
   const models = makeDiscovery({ spawnProcess(command, args, opts) {
@@ -619,7 +623,14 @@ test('cold Claude command discovery waits for its initialize reply and declines 
     assert.deepEqual(args.slice(-2), ['--settings', '{"disableAllHooks":true}']);
     return script.spawnProcess(command, args, opts);
   } });
-  assert.deepEqual(await models.readClaudeCommands({ cwd: '/project', connection: { executable: 'named-claude' } }), ['/project:brief', '/brief']);
+  const request = { cwd: '/project', connection: { executable: 'named-claude' } };
+  assert.deepEqual(await models.readClaudeCommands(request), ['/project:brief', '/brief', '/tty', '/also-tty', '/focus', '/usage', '/cost']);
+  assert.deepEqual(await models.readClaudeCommands({ ...request, forCompletion: true }), [
+    { name: 'project:brief', description: 'Write a brief. (project)', skill: true, maintenance: false },
+    { name: 'brief', description: 'Write a brief. (project)', skill: true, maintenance: false },
+    { name: 'usage', description: '', skill: false, maintenance: true },
+    { name: 'cost', description: '', skill: false, maintenance: true },
+  ]);
 });
 
 for (const family of ['glm', 'mimo']) {

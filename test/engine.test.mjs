@@ -679,6 +679,43 @@ test('Pi and Oh My Pi pass published slash prompts unchanged and guard history r
   }
 });
 
+test('Claude native slash turns keep team guidance outside the user text and reject maintenance attachments', async () => {
+  const session = fakeSession();
+  const agent = { session, options: { provider: engineProviderId('claude') } };
+  const calls = [];
+  const mcp = { tools: new Map([['agent_hub_worker_start', { name: 'agent_hub_worker_start' }]]) };
+  const catalog = [{ name: 'brief', description: 'Project brief', skill: true }, { name: 'usage', maintenance: true }];
+  const { engine } = makeEngine({ session, installed: ['claude'], sandbox: 'workspace-write', mcp,
+    services: { agents: { get: () => agent }, commands: { list: () => [] } },
+    models: { ...fakeModels(), async readClaudeCommands(options, harness) {
+      assert.equal(harness, 'claude');
+      assert.equal(options.cwd, session.header.cwd);
+      assert.equal(options.forCompletion, true);
+      return catalog;
+    } }, drivers: { claude(options) {
+      const file = options.extraArgs[options.extraArgs.indexOf('--append-system-prompt-file') + 1];
+      calls.push({ prompt: options.prompt, slashName: options.slashName, instructions: fs.readFileSync(file, 'utf8'), file });
+      return {
+        state: { decoded: 1, sessionId: 'claude-native' },
+        events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  assert.deepEqual(await engine.slashCompletions('sess-1'), { harness: 'claude', commands: catalog });
+  const run = message => collect(engine.stream({ provider: engineProviderId('claude'), model: 'default', sessionId: 'sess-1', messages: [message] }));
+  const usage = user('usage', '/usage');
+  usage.content.push({ type: 'image', attachment: { attachmentId: 'none' } });
+  assert.match(finishOf(await run(usage)).failure.message, /移除附件/);
+  assert.match(finishOf(await run(user('terminal', '/focus'))).failure.message, /终端处理/);
+  assert.equal(calls.length, 0);
+  assert.equal(finishOf(await run(user('brief', '/brief ARG'))).kind, 'stop');
+  assert.equal(calls[0].prompt, '/brief ARG');
+  assert.equal(calls[0].slashName, 'brief');
+  assert.match(calls[0].instructions, /You are the lead of this DSH Agent Hub team/);
+  assert.equal(fs.existsSync(calls[0].file), false);
+});
+
 test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

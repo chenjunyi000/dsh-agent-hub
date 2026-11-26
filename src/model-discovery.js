@@ -36,7 +36,7 @@ import { reserveKiloStartup } from './kilo-startup.js';
 import { familyDiscoverySettings } from './claude-family.js';
 import { normalizeProviders } from './providers.js';
 import { codexSkills } from './codex-skills.js';
-import { piPromptCommands, slashCommandNames } from './slash-catalog.js';
+import { claudePromptCommands, piPromptCommands, slashCommandNames } from './slash-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1317,7 +1317,7 @@ export function createModelDiscovery(options = {}) {
     });
   }
 
-  async function readClaudeCommands({ cwd, connection }, harness = 'claude') {
+  async function readClaudeCommands({ cwd, connection, forCompletion = false }, harness = 'claude') {
     if (!cwd || !['claude', 'glm', 'mimo'].includes(harness)) return null;
     const executable = connection?.executable ?? pathOfProbe(harness) ?? pathOfProbe('claude') ?? 'claude';
     const family = harness !== 'claude';
@@ -1330,7 +1330,8 @@ export function createModelDiscovery(options = {}) {
     const result = await probing.run({ harness, executable }, () => exchangeClaude(executable, args,
       { cwd, env: connection?.env, envRemove }, (data) => {
         const entries = data?.commands ?? data?.slash_commands;
-        return Array.isArray(entries) ? { commands: slashCommandNames(entries) } : { error: 'Missing command catalog' };
+        return Array.isArray(entries) ? { commands: forCompletion ? claudePromptCommands(data) : slashCommandNames(entries) }
+          : { error: 'Missing command catalog' };
       }));
     return result.commands ?? null;
   }

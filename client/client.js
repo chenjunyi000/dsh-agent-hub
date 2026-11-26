@@ -11203,7 +11203,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
                 return api(`/codex-completions${search}`, { signal });
               });
               const token = query.toLowerCase();
-              const label = harness === 'omp' ? 'Oh My Pi' : harness === 'pi' ? 'Pi' : 'Codex';
+              const label = { omp: 'Oh My Pi', pi: 'Pi', claude: 'Claude Code', glm: 'GLM', mimo: 'MiMo' }[harness] ?? 'Codex';
               return (commands ?? []).filter(row => row.name.toLowerCase().includes(token) || row.description.toLowerCase().includes(token))
                 .map(row => ({ name: row.name, description: row.description, section: `${label} ${row.skill ? '技能' : '命令'}` }));
             } catch (error) {

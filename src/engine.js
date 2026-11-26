@@ -56,6 +56,7 @@
  * steered: DSH runs it as a turn of its own.
  */
 import { TOKEN_SAVER_NOTICE_KIND } from './token-saver.js';
+import { isClaudeLocalSlash } from './slash-catalog.js';
 import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import os from 'node:os';
@@ -1710,7 +1711,7 @@ export function createEngine({
     const sandbox = sessionId ? sessionSandbox(sessionId) : null;
     const commandNotes = { images: 0, files: 0 };
     const piHarness = harness === 'pi' || harness === 'omp';
-    const commandText = (harness === 'codex' || piHarness) && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
+    const commandText = (harness === 'codex' || piHarness || scopedClaude) && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
     const nativeCommand = harness === 'codex' ? codexSlashCommand(commandText) : null;
     const commandError = nativeCommand && codexCommandError(nativeCommand, commandNotes.images > 0);
     if (commandError) {
@@ -1767,19 +1768,28 @@ export function createEngine({
       const selected = entries?.find(row => row.command === invocation[1]);
       if (selected) skill = { name: selected.name, path: selected.path };
     }
-    let piCommand = '';
-    const piInvocation = piHarness && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
-    const piCwd = piInvocation ? sessionCwd(sessionId) : null;
-    if (piInvocation) {
-      const entries = await Promise.resolve().then(() => models.readPiCommands?.(harness, {
-        cwd: piCwd, connection, forCompletion: true,
-      })).catch(() => null);
-      if (entries?.some(row => row.name === piInvocation[1])) {
+    let slashPrompt = '';
+    let slashName;
+    const slashInvocation = (piHarness || scopedClaude) && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
+    const slashCwd = slashInvocation ? sessionCwd(sessionId) : null;
+    if (slashInvocation) {
+      if (scopedClaude && isClaudeLocalSlash(slashInvocation[1])) {
+        yield* turn.finish({ kind: 'error', failure: failureOf('此命令由桌面控件或 Claude Code 终端处理。可在 / 菜单中选择当前会话支持的命令。', 'AGENT_HUB_ENGINE_COMMAND') });
+        return;
+      }
+      const entries = await Promise.resolve().then(() => readSlashPromptCatalog(harness, slashCwd, connection)).catch(() => null);
+      const command = entries?.find(row => row.name === slashInvocation[1]);
+      if (command) {
         if (recovering || (input.needsTranscript && input.transcript)) {
           yield* turn.finish({ kind: 'error', failure: failureOf('请先发送一条普通消息恢复对话，再执行此命令。', 'AGENT_HUB_ENGINE_CONNECTION') });
           return;
         }
-        piCommand = '/' + piInvocation[1] + (piInvocation[2] ? ' ' + piInvocation[2] : '');
+        if (command.maintenance && (commandNotes.images > 0 || commandNotes.files > 0)) {
+          yield* turn.finish({ kind: 'error', failure: failureOf('此 Claude Code 命令需要单独发送。请先移除附件。', 'AGENT_HUB_ENGINE_COMMAND') });
+          return;
+        }
+        slashName = command.name;
+        slashPrompt = '/' + slashName + (slashInvocation[2] ? ' ' + slashInvocation[2] : '');
       }
     }
     if (queuedSkill && !retry?.resumeId && (!skill || !queuedSkill.id.endsWith('~skill-' + skillHash(skill.name, skill.path)))) {
@@ -1831,7 +1841,7 @@ export function createEngine({
     }
     if (sessionId) active.set(sessionId, runId);
     const cwd = sessionId ? sessionCwd(sessionId) : null;
-    if ((skill && skillCwd !== cwd) || (piCommand && piCwd !== cwd)) {
+    if ((skill && skillCwd !== cwd) || (slashPrompt && slashCwd !== cwd)) {
       if (sessionId) active.delete(sessionId);
       for (const file of scratch) void removeAgentTemp(file);
       yield* turn.finish({ kind: 'error', failure: failureOf('技能所在的项目目录已更改，请重新选择技能。', 'AGENT_HUB_ENGINE_COMMAND') });
@@ -1874,12 +1884,13 @@ export function createEngine({
       const briefing = [writableTeam ? briefingFor(backgroundReview) : '', mcpServer?.tools?.includes(trackFiles) ? trackingInstruction : ''].filter(Boolean).join('\n\n');
       const turnBriefing = scopedClaude && (briefing || claudeTurnBriefing)
         ? `${CLAUDE_BRIEFING_OPEN}\n${briefing || 'No team briefing applies to this turn.'}\n${CLAUDE_BRIEFING_CLOSE}` : briefing;
-      let piInstructions;
-      if (piCommand && turnBriefing) {
-        const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-pi-prompt-'));
+      let slashInstructions;
+      if (slashPrompt && turnBriefing) {
+        const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-slash-prompt-'));
         scratch.push(folder);
-        piInstructions = path.join(folder, 'briefing.txt');
-        await fs.promises.writeFile(piInstructions, turnBriefing, { encoding: 'utf8', mode: 0o600 });
+        slashInstructions = path.join(folder, 'briefing.txt');
+        const instructions = scopedClaude ? `${CLAUDE_BRIEFING_POLICY}\n\n${turnBriefing}` : turnBriefing;
+        await fs.promises.writeFile(slashInstructions, instructions, { encoding: 'utf8', mode: 0o600 });
       }
       if (scopedClaude && !retry?.resumeId) claudeTurnBriefing = Boolean(briefing);
       const savedSettings = harness === 'codex' && sessionId ? store.getSection?.('codexSettings') : null;
@@ -1890,13 +1901,14 @@ export function createEngine({
         harness,
         entry: ready.entry,
         id: runId,
-        prompt: retry?.resumeId ? 'Continue where you left off.' : nativeCommand ? commandText : piCommand || enginePrompt({
+        prompt: retry?.resumeId ? 'Continue where you left off.' : nativeCommand ? commandText : slashPrompt || enginePrompt({
           fresh: skill ? [{ content: '$' + skill.name + invocation[2] }] : input.fresh,
           transcript: input.transcript,
           needsTranscript: input.needsTranscript,
           briefing: turnBriefing,
         }),
-        ...(piInstructions ? { instructions: piInstructions } : {}),
+        ...(piHarness && slashInstructions ? { instructions: slashInstructions } : {}),
+        ...(scopedClaude && slashName ? { slashName } : {}),
         model: text(options.model),
         effort,
         cwd,
@@ -1907,7 +1919,8 @@ export function createEngine({
           ...(ENGINE_ARGS[baseOf(harness)] ?? []),
           ...permission.extraArgs,
           ...(connection && !Object.hasOwn(ACP_LAUNCH, harness) ? connection.args : []),
-          ...(scopedClaude ? ['--append-system-prompt', CLAUDE_BRIEFING_POLICY] : []),
+          ...(scopedClaude ? (slashInstructions ? ['--append-system-prompt-file', slashInstructions]
+            : ['--append-system-prompt', CLAUDE_BRIEFING_POLICY]) : []),
           // Last: `--allowedTools` takes every word up to the next flag.
           ...hub.extraArgs,
         ],
@@ -2387,13 +2400,18 @@ export function createEngine({
     registration = null;
   }
 
+  function readSlashPromptCatalog(harness, cwd, connection) {
+    const options = { cwd, connection, forCompletion: true };
+    return baseOf(harness) === 'claude' ? models.readClaudeCommands?.(options, harness) : models.readPiCommands?.(harness, options);
+  }
+
   async function slashCompletions(sessionId, onlyHarness = null) {
     checkConnectionSession(sessionId);
     const agent = hostAgent(sessionId);
     const registry = scope?.get?.('commands');
     const harness = engineHarnessOf(selectedModel(agent)?.provider);
     const empty = { harness: null, commands: [] };
-    if (!agent?.session || !['codex', 'pi', 'omp'].includes(harness)
+    if (!agent?.session || !['codex', 'pi', 'omp', 'claude', 'glm', 'mimo'].includes(harness)
       || (onlyHarness && onlyHarness !== harness) || typeof registry?.list !== 'function') return empty;
     const cwd = sessionCwd(sessionId);
     const fingerprint = () => {
@@ -2409,7 +2427,7 @@ export function createEngine({
       const connection = connections?.launch(connections.find(sessionId, harness));
       const pending = Promise.resolve().then(() => harness === 'codex'
         ? models.readCodexSkills?.({ cwd, connection, includeDescriptions: true })
-        : models.readPiCommands?.(harness, { cwd, connection, forCompletion: true })).catch(() => null);
+        : readSlashPromptCatalog(harness, cwd, connection)).catch(() => null);
       cached = { key, expires: Infinity, pending };
       slashCompletionCatalogs.delete(sessionId);
       slashCompletionCatalogs.set(sessionId, cached);

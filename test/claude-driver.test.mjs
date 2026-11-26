@@ -46,6 +46,21 @@ const SHELL_HOLD = 5 * 60_000;
 const QUARTER_HOUR = 15 * 60_000;
 const INIT = { type: 'control_response', response: { subtype: 'success', request_id: 'agent-hub-init', response: {} } };
 
+test('Claude revalidates a slash command before writing images and text', () => {
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'cG5n' } };
+  const prompt = '/local-brief ARG';
+  const start = metadata => createClaudeProtocol({ prompt, images: [image], slashName: 'local-brief' }).receive({
+    ...INIT, response: { ...INIT.response, response: metadata },
+  });
+  const denied = start({ commands: [{ name: 'local-brief' }], terminal_slash_commands: ['local-brief'] });
+  assert.equal(denied.write.length, 0);
+  assert.match(denied.failure, /local-brief/);
+  assert.equal(start({ commands: [] }).write.length, 0);
+  assert.deepEqual(start({ commands: [{ name: 'local-brief' }] }).write[0].message.content,
+    [image, { type: 'text', text: prompt }]);
+  assert.deepEqual(start({}).write[0].message.content, [image, { type: 'text', text: prompt }]);
+});
+
 const tasks = (list) => ({ type: 'system', subtype: 'background_tasks_changed', tasks: list, session_id: SESSION });
 const agentListed = () => tasks([{ task_id: AGENT_TASK, run_id: FIRST_RUN, task_type: 'local_agent', subagent_type: 'general-purpose', description: 'bg' }]);
 const reply = (id, body) => ({ type: 'assistant', message: { id, role: 'assistant', content: [{ type: 'text', text: body }] }, session_id: SESSION, parent_tool_use_id: null });

@@ -33,3 +33,40 @@ export function piPromptCommands(entries, harness) {
   }
   return [...commands.values()];
 }
+
+const CLAUDE_LOCAL_COMMANDS = new Set([
+  'help', 'exit', 'quit', 'color', 'focus', 'statusline', 'reload-plugins', 'doctor', 'checkup',
+  'clear', 'reset', 'new', 'model', 'permissions', 'config', 'settings', 'theme', 'resume', 'rename',
+  'btw', 'copy', 'pwd', 'diff', 'console', '__remote-workflow', 'workflow-launch-exec',
+]);
+
+export const claudeMaintenanceCommands = new Set(['compact', 'status', 'context', 'usage', 'cost', 'stats', 'mcp', 'tasks']);
+
+export function isClaudeLocalSlash(name) {
+  return CLAUDE_LOCAL_COMMANDS.has(name);
+}
+
+/** The stream-invocable part of Claude's initialize or commands_changed metadata. */
+export function claudePromptCommands(data) {
+  const entries = data?.commands ?? data?.slash_commands;
+  if (!Array.isArray(entries)) return null;
+  const terminals = new Set(CLAUDE_LOCAL_COMMANDS);
+  for (const name of Array.isArray(data.terminal_slash_commands) ? data.terminal_slash_commands.slice(0, 512) : []) {
+    if (validSlashName(name)) terminals.add(name.replace(/^\//, ''));
+  }
+  const commands = new Map();
+  for (const entry of entries.slice(0, 512)) {
+    const primary = typeof entry === 'string' ? entry : entry?.name;
+    if (!validSlashName(primary) || terminals.has(primary.replace(/^\//, ''))) continue;
+    const description = typeof entry.description === 'string'
+      ? entry.description.replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '').trim().slice(0, 600) : '';
+    const skill = entry.source === 'skill' || /\((?:user|project)\)$/u.test(description);
+    for (const spelling of slashCommandNames([entry])) {
+      const name = spelling.slice(1);
+      if (!terminals.has(name) && !commands.has(name) && commands.size < 512) {
+        commands.set(name, { name, description, skill, maintenance: claudeMaintenanceCommands.has(name) || claudeMaintenanceCommands.has(primary.replace(/^\//, '')) });
+      }
+    }
+  }
+  return [...commands.values()];
+}

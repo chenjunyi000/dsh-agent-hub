@@ -48,7 +48,7 @@
  * approval (`options.approve`, DSH's approval card; declined without one), and
  * the answer is written back as a control response.
  */
-import { slashCommandNames } from './slash-catalog.js';
+import { claudePromptCommands, slashCommandNames } from './slash-catalog.js';
 import { createEngineEventParser } from './engine-events.js';
 import { createEventStream } from './engine-driver.js';
 import { planReadOnly } from './plan-reads.js';
@@ -572,9 +572,14 @@ export function createClaudeProtocol(config = {}) {
   /** `Protocol::claude`'s handshake: the initialize answer, then the prompt goes out. */
   const controlResponse = (value, into) => {
     const response = at(value, 'response');
-    if (field(response, 'request_id') !== INIT_REQUEST) return;
+    if (phase !== 0 || field(response, 'request_id') !== INIT_REQUEST) return;
     if (field(response, 'subtype') === 'error') {
       into.failure = field(response, 'error') || 'Claude Code could not start';
+      return;
+    }
+    const commands = config.slashName ? claudePromptCommands(response?.response) : null;
+    if (commands && !commands.some(row => row.name === config.slashName)) {
+      into.failure = `Claude Code 当前会话不再提供 /${config.slashName}，请重新选择命令。`;
       return;
     }
     const content = images.length === 0 ? prompt : [...images, { type: 'text', text: prompt }];
@@ -694,7 +699,8 @@ export function startClaudeTurn(options = {}) {
   const parser = createEngineEventParser('claude');
   const stream = createEventStream();
   const id = typeof options.id === 'string' && options.id.length > 0 ? options.id : `claude-turn-${Date.now().toString(36)}`;
-  const protocol = createClaudeProtocol({ prompt: options.prompt ?? '', images: options.images ?? [], resumeSessionId: options.resumeSessionId ?? '' });
+  const protocol = createClaudeProtocol({ prompt: options.prompt ?? '', images: options.images ?? [],
+    resumeSessionId: options.resumeSessionId ?? '', slashName: options.slashName });
   let stdout = '';
   /** The program's input, once the runner handed it over. */
   let input = null;
