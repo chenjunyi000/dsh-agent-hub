@@ -53,7 +53,7 @@ function countBy(rows, key) {
 // Return fresh, executable skill identities only. Human-readable aliases can
 // change when another skill is installed, while the underlying name/path pair
 // is the identity the Codex turn must receive.
-export function codexSkills(result) {
+export function codexSkills(result, { includeDescriptions = false } = {}) {
   if (!Array.isArray(result?.data)) return null;
   const unique = new Map();
   let scanned = 0;
@@ -87,10 +87,10 @@ export function codexSkills(result) {
 
   const spellings = countBy(rows, 'command');
   const used = new Set(builtins);
-  return rows.map(({ command, base, name, path: file }) => {
+  return rows.map(({ command, base, name, path: file, description }) => {
     if (spellings.get(command) > 1 || used.has(command)) command = base + ':' + skillHash(name, file);
     if (used.has(command)) command = '/skills:' + skillHash(name, file);
     used.add(command);
-    return { command, name, path: file };
+    return { command, name, path: file, ...(includeDescriptions ? { description } : {}) };
   });
 }

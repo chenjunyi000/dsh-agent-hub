@@ -581,6 +581,65 @@ test('concurrent recipe checks share a pending probe only in the same session co
   assert.deepEqual(await retry, ['/fresh']);
 });
 
+test('Codex completion is scoped, deduplicated against host commands, and shares discovery across keystrokes', async () => {
+  const session = fakeSession();
+  const agent = { session, options: { provider: 'agent-hub:codex' } };
+  const pending = [];
+  let authorized = true;
+  let revision = 1;
+  const { engine } = makeEngine({
+    session,
+    connections: {
+      find: () => ({ id: 'named', revision }), launch: row => row,
+    },
+    services: {
+      agents: { get: () => agent },
+      commands: { list: actual => {
+        assert.equal(actual, agent);
+        return [{ name: 'goal' }, { name: 'recipes' }];
+      } },
+      sessionSkillCatalog: { list: ({ sessionId }) => {
+        assert.equal(sessionId, 'sess-1');
+        return { skills: [{ name: 'shared-skill' }] };
+      } },
+      remoteAccess: { allows: () => authorized },
+    },
+    models: { readCodexSkills(options) {
+      assert.equal(options.includeDescriptions, true);
+      assert.equal(options.cwd, session.header.cwd);
+      const deferred = Promise.withResolvers();
+      pending.push(deferred);
+      return deferred.promise;
+    } },
+  });
+  const read = () => engine.codexCompletions('sess-1');
+  const first = read();
+  const concurrent = read();
+  await Promise.resolve();
+  assert.equal(pending.length, 1);
+  pending[0].resolve([
+    { command: '/project-note', name: 'project-note', description: 'Write a note', path: '/private/path/SKILL.md' },
+    { command: '/recipes', name: 'recipes' },
+    { command: '/shared-skill', name: 'shared-skill' },
+    { command: '/cli-only', name: 'cli-only' },
+  ]);
+  const rows = await first;
+  assert.deepEqual(await concurrent, rows);
+  assert.deepEqual(await read(), rows);
+  assert.deepEqual(rows.map(row => row.name), ['compact', 'review', 'project-note', 'cli-only']);
+  assert.deepEqual(rows[2], { name: 'project-note', description: 'Write a note', skill: true });
+  revision++;
+  const changed = read();
+  await Promise.resolve();
+  assert.equal(pending.length, 2);
+  agent.options = { provider: 'agent-hub:pi' };
+  pending[1].resolve([{ command: '/stale', name: 'stale' }]);
+  assert.deepEqual(await changed, []);
+  assert.deepEqual(await read(), []);
+  authorized = false;
+  await assert.rejects(read, { code: 'AGENT_HUB_NOT_FOUND' });
+});
+
 test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -1418,12 +1418,12 @@ export function createModelDiscovery(options = {}) {
     });
   }
 
-  async function readCodexSkills({ cwd, connection } = {}) {
+  async function readCodexSkills({ cwd, connection, includeDescriptions } = {}) {
     if (!cwd) return null;
     const executable = connection?.executable ?? pathOfProbe('codex') ?? 'codex';
     const result = await probing.run({ harness: 'codex', executable }, () => exchangeCodex(
       { method: 'skills/list', params: { cwds: [cwd], forceReload: true } },
-      (inventory) => ({ skills: codexSkills(inventory) }),
+      (inventory) => ({ skills: codexSkills(inventory, { includeDescriptions }) }),
       { command: executable, args: connection?.args, cwd, env: connection?.env },
     ));
     return result.skills ?? null;

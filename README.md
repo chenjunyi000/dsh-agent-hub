@@ -31,6 +31,7 @@ PandaCode 风格的 **CLI 智能体中枢**，把 PandaCode 的设置页、Team 
 - 「每轮结束后检查项目」默认关闭。开启后，普通会话完成时按当前权限执行项目声明的 `npm test`，或在 Cargo 项目中执行 `cargo check`。失败时修复消息会进入原生队列，五秒内可以编辑或删除。一次手动发送最多触发一次自动修复。
 - 在会话顶部点击「任务流程」可编辑项目和全局流程，点击「预检」查看每一步，全部就绪后可直接运行。输入 `/recipes` 查看可用任务流程，输入 `/recipes 名称` 预览步骤，输入 `/recipes check 名称` 查看逐步能力检查。输入 `/recipes run 名称` 会重新预检，所有步骤就绪后按顺序加入当前会话的追问队列。确认步骤按原版生成一条要求模型等待用户确认的提示。Codex 支持原生命令，也可运行当前项目中由 Codex 公布的技能。在流程的 slash 步骤中填写 `/技能名 参数`，预检会查询技能，运行时把技能及参数交给 Codex。Claude 系列和 ACP 会话完成回合后使用该 CLI 公布的命令目录；Pi 和 Oh My Pi 按需在当前项目查询 RPC 命令目录，沿用所选连接的程序、参数和环境。Muse Code 则通过当前项目的临时 MSP 会话读取技能命令。DeepSeek Harness 从最近项目及用户的技能目录读取可调用技能名，支持 DSH_HOME 和 DSH_AGENTS_HOME。Claude Code、GLM 和 MiMo 在新会话中通过流式初始化查询命令。GLM 和 MiMo 的预检使用各自的提供方设置，MiMo 需要先选择集群；Kimi、OpenCode、Kilo、Cline、GitHub Copilot、Hermes、Antigravity、Grok、Command Code 和 Devin 则通过 ACP 查询。Devin 在取得临时会话 ID 后会于查询结束时请求删除该会话。两种方式都可在首条消息前使用。未取得已接入的命令目录时显示待发现。ZCode 缺少可预检的斜杠命令目录，普通提示和检查步骤仍可使用。项目配置位于 `.pandacode/recipes/*.json`，全局配置位于插件状态目录的 `recipes/`；同名时优先使用项目版本。
 - 在「设置 → 智能体 → 提供方 → 用量活动」按日查看 Codex 和 Claude Code 本机日志记录的输入与输出 Token。可按框架筛选，用方向键移动日期。展开「用量明细」，可按模型或日期查看最近 7、30、365 天的 Token、请求数和标准 API 费用估算。费用趋势按日或周显示估算金额，支持鼠标和方向键选取时段。图中空心标记与金额旁的计数提示报价覆盖范围。没有可读 Token 记录的框架会显示 DSH 已发送提示次数。
+- Codex 会话在输入框键入 `/` 可搜索当前项目和连接公布的技能。菜单保留宿主原有的命令与技能。按 Tab 补全草稿，编辑参数后再发送。
 - 模型选择器固定「当前对话」「最近使用」「团队」，CLI 框架列表单独滚动。命名团队选用 Pi 时，主导模型按当前会话所分配的 Pi 连接验证。
 - 在「设置 → 智能体 → 提供方 → CLI 程序与环境变量 → Antigravity」点「检查连接」，可区分程序缺失、启动失败、需要登录、会话建立失败和就绪。
 - 从会话标题栏点「导出会话」，或输入 `/export-md [文件名]`，预览后复制或保存 Markdown。文件名是可选的保存建议。文件保留标题和已保存的用户、智能体正文，附件只保留占位提示，单份上限 8 MiB。
@@ -541,7 +542,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1632 项，1629 通过，0 失败，3 跳过（79 个测试文件）
+npm test          # 2026-11-27 本机实测：1634 项，1631 通过，0 失败，3 跳过（79 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -664,7 +665,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1632 项，1629 通过，0 失败，3 跳过**（79 个测试文件，2026-11-27 本机实测）
+- `npm test` **1634 项，1631 通过，0 失败，3 跳过**（79 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

@@ -60,7 +60,7 @@ import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { skillHash } from './codex-skills.js';
 import { deepseekCommands } from './deepseek-skills.js';
 import { ACP_LAUNCH, removeAgentTemp } from './acp-harnesses.js';
@@ -829,6 +829,7 @@ export function createEngine({
   const active = new Map();
   const activeCodex = new Map();
   const recipeProbes = new Map();
+  const codexCompletionCatalogs = new Map();
   const selectingConnections = new Set();
   const pausingCodexTurns = new WeakSet();
   const suspended = new Map();
@@ -2362,6 +2363,49 @@ export function createEngine({
     registration = null;
   }
 
+  async function codexCompletions(sessionId) {
+    checkConnectionSession(sessionId);
+    const agent = hostAgent(sessionId);
+    const registry = scope?.get?.('commands');
+    const isCodex = () => selectedModel(agent)?.provider === engineProviderId('codex');
+    if (!agent?.session || !isCodex() || typeof registry?.list !== 'function') return [];
+    const cwd = sessionCwd(sessionId);
+    const fingerprint = () => {
+      const connection = connections?.find(sessionId, 'codex');
+      const executable = store.getSection?.('harnessSettings')?.executablePaths?.codex;
+      return createHash('sha256').update(JSON.stringify([
+        cwd, connection?.id, connection?.revision, connections?.contextEpoch?.(sessionId), executable, harnessEnvironment('codex').env,
+      ])).digest('hex');
+    };
+    const key = fingerprint();
+    let cached = codexCompletionCatalogs.get(sessionId);
+    if (cached?.key !== key || cached.expires <= Date.now()) {
+      const connection = connections?.launch(connections.find(sessionId, 'codex'));
+      const pending = Promise.resolve().then(() => models.readCodexSkills?.({ cwd, connection, includeDescriptions: true })).catch(() => null);
+      cached = { key, expires: Infinity, pending };
+      codexCompletionCatalogs.delete(sessionId);
+      codexCompletionCatalogs.set(sessionId, cached);
+      if (codexCompletionCatalogs.size > 64) codexCompletionCatalogs.delete(codexCompletionCatalogs.keys().next().value);
+    }
+    const hostSkillDirectory = Promise.resolve()
+      .then(() => scope?.get?.('sessionSkillCatalog')?.list?.({ sessionId }))
+      .catch(() => null);
+    const [skills, hostCatalog] = await Promise.all([cached.pending, hostSkillDirectory]);
+    if (cached.expires === Infinity) cached.expires = Date.now() + (skills ? 30_000 : 2_000);
+    if (hostAgent(sessionId) !== agent || !isCodex() || cwd !== sessionCwd(sessionId) || key !== fingerprint()
+      || codexCompletionCatalogs.get(sessionId) !== cached) return [];
+    checkConnectionSession(sessionId);
+    const reserved = new Set(registry.list(agent).map(row => row.name.toLowerCase()));
+    for (const skill of hostCatalog?.skills ?? []) reserved.add(skill.name.toLowerCase());
+    const commands = [
+      { name: 'compact', description: '压缩 Codex 会话上下文' },
+      { name: 'review', description: '启动 Codex 代码审查' },
+      { name: 'goal', description: '查看或更新 Codex 目标' },
+      ...(skills ?? []).map(row => ({ name: row.command.slice(1), description: row.description || row.name, skill: true })),
+    ];
+    return commands.filter(row => !reserved.has(row.name.toLowerCase()));
+  }
+
   return {
     adapter,
     stream,
@@ -2439,6 +2483,7 @@ export function createEngine({
     attach(scopeValue) {
       scope = scopeValue ?? null;
     },
+    codexCompletions,
     /** The binding of one DSH session (diagnostics; tests). */
     recipeSlashCommands(sessionId, harness) {
       const binding = bindings.get(sessionId);

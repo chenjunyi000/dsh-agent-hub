@@ -11190,6 +11190,25 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
     function apply(ctx) {
       installStyle();
       ctx.on?.('command/executed', onExportCommandExecuted);
+      ctx.inject?.(['inputTriggers'], scope => {
+        if (typeof scope.inputTriggers?.registerSource !== 'function') return;
+        scope.effect(() => scope.inputTriggers.registerSource({
+          trigger: '/', name: 'agent-hub-codex', order: 30, showGroupTitle: false,
+          async candidates({ sessionId }, { query, position, signal }) {
+            if (!sessionId || position !== 'leading') return [];
+            try {
+              const { commands } = await api(`/codex-completions?sessionId=${encodeURIComponent(sessionId)}`, { signal });
+              const token = query.toLowerCase();
+              return (commands ?? []).filter(row => row.name.toLowerCase().includes(token) || row.description.toLowerCase().includes(token))
+                .map(row => ({ name: row.name, description: row.description, section: row.skill ? 'Codex 技能' : 'Codex 命令' }));
+            } catch (error) {
+              if (signal?.aborted || error.status === 404 && messageOf(error) === 'unknown route /codex-completions') return [];
+              throw error;
+            }
+          },
+          onPick: ({ candidate }) => ({ text: `/${candidate.name} ` }),
+        }), 'dsh-agent-hub: Codex slash suggestions');
+      });
       ctx.inject?.(['shortcuts', 'sessions', 'layout'], scope => {
         const key = { code: 'KeyF', modifiers: ['primary'] };
         if (typeof scope.shortcuts?.register !== 'function') return;

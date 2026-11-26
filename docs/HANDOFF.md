@@ -94,7 +94,9 @@
 
 命名连接可直接通过模型名称或 ID 搜索。同一模型 ID 在不同连接分别显示，只有选中结果才应用连接与模型。隔离安装版已用真实 Codex 和 Pi 核对两次命名搜索切换、上下文续接与重开后的勾选。Codex 的 Windows 工作区内修改则在两个本机 CLI 版本的独立沙箱复验中仍超时，详细结果见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
-当前工作区实测 1632 项测试，1629 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 174 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+Codex 当前会话可通过宿主 `/` 菜单补全项目及连接的技能。安装版已验收宿主技能去重、两个隔离项目及 `CODEX_HOME` 私有技能。Tab 补全只编辑草稿，发送时使用原生技能文件。[ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)
+
+当前工作区实测 1634 项测试，1631 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 174 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 
@@ -460,4 +462,4 @@ node tools/preview/serve.mjs        # http://127.0.0.1:4173/
 
 正式桌面已验证 Claude、OpenCode ACP、Pi RPC 和 Codex app-server 命令审批的拒绝与允许一次。Claude 快照重放去重及各 CLI 的审批日志与文件核对，见 [ENGINE.md §8.2](./ENGINE.md#82-桌面验收记录) 第 9 项和 §9。
 
-最近一次全量结果为 `npm test` **1632 项，1629 通过，0 失败，3 跳过**，`npm run check` **174 个文件**通过。
+最近一次全量结果为 `npm test` **1634 项，1631 通过，0 失败，3 跳过**，`npm run check` **174 个文件**通过。

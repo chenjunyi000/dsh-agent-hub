@@ -139,6 +139,31 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
   assert.match(String(styles[0].textContent), /\.ah-modal/);
 });
 
+test('Codex slash suggestions use the exact session and only insert into the draft', async () => {
+  const { api, calls } = probeClient(fakeReact(), {
+    respond: () => JSON.stringify({ commands: [
+      { name: 'project-note', description: 'Write a note', skill: true },
+      { name: 'review', description: 'Review edits' },
+    ] }),
+  });
+  let source;
+  api.apply({ inject(deps, setup) {
+    if (deps[0] !== 'inputTriggers') return;
+    setup({ effect: start => start(), inputTriggers: { registerSource(value) { source = value; } } });
+  } });
+  assert.equal(source.trigger, '/');
+  const { signal } = new AbortController();
+  assert.deepEqual(plain(await source.candidates({ sessionId: 'exact / session' }, { query: '', position: 'inline', signal })), []);
+  assert.equal(calls.length, 0);
+  const rows = await source.candidates({ sessionId: 'exact / session' }, { query: 'PROJ', position: 'leading', signal });
+  assert.ok(calls[0].url.endsWith('/codex-completions?sessionId=exact%20%2F%20session'));
+  assert.equal(calls[0].init.signal, signal);
+  assert.deepEqual(plain(rows), [{ name: 'project-note', description: 'Write a note', section: 'Codex 技能' }]);
+  assert.deepEqual(plain(source.onPick({ candidate: rows[0] })), { text: '/project-note ' });
+  assert.equal(source.matchEnter, undefined);
+  assert.equal(calls.length, 1);
+});
+
 test('client bundle contains no static imports or CDN references', () => {
   assert.doesNotMatch(source, /^\s*import\s/m);
   // The embedded brand marks are data, not references: the only URLs inside the
@@ -793,7 +818,8 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
   assert.equal(apply.split('ctx.slots.inject(').length - 1, 12, 'slot registrations through the official slots');
-  assert.equal(apply.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
+  const slotSetup = apply.slice(apply.indexOf("ctx.inject?.(['shortcuts'"));
+  assert.equal(slotSetup.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
 });
 
 /* ---------------------------------------------------- stage 3B: board panels */
@@ -4302,7 +4328,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.ok(seat, 'the model seat is registered');
   assert.equal(seat.options.priority, -10);
   assert.equal(seat.component, taken.probe.ComposerModelSeat);
-  assert.deepEqual(plain(taken.scopes), [['shortcuts', 'sessions', 'layout'], ['uiWorkspace'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
+  assert.deepEqual(plain(taken.scopes), [['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['uiWorkspace'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
   assert.equal(taken.probe.seatStore.getSnapshot(), true, 'the team control yields');
   // Its injected face fails soft for a session that resolves nothing.
   assert.equal(seat.options.inject('s1').available, false);
