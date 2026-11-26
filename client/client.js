@@ -906,6 +906,7 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-empty{display:grid;place-items:center;min-height:40px;padding:12px;border-radius:10px;background:var(--ah-card);color:var(--ah-muted);font-size:13px;text-align:center;cursor:default;user-select:none}
 .ah-board-detail{display:flex;flex-direction:column;flex:0 0 400px;width:400px;min-height:0;overflow:auto;padding:13px 16px 16px;border:1px solid var(--ah-line);border-radius:16px;background:var(--ah-card);box-shadow:var(--ah-shadow-card)}
 .ah-board-detail-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:36px}
+.ah-board-detail-tools{display:flex;align-items:center;gap:4px}
 .ah-board-detail-stage{display:inline-flex;align-items:center;gap:8px;color:var(--ah-muted);font-size:12px;font-weight:500}
 .ah-board-detail-title{margin:8px 0 6px;font-size:18px;line-height:1.3;font-weight:600;letter-spacing:-.015em;overflow-wrap:anywhere}
 .ah-board-detail-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:var(--ah-muted);font-size:12px}
@@ -6240,7 +6241,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : null);
     }
 
-    function BoardDetail({ task, agent, worker, worktree, workspace, busy, confirmDelete, notice, onClose, onStart, onStop, onSettle, onReopen, onDelete }) {
+    function BoardDetail({ task, agent, worker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, onClose, onStart, onStop, onSettle, onReopen, onDelete }) {
       const runs = Array.isArray(task.runs) ? task.runs : [];
       const live = boardLiveRun(task);
       const stage = BOARD_STAGES.find((item) => item.id === task.stage);
@@ -6258,7 +6259,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           h('span', { className: 'ah-board-detail-stage', 'data-stage': task.stage },
             h('span', { className: 'ah-board-stage-dot' }),
             stage?.label ?? task.stage),
-          h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务详情' }, icons.close)),
+          h('span', { className: 'ah-board-detail-tools' },
+            h('button', { type: 'button', className: 'ah-icon-btn', ref: editRef, disabled: busy || live || ['running', 'parked'].includes(worker?.status),
+              onClick: () => onEdit?.(task), 'aria-label': '编辑任务详情', title: '编辑任务详情' }, icons.editPrompt),
+            h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务详情' }, icons.close))),
         h('h2', { className: 'ah-board-detail-title' }, task.title || '（未命名任务）'),
         h('div', { className: 'ah-board-detail-meta' },
           agentAvatar(agent, 'is-sm'),
@@ -6311,7 +6315,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             : h('div', { className: 'ah-board-detail-empty' }, '还没有常驻工作智能体 · 启动任务后会创建')));
     }
 
-    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, onChange, onCreate, onClose, onPicker, onRefresh }) {
+    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, onChange, onCreate, onClose, onPicker, onRefresh, editing = false }) {
       // One shared picker (spec §3.4): agent + model + effort in one row.
       const [picker, setPicker] = useState(null);
       const agents = Array.isArray(catalogData?.agents)
@@ -6333,27 +6337,32 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // The parent board keeps Escape from closing the dialog under the picker.
       const showPicker = (seed) => { setPicker(seed); onPicker?.(true); };
       const hidePicker = () => { setPicker(null); onPicker?.(false); };
+      const title = editing ? '编辑任务详情' : '添加任务';
+      const canClose = !editing || !busy;
+      const submitLabel = editing ? (busy ? '保存中…' : '保存详情') : (busy ? '添加中…' : '添加任务');
 
       return h('div', {
         className: 'ah-board-dialog-wrap',
-        onMouseDown: (event) => { if (event.target === event.currentTarget) onClose(); },
+        onMouseDown: (event) => { if (canClose && event.target === event.currentTarget) onClose(); },
       },
       h('form', {
         className: 'ah-board-dialog',
         role: 'dialog',
         'aria-modal': 'true',
-        'aria-label': '添加任务',
+        'aria-label': title,
         onSubmit: (event) => { event.preventDefault(); onCreate(); },
       },
       h('div', { className: 'ah-board-dialog-head' },
-        h('h2', null, '添加任务'),
-        h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭添加任务' }, icons.close)),
+        h('h2', null, title),
+        h('button', { type: 'button', className: 'ah-icon-btn', disabled: !canClose, onClick: onClose, 'aria-label': editing ? '关闭编辑任务详情' : '关闭添加任务' }, icons.close)),
       project ? h('div', { className: 'ah-board-project-target', role: 'group', 'aria-label': '任务所属项目' }, project.name, h('small', null, project.path)) : null,
       h('label', { className: 'ah-board-field' },
         h('span', null, '标题'),
         h('input', {
           className: 'ah-input',
           value: draft.title,
+          autoFocus: editing,
+          readOnly: editing && busy,
           maxLength: 200,
           placeholder: '让智能体做什么？',
           onChange: (event) => onChange({ title: event.target.value }),
@@ -6363,10 +6372,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('textarea', {
           className: 'ah-textarea',
           value: draft.description,
+          readOnly: editing && busy,
           placeholder: '描述就是工作智能体的提示词；启动前必须填写。',
           onChange: (event) => onChange({ description: event.target.value }),
         })),
-      h('div', { className: 'ah-board-field' },
+      editing ? null : h('div', { className: 'ah-board-field' },
         h('span', null, '智能体'),
         h('button', {
           type: 'button',
@@ -6383,7 +6393,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         agentAvatar(currentAgent),
         h('span', { className: 'ah-pick-label' }, pickLabel),
         h('span', { className: 'ah-chevron' }, icons.chevron))),
-      h('label', { className: 'ah-board-field' },
+      editing ? null : h('label', { className: 'ah-board-field' },
         h('span', null, '审批'),
         h('select', {
           className: 'ah-select',
@@ -6395,7 +6405,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           disabled: !item.enabled,
         }, item.label))),
         approvalNote ? h('small', { className: 'ah-field-note' }, approvalNote) : null),
-      h('label', { className: 'ah-board-field' },
+      editing ? null : h('label', { className: 'ah-board-field' },
         h('span', null, '工作树'),
         h('select', {
           className: 'ah-select',
@@ -6406,12 +6416,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         activeWorktrees.map((item) => h('option', { key: item.id, value: item.id }, clip(item.branch ?? item.id, 40))))),
       errorBox(error),
       h('div', { className: 'ah-board-dialog-foot' },
-        h('button', { type: 'button', className: 'ah-btn', onClick: onClose }, '取消'),
+        h('button', { type: 'button', className: 'ah-btn', disabled: !canClose, onClick: onClose }, '取消'),
         h('button', {
           type: 'submit',
           className: 'ah-btn ah-btn-primary',
           disabled: busy || !String(draft.title ?? '').trim(),
-        }, busy ? '添加中…' : '添加任务'))),
+        }, submitLabel))),
       picker ? h(ModelPicker, {
         data: pickerData,
         initial: picker,
@@ -6658,6 +6668,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [panel, setPanel] = useState('');
       const [dialogOpen, setDialogOpen] = useState(false);
       const [dialogPickerOpen, setDialogPickerOpen] = useState(false);
+      const [edit, setEdit] = useState(null);
+      const editRef = useRef(null);
+      const restoreEditFocus = useRef(false);
       const [draft, setDraft] = useState({
         title: '',
         description: '',
@@ -6704,19 +6717,30 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         try { window.localStorage?.setItem(BOARD_PROJECT_KEY, key); } catch { /* filtering still works */ }
       };
 
+      const closeEdit = () => {
+        restoreEditFocus.current = true;
+        setEdit(null);
+      };
+      useEffect(() => {
+        if (edit || busy || !restoreEditFocus.current) return;
+        restoreEditFocus.current = false;
+        editRef.current?.focus?.({ preventScroll: true });
+      }, [edit, busy]);
+
       useEffect(() => {
         const onKey = (event) => {
           if (event.key !== 'Escape') return;
           // An open model picker consumes Escape on its own.
           if (dialogOpen && dialogPickerOpen) return;
-          if (filterOpen) { setFilterOpen(false); filterRef.current?.focus?.(); }
+          if (edit) { if (!busy) closeEdit(); }
+          else if (filterOpen) { setFilterOpen(false); filterRef.current?.focus?.(); }
           else if (dialogOpen) setDialogOpen(false);
           else if (panel) setPanel('');
           else onClose?.();
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -6799,6 +6823,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       const selected = visibleTasks.find((task) => task.id === selectedId) ?? null;
       const projectName = task => projectsByPath.get(projectKey(taskProject(task)))?.name || workspace;
+      const openEdit = (task) => {
+        setError('');
+        setEdit({ id: task.id, title: task.title ?? '', description: task.description ?? '',
+          project: projectsByPath.get(projectKey(taskProject(task))) });
+      };
+      const saveEdit = () => {
+        if (!edit?.title.trim() || busy) return;
+        return act(`edit:${edit.id}`, async () => {
+          await api('/tasks', { method: 'PUT', body: { id: edit.id, title: edit.title.trim(), description: edit.description.trim() } });
+          closeEdit();
+          await reload();
+        });
+      };
 
       return h('div', {
         className: 'ah-root ah-board-overlay',
@@ -6895,6 +6932,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             busy: busy.endsWith(selected.id),
             confirmDelete: confirmDelete === selected.id,
             notice: notice && notice.taskId === selected.id ? notice : null,
+            editRef,
+            onEdit: openEdit,
             onClose: () => setSelectedId(null),
             onStart: start,
             onStop: stop,
@@ -6902,7 +6941,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReopen: reopen,
             onDelete: remove,
           }) : null),
-      dialogOpen
+      edit ? h(BoardDialog, {
+        editing: true,
+        draft: edit,
+        busy: Boolean(busy),
+        error,
+        project: edit.project,
+        onChange: patch => setEdit(previous => previous ? { ...previous, ...patch } : null),
+        onCreate: saveEdit,
+        onClose: closeEdit,
+      }) : dialogOpen
         ? h(BoardDialog, {
           draft,
           busy: busy === 'create',

@@ -393,6 +393,12 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     const index = indexOf(list, id);
     if (index < 0) return null;
     const task = list[index];
+    if (Object.hasOwn(patch, 'title') || Object.hasOwn(patch, 'description')) {
+      const worker = readWorker(task.workerId);
+      if (inflight.has(task.id) || task.runs?.at?.(-1)?.status === 'running' || ['running', 'parked'].includes(worker?.status)) {
+        throw fail('Stop the agent before editing its task details.');
+      }
+    }
     const merged = { ...task, ...patch };
     // A new agent without an explicit model re-resolves the model default.
     if (patch.agent !== undefined && patch.model === undefined) delete merged.model;

@@ -465,6 +465,26 @@ test('start persists the running state before awaiting the worker turn', async (
   assert.equal(settled.runs[0].status, 'done');
 });
 
+test('task details are captured for the next run and immutable while it is running', async () => {
+  const { tasks, store, calls, state } = fixture();
+  const task = tasks.create({ title: 'Queued', description: 'Original prompt' });
+  const { runs, ...legacy } = store.getSection('tasks')[0];
+  store.setSection('tasks', [legacy]);
+  const saved = tasks.update(task.id, { title: 'Updated title', description: 'Use the updated prompt' });
+  assert.equal(saved.stage, 'pending');
+  assert.equal(saved.model, task.model);
+
+  const started = await tasks.start(task.id, { wait: false });
+  assert.match(calls.start[0].prompt, /Use the updated prompt/);
+  assert.doesNotMatch(calls.start[0].prompt, /Original prompt/);
+  assert.throws(() => tasks.update(task.id, { description: 'A racing write' }), /Stop the agent/);
+  assert.equal(tasks.get(task.id).description, saved.description);
+
+  state.records.get(started.workerId).status = 'idle';
+  assert.equal(tasks.sync(task.id).stage, 'review');
+  assert.equal(tasks.update(task.id, { description: '' }).description, '');
+});
+
 test('start refuses empty descriptions and concurrent runs', async () => {
   const { tasks, calls, state } = fixture();
   const blank = tasks.create({ title: 'Blank' });
