@@ -4155,6 +4155,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       const [state, setState] = useState(null);
       const [expanded, setExpanded] = useState(false);
       const [selected, setSelected] = useState(null);
+      const returnFocus = useRef(null);
       const [child, setChild] = useState(null);
       const [childError, setChildError] = useState('');
       const [childNotice, setChildNotice] = useState('');
@@ -4253,7 +4254,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         return name && !/[\\/]/.test(name) && !/^(?:subagent|agent)$/i.test(name) ? name : `#${row.number}`;
       };
       const detail = child?.id === selected ? child : null;
-      const parentRow = detail?.parent && state?.childThreads?.find(({ id }) => id === detail.parent);
+      const childrenById = new Map(state?.childThreads?.map((row) => [row.id, row]));
+      const parentRow = childrenById.get(detail?.parent);
       const copyChild = (label, value) => h('button', {
         type: 'button', className: 'ah-btn', 'data-ah-task-setting': '',
         async onClick() {
@@ -4268,7 +4270,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       if (selected) return h('section', { className: 'ah-codex-activity', 'aria-label': 'Codex 子线程' },
         h('button', {
           type: 'button', className: 'ah-btn', 'data-ah-task-setting': '', autoFocus: true,
-          onClick: () => { setSelected(null); setChild(null); setChildError(''); setChildNotice(''); },
+          onClick: () => { returnFocus.current = selected; setSelected(null); setChild(null); setChildError(''); setChildNotice(''); },
         }, '返回子线程列表'),
         errorBox(childError),
         detail ? h(React.Fragment, null,
@@ -4278,7 +4280,9 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
           detail.prompt ? h('details', null,
             h('summary', { 'data-ah-task-setting': '' }, '分配任务'), h('pre', null, detail.prompt),
             copyChild('任务', detail.prompt)) : null,
-          detail.response ? h(React.Fragment, null, h('pre', null, detail.response), copyChild('回复', detail.response)) : null,
+          detail.response ? h(React.Fragment, null, h('pre', null, detail.response), copyChild('回复', detail.response))
+            : h('p', { role: 'status' }, ['running', 'waiting'].includes(detail.status)
+              ? '正在等待子线程的首次回复…' : '此子线程未提供回复。'),
           childNotice ? h('p', { role: 'status' }, childNotice) : null,
           detail.tools?.length ? h('ul', { className: 'ah-codex-child-list', 'aria-label': '工具轨迹' },
             detail.tools.map((tool) => h('li', { key: tool.id },
@@ -4328,8 +4332,15 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         state?.childThreads?.length ? h('ul', { className: 'ah-codex-child-list', 'aria-label': '子线程' },
           state.childThreads.map((row) => h('li', { key: row.id }, h('button', {
             type: 'button', className: 'ah-btn', 'data-ah-task-setting': '',
+            ref: (button) => {
+              if (button && returnFocus.current === row.id) {
+                returnFocus.current = null;
+                button.focus({ preventScroll: true });
+              }
+            },
             onClick: () => setSelected(row.id),
-          }, `${childLabel(row)} · ${statusLabel(row.status)}`)))) : null);
+          }, `${childLabel(row)} · ${statusLabel(row.status)}`,
+          childrenById.has(row.parent) ? h('small', null, ` · 由 ${childLabel(childrenById.get(row.parent))} 发起`) : null)))) : null);
     }
 
     /** The variables of one scope (the global list, or a harness's own), and a row to add one. */
