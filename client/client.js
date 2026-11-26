@@ -943,6 +943,10 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-queue-list{display:grid;gap:3px;max-height:180px;overflow:auto;padding:0;margin:0;list-style:none}
 .ah-board-queue-entry{display:flex;align-items:flex-start;gap:6px;padding:4px 5px;border-radius:6px;background:var(--ah-hover)}
 .ah-board-queue-entry>span{flex:1;overflow-wrap:anywhere;white-space:pre-wrap;font-size:12px}
+.ah-board-queue-entry>span[draggable=true]{cursor:grab}
+.ah-board-queue-entry.is-drop-target{box-shadow:inset 0 0 0 1px var(--ah-accent)}
+.ah-board-queue-actions{display:flex;flex:none;gap:1px}
+.ah-board-queue-actions .ah-icon-btn{height:24px;width:23px}
 .ah-board-queue-entry.is-editing{display:grid}
 .ah-board-queue-entry .ah-textarea{min-height:74px}
 .ah-board-queue-note{margin:0;color:var(--ah-muted);font-size:12px}
@@ -1498,6 +1502,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       board: icon([h('rect', { x: 2.4, y: 3, width: 11.2, height: 10, rx: 1.6, key: 'r' }), h('path', { d: 'M6.2 3v10M9.8 3v10', key: 'p' })]),
       folder: icon(h('path', { d: 'M2.5 5A1.5 1.5 0 0 1 4 3.5h2.5L8 5h4a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5z' })),
       down: icon(h('path', { d: 'm4.5 6.5 3.5 3 3.5-3' })),
+      up: icon(h('path', { d: 'm4.5 9.5 3.5-3 3.5 3' })),
+      sendNow: icon(h('path', { d: 'M3 8h9m-3-3 3 3-3 3M13.5 4v8' })),
       alert: icon([h('path', { d: 'M8 2.5l6 10.5H2L8 2.5z', key: 'a' }), h('path', { d: 'M8 6v3.2M8 11.4v.1', key: 'b' })]),
       team: icon([h('circle', { cx: 6, cy: 5.2, r: 2.1, key: 'a' }), h('path', { d: 'M2.4 13.2c0-2 1.7-3.3 3.6-3.3s3.6 1.3 3.6 3.3', key: 'b' }), h('path', { d: 'M10.5 4.7a1.8 1.8 0 0 1 0 3.5M11.6 10.4c1.3.4 2.2 1.4 2.2 2.8', key: 'c' })]),
       search: icon([h('circle', { cx: 7, cy: 7, r: 4.4, key: 'c' }), h('path', { d: 'M10.4 10.4L13.6 13.6', key: 'p' })]),
@@ -6262,6 +6268,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
     function BoardReplyQueue({ task, busy, working, onQueue }) {
       const [edit, setEdit] = useState(null);
+      const dragging = useRef(null);
+      const [dropTarget, setDropTarget] = useState(null);
       const queue = Array.isArray(task.queue) ? task.queue : [];
       if (!queue.length || !onQueue) return null;
       const hold = task.queueHold;
@@ -6272,6 +6280,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }[hold];
       const canResume = hold && !working && task.stage !== 'completed' && hold !== 'uncertain';
       const approval = hold === 'approval' || task.approval === 'full';
+      const priorityId = task.queuePriority?.id;
+      const changeOrder = queue.length > 1 && !busy && !task.queueEditing && !task.queueClaim && !priorityId;
+      const move = (from, to) => {
+        if (!changeOrder || from < 0 || to < 0 || from === to || to >= queue.length) return;
+        const ids = queue.map(entry => entry.id);
+        const [id] = ids.splice(from, 1);
+        ids.splice(to, 0, id);
+        void onQueue(task, 'reorder', undefined, ids);
+      };
+      const clearDrag = () => { dragging.current = null; setDropTarget(null); };
       const begin = async entry => {
         if (await onQueue(task, 'edit', entry.id)) setEdit({ id: entry.id, prompt: entry.prompt });
       };
@@ -6280,7 +6298,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       };
       return h('div', { className: 'ah-board-queue', role: 'group', 'aria-label': '回复队列' },
         h('div', { className: 'ah-board-queue-head' }, h('span', null, '回复队列'), h('span', null, `${queue.length} 条`)),
-        h('ol', { className: 'ah-board-queue-list' }, queue.map(entry => {
+        h('ol', { className: 'ah-board-queue-list' }, queue.map((entry, index) => {
           const claimed = task.queueClaim === entry.id;
           if (edit?.id === entry.id) return h('li', { className: 'ah-board-queue-entry is-editing', key: entry.id },
             h('textarea', { className: 'ah-textarea', 'aria-label': '排队回复内容', autoFocus: true, maxLength: 20000,
@@ -6300,22 +6318,50 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => void finish('cancel-edit', entry.id) }, '取消编辑'),
               h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: busy || !edit.prompt.trim(),
                 onClick: () => void finish('save-edit', entry.id, edit.prompt.trim()) }, '保存回复')));
-          return h('li', { className: 'ah-board-queue-entry', key: entry.id },
-            h('span', { title: entry.prompt }, clip(entry.prompt, 320), claimed ? h('span', {
+          return h('li', { className: `ah-board-queue-entry${dropTarget === entry.id ? ' is-drop-target' : ''}`, key: entry.id,
+            onDragOver: event => {
+              if (!changeOrder || !dragging.current || dragging.current === entry.id) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = 'move';
+              setDropTarget(entry.id);
+            },
+            onDrop: event => {
+              if (!dragging.current || !changeOrder) return;
+              event.preventDefault();
+              move(queue.findIndex(row => row.id === dragging.current), index);
+              clearDrag();
+            },
+          },
+            h('span', { title: entry.prompt, draggable: changeOrder,
+              onDragStart: event => {
+                if (!changeOrder) return;
+                dragging.current = entry.id;
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('text/plain', entry.id);
+              }, onDragEnd: clearDrag,
+            }, clip(entry.prompt, 320), claimed || priorityId === entry.id ? h('span', {
               className: 'ah-muted', style: { display: 'block' },
-            }, hold === 'uncertain' ? '送达待核对' : '等待送达确认') : null),
+            }, priorityId === entry.id ? '正在准备优先发送' : hold === 'uncertain' ? '送达待核对' : '等待送达确认') : null),
+            h('div', { className: 'ah-board-queue-actions' },
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '上移排队回复', title: '上移排队回复',
+              disabled: !changeOrder || index === 0, onClick: () => move(index, index - 1) }, icons.up),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '下移排队回复', title: '下移排队回复',
+              disabled: !changeOrder || index === queue.length - 1, onClick: () => move(index, index + 1) }, icons.down),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '立即发送', title: '优先发送，必要时停止当前回合',
+              disabled: busy || Boolean(task.queueClaim || priorityId || task.queueEditing) || task.stage === 'completed',
+              onClick: () => void onQueue(task, 'now', entry.id) }, icons.sendNow),
             working && task.queueEditing !== entry.id ? h('button', { type: 'button', className: 'ah-icon-btn',
-              'aria-label': '插话此回复', title: '插话此回复', disabled: busy || claimed || hold === 'uncertain',
+              'aria-label': '插话此回复', title: '插话此回复', disabled: busy || claimed || Boolean(priorityId) || hold === 'uncertain',
               onClick: () => void onQueue(task, 'steer', entry.id) }, icons.play) : null,
             h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '编辑排队回复', title: '编辑排队回复',
-              disabled: busy || claimed || Boolean(task.queueEditing && task.queueEditing !== entry.id),
+              disabled: busy || claimed || priorityId === entry.id || Boolean(task.queueEditing && task.queueEditing !== entry.id),
               onClick: () => void begin(entry) }, icons.editPrompt),
             h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '移除排队回复', title: '移除排队回复',
-              disabled: busy || (claimed && hold !== 'uncertain'), onClick: () => void onQueue(task, 'remove', entry.id) }, icons.close));
+              disabled: busy || priorityId === entry.id || (claimed && hold !== 'uncertain'), onClick: () => void onQueue(task, 'remove', entry.id) }, icons.close)));
         })),
         task.queueEditing ? h('p', { className: 'ah-board-queue-note' }, '正在编辑的回复保存或取消后才会发送。') : null,
         note ? h('p', { className: 'ah-board-queue-note' }, note) : null,
-        canResume ? h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+        canResume ? h('button', { type: 'button', className: 'ah-btn', disabled: busy || Boolean(priorityId),
           onClick: () => onQueue(task, approval ? 'send' : 'resume', queue[0].id),
         }, approval ? '发送下一条' : '继续队列') : null);
     }
@@ -7018,19 +7064,24 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         showSteerResult(task, answer.delivery);
         await reload();
       });
-      const updateQueue = async (task, action, entryId, prompt) => {
+      const updateQueue = async (task, action, entryId, value) => {
         const [endpoint, method] = {
           remove: ['/tasks/queue', 'DELETE'], edit: ['/tasks/queue/edit', 'POST'],
           'cancel-edit': ['/tasks/queue/edit', 'DELETE'], 'save-edit': ['/tasks/queue', 'PUT'],
           steer: ['/tasks/steer', 'POST'], send: ['/tasks/queue/send', 'POST'], resume: ['/tasks/queue/resume', 'POST'],
+          now: ['/tasks/queue/now', 'POST'], reorder: ['/tasks/queue/order', 'PUT'],
         }[action];
         let saved = false;
         await act(`queue:${task.id}`, async () => {
-          const answer = await api(endpoint, { method, body: { id: task.id, entryId, ...(prompt === undefined ? {} : { prompt }) } });
+          const body = action === 'reorder' ? { id: task.id, ids: value } : { id: task.id, entryId, ...(value === undefined ? {} : { prompt: value }) };
+          const answer = await api(endpoint, { method, body });
           saved = true;
           if (answer?.pendingApproval) {
-            setNotice({ taskId: task.id, title: '队列回复需要审批', detail: '批准后，点击「发送下一条」。' });
+            setNotice({ taskId: task.id, title: '队列回复需要审批', detail: action === 'now' ? '批准后，再次点击该条回复的「立即发送」。' : '批准后，点击「发送下一条」。' });
           } else if (action === 'steer') showSteerResult(task, answer.delivery);
+          else if (action === 'now' && answer.delivery === 'stopping') {
+            setNotice({ taskId: task.id, priorityId: entryId, title: '立即发送', detail: '正在停止当前回合，结束后优先发送所选回复。' });
+          } else if (action === 'now' && ['steered', 'steering', 'retained'].includes(answer.delivery)) showSteerResult(task, answer.delivery);
           else setNotice(null);
           await reload();
         });
@@ -7199,7 +7250,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             workspace: projectName(selected),
             busy: busy.endsWith(selected.id),
             confirmDelete: confirmDelete === selected.id,
-            notice: notice && notice.taskId === selected.id ? notice : null,
+            notice: notice && notice.taskId === selected.id && (!notice.priorityId || notice.priorityId === selected.queuePriority?.id) ? notice : null,
             editRef,
             onEdit: openEdit,
             draft: replyDrafts[selected.id] ?? '',

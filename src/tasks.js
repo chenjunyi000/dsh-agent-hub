@@ -26,6 +26,7 @@ const RUN_STATUSES = ['running', 'done', 'failed', 'cancelled'];
 const MAX_TASKS = 200;
 const MAX_RUNS = 20;
 const MAX_QUEUED_REPLIES = 20;
+const PRIORITY_STOP_WAIT_MS = 10_000;
 const MAX_FILES = 32;
 const MAX_TITLE_CHARS = 200;
 const MAX_DESCRIPTION_CHARS = 20_000;
@@ -225,6 +226,15 @@ function queuedReplies(task) {
   return queue.filter(entry => typeof entry?.id === 'string' && typeof entry?.prompt === 'string').slice(0, MAX_QUEUED_REPLIES);
 }
 
+function queuedPriority(value) {
+  const id = storedText(value?.id, MAX_ID_CHARS);
+  const workerId = storedText(value?.workerId, MAX_ID_CHARS);
+  return id && workerId ? {
+    id, workerId, sessionId: storedText(value.sessionId, MAX_ID_CHARS),
+    approved: value.approved === true, hold: storedText(value.hold, MAX_ERROR_CHARS),
+  } : null;
+}
+
 /**
  * Normalize a task record so persisted data always has the documented shape.
  * This is the persistence-side normalizer: it clamps instead of rejecting so a
@@ -260,6 +270,7 @@ export function normalizeTask(input, now = Date.now()) {
     queueHold: storedText(input.queueHold, MAX_ERROR_CHARS),
     queueClaim: storedText(input.queueClaim, MAX_ID_CHARS),
     queueEditing: storedText(input.queueEditing, MAX_ID_CHARS),
+    queuePriority: queuedPriority(input.queuePriority),
   };
 }
 
@@ -302,13 +313,14 @@ function promptOf(task) {
 export function createTasks({ store, workers, worktrees, now = () => Date.now() } = {}) {
   if (!store || typeof store !== 'object') throw new Error('createTasks requires a store');
   const inflight = new Set();
+  const priorityStops = new Map();
 
   // Retained replies from an earlier host process require an explicit resume.
   // A reply claimed before a crash might already be in the worker transcript.
   const stored = readAll();
   const recovery = stored.map(task => queuedReplies(task).length
-    ? { ...task, queueHold: task.queueClaim ? 'uncertain' : 'restart', queueEditing: null }
-    : task.queueEditing ? { ...task, queueEditing: null } : task);
+    ? { ...task, queueHold: task.queueClaim ? 'uncertain' : 'restart', queueEditing: null, queuePriority: null }
+    : task.queueEditing || task.queuePriority ? { ...task, queueEditing: null, queuePriority: null } : task);
   if (recovery.some((task, index) => task !== stored[index])) writeAll(recovery);
 
   function clock() {
@@ -400,6 +412,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       queueHold: null,
       queueClaim: null,
       queueEditing: null,
+      queuePriority: null,
     };
     const list = readAll();
     list.push(task);
@@ -501,6 +514,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       const remaining = queue.filter(entry => entry.id !== entryId);
       return { ...task, queue: remaining, queueClaim: claimed ? null : task.queueClaim ?? null,
         queueEditing: task.queueEditing === entryId ? null : task.queueEditing ?? null,
+        queuePriority: task.queuePriority?.id === entryId ? null : task.queuePriority ?? null,
         queueHold: claimed ? (remaining.length ? 'restart' : null) : task.queueHold ?? null };
     });
   }
@@ -509,6 +523,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return updateQueue(id, (task) => {
       if (!queuedReplies(task).some(entry => entry.id === entryId)) throw fail('Unknown queued reply.');
       if (task.queueClaim === entryId) throw fail('This queued reply cannot be edited while its delivery is unresolved.');
+      if (task.queuePriority?.id === entryId) throw fail('This queued reply is being prepared for priority sending.');
       if (task.queueEditing && task.queueEditing !== entryId) throw fail('Finish editing the current queued reply first.');
       return task.queueEditing === entryId ? task : { ...task, queueEditing: entryId };
     });
@@ -529,7 +544,20 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     });
   }
 
-  function steerReply(id, { prompt, entryId } = {}) {
+  function reorderQueue(id, ids) {
+    return updateQueue(id, (task) => {
+      const queue = queuedReplies(task);
+      const entries = new Map(queue.map(entry => [entry.id, entry]));
+      if (!Array.isArray(ids) || ids.length !== queue.length || new Set(ids).size !== ids.length || ids.some(id => !entries.has(id))) {
+        throw fail('The order must contain each current queued reply exactly once.');
+      }
+      if (task.queueClaim || task.queueEditing || task.queuePriority) throw fail('Finish sending or editing the queued reply first.');
+      if (ids.every((id, index) => id === queue[index].id)) return task;
+      return { ...task, queue: ids.map(id => entries.get(id)) };
+    });
+  }
+
+  function steerReply(id, { prompt, entryId } = {}, onDefiniteRefusal) {
     const task = get(id);
     if (!task) throw fail('unknown task');
     if (task.stage === 'completed') throw fail('Reopen the task before sending a reply.');
@@ -540,7 +568,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     if (!entry) throw fail('Unknown queued reply.');
     if (queued && task.queueEditing === entry.id) throw fail('Finish editing this queued reply first.');
     const worker = readWorker(task.workerId);
-    if (task.queueClaim || task.stage !== 'in_progress' || task.runs?.at?.(-1)?.status !== 'running'
+    if (task.queueClaim || task.queuePriority || task.stage !== 'in_progress' || task.runs?.at?.(-1)?.status !== 'running'
       || worker?.status !== 'running' || typeof workers?.steerReply !== 'function') {
       return queued ? { task, delivery: 'retained' } : { task: queueReply(id, entry.prompt), delivery: 'queued' };
     }
@@ -561,6 +589,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
         const remaining = outcome === 'confirmed' ? pending.filter(item => item.id !== entry.id) : pending;
         return { ...current, queue: remaining, queueClaim: null, queueHold: remaining.length ? current.queueHold : null };
       });
+      if (outcome === 'rejected') onDefiniteRefusal?.();
     }
     try {
       const accepted = workers.steerReply(task.workerId, {
@@ -574,6 +603,77 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       receipt('uncertain');
     }
     return { task: get(id), delivery };
+  }
+
+  async function sendQueuedNow(id, entryId, { approved = false } = {}) {
+    const task = get(id);
+    if (!task) throw fail('unknown task');
+    if (task.stage === 'completed') throw fail('Reopen the task before sending a reply.');
+    if (!queuedReplies(task).some(entry => entry.id === entryId)) throw fail('Unknown queued reply.');
+    if (task.queueEditing === entryId) throw fail('Finish editing this queued reply first.');
+    if (task.queueClaim || task.queuePriority || task.queueHold === 'uncertain' || inflight.has(id) || priorityStops.has(id)) {
+      return { task, delivery: 'retained' };
+    }
+    const worker = readWorker(task.workerId);
+    const options = { id: entryId, workerId: worker?.id, sessionId: worker?.sessionId ?? null, approved, hold: task.queueHold ?? null };
+    if (worker?.status === 'running') {
+      let returned = false;
+      const steered = steerReply(id, { entryId }, () => {
+        const run = get(id)?.runs?.at?.(-1);
+        const current = readWorker(worker.id);
+        const replaced = worker.runId && current?.runId && worker.runId !== current.runId;
+        if (returned && !replaced && !(run?.status === 'cancelled' && run.error === 'stopped')) {
+          void prioritizeReply(id, options).catch(() => {});
+        }
+      });
+      returned = true;
+      if (steered.delivery !== 'retained' || steered.task.queueClaim) return steered;
+    }
+    return prioritizeReply(id, options);
+  }
+
+  async function prioritizeReply(id, priority) {
+    const task = sync(id);
+    if (!task || task.stage === 'completed' || task.queueClaim || task.queuePriority || task.queueHold === 'uncertain'
+      || task.queueEditing === priority.id || !queuedReplies(task).some(entry => entry.id === priority.id)
+      || task.workerId !== priority.workerId || inflight.has(id) || priorityStops.has(id)) {
+      return { task, delivery: 'retained' };
+    }
+    const worker = readWorker(task.workerId);
+    if (!worker || (priority.sessionId && priority.sessionId !== worker.sessionId)) return { task, delivery: 'retained' };
+    const working = ['running', 'parked'].includes(worker.status);
+    if (working && (task.stage !== 'in_progress' || task.runs?.at?.(-1)?.status !== 'running')) {
+      return { task, delivery: 'retained' };
+    }
+    const full = requiresFullApproval(task, worker);
+    if (full && priority.approved !== true) return { task, delivery: 'approval' };
+    if (working ? !workers?.cancel : !hasResumableWorker(worker)) return { task, delivery: 'retained' };
+    updateQueue(id, current => ({ ...current, queuePriority: { ...priority, approved: full } }));
+    if (!working) {
+      const started = await dispatchPriorityReply(id);
+      return { task: started, delivery: 'sent' };
+    }
+    const deadline = clock() + PRIORITY_STOP_WAIT_MS;
+    priorityStops.set(id, deadline);
+    try {
+      stop(id, true);
+      // cancel() marks the worker stopped before its old runner has torn down.
+      // Wait for teardown before starting work on the same native session.
+      void Promise.resolve(workers.whenSettled?.(worker.id)).then(
+        () => { if (clock() >= deadline) expirePriorityStop(id, priority.id); },
+        () => expirePriorityStop(id, priority.id),
+      ).finally(() => priorityStops.delete(id)).catch(() => {});
+    } catch (error) {
+      priorityStops.delete(id);
+      updateQueue(id, current => ({ ...current, queuePriority: null, queueHold: 'stopped' }));
+      throw error;
+    }
+    return { task: get(id), delivery: 'stopping' };
+  }
+
+  function expirePriorityStop(id, entryId) {
+    if (get(id)) updateQueue(id, current => current.queuePriority?.id === entryId
+      ? { ...current, queuePriority: null, queueHold: 'unavailable' } : current);
   }
 
   function remove(id) {
@@ -670,8 +770,16 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     const index = indexOf(list, id);
     if (index < 0) throw fail('unknown task');
     const task = list[index];
-    if (inflight.has(task.id)) throw fail('task is already running');
+    if (inflight.has(task.id) || priorityStops.has(task.id)) throw fail('task is already running or shutting down');
+    const priority = queued?.priority ? queuedPriority(task.queuePriority) : null;
+    if (queued?.priority && (priority?.id !== queued.id || priority.workerId !== task.workerId)) {
+      throw fail('The priority reply is no longer available.');
+    }
+    if (task.queuePriority && !priority) throw fail('A priority reply is pending.');
     const linked = readWorker(task.workerId);
+    if (priority?.sessionId && priority.sessionId !== linked?.sessionId) {
+      throw fail('The worker session changed before the priority reply could be sent.');
+    }
     if (linked && ['running', 'parked'].includes(linked.status)) throw fail('task is already running');
     const queue = queuedReplies(task);
     const isReply = reply !== null || Boolean(queued);
@@ -684,10 +792,11 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       if (queued) {
         if (!resumable) throw fail('This task has no resumable worker session.');
         if (task.queueClaim || task.queueHold === 'uncertain') throw fail('Resolve the uncertain delivery before sending more replies.');
-        if (queue[0]?.id !== queued.id) throw fail('Only the first queued reply can be sent.');
+        const entry = priority ? queue.find(entry => entry.id === priority.id) : queue[0];
+        if (entry?.id !== queued.id) throw fail('Only the first queued reply can be sent.');
         if (task.queueEditing === queued.id) throw fail('Finish editing this queued reply first.');
         if (requiresFullApproval(task, linked) && !queued.approved) throw fail('Full access requires approval.');
-        reply = queue[0].prompt;
+        reply = entry.prompt;
       }
     } else if (typeof task.description !== 'string' || !task.description.trim()) throw fail('task description is required to start');
     const agentEntry = getAgent(task.agent);
@@ -717,6 +826,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       runs: [...runList(task), run].slice(-MAX_RUNS),
       ...(!queued && !queue.length ? { queueHold: null } : {}),
       ...(queued ? { queueClaim: queued.id } : {}),
+      ...(priority ? { queuePriority: null, queueHold: priority.hold } : {}),
     };
     list[index] = started;
     // Persist the running state before any worker turn is awaited.
@@ -795,10 +905,12 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
   }
 
   async function resumeQueue(id) {
+    if (priorityStops.has(id)) throw fail('The original worker is still shutting down.');
     sync(id);
     const task = updateQueue(id, (current) => {
       if (!queuedReplies(current).length) return current;
       if (current.stage === 'completed') throw fail('Reopen the task before resuming replies.');
+      if (current.queuePriority) throw fail('A priority reply is pending.');
       if (current.queueClaim || current.queueHold === 'uncertain') throw fail('Resolve the uncertain delivery before sending more replies.');
       const worker = readWorker(current.workerId);
       const queueHold = requiresFullApproval(current, worker) ? 'approval' : null;
@@ -825,14 +937,37 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     }
   }
 
+  async function dispatchPriorityReply(id) {
+    const task = get(id);
+    const priority = queuedPriority(task?.queuePriority);
+    if (!priority) return task;
+    try {
+      return await run(id, { wait: false }, null, { id: priority.id, approved: priority.approved, priority: true });
+    } catch (error) {
+      updateQueue(id, current => current.queuePriority?.id === priority.id
+        ? { ...current, queuePriority: null, queueHold: 'failed' } : current);
+      throw error;
+    }
+  }
+
   async function drainQueuedReplies() {
     for (const candidate of readAll()) {
+      const deadline = priorityStops.get(candidate.id);
+      if (deadline !== undefined) {
+        if (clock() >= deadline && candidate.queuePriority) expirePriorityStop(candidate.id, candidate.queuePriority.id);
+        continue;
+      }
       const running = candidate.stage === 'in_progress' && candidate.runs?.at?.(-1)?.status === 'running';
       if (candidate.stage === 'completed' || (!running && !queuedReplies(candidate).length) || inflight.has(candidate.id)) continue;
       const task = sync(candidate.id);
-      if (!task || !queuedReplies(task).length || task.queueHold || task.queueClaim) continue;
-      if (queuedReplies(task)[0]?.id === task.queueEditing) continue;
+      if (!task || !queuedReplies(task).length || task.queueClaim) continue;
       const worker = readWorker(task.workerId);
+      if (task.queuePriority) {
+        if (['running', 'parked'].includes(worker?.status) || task.runs?.at?.(-1)?.status === 'running') continue;
+        try { await dispatchPriorityReply(task.id); } catch { /* Keep the queue held for the user. */ }
+        continue;
+      }
+      if (task.queueHold || queuedReplies(task)[0]?.id === task.queueEditing) continue;
       if (requiresFullApproval(task, worker)) holdQueue(task.id, 'approval');
       else if (['running', 'parked'].includes(worker?.status)) continue;
       else if (!hasResumableWorker(worker)) holdQueue(task.id, 'unavailable');
@@ -870,7 +1005,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     if (index < 0) throw fail('unknown task');
     const at = clock();
     const task = list[index];
-    const next = { ...task, stage: 'completed', completedAt: at, updatedAt: at,
+    const next = { ...task, stage: 'completed', completedAt: at, updatedAt: at, queuePriority: null,
       ...(queuedReplies(task).length && !task.queueHold ? { queueHold: 'settled' } : {}) };
     list[index] = next;
     writeAll(list);
@@ -888,7 +1023,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(next);
   }
 
-  function stop(id) {
+  function stop(id, keepPriority = false) {
     const list = readAll();
     const index = indexOf(list, id);
     if (index < 0) throw fail('unknown task');
@@ -914,6 +1049,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       };
     }
     const next = { ...task, stage: 'in_progress', error: 'stopped', updatedAt: at, runs,
+      queuePriority: keepPriority ? task.queuePriority ?? null : null,
       queueHold: task.queueHold === 'uncertain' ? task.queueHold : 'stopped' };
     list[index] = next;
     writeAll(list);
@@ -921,6 +1057,6 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
   }
 
   return { create, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
-    updateQueuedReply, steerReply, sendQueuedReply, queuedReplyRequiresApproval,
+    updateQueuedReply, reorderQueue, steerReply, sendQueuedReply, sendQueuedNow, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

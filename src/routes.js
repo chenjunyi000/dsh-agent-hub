@@ -1219,17 +1219,41 @@ export function createRouteHandler({
         return result(200, { ok: true, ...await tasks.steerReply(id, { entryId: body.entryId, prompt: body.prompt }) });
       }
 
-      if (pathname === '/tasks/queue' || pathname === '/tasks/queue/resume' || pathname === '/tasks/queue/edit') {
+      if (pathname === '/tasks/queue/now') {
+        if (!tasks) return missing('tasks');
+        if (method !== 'POST') return methodNotAllowed(method);
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        const task = tasks.get(id);
+        if (!task) return fail(404, 'NOT_FOUND', 'unknown task');
+        const delivery = await tasks.sendQueuedNow(id, body.entryId);
+        if (delivery.delivery !== 'approval') return result(200, { ok: true, ...delivery });
+        if (!approvals) return missing('approvals');
+        const dedupeKey = `task:${task.id}:full`;
+        const approved = approvedFor(dedupeKey);
+        if (!approved) {
+          const pendingApproval = approvals.request({ kind: 'task.full',
+            summary: `Full-access task: ${task.title ?? task.id}`.slice(0, 200),
+            dedupeKey, meta: { taskId: task.id } });
+          return result(200, { ok: true, ...delivery, pendingApproval });
+        }
+        approvals.consume(approved.id);
+        return result(200, { ok: true, ...await tasks.sendQueuedNow(id, body.entryId, { approved: true }) });
+      }
+
+      if (pathname === '/tasks/queue' || pathname === '/tasks/queue/resume' || pathname === '/tasks/queue/edit' || pathname === '/tasks/queue/order') {
         if (!tasks) return missing('tasks');
         const resume = pathname.endsWith('/resume');
         const edit = pathname.endsWith('/edit');
-        const allowed = resume ? ['POST'] : edit ? ['POST', 'DELETE'] : ['POST', 'PUT', 'DELETE'];
+        const order = pathname.endsWith('/order');
+        const allowed = order ? ['PUT'] : resume ? ['POST'] : edit ? ['POST', 'DELETE'] : ['POST', 'PUT', 'DELETE'];
         if (!allowed.includes(method)) return methodNotAllowed(method);
         const id = idIn(body);
         if (!id) return fail(400, 'INVALID_BODY', 'id is required');
         if (!tasks.get(id)) return fail(404, 'NOT_FOUND', 'unknown task');
         let task;
-        if (resume) task = await tasks.resumeQueue(id);
+        if (order) task = await tasks.reorderQueue(id, body.ids);
+        else if (resume) task = await tasks.resumeQueue(id);
         else if (edit) task = method === 'POST' ? await tasks.beginQueuedEdit(id, body.entryId) : await tasks.cancelQueuedEdit(id, body.entryId);
         else if (method === 'PUT') task = await tasks.updateQueuedReply(id, body.entryId, body.prompt);
         else if (method === 'DELETE') task = await tasks.removeQueuedReply(id, body.entryId);

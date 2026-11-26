@@ -2261,6 +2261,7 @@ export function startCodexAppServerTurn(options = {}) {
   let protocol = null;
   let client = null;
   let child = null;
+  let childExited = Promise.resolve();
   let stdout = '';
   let stderr = Buffer.alloc(0);
   let startedAt = 0;
@@ -2275,7 +2276,7 @@ export function startCodexAppServerTurn(options = {}) {
   let resolveEnded = null;
   const ended = new Promise((resolve) => { resolveEnded = resolve; });
   const driver = {
-    state, events, stdout: () => stdout, cancel: stop, steer: steerInput,
+    state, events, stdout: () => stdout, cancel: stop, steer: steerInput, waitsForExitOnCancel: true,
     controlGoal: (action, options) => requestLive((reply) => protocol.controlGoal(action, reply, options)),
     controlSettings: (action, enabled) => requestLive((reply) => protocol.controlSettings(action, enabled, reply)),
   };
@@ -2544,6 +2545,9 @@ export function startCodexAppServerTurn(options = {}) {
       await Promise.race([client.closed, new Promise((resolve) => { grace = setTimeout(resolve, FINISH_GRACE_MS); })]);
       if (grace !== null) clearTimeout(grace);
       client.close();
+      // Closing JSON-RPC can start an asynchronous process-tree kill. Codex
+      // still owns the thread writer until the actual app-server process exits.
+      await childExited;
     }
     signal?.removeEventListener?.('abort', stop);
     // `diagnostics::failure` once the harness was reached: the cause stderr names, then the end of stderr.
@@ -2585,7 +2589,24 @@ export function startCodexAppServerTurn(options = {}) {
   // The transport owns the process; its handle is kept to close stdin first at the end.
   const capturing = (command, commandArgs, spawnOptions) => {
     const spawned = spawnImpl(command, commandArgs, spawnOptions);
-    if (child === null) child = spawned;
+    if (child === null) {
+      child = spawned;
+      childExited = new Promise((resolve) => {
+        const exited = () => {
+          child.removeListener?.('exit', exited);
+          child.removeListener?.('close', exited);
+          child.removeListener?.('error', spawnFailed);
+          resolve();
+        };
+        const spawnFailed = () => { if (!child.pid) exited(); };
+        if (child.exitCode != null || child.signalCode != null || typeof child.once !== 'function') exited();
+        else {
+          child.once('exit', exited);
+          child.once('close', exited);
+          child.on('error', spawnFailed);
+        }
+      });
+    }
     return spawned;
   };
   startedAt = now();

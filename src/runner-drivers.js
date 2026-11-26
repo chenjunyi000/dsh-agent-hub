@@ -120,21 +120,24 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
         ...extraArgs,
       ],
     });
-    // Cancelling this run ends the wait even when the driver does not settle.
+    // Most drivers can be abandoned after cancel. A driver that owns an
+    // exclusive native session must settle only after it releases that session.
+    const waitsForExit = driver.waitsForExitOnCancel === true;
     let stop = () => {};
-    const stopped = new Promise((resolve) => { stop = () => resolve({ done: true, value: { cancelled: true } }); });
+    const stopped = new Promise((resolve) => {
+      if (!waitsForExit) stop = () => resolve({ done: true, value: { cancelled: true } });
+    });
     const deliveries = new Map();
     active.set(id, { driver, stop, deliveries });
     let outcome = null;
-    // Stop waiting as soon as the run is cancelled, whatever the driver does.
-    const cancelledRace = cancelledPromise(input.signal ?? null);
+    const cancelledRace = cancelledPromise(waitsForExit ? null : input.signal ?? null);
     const notify = (event) => {
       try { input.onEvent?.(event); } catch { /* listeners never break a run */ }
     };
     try {
       for (;;) {
         const waiting = [driver.events.next(), stopped];
-        if (input.signal) waiting.push(cancelledRace.next);
+        if (!waitsForExit && input.signal) waiting.push(cancelledRace.next);
         const next = await Promise.race(waiting);
         if (next.done) {
           outcome = next.value ?? {};
@@ -233,7 +236,7 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
       if (pooled?.cancel(id)) return true;
       const entry = active.get(id);
       if (entry) {
-        // Tell the driver to stop, then stop waiting for it.
+        // Stop the driver; only non-owning drivers can be abandoned here.
         try { entry.driver.cancel?.(); } catch { /* it may already be gone */ }
         entry.stop();
         return true;

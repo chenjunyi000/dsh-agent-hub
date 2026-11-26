@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
+import { getAgent } from '../src/catalog.js';
+import { withDrivers } from '../src/runner-drivers.js';
 import {
   CODEX_NO_THREAD_LIMIT,
   codexAppServerArgs,
@@ -751,7 +753,8 @@ function fakeCodex(scenario = {}) {
       // The app-server exits once its stdin closes.
       end() {
         child.stdin.writable = false;
-        queueMicrotask(() => child.exit(0));
+        if (scenario.onEnd) scenario.onEnd(child);
+        else queueMicrotask(() => child.exit(0));
       },
     };
     child.written = written;
@@ -1072,6 +1075,40 @@ test('cancel() stops the turn the same way, declining what waited for the user f
     { jsonrpc: '2.0', id: 4, method: 'turn/interrupt', params: { threadId: THREAD, turnId: TURN } },
     { jsonrpc: '2.0', id: 77, result: { decision: 'decline' } },
   ]);
+});
+
+test('worker cancellation waits for native Codex exit after the RPC transport closes', async () => {
+  const controller = new AbortController();
+  const opening = Promise.withResolvers();
+  const closing = Promise.withResolvers();
+  const spawnImpl = fakeCodex({
+    turn: (child) => {
+      child.say(turnStarted());
+      child.say(delta('answer', 'Running'));
+    },
+    onEnd: (child) => closing.resolve(child),
+  });
+  const runner = withDrivers({ async run() { throw new Error('expected Codex driver'); } }, {
+    drivers: { codex: options => start(spawnImpl, { ...options, timeoutMs: 60 }) },
+  });
+  let returned = false;
+  const result = runner.run({
+    id: 'codex-worker', entry: getAgent('codex'), prompt: 'First request', signal: controller.signal,
+    onEvent: (event) => { if (event?.text === 'Running') opening.resolve(); },
+  }).finally(() => { returned = true; });
+  await opening.promise;
+  controller.abort();
+  assert.equal(runner.cancel('codex-worker'), true);
+  // A scripted idle timeout closes RPC without ending its app-server process.
+  let timer;
+  const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('RPC never closed')), 2000); });
+  const child = await Promise.race([closing.promise, limit]).finally(() => clearTimeout(timer));
+  assert.equal(returned, false);
+  assert.ok(runner.activeRuns().includes('codex-worker'));
+  child.exit(0);
+  assert.equal((await result).sessionId, THREAD);
+  assert.equal((await result).cancelled, true);
+  assert.deepEqual(runner.activeRuns(), []);
 });
 
 test('an error notification fails the turn with its message, and the cause stderr names', async () => {

@@ -570,6 +570,34 @@ test('board reply edits and steering are dispatched only for the addressed task'
   ]);
 });
 
+test('board priority send requests full approval only before a fresh turn', async () => {
+  const f = fixture();
+  const id = 'task-full-priority';
+  const task = f.tasks.seed({ id, title: 'Priority queue', stage: 'in_progress', approval: 'full' });
+  let canSteer = true;
+  const calls = [];
+  f.tasks.reorderQueue = (taskId, ids) => { calls.push(['order', taskId, ids]); return task; };
+  f.tasks.sendQueuedNow = (taskId, entryId, options) => {
+    calls.push(['now', taskId, entryId, options?.approved ?? false]);
+    return { task, delivery: canSteer ? 'steering' : options?.approved ? 'stopping' : 'approval' };
+  };
+  const send = () => f.handler(request('POST', '/tasks/queue/now', { id, entryId: 'second' }));
+  const reorder = await f.handler(request('PUT', '/tasks/queue/order', { id, ids: ['second', 'first'] }));
+  assert.equal(reorder.status, 200);
+  assert.equal((await send()).body.delivery, 'steering');
+  assert.equal(f.approvals.pendingCount(), 0);
+  canSteer = false;
+  const pending = (await send()).body.pendingApproval;
+  assert.equal(pending.kind, 'task.full');
+  await f.handler(request('POST', '/approvals/decide', { id: pending.id, decision: 'approved' }));
+  assert.equal((await send()).body.delivery, 'stopping');
+  assert.deepEqual(calls, [
+    ['order', id, ['second', 'first']], ['now', id, 'second', false], ['now', id, 'second', false],
+    ['now', id, 'second', false], ['now', id, 'second', true],
+  ]);
+  assert.ok(f.approvals.get(pending.id).usedAt > 0);
+});
+
 test('queued full-access replies consume approval only when admitting the current head', async () => {
   const f = fixture();
   const id = 'task-queue-approval';
