@@ -982,8 +982,12 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-codex-activity summary{cursor:pointer}
 .ah-codex-activity pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:14em;overflow:auto}
 .ah-codex-child-list{list-style:none;margin:8px 0;padding:0;display:grid;gap:4px}
-.ah-picker-side{display:flex;flex-direction:column;gap:2px;min-height:0;overflow:auto;padding:10px 8px;border-right:1px solid var(--ah-line)}
-.ah-picker-side.has-more{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent)}
+.ah-picker-side{display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden;padding:10px 8px 4px;border-right:1px solid var(--ah-line)}
+.ah-picker-scopes,.ah-picker-rail{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ah-picker-scopes{flex:none;padding-bottom:6px;border-bottom:1px solid var(--ah-line)}
+.ah-picker-scopes .ah-picker-side-item span:not(.ah-picker-side-count){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ah-picker-rail{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--ah-line-2) transparent;padding-bottom:8px}
+.ah-picker-rail.has-more{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 34px),transparent)}
 .ah-picker-side-head{display:flex;align-items:center;gap:6px;min-height:26px;padding:8px 8px 2px;color:var(--ah-faint);font-size:12px}
 .ah-picker-side-item{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--ah-text);font-size:13px;text-align:left;cursor:pointer}
 .ah-picker-side-item:hover{background:var(--ah-hover)}
@@ -1081,7 +1085,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .
 .ah-picker.is-anchored .ah-codex-activity{flex:1 0 100%;min-width:0;max-height:25vh;padding:0;font-size:12px}
 .ah-picker.is-anchored .ah-codex-activity>summary{color:var(--ah-muted);width:fit-content}
 .ah-picker.is-anchored .ah-picker-body{grid-template-columns:clamp(112px,28%,164px) minmax(0,1fr);gap:0;border-top:1px solid var(--ah-line)}
-.ah-picker.is-anchored .ah-picker-side{gap:2px;padding:8px 6px 8px 9px;background:var(--ah-card);border-right:1px solid var(--ah-line)}
+.ah-picker.is-anchored .ah-picker-side{gap:6px;padding:8px 6px 8px 9px;background:var(--ah-card);border-right:1px solid var(--ah-line)}
 .ah-picker.is-anchored .ah-picker-main{padding:8px 10px 12px;border:0;border-radius:0;background:transparent;box-shadow:none}
 .ah-picker.is-anchored .ah-picker-main-head,.ah-picker.is-anchored .ah-picker-live{min-height:23px;padding:1px 7px}
 .ah-picker.is-anchored .ah-picker-side-item,.ah-picker.is-anchored .ah-picker-harness{min-height:32px;padding:0 8px;gap:7px}
@@ -1104,7 +1108,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
 .ah-picker.is-anchored .ah-picker-query{gap:8px;padding:0 10px;border-radius:10px;background:color-mix(in srgb,var(--ah-page) 47%,transparent);box-shadow:inset 0 0 0 1px var(--ah-line-2)}
 .ah-picker.is-anchored .ah-picker-query:focus-within{border-color:color-mix(in srgb,var(--ah-accent) 70%,var(--ah-line-2));box-shadow:none}
 .ah-picker.is-anchored .ah-picker-search-icon svg{width:16px;height:16px}
-.ah-picker.is-anchored .ah-picker-side{background:color-mix(in srgb,var(--ah-page) 21%,transparent);padding:8px 7px;scrollbar-width:thin;scrollbar-color:var(--ah-line-2) transparent}
+.ah-picker.is-anchored .ah-picker-side{background:color-mix(in srgb,var(--ah-page) 21%,transparent);padding:8px 7px 4px}
 .ah-picker.is-anchored .ah-picker-main{padding:10px 11px 12px;scrollbar-width:thin;scrollbar-color:var(--ah-line-2) transparent}
 .ah-picker.is-anchored .ah-picker-side-item,.ah-picker.is-anchored .ah-picker-harness{border-radius:9px}
 .ah-picker.is-anchored .ah-picker-harness .ah-picker-mark,.ah-picker.is-anchored .ah-picker-side-item .ah-picker-mark{width:19px;height:19px}
@@ -1148,6 +1152,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
   .ah-picker-side{border-right:0;border-bottom:1px solid var(--ah-line);max-height:100%}
   .ah-picker-effort{flex-wrap:wrap;gap:6px;padding:10px 12px}
   .ah-picker-effort-hint{flex:1 1 100%}
+}
+@media (max-height:590px){
+  .ah-picker-side{overflow:auto}
+  .ah-picker-scopes .ah-picker-side-item{min-height:26px}
+  .ah-picker-rail{min-height:56px}
 }
 @media (max-width:640px){
   .ah-settings{width:calc(100% - 28px);padding:20px 0 40px}
@@ -2801,11 +2810,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         }
         if (focusSearch) inputRef.current?.focus?.({ preventScroll: true });
       };
-      const stepSide = (step) => {
+      const stepSide = (step, focusTab = false) => {
         if (railStops.length === 0) return;
         const index = railStops.indexOf(side === 'harness' ? (harness?.id ?? '') : side);
         const next = step === 'first' ? 0 : step === 'last' ? railStops.length - 1 : (index + step + railStops.length) % railStops.length;
-        showStop(railStops[next]);
+        const stop = railStops[next];
+        showStop(stop);
+        if (focusTab) {
+          const tabs = Array.from(panelRef.current?.querySelectorAll?.('[role="tab"]') ?? []);
+          tabs.find(tab => tab.dataset.stop === stop)?.focus?.({ preventScroll: true });
+        }
       };
       /** `cycleFocus`: Tab moves between the search, the rail's selected tab and the effort level in use. */
       const cycleFocus = (back) => {
@@ -2857,7 +2871,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           const step = key === 'ArrowDown' ? 1 : key === 'ArrowUp' ? -1 : key === 'Home' ? 'first' : key === 'End' ? 'last' : null;
           if (step !== null) {
             event.preventDefault();
-            stepSide(step);
+            stepSide(step, true);
           } else if (key === 'Enter' || key === 'ArrowRight') {
             event.preventDefault();
             inputRef.current?.focus?.({ preventScroll: true });
@@ -3404,13 +3418,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       connectionControl ? h('div', { className: 'ah-picker-tools' }, connectionControl) : null,
       h('div', { className: 'ah-picker-body' },
         // A conversation-only picker has the one view: no rail, the list takes the whole panel.
-        conversationOnly ? null : h('aside', { className: 'ah-picker-side', ref: sideRef, onScroll: syncRailFade, role: 'tablist', 'aria-orientation': 'vertical', 'aria-label': directory ? '模型与智能体框架' : '智能体框架', onClick: onRailClick },
-          directory ? h('button', {
+        conversationOnly ? null : h('aside', { className: 'ah-picker-side', role: 'tablist', 'aria-orientation': 'vertical', 'aria-label': directory ? '模型与智能体框架' : '智能体框架', onClick: onRailClick },
+          h('div', { className: 'ah-picker-scopes' }, directory ? h('button', {
             key: 'conversation',
             'data-stop': 'conversation',
             type: 'button',
             role: 'tab',
             'aria-selected': q.length === 0 && side === 'conversation',
+            tabIndex: q.length === 0 && side === 'conversation' ? 0 : -1,
             className: `ah-picker-side-item ah-picker-conversation${q.length === 0 && side === 'conversation' ? ' is-active' : ''}`,
             title: '当前对话使用的模型',
             onClick: () => showStop('conversation', true),
@@ -3418,14 +3433,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           avatar(CONVERSATION_AGENT),
           h('span', { className: 'ah-picker-side-name' }, '当前对话'),
           h('span', { className: 'ah-picker-side-count' }, String(directory.models.length))) : null,
-          // A conversation-only picker has the one view, so its rail is that one entry.
-          conversationOnly ? null : [
           h('button', {
             key: 'recent',
             'data-stop': 'recent',
             type: 'button',
             role: 'tab',
             'aria-selected': q.length === 0 && side === 'recent',
+            tabIndex: q.length === 0 && side === 'recent' ? 0 : -1,
             className: `ah-picker-side-item${q.length === 0 && side === 'recent' ? ' is-active' : ''}`,
             onClick: () => showStop('recent', true),
           }, pickerSymbols.history, h('span', null, '最近使用'), h('span', { className: 'ah-picker-side-count' }, String(recent.length))),
@@ -3435,9 +3449,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             type: 'button',
             role: 'tab',
             'aria-selected': q.length === 0 && side === 'teams',
+            tabIndex: q.length === 0 && side === 'teams' ? 0 : -1,
             className: `ah-picker-side-item${q.length === 0 && side === 'teams' ? ' is-active' : ''}`,
             onClick: () => showStop('teams', true),
-          }, icons.team, h('span', null, '团队'), h('span', { className: 'ah-picker-side-count' }, String(catalog.teams.length))),
+          }, icons.team, h('span', null, '团队'), h('span', { className: 'ah-picker-side-count' }, String(catalog.teams.length)))),
+          h('div', { className: 'ah-picker-rail', ref: sideRef, onScroll: syncRailFade },
           h('div', {
             key: 'head',
             className: 'ah-picker-side-head',
@@ -3453,6 +3469,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               type: 'button',
               role: 'tab',
               'aria-selected': q.length === 0 && side === 'harness' && item.id === harness?.id,
+              tabIndex: q.length === 0 && side === 'harness' && item.id === harness?.id ? 0 : -1,
               className: `ah-picker-harness${q.length === 0 && side === 'harness' && item.id === harness?.id ? ' is-active' : ''}${item.id === seedAgent ? ' has-current' : ''}${!item.installed || !item.adapter || item.stale ? ' is-dim' : ''}`,
               onClick: () => showStop(item.id, true),
             },
@@ -3463,8 +3480,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
                 item.stale ? '读取失败'
                   : item.adapter ? (item.installed ? '已安装' : '未安装') : '需配置')),
             (directory ? routeHarnessOf(catalog, directory.current?.provider)?.id === item.id : item.id === seedAgent)
-              ? h(Dot, { tone: 'is-on' }) : null)),
-          ]),
+              ? h(Dot, { tone: 'is-on' }) : null)))),
           h('section', { className: 'ah-picker-main', id: listId, ref: listRef, role: 'listbox', 'aria-label': '模型' }, panel)),
         h('div', { className: 'ah-picker-effort' },
           h('span', { className: 'ah-picker-effort-label' }, pickerSymbols.effort, '推理强度'),
@@ -10533,42 +10549,83 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         });
         await overview.reload();
       };
+      function checkScopedPi(selection) {
+        if (selection.provider !== 'agent-hub:pi' || !piEntry) return;
+        if (!piEntry.ok) throw new Error(piEntry.error || '请等候 Pi 模型目录加载。');
+        if (!piEntry.models.some(row => row.id === selection.model)) throw new Error('该模型不在当前会话的 Pi 模型目录中。');
+      }
+
+      const selectConversation = async (selection) => {
+        checkScopedPi(selection);
+        if (selection.provider !== 'agent-hub:pi' || !piEntry) return selectModel(selection);
+        if (!piScope?.legacy) return api('/models/session', { method: 'PUT', body: { ...selection, sessionId } });
+        await requireDefaultPiConnection(sessionId);
+        if (selection.model?.startsWith('anthropic/')) throw new Error('请完整退出并重新打开 DeepSeek Harness，再验证 Anthropic 的模型端点。');
+        return selectModel(selection);
+      };
+
       const seatSelect = async (selection) => {
-        const piSelection = selection.provider === 'agent-hub:pi' && piEntry;
-        if (piSelection && !piEntry.ok) throw new Error(piEntry.error || '请等候 Pi 模型目录加载。');
-        if (piSelection && piScope?.legacy) {
-          await requireDefaultPiConnection(sessionId);
-          if (selection.model?.startsWith('anthropic/')) throw new Error('请完整退出并重新打开 DeepSeek Harness，再验证 Anthropic 的模型端点。');
-        }
-        const result = piSelection && !piScope?.legacy
-          ? await api('/models/session', { method: 'PUT', body: { ...selection, sessionId } })
-          : await selectModel(selection);
+        const result = await selectConversation(selection);
         if (namedTeam && result !== undefined && result?.ok !== false) await leaveNamedTeam();
         return result;
       };
 
-      /**
-       * Pick a named agent team (main.ts `onTeamSelect` → `architect_configure`
-       * with the team's setup, profiles.rs `remember`): it becomes the setup in
-       * use and the team turns on (`POST /profiles/activate`), then the
-       * conversation is put on the team's lead where that lead can answer it.
-       * A refusal is reported in the panel, which stays open.
-       */
+      // A lead with no session route can still lead dispatched work. When its
+      // route exists, resolve it before changing the team so a refused model
+      // does not replace the current team. Pi can have a session-only route.
       const activateTeam = async (team) => {
         setSaveError('');
+        const lead = { provider: ENGINE_PROVIDER_PREFIX + team.agent, model: team.model };
         try {
-          await api('/profiles/activate', { method: 'POST', body: { id: team.id } });
-          await overview.reload();
-        } catch (error) {
-          setSaveError(messageOf(error));
+          checkScopedPi(lead);
+        } catch (failure) {
+          setSaveError(messageOf(failure));
           return false;
         }
-        // The lead cannot answer here when the session has no route for its
-        // CLI: the team is applied all the same, and it only leads dispatched
-        // work. A switch the host refused keeps the panel on the refusal shown.
+
         const outcome = {};
-        await switchToLeadRoute({ select: selectModel }, view, team.agent, team.model, setSaveError, outcome);
-        return !outcome.refused;
+        const previous = view.current;
+        let applied = false;
+        await switchToLeadRoute({
+          select: async (selection) => {
+            const result = await selectConversation(selection);
+            applied = result !== undefined && result?.ok !== false;
+            return result;
+          },
+        }, view, team.agent, team.model, setSaveError, outcome);
+        if (outcome.refused) return false;
+
+        try {
+          await api('/profiles/activate', { method: 'POST', body: { id: team.id } });
+        } catch (failure) {
+          // Losing the response is ambiguous. Read back the team before
+          // restoring a model so a committed activation remains consistent.
+          const persisted = await api('/profiles').catch(() => null);
+          if (persisted?.activeProfileId !== team.id || persisted.teamEnabled !== true) {
+            let error = messageOf(failure);
+            if (applied) {
+              const latest = modelDirectory?.getSnapshot?.();
+              const observed = selectionOf(latest?.pending) ?? selectionOf(latest?.current);
+              const anotherModel = observed && JSON.stringify(observed) !== JSON.stringify(previous)
+                && (observed.provider !== lead.provider || observed.model !== lead.model);
+              if (persisted && previous && !anotherModel) {
+                try {
+                  const restored = await selectConversation(previous);
+                  if (restored === undefined || restored?.ok === false) throw new Error(selectionErrorOf(restored?.error));
+                } catch {
+                  error += ' 未能恢复原来的会话模型。';
+                }
+              } else if (!anotherModel) {
+                error += ' 请核对当前团队和会话模型。';
+              }
+            }
+            setSaveError(error);
+            return false;
+          }
+        }
+
+        await overview.reload();
+        return true;
       };
 
       return h('div', { className: 'ah-root ah-seat' },

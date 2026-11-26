@@ -5127,6 +5127,66 @@ test('p19 teams page: the editor saves a named team with its lead among its mode
   assert.ok(view().texts.includes('团队“Frontend”已保存。在模型选择器里选它即可使用。'));
 });
 
+test('a named Pi team checks the scoped catalog and only activates after the lead selection succeeds', async () => {
+  const data = pickerFixture();
+  data.agents.push({ ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' });
+  const snapshot = directorySnapshot();
+  snapshot.groups.push({ id: 'agent-hub:pi', models: [{ id: 'global', name: 'Global model' }] });
+  const classic = classicTeam();
+  const named = { ...namedTeam(), architect: { ...namedTeam().architect, agent: 'pi', model: 'pi-only' }, workers: [] };
+  const scoped = { ok: true, pi: { ok: true, models: [{ id: 'pi-only', name: 'Only in the connection' }] } };
+  const reply = value => JSON.stringify(value);
+  const failure = message => ({ ok: false, status: 409, text: async () => reply({ ok: false, error: { message } }) });
+
+  for (const mode of ['success', 'select-refused', 'loading', 'catalog-refused', 'activation-refused']) {
+    const catalog = Promise.withResolvers();
+    const runtime = hookRuntime();
+    const seat = seatClient(runtime, {
+      snapshot, face: { sessionId: 'named-pi' },
+      answer(url) {
+        if (url.endsWith('/overview')) return reply({ ...data, activeProfileId: 'team-1', teamEnabled: true, profiles: [classic, named] });
+        if (url.endsWith('/models/session?sessionId=named-pi')) {
+          if (mode === 'loading') return catalog.promise;
+          if (mode === 'catalog-refused') return reply({ ok: true, pi: { ok: false, models: [], error: 'named catalog unavailable' } });
+          return reply(scoped);
+        }
+        if (url.endsWith('/models/session') && mode === 'select-refused') return failure('scoped model selection refused');
+        if (url.endsWith('/profiles/activate') && mode === 'activation-refused') return failure('team activation refused');
+        if (url.endsWith('/profiles')) return reply({ activeProfileId: 'team-1', teamEnabled: true });
+      },
+    });
+    await seat.open();
+    seat.snapshotOf().nodes.find(node => node[1]?.['data-stop'] === 'teams')[1].onClick();
+    seat.snapshotOf().nodes.find(node => node[1]?.['data-option-key'] === 'team:team-2')[1].onClick();
+    await flushAsync();
+
+    const errors = seat.snapshotOf().texts.join(' ');
+    const selection = seat.calls.findIndex(call => call.url.endsWith('/models/session') && call.init.method === 'PUT');
+    const activation = seat.calls.findIndex(call => call.url.endsWith('/profiles/activate'));
+    if (mode === 'loading' || mode === 'catalog-refused') {
+      assert.equal(selection, -1);
+      assert.equal(activation, -1);
+      assert.match(errors, mode === 'loading' ? /请等候 Pi 模型目录加载/ : /named catalog unavailable/);
+      catalog.resolve(reply(scoped));
+      await flushAsync();
+    } else {
+      assert.notEqual(selection, -1, mode);
+      assert.deepEqual(JSON.parse(seat.calls[selection].init.body),
+        { sessionId: 'named-pi', provider: 'agent-hub:pi', model: 'pi-only' });
+      if (mode === 'select-refused') {
+        assert.equal(activation, -1);
+        assert.match(errors, /scoped model selection refused/);
+      } else {
+        assert.ok(activation > selection);
+        assert.deepEqual(JSON.parse(seat.calls[activation].init.body), { id: 'team-2' });
+        if (mode === 'activation-refused') assert.match(errors, /team activation refused/);
+      }
+    }
+    assert.deepEqual(plain(seat.selections), mode === 'activation-refused' ? [plain(snapshot.current)] : []);
+    assert.equal(Boolean(seat.picker(seat.snapshotOf())), mode !== 'success');
+  }
+});
+
 test('p19 model seat: a named team picked in the picker is applied and the conversation takes its lead; a plain model leaves the team', async () => {
   const runtime = hookRuntime();
   const classic = classicTeam();
@@ -5282,16 +5342,23 @@ test('p19 seat: a save takes the focus off its disabled control, and gives it ba
   assert.deepEqual(focused, [], 'nothing is pulled back');
 });
 
-test('p19 picker: the rail fades at its bottom edge while more harnesses sit below the fold', async () => {
+test('p19 picker: scope buttons stay outside the scrolling harness rail and its fade', async () => {
   // model-picker.ts `syncRailFade`: `has-more` while `scrollTop + clientHeight < scrollHeight - 1`; `renderChoices` and
   // the rail's own scroll event are what call it.
   const seat = seatClient(hookRuntime());
   await seat.open();
   const css = cssSource();
-  assert.match(css, /\.ah-picker-side\.has-more\{[^}]*mask-image:linear-gradient\(to bottom,#000 calc\(100% - 34px\),transparent\)/);
-  const rail = () => seat.byClass(seat.snapshotOf(), 'ah-picker-side')[0];
+  assert.match(css, /\.ah-picker-rail\.has-more\{[^}]*mask-image:linear-gradient\(to bottom,#000 calc\(100% - 34px\),transparent\)/);
+  const picker = seat.snapshotOf();
+  const scopes = seat.byClass(picker, 'ah-picker-scopes')[0];
+  const view = seat.byClass(picker, 'ah-picker-rail')[0];
+  assert.equal(scopes[1].onScroll, undefined);
+  assert.deepEqual(walkTree(scopes, seat.runtime.run).nodes
+    .filter(([tag, props]) => tag === 'button' && props.role === 'tab').map(([, props]) => props['data-stop']),
+  ['conversation', 'recent', 'teams']);
+  assert.equal(walkTree(scopes, seat.runtime.run).nodes.filter(([, props]) => props?.tabIndex === 0).length +
+    walkTree(view, seat.runtime.run).nodes.filter(([, props]) => props?.tabIndex === 0).length, 1);
   // The rail as the DOM has it once a layout effect could measure it.
-  const view = rail();
   const classes = new Set();
   const element = { scrollTop: 0, clientHeight: 200, scrollHeight: 480, classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)) } };
   view[1].ref.current = element;
