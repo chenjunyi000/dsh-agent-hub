@@ -321,6 +321,16 @@ test('omp: the prompt result ends the turn once the session settles', async () =
   }).driver);
   assert.equal(direct.outcome.result.ok, true);
 
+  const local = await collect(start({ harness: 'omp' }, (process, frame) => {
+    process.say({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'agent-hub-bridge', statusText: 'ready' });
+    process.say(STATE);
+    if (frame.type !== 'prompt') return;
+    process.say({ type: 'command_output', text: 'Local command output' });
+    process.say({ type: 'response', command: 'prompt', id: 'agent-hub-prompt', success: true, data: { agentInvoked: false } });
+  }).driver);
+  assert.equal(local.outcome.result.ok, true);
+  assert.equal(joined(local.events, 'text'), 'Local command output');
+
   // `pi.rs` tests `omp_failures_and_aborts_fail_the_run`
   const failed = await collect(start({ harness: 'omp' }, (process) => {
     process.say({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'agent-hub-bridge', statusText: 'ready' });

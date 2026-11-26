@@ -11193,21 +11193,26 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       ctx.inject?.(['inputTriggers'], scope => {
         if (typeof scope.inputTriggers?.registerSource !== 'function') return;
         scope.effect(() => scope.inputTriggers.registerSource({
-          trigger: '/', name: 'agent-hub-codex', order: 30, showGroupTitle: false,
+          trigger: '/', name: 'agent-hub-cli', order: 30, showGroupTitle: false,
           async candidates({ sessionId }, { query, position, signal }) {
             if (!sessionId || position !== 'leading') return [];
             try {
-              const { commands } = await api(`/codex-completions?sessionId=${encodeURIComponent(sessionId)}`, { signal });
+              const search = `?sessionId=${encodeURIComponent(sessionId)}`;
+              const { commands, harness = 'codex' } = await api(`/slash-completions${search}`, { signal }).catch(error => {
+                if (error.status !== 404 || messageOf(error) !== 'unknown route /slash-completions') throw error;
+                return api(`/codex-completions${search}`, { signal });
+              });
               const token = query.toLowerCase();
+              const label = harness === 'omp' ? 'Oh My Pi' : harness === 'pi' ? 'Pi' : 'Codex';
               return (commands ?? []).filter(row => row.name.toLowerCase().includes(token) || row.description.toLowerCase().includes(token))
-                .map(row => ({ name: row.name, description: row.description, section: row.skill ? 'Codex 技能' : 'Codex 命令' }));
+                .map(row => ({ name: row.name, description: row.description, section: `${label} ${row.skill ? '技能' : '命令'}` }));
             } catch (error) {
               if (signal?.aborted || error.status === 404 && messageOf(error) === 'unknown route /codex-completions') return [];
               throw error;
             }
           },
           onPick: ({ candidate }) => ({ text: `/${candidate.name} ` }),
-        }), 'dsh-agent-hub: Codex slash suggestions');
+        }), 'dsh-agent-hub: CLI slash suggestions');
       });
       ctx.inject?.(['shortcuts', 'sessions', 'layout'], scope => {
         const key = { code: 'KeyF', modifiers: ['primary'] };

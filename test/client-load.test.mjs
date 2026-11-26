@@ -156,7 +156,7 @@ test('Codex slash suggestions use the exact session and only insert into the dra
   assert.deepEqual(plain(await source.candidates({ sessionId: 'exact / session' }, { query: '', position: 'inline', signal })), []);
   assert.equal(calls.length, 0);
   const rows = await source.candidates({ sessionId: 'exact / session' }, { query: 'PROJ', position: 'leading', signal });
-  assert.ok(calls[0].url.endsWith('/codex-completions?sessionId=exact%20%2F%20session'));
+  assert.ok(calls[0].url.endsWith('/slash-completions?sessionId=exact%20%2F%20session'));
   assert.equal(calls[0].init.signal, signal);
   assert.deepEqual(plain(rows), [{ name: 'project-note', description: 'Write a note', section: 'Codex 技能' }]);
   assert.deepEqual(plain(source.onPick({ candidate: rows[0] })), { text: '/project-note ' });

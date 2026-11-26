@@ -829,7 +829,7 @@ export function createEngine({
   const active = new Map();
   const activeCodex = new Map();
   const recipeProbes = new Map();
-  const codexCompletionCatalogs = new Map();
+  const slashCompletionCatalogs = new Map();
   const selectingConnections = new Set();
   const pausingCodexTurns = new WeakSet();
   const suspended = new Map();
@@ -1709,8 +1709,9 @@ export function createEngine({
     }
     const sandbox = sessionId ? sessionSandbox(sessionId) : null;
     const commandNotes = { images: 0, files: 0 };
-    const commandText = harness === 'codex' && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
-    const nativeCommand = codexSlashCommand(commandText);
+    const piHarness = harness === 'pi' || harness === 'omp';
+    const commandText = (harness === 'codex' || piHarness) && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
+    const nativeCommand = harness === 'codex' ? codexSlashCommand(commandText) : null;
     const commandError = nativeCommand && codexCommandError(nativeCommand, commandNotes.images > 0);
     if (commandError) {
       yield* turn.finish({ kind: 'error', failure: failureOf(commandError, 'AGENT_HUB_ENGINE_COMMAND') });
@@ -1756,7 +1757,7 @@ export function createEngine({
     const redact = (message) => secretsToRedact.reduce(
       (current, secret) => current.replaceAll(secret, '[redacted]'), message,
     );
-    const invocation = !nativeCommand && /^\s*(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?=\s|$)([\s\S]*)$/.exec(commandText);
+    const invocation = harness === 'codex' && !nativeCommand && /^\s*(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?=\s|$)([\s\S]*)$/.exec(commandText);
     const skillCwd = invocation && sessionId ? sessionCwd(sessionId) : null;
     let skill = null;
     if (invocation && !retry?.resumeId) {
@@ -1765,6 +1766,21 @@ export function createEngine({
       catch { /* Ordinary unknown commands can still be sent as text. */ }
       const selected = entries?.find(row => row.command === invocation[1]);
       if (selected) skill = { name: selected.name, path: selected.path };
+    }
+    let piCommand = '';
+    const piInvocation = piHarness && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
+    const piCwd = piInvocation ? sessionCwd(sessionId) : null;
+    if (piInvocation) {
+      const entries = await Promise.resolve().then(() => models.readPiCommands?.(harness, {
+        cwd: piCwd, connection, forCompletion: true,
+      })).catch(() => null);
+      if (entries?.some(row => row.name === piInvocation[1])) {
+        if (recovering || (input.needsTranscript && input.transcript)) {
+          yield* turn.finish({ kind: 'error', failure: failureOf('请先发送一条普通消息恢复对话，再执行此命令。', 'AGENT_HUB_ENGINE_CONNECTION') });
+          return;
+        }
+        piCommand = '/' + piInvocation[1] + (piInvocation[2] ? ' ' + piInvocation[2] : '');
+      }
     }
     if (queuedSkill && !retry?.resumeId && (!skill || !queuedSkill.id.endsWith('~skill-' + skillHash(skill.name, skill.path)))) {
       yield* turn.finish({ kind: 'error', failure: failureOf('已预检的 Codex 技能已更改或不可用，请重新预检流程。', 'AGENT_HUB_ENGINE_COMMAND') });
@@ -1815,7 +1831,7 @@ export function createEngine({
     }
     if (sessionId) active.set(sessionId, runId);
     const cwd = sessionId ? sessionCwd(sessionId) : null;
-    if (skill && skillCwd !== cwd) {
+    if ((skill && skillCwd !== cwd) || (piCommand && piCwd !== cwd)) {
       if (sessionId) active.delete(sessionId);
       for (const file of scratch) void removeAgentTemp(file);
       yield* turn.finish({ kind: 'error', failure: failureOf('技能所在的项目目录已更改，请重新选择技能。', 'AGENT_HUB_ENGINE_COMMAND') });
@@ -1858,6 +1874,13 @@ export function createEngine({
       const briefing = [writableTeam ? briefingFor(backgroundReview) : '', mcpServer?.tools?.includes(trackFiles) ? trackingInstruction : ''].filter(Boolean).join('\n\n');
       const turnBriefing = scopedClaude && (briefing || claudeTurnBriefing)
         ? `${CLAUDE_BRIEFING_OPEN}\n${briefing || 'No team briefing applies to this turn.'}\n${CLAUDE_BRIEFING_CLOSE}` : briefing;
+      let piInstructions;
+      if (piCommand && turnBriefing) {
+        const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-pi-prompt-'));
+        scratch.push(folder);
+        piInstructions = path.join(folder, 'briefing.txt');
+        await fs.promises.writeFile(piInstructions, turnBriefing, { encoding: 'utf8', mode: 0o600 });
+      }
       if (scopedClaude && !retry?.resumeId) claudeTurnBriefing = Boolean(briefing);
       const savedSettings = harness === 'codex' && sessionId ? store.getSection?.('codexSettings') : null;
       const settings = savedSettings && Object.hasOwn(savedSettings, sessionId) ? savedSettings[sessionId] : null;
@@ -1867,12 +1890,13 @@ export function createEngine({
         harness,
         entry: ready.entry,
         id: runId,
-        prompt: retry?.resumeId ? 'Continue where you left off.' : nativeCommand ? commandText : enginePrompt({
+        prompt: retry?.resumeId ? 'Continue where you left off.' : nativeCommand ? commandText : piCommand || enginePrompt({
           fresh: skill ? [{ content: '$' + skill.name + invocation[2] }] : input.fresh,
           transcript: input.transcript,
           needsTranscript: input.needsTranscript,
           briefing: turnBriefing,
         }),
+        ...(piInstructions ? { instructions: piInstructions } : {}),
         model: text(options.model),
         effort,
         cwd,
@@ -2363,47 +2387,51 @@ export function createEngine({
     registration = null;
   }
 
-  async function codexCompletions(sessionId) {
+  async function slashCompletions(sessionId, onlyHarness = null) {
     checkConnectionSession(sessionId);
     const agent = hostAgent(sessionId);
     const registry = scope?.get?.('commands');
-    const isCodex = () => selectedModel(agent)?.provider === engineProviderId('codex');
-    if (!agent?.session || !isCodex() || typeof registry?.list !== 'function') return [];
+    const harness = engineHarnessOf(selectedModel(agent)?.provider);
+    const empty = { harness: null, commands: [] };
+    if (!agent?.session || !['codex', 'pi', 'omp'].includes(harness)
+      || (onlyHarness && onlyHarness !== harness) || typeof registry?.list !== 'function') return empty;
     const cwd = sessionCwd(sessionId);
     const fingerprint = () => {
-      const connection = connections?.find(sessionId, 'codex');
-      const executable = store.getSection?.('harnessSettings')?.executablePaths?.codex;
+      const connection = connections?.find(sessionId, harness);
+      const executable = store.getSection?.('harnessSettings')?.executablePaths?.[harness];
       return createHash('sha256').update(JSON.stringify([
-        cwd, connection?.id, connection?.revision, connections?.contextEpoch?.(sessionId), executable, harnessEnvironment('codex').env,
+        harness, cwd, connection?.id, connection?.revision, connections?.contextEpoch?.(sessionId), executable, harnessEnvironment(harness).env,
       ])).digest('hex');
     };
     const key = fingerprint();
-    let cached = codexCompletionCatalogs.get(sessionId);
+    let cached = slashCompletionCatalogs.get(sessionId);
     if (cached?.key !== key || cached.expires <= Date.now()) {
-      const connection = connections?.launch(connections.find(sessionId, 'codex'));
-      const pending = Promise.resolve().then(() => models.readCodexSkills?.({ cwd, connection, includeDescriptions: true })).catch(() => null);
+      const connection = connections?.launch(connections.find(sessionId, harness));
+      const pending = Promise.resolve().then(() => harness === 'codex'
+        ? models.readCodexSkills?.({ cwd, connection, includeDescriptions: true })
+        : models.readPiCommands?.(harness, { cwd, connection, forCompletion: true })).catch(() => null);
       cached = { key, expires: Infinity, pending };
-      codexCompletionCatalogs.delete(sessionId);
-      codexCompletionCatalogs.set(sessionId, cached);
-      if (codexCompletionCatalogs.size > 64) codexCompletionCatalogs.delete(codexCompletionCatalogs.keys().next().value);
+      slashCompletionCatalogs.delete(sessionId);
+      slashCompletionCatalogs.set(sessionId, cached);
+      if (slashCompletionCatalogs.size > 64) slashCompletionCatalogs.delete(slashCompletionCatalogs.keys().next().value);
     }
     const hostSkillDirectory = Promise.resolve()
       .then(() => scope?.get?.('sessionSkillCatalog')?.list?.({ sessionId }))
       .catch(() => null);
-    const [skills, hostCatalog] = await Promise.all([cached.pending, hostSkillDirectory]);
-    if (cached.expires === Infinity) cached.expires = Date.now() + (skills ? 30_000 : 2_000);
-    if (hostAgent(sessionId) !== agent || !isCodex() || cwd !== sessionCwd(sessionId) || key !== fingerprint()
-      || codexCompletionCatalogs.get(sessionId) !== cached) return [];
+    const [catalog, hostCatalog] = await Promise.all([cached.pending, hostSkillDirectory]);
+    if (cached.expires === Infinity) cached.expires = Date.now() + (catalog ? 30_000 : 2_000);
+    if (hostAgent(sessionId) !== agent || engineHarnessOf(selectedModel(agent)?.provider) !== harness
+      || cwd !== sessionCwd(sessionId) || key !== fingerprint() || slashCompletionCatalogs.get(sessionId) !== cached) return empty;
     checkConnectionSession(sessionId);
     const reserved = new Set(registry.list(agent).map(row => row.name.toLowerCase()));
     for (const skill of hostCatalog?.skills ?? []) reserved.add(skill.name.toLowerCase());
-    const commands = [
+    const commands = harness === 'codex' ? [
       { name: 'compact', description: '压缩 Codex 会话上下文' },
       { name: 'review', description: '启动 Codex 代码审查' },
       { name: 'goal', description: '查看或更新 Codex 目标' },
-      ...(skills ?? []).map(row => ({ name: row.command.slice(1), description: row.description || row.name, skill: true })),
-    ];
-    return commands.filter(row => !reserved.has(row.name.toLowerCase()));
+      ...(catalog ?? []).map(row => ({ name: row.command.slice(1), description: row.description || row.name, skill: true })),
+    ] : catalog ?? [];
+    return { harness, commands: commands.filter(row => !reserved.has(row.name.toLowerCase())) };
   }
 
   return {
@@ -2483,7 +2511,8 @@ export function createEngine({
     attach(scopeValue) {
       scope = scopeValue ?? null;
     },
-    codexCompletions,
+    slashCompletions,
+    async codexCompletions(sessionId) { return (await slashCompletions(sessionId, 'codex')).commands; },
     /** The binding of one DSH session (diagnostics; tests). */
     recipeSlashCommands(sessionId, harness) {
       const binding = bindings.get(sessionId);

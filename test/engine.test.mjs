@@ -640,6 +640,45 @@ test('Codex completion is scoped, deduplicated against host commands, and shares
   await assert.rejects(read, { code: 'AGENT_HUB_NOT_FOUND' });
 });
 
+test('Pi and Oh My Pi pass published slash prompts unchanged and guard history recovery', async () => {
+  for (const harness of ['pi', 'omp']) {
+    const session = fakeSession();
+    const calls = [];
+    const agent = { session, options: { provider: engineProviderId(harness) } };
+    const { engine } = makeEngine({ session, installed: [harness], services: {
+      agents: { get: () => agent }, commands: { list: () => [{ name: 'model' }] },
+    }, models: { ...fakeModels(), async readPiCommands(id, options) {
+      assert.equal(id, harness);
+      assert.equal(options.cwd, session.header.cwd);
+      assert.equal(options.forCompletion, true);
+      return [{ name: 'local-brief', description: 'Project brief', skill: false }];
+    } }, drivers: { [harness](options) {
+      calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: `${harness}-native` },
+        events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    } } });
+    assert.deepEqual(await engine.slashCompletions('sess-1'), {
+      harness, commands: [{ name: 'local-brief', description: 'Project brief', skill: false }],
+    });
+    const run = (...messages) => collect(engine.stream({ provider: engineProviderId(harness), model: 'default', sessionId: 'sess-1', messages }));
+    const old = user('old', 'Earlier question');
+    const answer = assistant('response', 'Earlier reply');
+    const blocked = await run(old, answer, user('slash-cold', '/local-brief ARG'));
+    assert.equal(finishOf(blocked).failure.code, 'AGENT_HUB_ENGINE_CONNECTION');
+    assert.equal(calls.length, 0);
+    const restoration = user('restore', 'Continue normally');
+    assert.equal(finishOf(await run(old, answer, restoration)).kind, 'stop');
+    assert.match(calls[0].prompt, /Earlier reply/);
+    const allowed = await run(old, answer, restoration, user('slash-ready', '/local-brief\tARG  with spaces\nand lines'));
+    assert.equal(finishOf(allowed).kind, 'stop');
+    assert.equal(calls[1].resumeSessionId, `${harness}-native`);
+    assert.equal(calls[1].prompt, '/local-brief ARG  with spaces\nand lines');
+  }
+});
+
 test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

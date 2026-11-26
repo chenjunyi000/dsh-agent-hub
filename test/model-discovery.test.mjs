@@ -1160,7 +1160,10 @@ test('Pi command discovery keeps project resources enabled and uses the named co
   const { spawnProcess } = scriptedSpawn({
     'selected-pi': () => ({ onWrite(line, emit) {
       const request = JSON.parse(line);
-      emit({ type: 'response', id: request.id, success: true, data: { commands: [{ name: 'local-brief', aliases: ['brief'] }] } });
+      emit({ type: 'response', id: request.id, success: true, data: { commands: [
+        { name: 'local-brief', aliases: ['brief'], description: 'Write a brief', source: 'prompt' },
+        { name: 'model', source: 'builtin' },
+      ] } });
     } }),
   });
   const discovery = makeDiscovery({ spawnProcess(command, args, options) {
@@ -1170,9 +1173,12 @@ test('Pi command discovery keeps project resources enabled and uses the named co
     assert.equal(options.env.PI_CODING_AGENT_DIR, '/named');
     return spawnProcess(command, args, options);
   } });
-  const catalog = await discovery.readPiCommands('pi', { cwd: '/work/project',
-    connection: { executable: 'selected-pi', args: ['--offline'], env: { PI_CODING_AGENT_DIR: '/named' } } });
-  assert.deepEqual(catalog, ['/local-brief', '/brief']);
+  const options = { cwd: '/work/project',
+    connection: { executable: 'selected-pi', args: ['--offline'], env: { PI_CODING_AGENT_DIR: '/named' } } };
+  assert.deepEqual(await discovery.readPiCommands('pi', options), ['/local-brief', '/brief', '/model']);
+  assert.deepEqual(await discovery.readPiCommands('pi', { ...options, forCompletion: true }), [
+    { name: 'local-brief', description: 'Write a brief', skill: false },
+  ]);
 });
 
 test('pi and omp: a refused request, an invalid id and a broken chunk are short failures', async () => {

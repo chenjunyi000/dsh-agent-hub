@@ -622,12 +622,13 @@ export function createRouteHandler({
         }
         return methodNotAllowed(method);
       }
-      if (pathname === '/codex-completions') {
+      if (pathname === '/slash-completions' || pathname === '/codex-completions') {
         if (method !== 'GET') return methodNotAllowed(method);
         const sessionId = query.get('sessionId');
         if (!sessionId || sessionId.length > 128) return fail(400, 'INVALID_BODY', 'Unknown task.');
-        if (!engine?.codexCompletions) throw missing('Codex command completion', false);
-        return result(200, { ok: true, commands: await engine.codexCompletions(sessionId) });
+        if (!engine?.slashCompletions) throw missing('Slash command completion', false);
+        if (pathname === '/codex-completions') return result(200, { ok: true, commands: await engine.codexCompletions(sessionId) });
+        return result(200, { ok: true, ...await engine.slashCompletions(sessionId) });
       }
       if (pathname === '/models/session') {
         const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;

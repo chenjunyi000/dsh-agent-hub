@@ -36,7 +36,7 @@ import { reserveKiloStartup } from './kilo-startup.js';
 import { familyDiscoverySettings } from './claude-family.js';
 import { normalizeProviders } from './providers.js';
 import { codexSkills } from './codex-skills.js';
-import { slashCommandNames } from './slash-catalog.js';
+import { piPromptCommands, slashCommandNames } from './slash-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1602,14 +1602,15 @@ export function createModelDiscovery(options = {}) {
     return okEntry(exchange.models);
   }
 
-  async function readPiCommands(id, { cwd, connection }) {
+  async function readPiCommands(id, { cwd, connection, forCompletion = false }) {
     if (!['pi', 'omp'].includes(id) || !cwd) return null;
     const executable = connection?.executable ?? pathOfProbe(id) ?? id;
     const args = [...(connection?.args ?? []), '--mode', 'rpc', '--no-session'];
     const request = { type: id === 'omp' ? 'get_available_commands' : 'get_commands', id: 'agent-hub-commands' };
     const result = await probing.run({ harness: id, executable }, () => exchangePi(id, args,
       { cwd, env: connection?.env }, request, (data) => Array.isArray(data?.commands)
-        ? { commands: slashCommandNames(data.commands) } : { error: 'Missing command catalog' }, executable));
+        ? { commands: forCompletion ? piPromptCommands(data.commands, id) : slashCommandNames(data.commands) }
+        : { error: 'Missing command catalog' }, executable));
     return result.commands ?? null;
   }
 

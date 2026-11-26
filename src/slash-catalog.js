@@ -17,3 +17,19 @@ export function slashCommandNames(entries, hidden = []) {
   }
   return [...names];
 }
+
+/** The RPC prompt can run templates, skills, and extension commands. */
+export function piPromptCommands(entries, harness) {
+  const commands = new Map();
+  const sources = new Set(['prompt', 'skill', 'extension', ...(harness === 'omp' ? ['file', 'custom', 'mcp_prompt'] : [])]);
+  for (const entry of entries.slice(0, 512)) {
+    if (!sources.has(entry?.source) || entry.userInvocable === false
+      || !validSlashName(entry.name)) continue;
+    const name = entry.name.replace(/^\//, '');
+    if (commands.has(name)) continue;
+    const description = typeof entry.description === 'string'
+      ? entry.description.replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '').trim().slice(0, 1024) : '';
+    commands.set(name, { name, description, skill: entry.source === 'skill' });
+  }
+  return [...commands.values()];
+}

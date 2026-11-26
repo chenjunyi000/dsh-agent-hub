@@ -438,7 +438,8 @@ export function startPiRpcTurn(options = {}) {
       steerAnswered();
       return;
     }
-    if (command === PROMPT_ID && isRecord(value.data) && value.data.disposition === 'handled') {
+    if (value.success === true && command === PROMPT_ID && isRecord(value.data)
+      && (value.data.disposition === 'handled' || (harness === 'omp' && value.data.agentInvoked === false))) {
       // An extension command consumed the prompt; no run started.
       finish(result({ ok: true }));
       return;
@@ -586,6 +587,9 @@ export function startPiRpcTurn(options = {}) {
           promptResult = value;
           if (value.sessionSettled === true) ompSettled();
         }
+        return;
+      case 'command_output':
+        if (harness === 'omp' && typeof value.text === 'string' && value.text) emit({ type: 'text', text: value.text });
         return;
       case 'session_settled':
         if (promptResult && !settled) ompSettled();
