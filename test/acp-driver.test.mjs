@@ -1421,3 +1421,23 @@ test('a stop while a live steer is unanswered ends the turn cancelled', async ()
   assert.deepEqual(agent.written.at(-1), { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'remote' } });
   assert.deepEqual(steerStatuses(events), [['live', 'pending', 'live'], ['live', 'delivered', 'live']], 'a live steer was sent: it is not reported failed');
 });
+
+test('ACP command catalogs follow the confirmed native session and replace prior entries', async () => {
+  for (const clear of [false, true]) {
+    const catalog = (owner, entries) => update(owner, { sessionUpdate: 'available_commands_update', availableCommands: entries });
+    const agent = fakeAgent(cooperative({ script(frame, peer) {
+      if (frame.method === 'session/new') {
+        peer.say(catalog('remote', [{ name: 'test', aliases: ['verify'] }, { name: 'hidden', userInvocable: false }]));
+        peer.say(catalog('unrelated', [{ name: 'foreign' }]));
+      }
+      if (frame.method === 'session/prompt') {
+        if (clear) peer.say(catalog('remote', []));
+        peer.say(catalog('unrelated', [{ name: 'late' }]));
+      }
+      return false;
+    } }));
+    const driver = turn(agent);
+    await collect(driver);
+    assert.deepEqual(driver.state.slashCommands, clear ? [] : ['/test', '/verify']);
+  }
+});

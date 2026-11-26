@@ -48,6 +48,7 @@
  * approval (`options.approve`, DSH's approval card; declined without one), and
  * the answer is written back as a control response.
  */
+import { slashCommandNames } from './slash-catalog.js';
 import { createEngineEventParser } from './engine-events.js';
 import { createEventStream } from './engine-driver.js';
 import { planReadOnly } from './plan-reads.js';
@@ -71,11 +72,6 @@ const SHELL_NOTICE_GRACE_MS = 120_000;
 /** `crate::MESSAGE_LIMIT`: the bytes one steering message may take. */
 const STEER_LIMIT = 16 * 1024 * 1024;
 /** The request id of the handshake (`pandacode-init` in the reference). */
-function validSlashName(value) {
-  return typeof value === 'string' && Buffer.byteLength(value.replace(/^\//, '')) <= 160
-    && /^\/?[\p{L}\p{N}_.:?-]+$/u.test(value);
-}
-
 const INIT_REQUEST = 'agent-hub-init';
 
 function isRecord(value) {
@@ -818,17 +814,7 @@ export function startClaudeTurn(options = {}) {
       : frame.type === 'control_response' && frame.response?.subtype === 'success' ? frame.response.response : null;
     const entries = catalog?.commands ?? catalog?.slash_commands;
     if (Array.isArray(entries)) {
-      const names = new Set();
-      for (const entry of entries.slice(0, 512)) {
-        if (entry?.userInvocable === false) continue;
-        const name = typeof entry === 'string' ? entry : entry?.name;
-        if (!validSlashName(name)) continue;
-        const aliases = Array.isArray(entry?.aliases) ? entry.aliases.slice(0, 16).filter(validSlashName) : [];
-        for (const value of [name, ...aliases]) {
-          if (names.size < 512) names.add('/' + value.replace(/^\//, ''));
-        }
-      }
-      parser.state.slashCommands = [...names];
+      parser.state.slashCommands = slashCommandNames(entries);
     }
     // A permission question taken back is no longer waited for.
     if (frame.type === 'control_cancel_request') approvals.delete(frame.request_id);

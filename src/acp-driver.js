@@ -44,7 +44,8 @@
  */
 import { spawn as nodeSpawn } from 'node:child_process';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
-import { deepseekResumeId, deepseekSavedSession } from './acp-harnesses.js';
+import { slashCommandNames } from './slash-catalog.js';
+import { ACP_LAUNCH, deepseekResumeId, deepseekSavedSession } from './acp-harnesses.js';
 
 /** `Protocol::initial`: ACP v1, and no client capability at all, so the agent runs its own tools. */
 const PROTOCOL_VERSION = 1;
@@ -860,6 +861,13 @@ export function startAcpTurn(options = {}) {
   const kimi = harness === 'kimi';
   const platform = options.platform ?? process.platform;
   const state = createTurnState();
+  const earlyCatalogs = new Map();
+  function bindSession(saved) {
+    if (earlyCatalogs.has(protocol.sessionId)) state.slashCommands = earlyCatalogs.get(protocol.sessionId);
+    earlyCatalogs.clear();
+    state.sessionId = saved;
+    emit({ type: 'session', id: saved });
+  }
   const resume = typeof options.resumeSessionId === 'string' ? options.resumeSessionId : '';
   const protocol = createAcpProtocol({
     harness,
@@ -1121,6 +1129,15 @@ export function startAcpTurn(options = {}) {
   function onNotification(method, params, meta) {
     if (grok) grokObserve(method, params, meta);
     const update = isRecord(params) ? params.update : undefined;
+    if (method === 'session/update' && update?.sessionUpdate === 'available_commands_update') {
+      const owner = field(params, 'sessionId');
+      if (!owner || Buffer.byteLength(owner) > 256 || !Array.isArray(update.availableCommands)) return;
+      if (state.sessionId && owner !== protocol.sessionId) return;
+      const names = slashCommandNames(update.availableCommands, ACP_LAUNCH[harness]?.hiddenCommands);
+      if (state.sessionId) state.slashCommands = names;
+      else if (earlyCatalogs.has(owner) || earlyCatalogs.size < 16) earlyCatalogs.set(owner, names);
+      return;
+    }
     // A settings change pushed between two requests is read by the next one.
     if (method === 'session/update' && field(params, 'sessionId') === protocol.sessionId && field(update, 'sessionUpdate') === 'config_option_update') {
       acpUpdateConfig(update);
@@ -1520,8 +1537,7 @@ export function startAcpTurn(options = {}) {
     if (returned !== '') protocol.sessionId = returned;
     if (protocol.sessionId === '') throw new Error('Kimi did not return a session ID');
     protocol.config = isRecord(session) ? session : {};
-    state.sessionId = protocol.sessionId;
-    emit({ type: 'session', id: protocol.sessionId });
+    bindSession(protocol.sessionId);
     const wanted = kimiWantedMode(protocol.mode);
     const modes = Array.isArray(session?.modes?.availableModes) ? session.modes.availableModes : [];
     const selected = modes.find((entry) => field(entry, 'id') === wanted);
@@ -1605,8 +1621,7 @@ export function startAcpTurn(options = {}) {
     protocol.config = isRecord(session) ? session : {};
     // `deepseek.rs` `resume_id`: the session is saved with the sandbox it ran under.
     const saved = harness === 'deepseek' ? deepseekResumeId(protocol.sessionId, protocol.mode) : protocol.sessionId;
-    state.sessionId = saved;
-    emit({ type: 'session', id: saved });
+    bindSession(saved);
     return acpMode();
   }
 

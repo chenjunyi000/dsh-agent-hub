@@ -1779,7 +1779,7 @@ export function createEngine({
           adapter: harness,
           connectionKey,
           connectionEpoch,
-          ...(scopedClaude && Array.isArray(state.slashCommands) ? { slashCommands: state.slashCommands, slashCwd: cwd } : {}),
+          ...(Array.isArray(state.slashCommands) ? { slashCommands: state.slashCommands, slashCwd: cwd } : {}),
           ...(scopedClaude ? { claudeTurnBriefing: claudeTurnBriefing || (!ok && delivery?.claudeTurnBriefing === true) } : {}),
           ...(harness === 'codex' ? {
             ...(Object.hasOwn(state, 'goal') ? { goal: state.goal } : {}),
