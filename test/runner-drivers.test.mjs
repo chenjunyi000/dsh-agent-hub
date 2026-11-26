@@ -38,6 +38,16 @@ test('A worker permission mode is the sandbox it stands for', () => {
   assert.equal(sandboxOfApproval(undefined), null);
 });
 
+test('image input reaches the driver and cannot fall back to an argv runner', async () => {
+  const started = [];
+  const plain = { async run() { assert.fail('an image must not reach an argv-only runner'); } };
+  const runner = withDrivers(plain, { drivers: { codex: fakeDriver(started, () => [{ type: 'text', text: 'received' }]) } });
+  const images = [{ type: 'localImage', path: 'fixture.png' }];
+  await runner.run({ id: 'image', entry: getAgent('codex'), images });
+  assert.deepEqual(started[0].images, images);
+  await assert.rejects(runner.run({ entry: getAgent('not-a-harness'), images }), /cannot send images/);
+});
+
 test('A harness with a driver runs through it and reports a RunResult', async () => {
   const started = [];
   const plain = { runs: [], async run(options) { this.runs.push(options); return { id: options.id, ok: true, output: 'plain' }; }, cancel() { return false; }, dispose() {} };

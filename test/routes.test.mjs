@@ -573,6 +573,23 @@ test('architect route records a run and returns 200', async () => {
   assert.equal(store.listArchitectRuns(5)[0].goal, 'ship it');
 });
 
+test('architect start forwards image data to the lead and rejects an invalid attachment list', async () => {
+  const { store, detector, runner } = fixture();
+  const received = [];
+  const architect = { async start(options) {
+    received.push(options);
+    return { ok: true, output: 'received' };
+  } };
+  const handle = createRouteHandler({ store, detector, runner, architect });
+  const images = [{ mediaType: 'image/png', data: 'fixture', name: 'reference.png' }];
+  const send = body => handle(request('POST', '/architect/start', { goal: 'compare the image', ...body }));
+  assert.equal((await send({ images })).status, 200);
+  assert.deepEqual(received[0].images, images);
+  assert.equal((await send({ images: 'reference.png' })).status, 400);
+  assert.equal((await send({ images: Array(5).fill(images[0]) })).status, 400);
+  assert.equal(received.length, 1);
+});
+
 test('architect resume loads the selected run after restart and rejects a stale or duplicate click', async () => {
   const { dir, store, detector, runner, secrets } = fixture();
   const cwd = path.join(dir, 'project');

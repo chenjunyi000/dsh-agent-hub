@@ -95,6 +95,7 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
       entry: input.entry,
       id,
       prompt: input.prompt ?? '',
+      ...(input.images?.length ? { images: input.images } : {}),
       model: input.model ?? null,
       effort: input.effort ?? null,
       cwd: input.cwd ?? null,
@@ -208,6 +209,10 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
       const harness = typeof entry?.id === 'string' ? entry.id : typeof entry?.adapter === 'string' ? entry.adapter : null;
       const start = harness === 'claude' && input.liveInput === true && runner.supportsStreamInput === true
         ? startClaudeTurn : harness ? table[harness] : null;
+      if (input.images?.length && (typeof start !== 'function' ||
+        input.liveInput === true && runner.supportsStreamInput !== true)) {
+        throw new Error('This architect cannot send images using its installed CLI.');
+      }
       const next = (options) => typeof start === 'function'
         ? runThroughDriver(options, harness, start)
         : runner.run(options);

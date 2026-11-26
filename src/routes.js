@@ -1379,8 +1379,12 @@ export function createRouteHandler({
         }
         // The harness, model, effort and provider the caller names win; what it
         // leaves out comes from the setup's architect (architect.js `start`).
+        if (body.images !== undefined && (!Array.isArray(body.images) || body.images.length > 4)) {
+          return fail(400, 'INVALID_BODY', 'Attach up to four images.');
+        }
         const answer = await architect.start({
           goal: body.goal,
+          ...(body.images === undefined ? {} : { images: body.images }),
           agent: body.agent,
           profileId: body.profile_id ?? body.profileId,
           model: body.model,
@@ -1517,7 +1521,9 @@ export async function serveHttp(req, res, handler) {
   if (method !== 'GET' && method !== 'HEAD') {
     try {
       const uploading = method === 'POST' && url.pathname === ROUTE_PREFIX + '/moodboards' && url.searchParams.get('action') === 'add';
-      body = await readJsonBody(req, uploading ? 128 * 1024 * 1024 + JSON_LIMIT : JSON_LIMIT);
+      const architectUpload = method === 'POST' && url.pathname === ROUTE_PREFIX + '/architect/start';
+      const uploadLimit = uploading ? 128 * 1024 * 1024 : architectUpload ? 16 * 1024 * 1024 : 0;
+      body = await readJsonBody(req, uploadLimit + JSON_LIMIT);
     } catch (error) {
       sendJson(res, error?.status === 413 ? 413 : 400, {
         ok: false,

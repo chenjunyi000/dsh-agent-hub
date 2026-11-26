@@ -221,7 +221,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 2. **提问和图片已经做了，与原版有几处出入**（做法见 §3，验证见 §8.1、§9）：
    - 提问：普通问题走 DSH 卡片。含 `isSecret` 或原生卡片无法限制选择数的一组问题走独立表单。私密字段隐藏选项，多选显示最少和最多选择数，混合请求须答完整组或取消。该表单的答复直接交给正在等待的 CLI，插件不把提交内容记为会话消息。Claude 的 `AskUserQuestion` 依原版谢绝并让它把问题写进回复。
    - 图片：图片来源是 DSH 的附件库，不是原版窗口截的截图，所以图片保留自己的种类（PNG / JPEG / WebP / GIF），原版只收 PNG；上限照原版（4 张、每张 5 MB、共 12 MB）。
-   - Claude 这一支（含 GLM / MiMo）的对话回合走流式输入，开场那条 user 消息带图片块，所以这些路由现在声明图片输入。持久 worker 工具目前仍未接入图片附件（`adapters.js` `buildInvocation` 照旧拒绝）。ZCode、Harbor 不收图。
+   - Claude 这一支（含 GLM / MiMo）的对话回合走流式输入，开场那条 user 消息带图片块，所以这些路由现在声明图片输入。原版持久 worker 的 `Launch.images` 为空，普通派发仍由目标文字和项目图板提供上下文。独立架构师入口可在首轮附参考图。ZCode、Harbor 不收图。
    - Codex 和 Cline 要的是文件路径：Codex 可以直接使用无扩展名的宿主对象。Cline 的 read_files 按后缀选择解码器，已有正确后缀时复用原路径，其余情况写带对应后缀的私有副本。取消、启动失败和正常结束都会清理副本。
    - 真实 DSH 已通过 Codex 问题卡片、Muse 多选表单和 Claude Code 的桌面图片测试。其余 CLI 附件见 §8.1。
 3. **对话中途插话**。发送规则按原版协议实现：ACP（`acp.rs:1211-1327`）、Codex（`turn/steer`）、Pi（`steer` 命令）、Muse（`turn/steer`）、ZCode（同一原生会话的下一条提示）、Claude 系列（`steering.rs` 的流式输入状态机）。宿主的插话先进入 inbox。驱动能确认消费位置时，在同一宿主回合分步写入插话，再从原生流继续读回复。其余情况下，宿主在原生流结束后为已交付的输入开一步，绑定用最近 32 个 id 防止重复发送。OpenCode 和 Devin 的即时 ACP 插话按原版的提交时间分步。具体边界和验证范围见第 7 条与 §9。
@@ -506,7 +506,9 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **Antigravity 桌面续接**。隔离安装版 Electron 使用签名有效的 Antigravity 1.5.17 和本地模型。开场、插话和排队各送达一次，宿主回复坐标为 (1,1)、(1,2)、(2,1)。重开后没有重发历史，第四条继续使用原生会话。原生标题调用使用独立 ACP 会话（`dsh-antigravity-inbox-desktop-93b3ZN/proof.json`、`native.jsonl`）。
 - **Kilo 冷启动**。同一数据目录的首个会话在模型探测、命令探测和回合间串行初始化，原生会话返回后释放等待者。队列阶段保留回合的取消和超时，启动错误仍返回原始诊断。真实 Kilo 7.8.32 在未经预热的隔离 Electron 执行开场、插话、排队各一次，重开后用同一原生 ID 继续（`dsh-kilo-cold-steer-resume-GiBQQS/proof.json`）。
 - **Hermes 桌面续接**。隔离 Electron 中 Hermes v0.23.4 向本地模型按顺序投递开场、插话和排队，宿主回复坐标为 (1,1)、(1,2)、(2,1)。重开后同一原生会话送达第四条，模型请求包含前三组问答，三轮均完成（`dsh-hermes-steer-reopen-desktop-kbhePB/report.json`）。
-- 本轮全量测试 1561 项，1558 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 156 个文件。
+- **DeepSeek、GLM 与 MiMo 插话**。DeepSeek 0.2.0-rc.2 的隔离桌面重开后沿用同一原生会话，开场、插话和排队各一次，重开后只发送新增消息（`dsh-deepseek-inbox-desktop-au91aY/proof.json`）。GLM 和 MiMo 均使用真实 Claude Code 2.1.325 和合成凭据，仅在各自的隔离插件副本将出站地址指向本地。按顺序各收到三条消息，只有插话请求带原始 PNG，两轮完成（`dsh-glm-steer-desktop-xxE54l/proof.json`、`dsh-mimo-steer-desktop-xugVU0/proof.json`）。商业推理待验。
+- **独立架构师参考图**。对照原版 `architect.rs` 领队图片输入，任务看板可选图或粘贴，图片只随首轮显式目标进入原生会话。在正式隔离 Electron 中选取 PNG 后，真实 Codex 请求包含目标与一张逐字节相同的图片，桌面显示预期回复与成功状态（`dsh-architect-reference-desktop-6rNEw2/proof.json`）。取消、失败和结束时清理临时图片。运行失败会保留表单供手动重试。宿主在投递前异常退出时，现有恢复记录无法还原图片。
+- 本轮全量测试 1565 项，1562 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 156 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。

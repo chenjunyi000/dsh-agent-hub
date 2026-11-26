@@ -33,6 +33,7 @@ import { contextRecoveryPrompt } from './context-recovery.js';
 import { createSecrets } from './secrets.js';
 import { attachClaudeTurnMcp, hubMcpAttach } from './hub-mcp.js';
 import { removeAgentTemp } from './acp-harnesses.js';
+import { imageExtension, loadImages, MAX_IMAGE_BYTES, MAX_TOTAL_BYTES, validateImageRequest } from './images.js';
 import { recoverWorkerDispatch, workerDispatchOf, workerReviewReports } from './worker-reviews.js';
 import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
 import { ARCHITECT_CLOSING, leadBriefing } from './lead-prompt.js';
@@ -132,6 +133,30 @@ function timeoutOf(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value < 1) throw fail('timeout_seconds must be at least 1');
   return Math.min(Math.trunc(value * 1000), MAX_TIMEOUT_MS);
+}
+
+async function prepareLeadImages(harness, images) {
+  if (images === undefined) return { files: [], blocks: [] };
+  if (!Array.isArray(images)) throw fail('Choose up to four images for the architect.');
+  try {
+    validateImageRequest(harness, images.length);
+    const folder = ['codex', 'cline'].includes(harness) && images.length
+      ? path.join(os.tmpdir(), 'agent-hub-architect-images-' + randomUUID()) : null;
+    let total = 0;
+    const files = images.map((image, index) => {
+      const { data, mediaType } = image ?? {};
+      if (typeof data !== 'string' || !data.length) throw new Error('An image is no longer available. Attach it again.');
+      if (data.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) throw new Error('Each image must be smaller than 5 MB');
+      const bytes = Buffer.from(data, 'base64');
+      if (bytes.byteLength > MAX_IMAGE_BYTES) throw new Error('Each image must be smaller than 5 MB');
+      total += bytes.byteLength;
+      if (total > MAX_TOTAL_BYTES) throw new Error('Images in one message must total less than 12 MB');
+      if (bytes.toString('base64') !== data) throw new Error('An attached image has invalid base64 data. Attach it again.');
+      return { data: bytes, mediaType, ...(folder ? { path: path.join(folder, `${index + 1}.${imageExtension(mediaType)}`) } : {}) };
+    });
+    const blocks = await loadImages(harness, files);
+    return { folder, files, blocks };
+  } catch (error) { throw fail(messageOf(error)); }
 }
 
 function promptOf(goal) {
@@ -387,6 +412,7 @@ export function createArchitect({
   // starts and explicit force requests continue to use their launch options.
   async function start({
     goal,
+    images,
     agent,
     profileId = null,
     providerId = null,
@@ -452,6 +478,8 @@ export function createArchitect({
     }
     const fromLead = lead && (named === null || named === lead.agent) ? lead : null;
     const entry = harnessOf(named ?? fromLead?.agent);
+    const leadImages = await prepareLeadImages(entry.id, images);
+    signal.throwIfAborted();
     const chosenModel = typeof model === 'string' && model.trim().length > 0 ? model : (fromLead?.model ?? model);
     const stalledLimit = countOf(maxStalledWakes, ARCHITECT_MAX_STALLED_WAKES, 1);
     const silenceBudget = countOf(silenceMs, ARCHITECT_SILENCE_MS, 0);
@@ -533,6 +561,9 @@ export function createArchitect({
       && (savedReview.architectScope ?? architectScope) === architectScope
       && savedReview.cwd === reviewCwd && savedReview.goalHash === goalHash && Array.isArray(savedReview.workers);
     let reviewBatch = matchesReview ? savedReview : null;
+    if (reviewBatch && leadImages.blocks.length) {
+      throw fail('Resume the saved architect review before sending images for this objective.');
+    }
     // A default timeout must outlast the silence watchdog: at the plain 10
     // minutes the runner killed a hung turn first, so the watchdog's 20-minute
     // budget (and the "stopped without any output" outcome it reports) could
@@ -653,7 +684,7 @@ export function createArchitect({
     }
 
     /** One bounded CLI turn: the watchdog stops it after `silenceMs` of no output. */
-    async function runTurn(turnPrompt, resumeSessionId, index) {
+    async function runTurn(turnPrompt, resumeSessionId, index, attachments) {
       const id = `architect-${startedAt.toString(36)}-${runTag}-${index}`;
       let silent = false;
       let lastOutputAt = now();
@@ -669,6 +700,7 @@ export function createArchitect({
       watchdog?.unref?.();
       let result;
       let mcpServer;
+      let imageDirectory;
       let configDir;
       let bearer;
       let acceptingWorkers = true;
@@ -700,6 +732,13 @@ export function createArchitect({
         if ((connections?.contextEpoch(connectionTaskId) ?? null) !== connectionEpoch) throw fail('The architect connection changed before launch. Send the request again.');
         const brief = turnKind === 'coordination' ? '' : coordination?.unreadBrief?.('architect', architectScope);
         const task = brief ? `${turnPrompt}\n\n${brief}` : turnPrompt;
+        if (attachments?.folder) {
+          await fs.promises.mkdir(attachments.folder, { mode: 0o700 });
+          imageDirectory = attachments.folder;
+          for (const image of attachments.files) {
+            await fs.promises.writeFile(image.path, image.data, { flag: 'wx', mode: 0o600, signal: reviewSignal ?? signal });
+          }
+        }
         result = await runner.run({
           id,
           entry: target,
@@ -712,6 +751,9 @@ export function createArchitect({
           signal: reviewSignal ?? signal,
           env: provider.env,
           ...(mcpServer ? { mcpServer } : {}),
+          ...(attachments?.blocks.length ? { images: attachments.blocks,
+            ...(executableAgent === 'claude' ? { liveInput: true, permissionPrompt: false } : {}),
+          } : {}),
           resumeSessionId: resumeSessionId ?? null,
           connectionTaskId,
           onEvent: () => { lastOutputAt = now(); },
@@ -722,6 +764,7 @@ export function createArchitect({
         acceptingWorkers = false;
         mcpServer?.close();
         if (configDir) void removeAgentTemp(configDir);
+        if (imageDirectory) void removeAgentTemp(imageDirectory);
         if (watchdog) clearInterval(watchdog);
       }
       if (bearer) {
@@ -777,7 +820,8 @@ export function createArchitect({
       for (;;) {
         const index = turns.length + 1;
         const callsBeforeTurn = Array.isArray(mcp.calls) ? mcp.calls.length : 0;
-        const outcome = await runTurn(prompt, resumeId, index);
+        const openingImages = index === 1 && turnKind === 'goal' && !previousRun ? leadImages : null;
+        const outcome = await runTurn(prompt, resumeId, index, openingImages);
         if (turnKind !== 'goal' && outcome.result.sessionId && outcome.result.sessionId !== resumeId) {
           outcome.result = { ...outcome.result, ok: false, output: '', sessionId: null,
             error: 'The continuation launched a different native session from the saved architect.' };
@@ -873,7 +917,8 @@ export function createArchitect({
           saveChain();
           break;
         }
-        if (retried < retries) {
+        // A failed stream does not prove that the model missed the uploaded images.
+        if (retried < retries && !openingImages?.blocks.length) {
           retried += 1;
           // "The watchdog's tick retries it at least a minute later, as the
           // same round": never back to back, which an overload or a rate

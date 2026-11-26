@@ -603,6 +603,10 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-wsession-follow .ah-btn{min-height:30px;padding:0 9px;font-size:12px}
 .ah-architect-form{padding:0 0 8px}
 .ah-architect-form .ah-textarea{width:100%;min-height:62px;font-size:13px}
+.ah-architect-photos{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:7px}
+.ah-architect-photos .ah-btn{display:inline-flex;align-items:center;gap:5px;font-size:12px;min-height:28px}
+.ah-architect-photo{max-width:210px;background:var(--ah-card)}
+.ah-architect-photo span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ah-architect-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;color:var(--ah-faint);font-size:12px}
 .ah-architect-actions .ah-btn{min-height:30px;font-size:13px}
 .ah-architect-runs{display:flex;flex-direction:column;gap:5px;padding:0 0 8px}
@@ -4844,6 +4848,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
 
     function ArchitectPanel({ overview }) {
       const [goal, setGoal] = useState('');
+      const [photos, setPhotos] = useState([]);
+      const photoInput = useRef(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
       const [expanded, setExpanded] = useState(null);
@@ -4880,8 +4886,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         setBusy(true);
         setError('');
         try {
-          await api(route, { method: 'POST', body });
-          done?.();
+          if (route === '/architect/start' && photos.length) {
+            const images = await Promise.all(photos.map(file => new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve({ mediaType: file.type, data: String(reader.result).split(',', 2)[1], name: file.name });
+              reader.onerror = () => reject(new Error('图片读取失败。'));
+              reader.readAsDataURL(file);
+            })));
+            body = { ...body, images };
+          }
+          const answer = await api(route, { method: 'POST', body });
+          if (answer.architect?.ok === false) setError(answer.architect.error || '架构师运行未完成。');
+          else done?.();
           await overview.reload();
         } catch (failure) {
           setError(messageOf(failure));
@@ -4889,7 +4905,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           setBusy(false);
         }
       };
-      const start = () => (goal.trim() ? launch({ goal: goal.trim() }, { done: () => setGoal('') }) : undefined);
+      function addPhotos(files) {
+        const selection = [...photos, ...files];
+        if (selection.length > 4 || selection.some(file => !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)
+          || !file.size || file.size > 5 * 1024 * 1024) || selection.reduce((sum, file) => sum + file.size, 0) > 12 * 1024 * 1024) {
+          setError('最多添加 4 张 PNG、JPEG、WebP 或 GIF，每张限 5 MB，合计限 12 MB。');
+          return;
+        }
+        setError('');
+        setPhotos(selection);
+      }
+      const start = () => (goal.trim() ? launch({ goal: goal.trim() }, { done: () => { setGoal(''); setPhotos([]); } }) : undefined);
       const resume = () => launch({ id: latest.id }, { route: '/architect/resume' });
 
       return h('section', { className: 'ah-card' },
@@ -4904,7 +4930,20 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               ? `给 ${leadText} 一个目标；它会读取目录、派发工作智能体，并验证结果。`
               : '给外部架构师一个目标；它会读取目录、派发工作智能体，并通过 MCP 验证结果。',
             onChange: (event) => setGoal(event.target.value),
+            disabled: busy,
+            onPaste: event => {
+              const files = [...(event.clipboardData?.files ?? [])];
+              if (files.length && !busy) { event.preventDefault(); addPhotos(files); }
+            },
           }),
+          h('div', { className: 'ah-architect-photos' },
+            h('input', { type: 'file', ref: photoInput, hidden: true, multiple: true, accept: 'image/png,image/jpeg,image/webp,image/gif',
+              onChange: event => { addPhotos(event.target.files ?? []); event.target.value = ''; } }),
+            h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => photoInput.current?.click() }, icons.gallery, '添加参考图'),
+            photos.map((photo, index) => h('button', { type: 'button', className: 'ah-btn ah-architect-photo', key: index,
+              disabled: busy, title: photo.name, 'aria-label': '移除 ' + photo.name,
+              onClick: () => setPhotos(current => current.filter((_, at) => at !== index)) },
+            h('span', null, photo.name), icons.close))),
           h('div', { className: 'ah-architect-actions' },
             h('span', null, busy ? '架构师运行中，通常需要 1–2 分钟…' : `${runs.length} 次运行`),
             resumable

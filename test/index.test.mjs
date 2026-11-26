@@ -751,12 +751,15 @@ test('an external architect uses its configured path with a cold detector', asyn
 });
 
 test('an external architect waits for its background batch and reviews it in the same native session', async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
   for (const agent of ['codex', 'claude']) {
     const workers = new Map();
+    let deliveredImage;
     let dispatched;
     const dispatch = new Promise((resolve) => { dispatched = resolve; });
     const fixture = makeArchitect({ respond: async (call, turn) => {
       if (turn === 1) {
+        deliveredImage = agent === 'codex' ? fs.readFileSync(call.images?.[0]?.path).toString('base64') : call.images?.[0]?.source?.data;
         const invoke = async (id) => {
           const args = { prompt: id, wait: false };
           if (agent === 'codex') return call.mcpServer.call({ callId: id, tool: 'agent_hub_worker_start', arguments: args });
@@ -782,7 +785,7 @@ test('an external architect waits for its background batch and reviews it in the
         whenSettled(id) { return new Promise((resolve) => workers.set(id, resolve)); },
       },
     });
-    const operation = fixture.architect.start({ goal: 'Verify the project', agent, timeout_seconds: 5 });
+    const operation = fixture.architect.start({ goal: 'Verify the project', agent, timeout_seconds: 5, images: [{ mediaType: 'image/png', data: png }] });
     await dispatch;
     workers.get('a')({ id: 'a', status: 'idle', lastOutput: 'Result A' });
     await new Promise((resolve) => setImmediate(resolve));
@@ -791,8 +794,44 @@ test('an external architect waits for its background batch and reviews it in the
     const result = await operation;
     assert.equal(result.ok, true);
     assert.equal(result.turns, 2);
+    assert.equal(deliveredImage, png);
+    assert.equal(fixture.calls[1].images, undefined, 'automatic review does not resend the uploaded image');
+    if (agent === 'codex') assert.equal(fs.existsSync(fixture.calls[0].images[0].path), false);
+    else assert.equal(fixture.calls[0].liveInput, true);
     assert.equal(result.output, 'Reviewed both results.');
   }
+});
+
+test('an architect refuses malformed images and keeps a failed image turn out of automatic retries', async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+  const { architect, calls, sleeps } = makeArchitect({ respond: async call => {
+    assert.equal(fs.readFileSync(call.images[0].path).toString('base64'), png);
+    return { ok: false, error: 'Model stream disconnected after upload', sessionId: 'native-architect' };
+  } });
+  const args = { goal: 'Review layout', agent: 'codex', images: [{ mediaType: 'image/png', data: png }] };
+  await assert.rejects(architect.start({ ...args, images: [{ mediaType: 'image/png', data: 'dGV4dA==' }] }), /not an image/);
+  await assert.rejects(architect.start({ ...args, images: Array(5).fill(args.images[0]) }), /up to 4 images/);
+  assert.equal(calls.length, 0);
+  const answer = await architect.start(args);
+  assert.match(answer.error, /Model stream disconnected after upload/);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sleeps, []);
+  assert.equal(fs.existsSync(calls[0].images[0].path), false);
+});
+
+test('stopping an architect image turn cleans up its private image', async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+  const stop = new AbortController();
+  let imagePath = '';
+  const { architect, calls } = makeArchitect({ respond: async call => {
+    imagePath = call.images[0].path;
+    stop.abort();
+    call.signal.throwIfAborted();
+  } });
+  await architect.start({ goal: 'Review layout', agent: 'codex', signal: stop.signal, images: [{ mediaType: 'image/png', data: png }] });
+  assert.equal(calls.length, 1);
+  assert.ok(imagePath);
+  assert.equal(fs.existsSync(imagePath), false);
 });
 
 test('stopping an external architect while it waits does not start a review turn', async () => {

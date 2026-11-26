@@ -320,6 +320,8 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 会话标题栏的「参考图板」可按项目整理 PNG、JPEG 和 WebP 图片，支持粘贴、拖入和编辑图注。将图板附到下一条消息后，当前会话或同项目的工作智能体可以按需查看图片。
 
+任务看板的「外部架构师」支持选取或粘贴最多四张参考图。附件随首轮目标发送，后续审查沿用原生会话。运行失败时保留表单，便于确认后重试。
+
 在会话标题栏打开「团队改动」，可以按回合查看宿主及已结算 worker 的文件清单、作者和补丁。工具在写入前后上报的文件会进入记录；遇到并发编辑时，面板会提示归属不确定。[桌面截图](docs/turn-changes.png)
 
 - **Discover models**（Provider 页每张卡、`agent_hub_models`）：有 Base URL + Key 时读 OpenAI 兼容的 `GET <baseUrl>/models`；Base URL 或 Key 缺失时回退到该行 harness 的 CLI 探测器（Claude/Codex/OpenCode/Kimi/Pi/omp/Muse/ZCode/Grok/8 个 ACP harness；GLM/MiMo 是静态阵容）。Harbor Agent 明确回答“没有已验证的模型源”。
@@ -532,7 +534,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1561 项，1558 通过，0 失败，3 跳过（70 个测试文件）
+npm test          # 2026-11-27 本机实测：1565 项，1562 通过，0 失败，3 跳过（70 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -655,7 +657,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1561 项，1558 通过，0 失败，3 跳过**（70 个测试文件，2026-11-27 本机实测）
+- `npm test` **1565 项，1562 通过，0 失败，3 跳过**（70 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 
