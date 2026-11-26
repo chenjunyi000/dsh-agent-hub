@@ -540,7 +540,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - 同回合审查支持勾选最多 8 个文件，审查草稿上限为 12,000 字符。安装版 Electron 与真实 Codex 通过本地 Responses 服务验收，提交时仅发送勾选的两份补丁，保留已有草稿，预览和插入均未提交请求（`dsh-multi-review-desktop-Whz8zX/proof.json`）。
 - 差异查看对照原版 `src/diff-viewer.ts` 加入自动换行。隔离安装版 Electron 的深浅两种主题均通过长行实测，关闭换行时补丁区独立横向滚动，开启后两种布局均适应可视宽度。减少透明度时以实色显示面板。对照 `src-tauri/src/jev_decisions.rs`，审查预览和草稿提示回合记录不完整及并发归属不明，SQLite 回归覆盖历史快照。
 - **当前对话模型选择器**。深浅主题使用独立的半透明磨砂面板。加宽 CLI 与连接栏，使用 SVG 箭头提示下方还有条目，保留当前对话摘要与命名连接的来源，只在命名连接结果显示选中勾。Windows 安装版隔离验收覆盖异步加载后的当前模型定位、方向键光标与选中状态、左栏和推理控件固定、选项文字完整显示（`dsh-picker-glass-rerkcw/report.json`）。命名搜索通过三轮本地路由验证，当前连接显示唯一的选中勾（`dsh-named-picker-single-check-SBtFKY/report.json`）。回归测试覆盖用户先移动光标时保持位置。
-- 本轮全量测试 1651 项，1648 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 174 个文件。
+- **任务看板项目筛选**。对照原版 `src/task-board.ts`、`src/main.ts` 和 `storage.rs::create_board_task`，看板先按项目过滤再计算各列数量，新任务采用当前项目。DSH 从宿主工作区读取名称和路径，工作树任务按仓库路径归组。Windows 安装版覆盖同名项目、空项目、真实 Git 工作树、创建任务归属以及关闭重开时保留筛选。深浅主题同时核对标题、搜索焦点、Escape 归还焦点与减少透明度回退（`dsh-board-project-pfiFCd/report.json`）。筛选范围限于插件看板。
+- 本轮全量测试 1652 项，1649 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 174 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。

@@ -545,7 +545,7 @@ test('p6 parity: Project board is a full-page overlay with stages, cards, detail
   assert.ok(board.includes('method: \'DELETE\''), 'delete removes the task');
   assert.ok(board.includes('pendingApproval'), 'full tasks surface their approval inline');
   assert.ok(board.includes('body.worktreeId = draft.worktreeId'), 'create sends the worktree');
-  assert.ok(board.includes('body.cwd = hostCwd'), 'create defaults to the host workspace');
+  assert.ok(board.includes('body.cwd = targetCwd'), 'create uses the selected project directory');
   assert.ok(board.includes('data?.host?.cwd'), 'workspace name comes from overview.host.cwd');
   assert.ok(parts.includes('workers.find((item) => item.id === selected.workerId)'), 'detail shows the persistent worker');
   assert.ok(parts.includes('slice(-10)'), 'last ten transcript turns');
@@ -767,10 +767,68 @@ test('p6 parity: Project board renders its stages, cards and detail markup', () 
     // ProjectBoard wires the dialog and defaults the page to a clean draft.
     const boardSource = source.slice(source.indexOf('function ProjectBoard('), source.indexOf('function ApprovalsSection('));
     assert.ok(boardSource.includes('h(BoardDialog, {'), 'board renders the dialog');
-    for (const key of ['draft,', 'onChange:', 'onCreate:', 'onClose:', 'selectable,', 'activeWorktrees,']) {
+    for (const key of ['draft,', 'onChange:', 'onCreate:', 'onClose:', 'selectable,', 'activeWorktrees:']) {
       assert.ok(boardSource.includes(key), `dialog prop ${key}`);
     }
   });
+});
+
+test('project board filters by directory and creates tasks in the chosen project', async () => {
+  const runtime = hookRuntime();
+  const { probe, calls, storage } = probeClient(runtime.hooks);
+  const north = 'D:\\north\\client';
+  const south = 'D:\\south\\client';
+  const empty = 'D:\\empty';
+  const items = [
+    { path: north, title: 'client', sessionIds: ['current'] },
+    { path: south, title: 'client' },
+    { path: empty, title: 'Empty workspace' },
+  ];
+  probe.hostServices.boardWorkspaces = { subscribe() {}, getSnapshot: () => ({ items }) };
+  const tasks = [
+    { id: 'north', title: 'North task', cwd: 'd:/NORTH/client/', stage: 'pending' },
+    { id: 'south', title: 'South task', worktreeId: 'south-tree', cwd: 'D:\\checkouts\\south-tree', stage: 'pending' },
+  ];
+  const worktrees = [
+    { id: 'north-tree', repo: north, branch: 'north-feature', status: 'active' },
+    { id: 'south-tree', repo: south, branch: 'south-feature', status: 'active' },
+  ];
+  runtime.mount(probe.ProjectBoard, { overview: { data: { tasks, worktrees, host: { cwd: 'D:\\app', platform: 'win32' } } }, sessionId: 'current' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const find = (prop, value) => view().nodes.find(node => node[1]?.[prop] === value);
+  const openFilter = () => find('aria-label', '筛选项目')[1].onClick();
+  const cards = () => view().nodes.filter(node => classesOfNode(node).includes('ah-board-card-open'))
+    .map(node => textOfNode(node, runtime.run));
+  const add = () => view().nodes.find(node => node[0] === 'button' && node.includes('添加任务'))[1].onClick();
+  const pendingCount = () => walkTree(find('data-stage', 'pending'), runtime.run).nodes
+    .find(node => classesOfNode(node).includes('ah-board-count'))[2];
+  assert.equal(pendingCount(), '2');
+  add();
+  assert.match(textOfNode(find('aria-label', '任务所属项目'), runtime.run), /north/);
+  find('aria-label', '关闭添加任务')[1].onClick();
+  openFilter();
+  find('aria-label', '搜索项目')[1].onChange({ target: { value: 'south' } });
+  assert.ok(!view().nodes.find(node => node[0] === 'button' && node[1]?.title === north));
+  find('title', south)[1].onClick();
+  assert.equal(storage.get('ah:board-project'), 'd:/south/client');
+  assert.equal(pendingCount(), '1');
+  assert.equal(cards().length, 1);
+  assert.match(cards()[0], /South task/);
+  add();
+  assert.match(textOfNode(find('aria-label', '任务所属项目'), runtime.run), /south/);
+  assert.ok(view().texts.includes('south-feature'));
+  assert.ok(!view().texts.includes('north-feature'));
+  find('placeholder', '让智能体做什么？')[1].onChange({ target: { value: 'New scoped task' } });
+  view().nodes.find(node => node[0] === 'form' && node[1]?.['aria-label'] === '添加任务')[1].onSubmit({ preventDefault() {} });
+  await flushAsync();
+  const post = calls.find(call => call.init.method === 'POST' && String(call.url).endsWith('/tasks'));
+  assert.equal(JSON.parse(post.init.body).cwd, south);
+  openFilter();
+  find('title', empty)[1].onClick();
+  assert.equal(pendingCount(), '0');
+  openFilter();
+  view().nodes.find(node => node[0] === 'button' && textOfNode(node, runtime.run) === '全部项目')[1].onClick();
+  assert.equal(pendingCount(), '2');
 });
 
 test('p6/p8 parity: composer controls use the official input-right slot', () => {
@@ -4338,7 +4396,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.ok(seat, 'the model seat is registered');
   assert.equal(seat.options.priority, -10);
   assert.equal(seat.component, taken.probe.ComposerModelSeat);
-  assert.deepEqual(plain(taken.scopes), [['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['uiWorkspace'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
+  assert.deepEqual(plain(taken.scopes), [['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
   assert.equal(taken.probe.seatStore.getSnapshot(), true, 'the team control yields');
   // Its injected face fails soft for a session that resolves nothing.
   assert.equal(seat.options.inject('s1').available, false);

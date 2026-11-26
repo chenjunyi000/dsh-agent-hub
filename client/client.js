@@ -846,10 +846,28 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
    further off the column, and a 400px detail panel when a card is selected. */
 .ah-board-overlay{position:fixed;inset:0;z-index:1300;display:flex;flex-direction:column;align-items:center;overflow:hidden;padding:28px 24px 12px;background:var(--ah-page);color:var(--ah-text)}
 .ah-board-top{display:flex;align-items:center;justify-content:space-between;gap:16px;width:100%;max-width:1400px;margin:0 0 20px;flex:0 0 auto}
-.ah-board-title{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ah-board-title{display:flex;flex:1 1 auto;flex-direction:column;gap:2px;min-width:0}
 .ah-board-eyebrow{display:inline-flex;align-items:center;gap:6px;color:var(--ah-muted);font-size:12px;font-weight:500}
 .ah-board-eyebrow svg{width:13px;height:13px;color:var(--ah-team)}
 .ah-board-title h1{margin:2px 0 0;font-size:20px;line-height:1.3;font-weight:600;letter-spacing:-.018em}
+.ah-board-project{position:relative;min-width:0}
+.ah-board-project-trigger{display:flex;align-items:center;gap:7px;width:fit-content;max-width:100%;padding:2px 5px;border:0;border-radius:7px;background:transparent;color:inherit;cursor:pointer}
+.ah-board-project-trigger>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ah-board-project-trigger:hover,.ah-board-project-trigger[aria-expanded=true]{background:var(--ah-hover)}
+.ah-board-project-trigger>svg{width:15px;height:15px;flex:none;color:var(--ah-muted)}
+.ah-board-project-menu{position:absolute;inset:calc(100% + 8px) auto auto 0;z-index:2;display:grid;gap:5px;width:min(340px,calc(100vw - 48px));max-height:min(360px,65vh);padding:8px;border:1px solid var(--ah-line-2);border-radius:14px;background:var(--ah-glass);box-shadow:var(--ah-shadow-pop);backdrop-filter:blur(22px) saturate(1.35)}
+.ah-board-project-query{display:flex;align-items:center;gap:7px;padding:0 8px;border:1px solid var(--ah-line-2);border-radius:8px;background:var(--ah-card)}
+.ah-board-project-query:focus-within{border-color:var(--ah-accent)}
+.ah-board-project-query svg,.ah-board-project-option svg{width:15px;height:15px;flex:none;color:var(--ah-muted)}
+.ah-board-project-query input{width:100%;min-width:0;padding:7px 0;border:0;background:transparent;outline:none}
+.ah-board-project-query input:focus-visible{outline:none}
+.ah-board-project-options{min-height:0;overflow:auto}
+.ah-board-project-option{display:grid;grid-template-columns:15px minmax(0,1fr) 15px;align-items:center;gap:8px;width:100%;min-height:34px;padding:5px 8px;border:0;border-radius:7px;text-align:start;background:transparent;color:var(--ah-text);cursor:pointer}
+.ah-board-project-option:hover,.ah-board-project-option[aria-pressed=true]{background:var(--ah-hover)}
+.ah-board-project-option[aria-pressed=true]>svg:last-child{color:var(--ah-accent)}
+.ah-board-project-option span,.ah-board-project-target{min-width:0;overflow-wrap:anywhere}
+.ah-board-project-option small,.ah-board-project-target small{display:block;color:var(--ah-muted);font-size:11px}
+@media(prefers-reduced-transparency:reduce){.ah-board-project-menu{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-board-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}
 .ah-board-actions .ah-btn{min-height:34px;font-size:14px;gap:6px}
 .ah-board-actions .ah-btn-primary{margin-left:4px}
@@ -1458,6 +1476,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       editPrompt: icon(h('path', { d: 'm4 10 7-7 2 2-7 7-3 1zM9.5 4.5l2 2' })),
       sideChat: icon(h('path', { d: 'M2 3.5h9v6H6l-2.6 2V9.5H2zM13 6.5h1v6h-1.5V14l-2-1.5H8' })),
       board: icon([h('rect', { x: 2.4, y: 3, width: 11.2, height: 10, rx: 1.6, key: 'r' }), h('path', { d: 'M6.2 3v10M9.8 3v10', key: 'p' })]),
+      folder: icon(h('path', { d: 'M2.5 5A1.5 1.5 0 0 1 4 3.5h2.5L8 5h4a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5z' })),
+      down: icon(h('path', { d: 'm4.5 6.5 3.5 3 3.5-3' })),
       alert: icon([h('path', { d: 'M8 2.5l6 10.5H2L8 2.5z', key: 'a' }), h('path', { d: 'M8 6v3.2M8 11.4v.1', key: 'b' })]),
       team: icon([h('circle', { cx: 6, cy: 5.2, r: 2.1, key: 'a' }), h('path', { d: 'M2.4 13.2c0-2 1.7-3.3 3.6-3.3s3.6 1.3 3.6 3.3', key: 'b' }), h('path', { d: 'M10.5 4.7a1.8 1.8 0 0 1 0 3.5M11.6 10.4c1.3.4 2.2 1.4 2.2 2.8', key: 'c' })]),
       search: icon([h('circle', { cx: 7, cy: 7, r: 4.4, key: 'c' }), h('path', { d: 'M10.4 10.4L13.6 13.6', key: 'p' })]),
@@ -6291,7 +6311,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             : h('div', { className: 'ah-board-detail-empty' }, '还没有常驻工作智能体 · 启动任务后会创建')));
     }
 
-    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, onChange, onCreate, onClose, onPicker, onRefresh }) {
+    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, onChange, onCreate, onClose, onPicker, onRefresh }) {
       // One shared picker (spec §3.4): agent + model + effort in one row.
       const [picker, setPicker] = useState(null);
       const agents = Array.isArray(catalogData?.agents)
@@ -6328,6 +6348,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       h('div', { className: 'ah-board-dialog-head' },
         h('h2', null, '添加任务'),
         h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭添加任务' }, icons.close)),
+      project ? h('div', { className: 'ah-board-project-target', role: 'group', 'aria-label': '任务所属项目' }, project.name, h('small', null, project.path)) : null,
       h('label', { className: 'ah-board-field' },
         h('span', null, '标题'),
         h('input', {
@@ -6546,8 +6567,45 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('p', { className: 'ah-note' }, '常驻工作智能体会保留原生 CLI 会话；追问会接着同一次对话。'));
     }
 
+    const BOARD_PROJECT_KEY = 'ah:board-project';
+    const emptyBoardWorkspaces = () => null;
+    const subscribeNoBoardWorkspaces = () => () => {};
+
+    function BoardProjectPicker({ projects, selected, open, setOpen, onSelect, triggerRef }) {
+      const rootRef = useRef(null);
+      const [query, setQuery] = useState('');
+      const close = () => { setOpen(false); triggerRef.current?.focus?.(); };
+      useEffect(() => {
+        if (!open) return undefined;
+        const outside = event => { if (!rootRef.current?.contains(event.target)) setOpen(false); };
+        document.addEventListener('mousedown', outside);
+        return () => document.removeEventListener('mousedown', outside);
+      }, [open, setOpen]);
+      const wanted = query.trim().toLowerCase();
+      const options = [{ key: '', name: '全部项目', path: '' }, ...projects]
+        .filter(project => !wanted || `${project.name} ${project.path}`.toLowerCase().includes(wanted));
+      const choose = project => { onSelect(project.key); close(); };
+      return h('div', { className: 'ah-board-project', ref: rootRef },
+        h('h1', { 'aria-label': selected?.name ?? '全部项目' }, h('button', {
+          type: 'button', className: 'ah-board-project-trigger', ref: triggerRef, title: selected?.path,
+          'aria-label': '筛选项目', 'aria-haspopup': 'dialog', 'aria-expanded': open,
+          onClick: () => { setQuery(''); setOpen(!open); },
+        }, h('span', null, selected?.name ?? '全部项目'), icons.down)),
+        open ? h('form', {
+          className: 'ah-board-project-menu', role: 'dialog', 'aria-label': '筛选项目',
+          onSubmit: event => { event.preventDefault(); if (options[0]) choose(options[0]); },
+        }, h('div', { className: 'ah-board-project-query' }, icons.search, h('input', {
+          type: 'search', 'aria-label': '搜索项目', placeholder: '搜索项目…', autoFocus: true, value: query,
+          onChange: event => setQuery(event.target.value),
+        })), h('div', { className: 'ah-board-project-options' }, options.length ? options.map(project => h('button', {
+          key: project.key, type: 'button', className: 'ah-board-project-option', title: project.path || undefined,
+          'aria-pressed': (selected?.key ?? '') === project.key, onClick: () => choose(project),
+        }, icons.folder, h('span', null, project.name, project.path ? h('small', null, project.path) : null),
+        (selected?.key ?? '') === project.key ? icons.check : null)) : h('p', { className: 'ah-picker-empty' }, '没有匹配的项目。'))) : null);
+    }
+
     /** Full-page project board: four stages, a selected-task panel and the add dialog. */
-    function ProjectBoard({ overview, onClose }) {
+    function ProjectBoard({ overview, onClose, sessionId = null }) {
       const data = overview?.data ?? overview ?? null;
       const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
       const agents = Array.isArray(data?.agents) ? data.agents : [];
@@ -6555,8 +6613,43 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const worktrees = Array.isArray(data?.worktrees) ? data.worktrees : [];
       const hostCwd = typeof data?.host?.cwd === 'string' ? data.host.cwd : '';
       const workspace = baseName(hostCwd);
+      const store = hostServices.boardWorkspaces;
+      const hostProjects = useExternalStore(store?.subscribe ?? subscribeNoBoardWorkspaces,
+        store?.getSnapshot ?? emptyBoardWorkspaces)?.items ?? [];
+      const projectKey = path => {
+        if (typeof path !== 'string' || !path) return '';
+        const windows = data?.host?.platform === 'win32' || /^(?:[a-z]:[\\/]|\\\\)/i.test(path);
+        const normalized = windows ? path.replace(/\\/g, '/').toLowerCase() : path;
+        return normalized.replace(/\/+$/, '') || '/';
+      };
+      const taskProject = task => worktrees.find(item => item.id === task.worktreeId)?.repo || task.cwd || hostCwd;
+      const projectsByPath = new Map();
+      const addProject = (path, name) => {
+        const key = projectKey(path);
+        if (key && !projectsByPath.has(key)) projectsByPath.set(key, { key, name: name || baseName(path) || path, path });
+      };
+      for (const item of hostProjects) addProject(item.path, item.title);
+      for (const task of tasks) addProject(taskProject(task));
+      for (const worktree of worktrees) addProject(worktree.repo);
+      if (projectsByPath.size === 0) addProject(hostCwd);
+      const projects = [...projectsByPath.values()];
+      const [filterKey, setFilterKey] = useState(() => {
+        try { return window.localStorage?.getItem(BOARD_PROJECT_KEY) ?? ''; } catch { return ''; }
+      });
+      const [filterOpen, setFilterOpen] = useState(false);
+      const filterRef = useRef(null);
+      const selectedProject = projectsByPath.get(filterKey);
+      const nativeCurrent = sessionId ? hostProjects.find(item => item.sessionIds?.includes(sessionId)) : null;
+      const defaultProject = projectsByPath.get(projectKey(nativeCurrent?.path))
+        ?? projectsByPath.get(projectKey(hostProjects[0]?.path));
+      const targetProject = selectedProject ?? defaultProject;
+      const targetCwd = targetProject?.path ?? hostCwd;
+      const visibleTasks = selectedProject ? tasks.filter(task => projectKey(taskProject(task)) === selectedProject.key) : tasks;
       const selectable = agents.filter((item) => item.installed && item.team);
       const activeWorktrees = worktrees.filter((item) => item.status === 'active');
+      const targetWorktrees = targetProject
+        ? activeWorktrees.filter(item => projectKey(item.repo) === targetProject.key)
+        : activeWorktrees;
       const rawPending = data?.pendingApprovals;
       const pendingApprovals = Number.isFinite(rawPending) ? rawPending : Number(rawPending ?? 0) || 0;
       const coordination = data?.coordination ?? {};
@@ -6604,18 +6697,26 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setSelectedId(id);
       }, []);
 
+      const selectProject = key => {
+        setFilterKey(key);
+        setSelectedId(null);
+        setDraft(previous => ({ ...previous, worktreeId: '' }));
+        try { window.localStorage?.setItem(BOARD_PROJECT_KEY, key); } catch { /* filtering still works */ }
+      };
+
       useEffect(() => {
         const onKey = (event) => {
           if (event.key !== 'Escape') return;
           // An open model picker consumes Escape on its own.
           if (dialogOpen && dialogPickerOpen) return;
-          if (dialogOpen) setDialogOpen(false);
+          if (filterOpen) { setFilterOpen(false); filterRef.current?.focus?.(); }
+          else if (dialogOpen) setDialogOpen(false);
           else if (panel) setPanel('');
           else onClose?.();
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -6686,8 +6787,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         // The provider belongs to the agent the task will really run as; a
         // mismatch is sent as null so a stale id can never leak into a task.
         body.providerId = providerIdForSend(buildModelCatalog(data), draft.agent || data?.defaults?.agent, draft.providerId);
-        if (draft.worktreeId) body.worktreeId = draft.worktreeId;
-        else if (hostCwd) body.cwd = hostCwd;
+        if (draft.worktreeId && targetWorktrees.some(item => item.id === draft.worktreeId)) body.worktreeId = draft.worktreeId;
+        if (targetCwd && (!body.worktreeId || targetProject)) body.cwd = targetCwd;
         const answer = await api('/tasks', { method: 'POST', body });
         setDraft({ title: '', description: '', agent: '', providerId: null, model: '', effort: null, approval: 'ask', worktreeId: '' });
         setDialogPickerOpen(false);
@@ -6696,7 +6797,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         await reload();
       });
 
-      const selected = tasks.find((task) => task.id === selectedId) ?? null;
+      const selected = visibleTasks.find((task) => task.id === selectedId) ?? null;
+      const projectName = task => projectsByPath.get(projectKey(taskProject(task)))?.name || workspace;
 
       return h('div', {
         className: 'ah-root ah-board-overlay',
@@ -6706,7 +6808,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       h('div', { className: 'ah-board-top' },
         h('div', { className: 'ah-board-title' },
           h('span', { className: 'ah-board-eyebrow' }, icons.board, '任务看板'),
-          h('h1', null, '全部项目')),
+          h(BoardProjectPicker, {
+            projects, selected: selectedProject, open: filterOpen, setOpen: setFilterOpen, onSelect: selectProject, triggerRef: filterRef,
+          })),
         h('div', { className: 'ah-board-actions' },
           h('button', {
             type: 'button',
@@ -6743,7 +6847,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       errorBox(error),
       h('div', { className: 'ah-board-body' },
         h('div', { className: 'ah-board-grid' }, BOARD_STAGES.map((column) => {
-          const items = tasks
+          const items = visibleTasks
             .filter((task) => task.stage === column.id)
             .sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
           return h('section', { className: 'ah-board-col', 'data-stage': column.id, key: column.id, 'aria-label': column.label },
@@ -6761,7 +6865,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 task,
                 agent: agents.find((item) => item.id === task.agent) ?? null,
                 worktree: worktrees.find((item) => item.id === task.worktreeId) ?? null,
-                workspace: baseName(task.cwd) || workspace,
+                workspace: projectName(task),
                 selected: task.id === selectedId,
                 busy: busy.endsWith(task.id),
                 onSelect: selectTask,
@@ -6787,7 +6891,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             agent: agents.find((item) => item.id === selected.agent) ?? null,
             worker: workers.find((item) => item.id === selected.workerId) ?? null,
             worktree: worktrees.find((item) => item.id === selected.worktreeId) ?? null,
-            workspace: baseName(selected.cwd) || workspace,
+            workspace: projectName(selected),
             busy: busy.endsWith(selected.id),
             confirmDelete: confirmDelete === selected.id,
             notice: notice && notice.taskId === selected.id ? notice : null,
@@ -6806,8 +6910,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           selectable,
           catalogData: data,
           onRefresh: () => overview.reload(),
-          activeWorktrees,
-          workspace,
+          activeWorktrees: targetWorktrees,
+          workspace: targetProject?.name ?? workspace,
+          project: targetProject,
           onChange: (patch) => setDraft((previous) => ({ ...previous, ...patch })),
           onPicker: setDialogPickerOpen,
           onCreate: () => void create(),
@@ -10521,6 +10626,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }) : null,
         boardOpen ? h(ProjectBoard, {
           overview,
+          sessionId,
           onClose: () => setBoardOpen(false),
         }) : null);
     }
@@ -10572,7 +10678,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
      * seat injects); surfaces opened inside a session use it to show and change
      * the conversation's own model. null where the host has no such service.
      */
-    const hostServices = { conversationFor: null, openSession: null, openRewind: null };
+    const hostServices = { conversationFor: null, openSession: null, openRewind: null, boardWorkspaces: null };
 
     /**
      * The face the composer model seat injects for one session, the same one
@@ -11183,7 +11289,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           onSaved: () => { void overview.reload(); },
           onBoard: () => { setTeamOpen(false); setBoardOpen(true); },
         }) : null,
-        boardOpen ? h(ProjectBoard, { overview, onClose: () => setBoardOpen(false) }) : null,
+        boardOpen ? h(ProjectBoard, { overview, sessionId, onClose: () => setBoardOpen(false) }) : null,
         sessionId ? h(PrivateQuestionPrompt, { key: sessionId, sessionId }) : null,
         picker ? h(ModelPicker, {
           data,
@@ -11286,6 +11392,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         ctx.effect?.(() => dispose, 'dsh-agent-hub: side conversation');
         ctx.inject?.(['uiWorkspace'], (scope) => {
           hostServices.openSession = (id) => scope.uiWorkspace.openSession(id);
+        });
+        ctx.inject?.(['workspaces'], (scope) => {
+          const list = scope.workspaces?.list;
+          if (list?.subscribe && list?.getSnapshot) hostServices.boardWorkspaces = {
+            subscribe: listener => list.subscribe(listener),
+            getSnapshot: () => list.getSnapshot(),
+          };
         });
         ctx.inject?.(['uiWorkspace', 'sessions', 'conversation'], (scope) => {
           hostServices.openRewind = async (id, draft) => {
