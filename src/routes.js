@@ -131,7 +131,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, usageActivity, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -721,6 +721,10 @@ export function createRouteHandler({
             ...(accounts?.state?.() ?? { accounts: [], active: {}, pools: {}, runs: [] }),
             pool: attempt(() => accounts?.snapshot?.(), null),
           });
+        }
+        if (pathname === '/usage/activity') {
+          if (!usageActivity) return missing('usage activity', false);
+          return result(200, { ok: true, activity: await usageActivity.read({ refresh: query.get('refresh') === '1' }) });
         }
         if (pathname === '/usage') {
           if (!usage) return missing('usage', false);

@@ -25,6 +25,7 @@ import { createModelDiscovery } from './model-discovery.js';
 import { createCodexQuota } from './codex-quota.js';
 import { createAccountQuotaPanel } from './account-quota-panel.js';
 import { createUsage } from './usage.js';
+import { createUsageActivity } from './usage-activity.js';
 import { createUpdates } from './updates.js';
 import { coordinationOwner, createCoordination } from './coordination.js';
 import { createMcp, WORKER_ALLOWED_TOOLS, workerMcpConfig } from './mcp.js';
@@ -118,6 +119,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     drivers: harnessDrivers.drivers, pooled,
   });
   const accounts = overrides.accounts ?? createAccounts({ store, environmentFor: harnessEnvironment, argumentsFor });
+  const usageActivity = createUsageActivity({ ctx, store, connections, environmentFor: harnessEnvironment });
   // ---- worker-side MCP -----------------------------------------------------
   // Beside state.json, like architects/workers.js do (an injected store may sit
   // in another directory than DSH_AGENT_HUB_STATE names).
@@ -591,7 +593,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       sendTeamMessage,
       subagents,
       subagentScheduler,
-      usage,
+      usage, usageActivity,
       updates,
       engine,
       harnessSettings,

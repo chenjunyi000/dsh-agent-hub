@@ -1196,7 +1196,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { UsageActivity, usageCalendarDays, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -5648,6 +5648,67 @@ test('file view selects the matching original patch across a rename', async () =
   assert.ok(!view().texts.includes('这份补丁无法按行对齐，以下显示原始差异。'));
   click('自动换行');
   assert.equal(patchRegion().className, 'ah-change-diff-scroll');
+});
+
+test('local usage calendar keeps civil dates, falls back to actual prompts and supports keyboard days', async () => {
+  const runtime = hookRuntime();
+  const today = '2026-11-27';
+  const days = [
+    { date: today, provider: 'codex', reportedTurns: 1, inputTokens: 700, outputTokens: 20, totalTokens: 720, turns: 1 },
+    { date: '2026-11-25', provider: 'codex', reportedTurns: 2, inputTokens: 100, outputTokens: 80, totalTokens: 180, turns: 2 },
+    { date: '2026-11-26', provider: 'pi', turns: 4 },
+    { date: today, provider: 'pi', turns: 2 },
+  ];
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (url.endsWith('/usage/activity')) return JSON.stringify({ activity: { available: true, today, days } });
+  } });
+  const calendar = probe.usageCalendarDays(today, days);
+  assert.equal(calendar.weeks, 20);
+  assert.equal(calendar.days.length, 139);
+  assert.equal(calendar.days[0].date.getUTCDay(), 0);
+  assert.equal(calendar.total, 900);
+  assert.equal(calendar.active, 3);
+  assert.equal(calendar.days.at(-1).level, 4);
+  assert.equal(calendar.days.at(-3).level, 2);
+  const older = probe.usageCalendarDays(today, [{ date: '2024-01-01', turns: 9 }, { date: '2026-11-31', turns: 5 }]);
+  assert.equal(older.weeks, 53);
+  assert.equal(older.active, 0, 'out-of-window and invalid civil dates do not contribute');
+  runtime.mount(probe.UsageActivity, { agents: [{ id: 'pi', name: 'Pi' }, { id: 'codex', name: 'Codex' }] });
+  await flushAsync();
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const locate = predicate => view().nodes.find(predicate);
+  const grid = () => locate(([, props]) => props?.role === 'listbox')[1];
+  const day = date => locate(([, props]) => props?.['data-date'] === date)[1];
+  const readout = () => textOfNode(locate(node => classesOfNode(node).includes('ah-activity-readout')), runtime.run);
+  const hit = key => grid().onKeyDown({ key, preventDefault() {}, stopPropagation() {} });
+  assert.equal(grid().tabIndex, 0);
+  assert.equal(grid()['aria-activedescendant'], day(today).id);
+  assert.equal(day('2026-11-26')['data-missing'], 'true');
+  assert.ok(readout().includes('720 Token'));
+  hit('ArrowUp');
+  assert.match(readout(), /4 条已发送提示，无 Token 记录/);
+  assert.equal(grid()['aria-activedescendant'], day('2026-11-26').id);
+  hit('ArrowLeft');
+  assert.equal(grid()['aria-activedescendant'], day('2026-11-19').id);
+  hit('ArrowRight');
+  hit('ArrowDown');
+  assert.equal(grid()['aria-activedescendant'], day(today).id);
+  const filter = locate(([tag, props]) => tag === 'select' && props['aria-label'] === '智能体框架');
+  filter[1].onChange({ target: { value: 'pi' } });
+  assert.ok(readout().includes('2 条已发送提示'));
+  assert.equal(day('2026-11-26')['data-level'], 4);
+  assert.ok(view().texts.includes('DSH 已发送提示'));
+  assert.equal(calls.length, 1, 'framework and keyboard selection reuse the loaded local totals');
+
+  const settings = hookRuntime();
+  const host = probeClient(settings.hooks);
+  settings.mount(host.probe.ProvidersTab, { overview: { data: { agents: [], providers: [] } } });
+  const toggle = () => walkTree(settings.tree, settings.run).nodes.find(node =>
+    node[0] === 'button' && textOfNode(node, settings.run) === '用量活动')[1];
+  assert.equal(toggle()['aria-expanded'], false);
+  toggle().onClick();
+  assert.equal(toggle()['aria-expanded'], true);
+  assert.ok(walkTree(settings.tree, settings.run).nodes.some(([, props]) => props?.['aria-label'] === '本机用量活动'));
 });
 
 test('conversation search scopes requests, ignores stale results and appends more matches', async () => {

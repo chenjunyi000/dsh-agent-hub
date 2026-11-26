@@ -242,6 +242,36 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-team-size{flex:0 0 auto;color:var(--ah-faint);font-size:11px;white-space:nowrap}
 .ah-switch:disabled{opacity:.45;cursor:not-allowed}
 /* Providers: one collapsible connection card per provider. */
+.ah-activity-card{--ah-activity-size:17px;--ah-activity-gap:4px;min-width:0;margin:0 0 12px;padding:18px;border:1px solid var(--ah-line-2);border-radius:20px;background:linear-gradient(150deg,var(--ah-accent-soft),transparent 48%),var(--ah-glass);backdrop-filter:blur(24px) saturate(135%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .22),var(--ah-shadow-card)}
+@media(prefers-reduced-transparency:reduce){.ah-activity-card{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-activity-head,.ah-activity-tools,.ah-activity-footer,.ah-activity-legend{display:flex;align-items:center;gap:8px}
+.ah-activity-head,.ah-activity-footer{justify-content:space-between;flex-wrap:wrap}
+.ah-activity-head h4{display:flex;align-items:center;gap:7px;margin:0;font-size:16px;font-weight:600}
+.ah-activity-head h4 svg{color:var(--ah-accent)}
+.ah-activity-scope,.ah-activity-meta,.ah-activity-footer{color:var(--ah-muted);font-size:12px}
+.ah-activity-scope{margin:3px 0 0}.ah-activity-meta{margin:12px 0 5px}
+.ah-activity-tools{flex-wrap:wrap}.ah-activity-tools .ah-select{min-width:0;max-width:170px}
+.ah-activity-board{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px;margin:0 -3px}
+.ah-activity-week,.ah-activity-grid{display:grid;grid-template-rows:17px repeat(7,var(--ah-activity-size));gap:var(--ah-activity-gap)}
+.ah-activity-week{padding:5px 0;color:var(--ah-muted);font-size:11px;text-align:end}
+.ah-activity-scroll{min-width:0;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin}
+.ah-activity-grid{position:relative;width:max-content;grid-template-columns:repeat(var(--ah-activity-weeks),var(--ah-activity-size));padding:5px}
+.ah-activity-grid:focus-visible{outline-offset:-1px}
+.ah-activity-month{color:var(--ah-muted);font-size:11px;line-height:1.2;white-space:nowrap;pointer-events:none}
+.ah-activity-cell{display:block;width:var(--ah-activity-size);height:var(--ah-activity-size);border-radius:4px;background:var(--ah-raised);border:1px solid var(--ah-line)}
+.ah-activity-grid .ah-activity-cell{cursor:pointer}
+.ah-activity-cell[data-level="1"]{background:color-mix(in srgb,var(--ah-accent) 27%,var(--ah-glass-solid))}
+.ah-activity-cell[data-level="2"]{background:color-mix(in srgb,var(--ah-accent) 48%,var(--ah-glass-solid))}
+.ah-activity-cell[data-level="3"]{background:color-mix(in srgb,var(--ah-accent) 70%,var(--ah-glass-solid))}
+.ah-activity-cell[data-level="4"]{background:var(--ah-accent)}
+.ah-activity-cell[data-missing="true"]{border-style:dashed;border-color:var(--ah-muted)}
+.ah-activity-cell[aria-selected=true]{outline:1px solid var(--ah-accent);outline-offset:2px}
+.ah-activity-grid:focus-visible .ah-activity-cell[aria-selected=true]{outline:2px solid var(--ah-accent)}
+.ah-activity-footer{border-top:1px solid var(--ah-line);padding-top:10px;margin-top:8px}
+.ah-activity-readout{display:flex;align-items:baseline;gap:4px 8px;flex-wrap:wrap;margin:0}
+.ah-activity-readout strong{color:var(--ah-text);font-weight:600}
+.ah-activity-legend{gap:4px}.ah-activity-legend .ah-activity-cell{width:10px;height:10px;border-radius:3px}
+@media(forced-colors:active){.ah-activity-cell[aria-selected=true]{outline-color:Highlight}.ah-activity-cell:not([data-level="0"]){background:Highlight;border-color:Highlight}}
 .ah-provider-list{display:flex;flex-direction:column;gap:8px;min-width:0;padding:0}
 .ah-provider{position:relative;isolation:isolate;display:flex;flex-direction:column;min-width:0;border:1px solid var(--ah-line);border-radius:14px;background:var(--ah-card);box-shadow:var(--ah-shadow-card)}
 .ah-provider-head{display:flex;align-items:center;gap:10px;width:100%;min-height:48px;padding:4px 12px;border:0;border-radius:14px;background:transparent;color:inherit;text-align:left;cursor:pointer}
@@ -4025,6 +4055,187 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       return { word: '未配置密钥', cls: 'ah-key-none' };
     }
 
+    const activityDayMs = 86_400_000;
+    const activityDateLabel = new Intl.DateTimeFormat('zh-CN', {
+      year: 'numeric', month: 'long', day: 'numeric', weekday: 'short', timeZone: 'UTC',
+    });
+    const activityNumber = new Intl.NumberFormat('zh-CN');
+
+    // Treat local calendar keys as civil dates to keep day and week math
+    // independent of daylight saving shifts in the renderer.
+    function activityDay(key) {
+      if (typeof key !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(key)) return null;
+      const date = new Date(key + 'T00:00:00Z');
+      return Number.isFinite(date.getTime()) && date.toISOString().startsWith(key) ? date : null;
+    }
+
+    function usageCalendarDays(today, rows) {
+      const end = activityDay(today);
+      if (!end) return { days: [], weeks: 0, total: 0, active: 0, hasTokens: false };
+      const counts = new Map();
+      const fields = ['inputTokens', 'outputTokens', 'totalTokens', 'reportedTurns', 'turns'];
+      const blank = Object.fromEntries(fields.map(field => [field, 0]));
+      let oldest = end;
+      for (const row of rows) {
+        const date = activityDay(row.date);
+        if (!date || date > end) continue;
+        const bucket = counts.get(row.date) ?? { ...blank };
+        for (const field of fields) {
+          const value = row[field];
+          if (Number.isFinite(value) && value >= 0) bucket[field] += value;
+        }
+        counts.set(row.date, bucket);
+        if (date < oldest) oldest = date;
+      }
+      const daysFromSunday = end.getUTCDay();
+      const weeks = Math.min(53, Math.max(20, Math.ceil(((end - oldest) / activityDayMs - daysFromSunday) / 7) + 1));
+      const prior = daysFromSunday + (weeks - 1) * 7;
+      const days = Array.from({ length: prior + 1 }, (_, i) => {
+        const date = new Date(end.getTime() + (i - prior) * activityDayMs);
+        const key = date.toISOString().slice(0, 10);
+        return { key, date, ...(counts.get(key) ?? blank) };
+      });
+      const hasTokens = days.some(day => day.reportedTurns > 0);
+      const amount = day => hasTokens ? day.totalTokens : day.turns;
+      const peak = Math.max(0, ...days.map(amount));
+      let total = 0;
+      let active = 0;
+      let latest = days.length - 1;
+      let lastMonth = -4;
+      for (const [index, day] of days.entries()) {
+        const value = amount(day);
+        total += value;
+        if (day.turns || day.reportedTurns) { active += 1; latest = index; }
+        day.level = value > 0 ? Math.ceil(4 * Math.sqrt(value / peak)) : 0;
+        const week = Math.floor(index / 7);
+        const firstMonthHasRoom = index === 0 && new Date(day.date.getTime() + 21 * activityDayMs).getUTCMonth() === day.date.getUTCMonth();
+        if ((firstMonthHasRoom || day.date.getUTCDate() === 1) && week - lastMonth >= 3) {
+          day.month = day.date.getUTCMonth() + 1;
+          lastMonth = week;
+        }
+      }
+      return { days, weeks, total, active, latest, hasTokens };
+    }
+
+    const activityGlyph = icon(h('path', { d: 'M2.5 4.5h11v9h-11zM2.5 7h11M5 2.5v3.2M11 2.5v3.2M5 10h1M8 10h1M11 10h.1' }));
+    let activityInstance = 0;
+
+    function UsageActivity({ agents }) {
+      const [activity, setActivity] = useState(null);
+      const [filter, setFilter] = useState('');
+      const [selected, setSelected] = useState(null);
+      const [hovered, setHovered] = useState(null);
+      const [refresh, setRefresh] = useState(0);
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState('');
+      const instance = useRef(null);
+      const grid = useRef(null);
+      const scroll = useRef(null);
+      if (instance.current === null) instance.current = 'ah-activity-day-' + (++activityInstance) + '-';
+
+      useEffect(() => {
+        const controller = new AbortController();
+        setLoading(true);
+        setError('');
+        void api(refresh ? '/usage/activity?refresh=1' : '/usage/activity', { signal: controller.signal }).then(({ activity: result }) => {
+          if (controller.signal.aborted) return;
+          setActivity(result?.available ? result : { available: false });
+        }).catch(failure => {
+          if (!controller.signal.aborted) setError(messageOf(failure));
+        }).finally(() => {
+          if (!controller.signal.aborted) setLoading(false);
+        });
+        return () => controller.abort();
+      }, [refresh]);
+
+      const rows = useMemo(() => Array.isArray(activity?.days) ? activity.days : [], [activity]);
+      const providers = useMemo(() => [...new Set(rows.map(row => row.provider).filter(Boolean))], [rows]);
+      const currentFilter = providers.includes(filter) ? filter : '';
+      const calendar = useMemo(() => usageCalendarDays(activity?.today, currentFilter ? rows.filter(row => row.provider === currentFilter) : rows),
+        [activity, currentFilter, rows]);
+      const { days, weeks, active, total, hasTokens, latest } = calendar;
+      const picked = days.findIndex(day => day.key === selected);
+      const index = picked >= 0 ? picked : latest;
+      const activeKey = days[index]?.key;
+      const shown = days[hovered] ?? days[index];
+
+      useEffect(() => {
+        if (!scroll.current || picked >= 0 || !activeKey) return;
+        const cell = grid.current?.querySelector('[data-date="' + activeKey + '"]');
+        if (cell) scroll.current.scrollLeft = cell.offsetLeft + cell.offsetWidth + 4 - scroll.current.clientWidth;
+      }, [weeks, picked, activeKey]);
+
+      const choose = (next, focus = false) => {
+        const day = days[Math.min(days.length - 1, Math.max(0, next))];
+        if (!day) return;
+        setHovered(null);
+        setSelected(day.key);
+        if (focus) grid.current?.focus({ preventScroll: true });
+        const cell = grid.current?.querySelector('[data-date="' + day.key + '"]');
+        if (!cell || !scroll.current) return;
+        const scroller = scroll.current;
+        if (cell.offsetLeft - 4 < scroller.scrollLeft) scroller.scrollLeft = cell.offsetLeft - 4;
+        else if (cell.offsetLeft + cell.offsetWidth + 4 > scroller.scrollLeft + scroller.clientWidth) {
+          scroller.scrollLeft = cell.offsetLeft + cell.offsetWidth + 4 - scroller.clientWidth;
+        }
+      };
+      const keys = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
+      const onGridKey = event => {
+        if (event.ctrlKey || event.metaKey || event.altKey || isImeKey(event.nativeEvent ?? event)) return;
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? days.length - 1
+          : Object.hasOwn(keys, event.key) ? index + keys[event.key] : null;
+        if (next === null) return;
+        event.preventDefault();
+        event.stopPropagation();
+        choose(next);
+      };
+      const providerName = id => agents.find(agent => agent.id === id)?.name ?? id;
+      const tokensLabel = amount => activityNumber.format(amount) + ' Token';
+      const promptsLabel = amount => activityNumber.format(amount) + ' 条已发送提示';
+      const dayAmount = day => day.reportedTurns ? tokensLabel(day.totalTokens)
+        : day.turns ? hasTokens ? promptsLabel(day.turns) + '，无 Token 记录' : promptsLabel(day.turns) : '无活动记录';
+      const scope = active ? hasTokens ? '本机 CLI 日志' : 'DSH 已发送提示' : '本机 CLI 日志与 DSH 已发送提示';
+      return h('section', { className: 'ah-activity-card', 'aria-label': '本机用量活动' },
+        h('header', { className: 'ah-activity-head' },
+          h('div', null, h('h4', null, activityGlyph, '用量活动'),
+            h('p', { className: 'ah-activity-scope' }, scope)),
+          h('div', { className: 'ah-activity-tools' },
+            providers.length ? h('select', { className: 'ah-select', 'aria-label': '智能体框架', value: currentFilter,
+              onChange: event => { setFilter(event.target.value); setSelected(null); setHovered(null); } },
+            h('option', { value: '' }, '全部框架'), providers.map(id => h('option', { key: id, value: id }, providerName(id)))) : null,
+            h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: loading,
+              onClick: () => setRefresh(value => value + 1) }, icons.refresh, '更新用量'))),
+        errorBox(error),
+        loading ? h('p', { className: 'ah-activity-meta', role: 'status' }, '正在读取本机用量…') : null,
+        activity?.available === false ? h('p', { className: 'ah-activity-meta' }, '当前宿主无法读取本机用量。') : null,
+        days.length ? h(React.Fragment, null,
+          h('p', { className: 'ah-activity-meta' },
+            active ? (hasTokens ? tokensLabel(total) + ' 已报告' : promptsLabel(total)) + ' · ' + active + ' 个活跃日' : '暂无用量记录'),
+          h('div', { className: 'ah-activity-board' },
+            h('div', { className: 'ah-activity-week', 'aria-hidden': true },
+              ['周一', '周三', '周五'].map((label, i) => h('span', { key: label, style: { gridRow: 3 + i * 2 } }, label))),
+            h('div', { className: 'ah-activity-scroll', ref: scroll },
+              h('div', { ref: grid, className: 'ah-activity-grid', style: { '--ah-activity-weeks': weeks },
+                role: 'listbox', 'aria-label': '每日用量', tabIndex: 0, 'aria-activedescendant': instance.current + days[index].key,
+                onKeyDown: onGridKey, onPointerLeave: () => setHovered(null) },
+              days.map((day, i) => day.month ? h('span', { key: day.key, className: 'ah-activity-month',
+                'aria-hidden': true, style: { gridRow: 1, gridColumn: Math.floor(i / 7) + 1 } }, day.month + '月') : null),
+              days.map((day, i) => h('span', { key: day.key, id: instance.current + day.key,
+                className: 'ah-activity-cell', role: 'option', 'data-date': day.key, 'data-level': day.level,
+                'data-missing': hasTokens && day.turns > 0 && !day.reportedTurns ? 'true' : undefined,
+                'aria-selected': i === index, 'aria-label': activityDateLabel.format(day.date) + '，' + dayAmount(day),
+                style: { gridRow: 2 + (i % 7), gridColumn: Math.floor(i / 7) + 1 },
+                onPointerEnter: () => setHovered(i), onClick: () => choose(i, true),
+              }))))),
+          h('footer', { className: 'ah-activity-footer' },
+            h('p', { className: 'ah-activity-readout', role: 'status' },
+              h('time', { dateTime: shown.key }, activityDateLabel.format(shown.date)),
+              h('strong', null, dayAmount(shown)),
+              shown.reportedTurns ? h('span', null, '输入 ' + activityNumber.format(shown.inputTokens) + ' · 输出 ' + activityNumber.format(shown.outputTokens)) : null),
+            active ? h('span', { className: 'ah-activity-legend', 'aria-hidden': true }, '少',
+              [0, 1, 2, 3, 4].map(level => h('i', { key: level, className: 'ah-activity-cell', 'data-level': level })), '多') : null)) : null);
+    }
+
     function ProvidersTab({ overview }) {
       const data = overview.data;
       const rows = data?.providers ?? [];
@@ -4038,6 +4249,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         ?? null;
 
       const [expanded, setExpanded] = useState('');
+      const [showActivity, setShowActivity] = useState(false);
       const [baseDrafts, setBaseDrafts] = useState({});
       const [keyDrafts, setKeyDrafts] = useState({});
       const [busy, setBusy] = useState('');
@@ -4119,7 +4331,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       };
 
       return h('div', { className: 'ah-root' },
-        h('div', { className: 'ah-heading' }, h('h3', null, '登录与密钥')),
+        h('div', { className: 'ah-heading' }, h('h3', null, '登录与密钥'),
+          h('div', { className: 'ah-heading-actions' },
+            h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', 'aria-expanded': showActivity,
+              onClick: () => setShowActivity(value => !value) }, activityGlyph, '用量活动'))),
+        showActivity ? h(UsageActivity, { agents }) : null,
         errorBox(error),
         h('div', { className: 'ah-provider-list' }, rows.length === 0
           ? h('div', { className: 'ah-empty' }, '没有可配置的提供方。')
