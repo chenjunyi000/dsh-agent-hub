@@ -1,0 +1,55 @@
+{
+  "name": "dsh-agent-hub",
+  "version": "0.1.0",
+  "description": "PandaCode-style CLI agent hub for DeepSeek Harness: Harnesses, Providers, Agent teams and Model routing, plus a team status card.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "agent-hub-mcp": "./bin/agent-hub-mcp.mjs"
+  },
+  "files": [
+    "src/**/*.js",
+    "client/**/*.js",
+    "bin/**/*.mjs",
+    "scripts/**/*.mjs",
+    "docs/**/*.md",
+    "docs/**/*.png",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "agent",
+    "cli",
+    "architect",
+    "workers"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "check": "node tools/check-syntax.mjs && node tools/check-hooks.mjs"
+  }
+}

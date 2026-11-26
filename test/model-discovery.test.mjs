@@ -1,0 +1,2035 @@
+/**
+ * model-discovery.js unit tests — fully offline.
+ *
+ * No test uses the network or starts a real CLI. The Windows launch test
+ * exercises the refusal before spawn. The scripted fake child replays the exact
+ * JSON-lines frames Claude (`initialize` control response) and Codex
+ * (`app-server` initialize/initialized/model-list) really send.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { CATALOG } from '../src/catalog.js';
+import { acpDiscoveryEnvironment } from '../src/acp-harnesses.js';
+import { createModelDiscovery } from '../src/model-discovery.js';
+import { fakeClock } from './helpers.mjs';
+
+const START = 1_700_000_000_000;
+const KEY = 'sk-acme-test-secret';
+
+const PROVIDER = {
+  id: 'acme',
+  enabled: true,
+  baseUrl: 'https://api.example.com/v1/',
+  keyEnv: 'ACME_KEY',
+};
+
+function makeStore({ providers = [], section } = {}) {
+  const sections = new Map();
+  if (section !== undefined) sections.set('modelCatalog', structuredClone(section));
+  let writes = 0;
+  return {
+    get() {
+      return { providers: providers.map((row) => ({ ...row })) };
+    },
+    getSection(name) {
+      if (name !== 'modelCatalog') return undefined;
+      const value = sections.get(name);
+      return value === undefined ? undefined : structuredClone(value);
+    },
+    setSection(name, value) {
+      if (name !== 'modelCatalog') throw new Error(`unexpected section ${name}`);
+      writes += 1;
+      sections.set(name, structuredClone(value));
+      return structuredClone(value);
+    },
+    dump() {
+      return sections.has('modelCatalog') ? structuredClone(sections.get('modelCatalog')) : undefined;
+    },
+    writes() {
+      return writes;
+    },
+  };
+}
+
+function makeSecrets(values = {}) {
+  return {
+    get(name) {
+      return typeof values[name] === 'string' ? values[name] : '';
+    },
+  };
+}
+
+function jsonResponse(body, { status = 200 } = {}) {
+  return {
+    ok: status < 400,
+    status,
+    text: async () => JSON.stringify(body),
+    json: async () => body,
+  };
+}
+
+function streamResponse(chunks, { status = 200 } = {}) {
+  let index = 0;
+  return {
+    ok: status < 400,
+    status,
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (index >= chunks.length) return { done: true, value: undefined };
+            const value = Buffer.from(chunks[index]);
+            index += 1;
+            return { done: false, value };
+          },
+          async cancel() {},
+          releaseLock() {},
+        };
+      },
+    },
+  };
+}
+
+/**
+ * Scripted `spawnProcess`: one fake child per call. `plan[command]` may be a
+ * function `(args) => handlers` returning `{ onStart, onWrite }` where both
+ * receive `emit(frame)` — a frame is a string (sent verbatim) or an object
+ * (JSON-encoded + newline). Nothing is spawned, nothing touches the disk.
+ */
+function scriptedSpawn(plan = {}) {
+  const calls = [];
+  const spawnProcess = async (command, args, options) => {
+    calls.push({ command, args, options });
+    const emitter = new EventEmitter();
+    const writes = [];
+    const emit = (frame) => {
+      const line = typeof frame === 'string' ? frame : JSON.stringify(frame);
+      setImmediate(() => emitter.emit('data', `${line}
+`));
+    };
+    const spec = (plan[command] ?? (() => ({})))(args ?? [], emit) ?? {};
+    const child = {
+      stdin: {
+        write(line) {
+          writes.push(line);
+          spec.onWrite?.(line, emit);
+        },
+      },
+      stdout: { on: (event, fn) => emitter.on(event, fn) },
+      on: (event, fn) => emitter.on(event, fn),
+      writes,
+      kill() { emitter.emit('exit', 0); },
+    };
+    spec.onStart?.(emit, child);
+    return child;
+  };
+  return { spawnProcess, calls };
+}
+
+/** The exact `initialize` control response Claude Code 2.x sends. */
+function claudeFrame(models) {
+  return {
+    type: 'control_response',
+    response: {
+      subtype: 'success',
+      request_id: 'agent-hub-models',
+      response: { models },
+    },
+  };
+}
+
+const CLAUDE_MODELS = [
+  {
+    value: 'default',
+    resolvedModel: 'claude-opus-5',
+    displayName: 'Default (recommended)',
+    description: 'Use the default model (currently Opus 5)',
+    supportsEffort: true,
+    supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+  },
+  {
+    value: 'opus',
+    resolvedModel: 'claude-opus-5',
+    displayName: 'deepseek-v4.1-flash',
+    description: 'OpenCode Go',
+    supportsEffort: true,
+    supportedEffortLevels: ['low', 'high', 'ultra'],
+    contextWindow: 200_000,
+  },
+  {
+    value: 'sonnet',
+    resolvedModel: 'claude-sonnet-5-20260101',
+    displayName: 'Sonnet',
+    description: '',
+    supportsEffort: true,
+    supportedEffortLevels: ['low', 'medium', 'high'],
+  },
+  { value: 'haiku', resolvedModel: 'claude-haiku-5-5', displayName: 'Haiku', supportsEffort: false, supportedEffortLevels: [] },
+  { value: 'bad\ncontrol', resolvedModel: 'claude-evil' },
+  { value: ' ', resolvedModel: 'claude-blank' },
+];
+
+const CODEX_MODELS = [
+  { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', hidden: false,
+    description: 'Fast, go-to model',
+    supportedReasoningEfforts: [
+      { reasoningEffort: 'low', description: 'Fast' },
+      { reasoningEffort: 'medium' },
+      { reasoningEffort: 'high' },
+      { reasoningEffort: 'xhigh' },
+      { reasoningEffort: 'max' },
+      { reasoningEffort: 'ultra', description: 'delegates' },
+    ], defaultReasoningEffort: 'low' },
+  { id: 'gpt-6.2-astra', model: 'gpt-6.2-astra', displayName: 'GPT-6.2-Astra', hidden: false,
+    supportedReasoningEfforts: [{ reasoningEffort: 'high' }], defaultReasoningEffort: 'bogus' },
+  { id: 'secret-hidden', model: 'secret-hidden', hidden: true },
+  { id: 'gpt-5.2-codex', displayName: 'Old Codex' },
+];
+
+function codexHandlers(emit) {
+  return {
+    onWrite(line) {
+      let message;
+      try { message = JSON.parse(line); } catch { emit('not json'); return; }
+      if (message.id === 1) emit({ id: 1, result: { userAgent: 'codex' } });
+      if (message.id === 2) emit({ id: 2, result: { data: CODEX_MODELS } });
+    },
+  };
+}
+
+function claudeHandlers(emit) {
+  return {
+    onWrite(line) {
+      let message;
+      try { message = JSON.parse(line); } catch { emit('not json'); return; }
+      if (message.type !== 'control_request') return;
+      emit(claudeFrame(CLAUDE_MODELS));
+    },
+  };
+}
+
+const CLAUDE_PLAN = { claude: (_args, emit) => claudeHandlers(emit) };
+const CODEX_PLAN = { codex: (_args, emit) => codexHandlers(emit) };
+
+function makeDiscovery(overrides = {}) {
+  const clock = overrides.clock ?? fakeClock(START);
+  const store = overrides.store ?? makeStore();
+  return createModelDiscovery({
+    store,
+    secrets: overrides.secrets ?? makeSecrets(),
+    fetchImpl: overrides.fetchImpl ?? (async () => { throw new Error('unexpected fetch'); }),
+    runCommand: overrides.runCommand ?? (async () => { throw new Error('unexpected command'); }),
+    spawnProcess: overrides.spawnProcess ?? (async () => { throw new Error('unexpected spawn'); }),
+    // Nothing resolves: the catalog argv variants stay at their defaults.
+    resolveExecutable: overrides.resolveExecutable ?? (async () => null),
+    env: overrides.env ?? {},
+    environmentFor: overrides.environmentFor,
+    now: clock.now,
+  });
+}
+
+/* ---------------------------------------------------------------- provider */
+
+test('empty catalog lists an empty, well-shaped section', () => {
+  const models = makeDiscovery();
+  assert.deepEqual(models.list(), { updatedAt: 0, providers: {}, agents: {} });
+});
+
+test('provider discovery calls GET <base>/models and never returns the key', async () => {
+  const clock = fakeClock(START);
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    return jsonResponse({
+      data: [
+        { id: 'b-model', name: 'B Model' },
+        { id: 'a-model' },
+      ],
+    });
+  };
+  const store = makeStore({ providers: [PROVIDER] });
+  const models = makeDiscovery({ clock, store, fetchImpl, secrets: makeSecrets({ ACME_KEY: KEY }) });
+
+  const entry = await models.discoverProvider('acme');
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://api.example.com/v1/models');
+  assert.equal(calls[0].options.method, 'GET');
+  assert.equal(calls[0].options.headers.authorization, `Bearer ${KEY}`);
+  assert.equal(calls[0].options.headers.accept, 'application/json');
+  assert.ok(calls[0].options.signal, 'an AbortController signal is passed');
+  assert.equal(entry.ok, true);
+  assert.equal(entry.error, null);
+  assert.equal(entry.fetchedAt, START);
+  assert.deepEqual(entry.models.map((model) => model.id), ['a-model', 'b-model']);
+  assert.deepEqual(entry.models.map((model) => model.name), ['a-model', 'B Model']);
+  assert.ok(entry.models.every((model) => model.source === 'api'));
+  assert.equal(JSON.stringify(entry).includes(KEY), false);
+  assert.deepEqual(models.list().providers.acme, entry);
+  assert.equal(models.list().updatedAt, START);
+  assert.equal(JSON.stringify(store.dump()).includes(KEY), false);
+  assert.equal(JSON.stringify(store.dump()).includes('authorization'), false);
+});
+
+test('provider discovery accepts models[] with a JSON-only response, dedupes and sorts', async () => {
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      models: [
+        { id: 'zeta' },
+        { id: 'alpha', name: 'Alpha' },
+        { id: 'alpha', name: 'duplicate' },
+        { name: 'name-only' },
+        { id: '' },
+        42,
+      ],
+    }),
+  });
+  const models = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER] }),
+    fetchImpl,
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+  });
+
+  const entry = await models.discoverProvider('acme');
+  assert.deepEqual(entry.models.map((model) => model.id), ['alpha', 'name-only', 'zeta']);
+  assert.equal(entry.models[0].name, 'Alpha');
+  assert.equal(entry.models.length, 3);
+});
+
+test('provider discovery sorts, caps at 200 models and reports HTTP errors', async () => {
+  const data = Array.from({ length: 250 }, (_, index) => ({ id: `model-${String(index).padStart(3, '0')}` }));
+  const models = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER] }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => jsonResponse({ data }),
+  });
+  const entry = await models.discoverProvider('acme');
+  assert.equal(entry.ok, true);
+  assert.equal(entry.models.length, 200);
+  assert.equal(entry.models[0].id, 'model-000');
+  assert.equal(entry.models[199].id, 'model-199');
+
+  const failing = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER] }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => jsonResponse({ error: 'nope' }, { status: 401 }),
+  });
+  const failure = await failing.discoverProvider('acme');
+  assert.deepEqual(failure, { ok: false, models: [], fetchedAt: START, error: 'HTTP 401' });
+});
+
+test('failures are cached for one minute, then retried', async () => {
+  const clock = fakeClock(START);
+  let calls = 0;
+  const models = makeDiscovery({
+    clock,
+    store: makeStore({ providers: [PROVIDER] }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse({}, { status: 503 });
+    },
+  });
+
+  assert.equal((await models.discoverProvider('acme')).error, 'HTTP 503');
+  clock.advance(59_000);
+  assert.equal((await models.discoverProvider('acme')).error, 'HTTP 503');
+  assert.equal(calls, 1);
+  clock.advance(2_000);
+  assert.equal((await models.discoverProvider('acme')).error, 'HTTP 503');
+  assert.equal(calls, 2);
+});
+
+test('a successful result is cached for ten minutes and force bypasses it', async () => {
+  const clock = fakeClock(START);
+  let calls = 0;
+  const models = makeDiscovery({
+    clock,
+    store: makeStore({ providers: [PROVIDER] }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse({ data: [{ id: 'a' }] });
+    },
+  });
+
+  await models.discoverProvider('acme');
+  clock.advance(10 * 60_000 - 1);
+  await models.discoverProvider('acme');
+  assert.equal(calls, 1);
+  clock.advance(2);
+  await models.discoverProvider('acme');
+  assert.equal(calls, 2);
+  await models.discoverProvider('acme', { force: true });
+  assert.equal(calls, 3);
+  assert.equal(models.list().providers.acme.fetchedAt, clock.now());
+});
+
+test('missing key is refused without a network call', async () => {
+  let calls = 0;
+  const models = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER] }),
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse({ data: [] });
+    },
+  });
+  const entry = await models.discoverProvider('acme');
+  assert.deepEqual(entry, { ok: false, models: [], fetchedAt: START, error: 'no API key' });
+  assert.equal(calls, 0);
+});
+
+test('the key may come from the injected environment when the secret store is empty', async () => {
+  const calls = [];
+  const models = makeDiscovery({
+    store: makeStore({ providers: [{ ...PROVIDER, keyEnv: 'ENV_KEY' }] }),
+    env: { ENV_KEY: 'env-secret' },
+    fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      return jsonResponse({ data: [{ id: 'env-model' }] });
+    },
+  });
+  const entry = await models.discoverProvider('acme');
+  assert.equal(entry.ok, true);
+  assert.equal(calls[0].options.headers.authorization, 'Bearer env-secret');
+  assert.equal(JSON.stringify(entry).includes('env-secret'), false);
+});
+
+test('bad base URLs are refused without a network call', async () => {
+  let calls = 0;
+  const providers = [
+    { id: 'ftp', enabled: true, baseUrl: 'ftp://files.example.com/v1', keyEnv: 'ACME_KEY' },
+    { id: 'relative', enabled: true, baseUrl: 'example.com/v1', keyEnv: 'ACME_KEY' },
+    { id: 'empty', enabled: true, baseUrl: '', keyEnv: 'ACME_KEY' },
+  ];
+  const models = makeDiscovery({
+    store: makeStore({ providers }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse({ data: [] });
+    },
+  });
+  for (const id of ['ftp', 'relative', 'empty']) {
+    const entry = await models.discoverProvider(id);
+    assert.equal(entry.ok, false);
+    assert.equal(entry.error, 'invalid base URL');
+  }
+  assert.equal(calls, 0);
+});
+
+test('disabled and unknown providers are reported without a network call', async () => {
+  let calls = 0;
+  const store = makeStore({
+    providers: [{ ...PROVIDER, id: 'off', enabled: false }],
+  });
+  const models = makeDiscovery({
+    store,
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse({ data: [] });
+    },
+  });
+  assert.equal((await models.discoverProvider('off')).error, 'provider is disabled');
+  const unknown = await models.discoverProvider('nowhere');
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.error, 'unknown provider');
+  assert.equal('nowhere' in models.list().providers, false);
+  assert.equal(calls, 0);
+});
+
+test('oversized responses are refused for text and streaming bodies', async () => {
+  const huge = JSON.stringify({ data: [{ id: 'x', name: 'y'.repeat(1_100_000) }] });
+  const fromText = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER] }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => huge }),
+  });
+  assert.equal((await fromText.discoverProvider('acme')).error, 'response too large');
+
+  const fromStream = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER] }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => streamResponse(['x'.repeat(700_000), 'y'.repeat(700_000)]),
+  });
+  assert.equal((await fromStream.discoverProvider('acme')).error, 'response too large');
+});
+
+test('invalid JSON and network failures produce short, secret-free errors', async () => {
+  const invalid = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER] }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => 'not json' }),
+  });
+  assert.equal((await invalid.discoverProvider('acme')).error, 'invalid JSON response');
+
+  const offline = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER] }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => { throw new Error(`failed with ${KEY}`); },
+  });
+  const entry = await offline.discoverProvider('acme');
+  assert.equal(entry.error, 'network error');
+  assert.equal(JSON.stringify(entry).includes(KEY), false);
+});
+
+/* ------------------------------------------------------------------ agents */
+
+test('opencode: one provider/model per line, invalid lines dropped, 200 cap', async () => {
+  const clock = fakeClock(START);
+  const calls = [];
+  const stdout = [
+    'anthropic/claude-sonnet-4-5',
+    'openai/gpt-5.4',
+    '# a comment',
+    'not a model',
+    '',
+    'openai/gpt-5.4',
+    'bad space/model',
+    'x/y:2',
+  ].join('\n');
+  const runCommand = async (command, args, options) => {
+    calls.push({ command, args, options });
+    return { ok: true, code: 0, stdout, stderr: '' };
+  };
+  const store = makeStore();
+  const models = makeDiscovery({
+    clock,
+    store,
+    fetchImpl: null,
+    runCommand,
+  });
+
+  const entry = await models.discoverAgent('opencode');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, 'opencode');
+  assert.deepEqual(calls[0].args, ['models']);
+  assert.equal(calls[0].options.timeoutMs, 15_000);
+  assert.equal(entry.ok, true);
+  assert.equal(entry.error, null);
+  assert.deepEqual(entry.models.map((model) => model.id), [
+    'anthropic/claude-sonnet-4-5',
+    'openai/gpt-5.4',
+    'x/y:2',
+  ]);
+  assert.ok(entry.models.every((model) => model.source === 'opencode'));
+  assert.deepEqual(models.list().agents.opencode, entry);
+
+  const many = Array.from({ length: 250 }, (_, index) => `provider/model-${index}`).join('\n');
+  const capped = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    runCommand: async () => ({ ok: true, code: 0, stdout: many, stderr: '' }),
+  });
+  assert.equal((await capped.discoverAgent('opencode')).models.length, 200);
+});
+
+test('opencode failures are short, avoid stderr and respect the cache/force rules', async () => {
+  const clock = fakeClock(START);
+  let calls = 0;
+  const models = makeDiscovery({
+    clock,
+    store: makeStore(),
+    fetchImpl: null,
+    runCommand: async () => {
+      calls += 1;
+      return { ok: false, code: 3, stdout: '', stderr: 'stack trace with secrets' };
+    },
+  });
+
+  const entry = await models.discoverAgent('opencode');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'opencode models exited with code 3');
+  assert.equal(JSON.stringify(entry).includes('stack trace'), false);
+  clock.advance(30_000);
+  await models.discoverAgent('opencode');
+  assert.equal(calls, 1);
+  await models.discoverAgent('opencode', { force: true });
+  assert.equal(calls, 2);
+});
+
+test('claude: the initialize control response supplies the live catalog', async () => {
+  const script = scriptedSpawn(CLAUDE_PLAN);
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('claude');
+
+  assert.equal(entry.ok, true);
+  assert.equal(entry.error, null);
+  // The default row always comes first, exactly like PandaCode's default_choice.
+  assert.deepEqual(entry.models.map((model) => model.id), ['default', 'opus', 'sonnet', 'haiku']);
+  assert.deepEqual(entry.models[0], {
+    id: 'default',
+    name: 'Default',
+    description: 'Use the model configured in the CLI',
+    source: 'claude',
+    reasoningEfforts: [],
+    defaultReasoningEffort: null,
+    contextWindow: null,
+  });
+  const opus = entry.models.find((model) => model.id === 'opus');
+  // A reseller displayName is replaced by the resolved wire id, never invented.
+  assert.equal(opus.name, 'Claude Opus 5');
+  assert.equal(opus.contextWindow, 200_000);
+  // 'ultra' is not an effort our adapters can pass: it is dropped, not faked.
+  assert.deepEqual(opus.reasoningEfforts.map((effort) => effort.id), ['low', 'high']);
+  assert.equal(entry.models.find((model) => model.id === 'sonnet').name, 'Claude Sonnet 5');
+  // supportsEffort:false keeps the model but advertises no effort levels.
+  assert.deepEqual(entry.models.find((model) => model.id === 'haiku').reasoningEfforts, []);
+  // Control characters never reach a model id.
+  assert.equal(entry.models.some((model) => model.id.includes('\n')), false);
+
+  assert.equal(script.calls.length, 1);
+  assert.equal(script.calls[0].command, 'claude');
+  assert.deepEqual(script.calls[0].args, [
+    '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+    '--permission-prompt-tool', 'stdio', '--no-session-persistence', '--strict-mcp-config',
+    '--mcp-config', '{"mcpServers":{}}', '--settings', '{"disableAllHooks":true}',
+  ]);
+});
+
+test('claude: the exact initialize request is written to stdin', async () => {
+  const writes = [];
+  const plan = {
+    claude: () => ({
+      onWrite(line) { writes.push(line); },
+      onStart: (emit, child) => setImmediate(() => child.kill()),
+    }),
+  };
+  const script = scriptedSpawn(plan);
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('claude');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'Claude model discovery exited before returning a catalog');
+  assert.equal(writes.length, 1);
+  assert.deepEqual(JSON.parse(writes[0]), {
+    type: 'control_request',
+    request_id: 'agent-hub-models',
+    request: { subtype: 'initialize', hooks: null },
+  });
+});
+
+test('claude: failures are short, secret-free and cached', async () => {
+  const plan = {
+    claude: () => ({ onWrite: (line, emit) => { if (line.includes('control_request')) emit({ type: 'control_response', response: { subtype: 'error', request_id: 'agent-hub-models' } }); } }),
+  };
+  const clock = fakeClock(START);
+  let spawns = 0;
+  const base = scriptedSpawn(plan);
+  const models = makeDiscovery({
+    clock,
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: async (command, args) => { spawns += 1; return base.spawnProcess(command, args); },
+  });
+  const entry = await models.discoverAgent('claude');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.models.length, 0);
+  assert.equal(entry.error, 'Claude could not load its model catalog');
+  assert.equal(JSON.stringify(entry).includes('control_response'), false);
+  clock.advance(30_000);
+  await models.discoverAgent('claude');
+  assert.equal(spawns, 1);
+  clock.advance(60_000);
+  await models.discoverAgent('claude');
+  assert.equal(spawns, 2);
+});
+
+test('claude: a missing models array and an oversized frame are refused', async () => {
+  const noModels = scriptedSpawn({
+    claude: () => ({ onWrite: (line, emit) => { if (line.includes('control_request')) emit(claudeFrame(undefined)); } }),
+  });
+  const first = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: noModels.spawnProcess });
+  const entry = await first.discoverAgent('claude');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'Claude did not return a model catalog');
+
+  const huge = scriptedSpawn({
+    claude: () => ({ onWrite: (line, emit) => { if (line.includes('control_request')) emit('x'.repeat(300 * 1024)); } }),
+  });
+  const second = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: huge.spawnProcess });
+  const oversized = await second.discoverAgent('claude');
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.error, 'Claude model discovery returned an oversized frame');
+});
+
+test('codex: app-server initialize → model/list supplies the live catalog', async () => {
+  const script = scriptedSpawn(CODEX_PLAN);
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('codex');
+
+  assert.equal(entry.ok, true);
+  // Hidden rows are skipped and the default row is always first.
+  assert.deepEqual(entry.models.map((model) => model.id), ['default', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-5.2-codex']);
+  const sol = entry.models.find((model) => model.id === 'gpt-6.2-sol');
+  assert.equal(sol.name, 'GPT-6.2-Sol');
+  assert.equal(sol.description, 'Fast, go-to model');
+  // 'ultra' is dropped; the rest keep their order and descriptions.
+  assert.deepEqual(sol.reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(sol.reasoningEfforts[0].description, 'Fast');
+  assert.equal(sol.defaultReasoningEffort, 'low');
+  // An unknown default effort is not echoed back.
+  assert.equal(entry.models.find((model) => model.id === 'gpt-6.2-astra').defaultReasoningEffort, null);
+  assert.equal(entry.models.some((model) => model.id === 'secret-hidden'), false);
+
+  assert.equal(script.calls.length, 1);
+  assert.equal(script.calls[0].command, 'codex');
+  assert.deepEqual(script.calls[0].args, ['app-server']);
+});
+
+test('codex: task preferences check the actual default or named model across catalog pages', async () => {
+  const executable = 'named-codex';
+  const queries = [];
+  const script = scriptedSpawn({
+    [executable]: () => ({
+      onWrite(line, emit) {
+        const frame = JSON.parse(line);
+        if (frame.method === 'initialize') emit({ id: 1, result: {} });
+        if (frame.method !== 'model/list') return;
+        queries.push(frame.params);
+        emit({ id: 2, result: frame.params.cursor
+          ? { data: [{ id: 'preferred', model: 'actual', isDefault: true, hidden: true, serviceTiers: [{ id: 'priority', name: 'Fast' }] }] }
+          : { data: [{ model: 'standard' }, { id: 'missing-identifier' }], nextCursor: 'next' } });
+      },
+    }),
+  });
+  const store = makeStore();
+  const models = makeDiscovery({ store, fetchImpl: null, spawnProcess: script.spawnProcess });
+  const options = { cwd: '/project', connection: { executable, env: { CODEX_HOME: '/profiles/named' }, args: ['-p', 'named'] } };
+  assert.deepEqual(await models.checkCodexPreference('fast', 'default', options), { ok: true });
+  assert.deepEqual(queries.slice(), [{ limit: 100, includeHidden: true }, { limit: 100, includeHidden: true, cursor: 'next' }]);
+  assert.deepEqual(await models.checkCodexPreference('fast', 'preferred', options), { ok: true });
+  assert.match((await models.checkCodexPreference('fast', 'standard', options)).error, /Fast mode is not available/);
+  assert.deepEqual(await models.checkCodexPreference('plan', 'default', options), { ok: true, model: 'actual' });
+  assert.deepEqual(await models.checkCodexPreference('plan', 'preferred', options), { ok: true, model: 'actual' });
+  assert.deepEqual(await models.checkCodexPreference('plan', 'standard', options), { ok: true, model: 'standard' });
+  assert.match((await models.checkCodexPreference('plan', 'missing', options)).error, /model was not found/);
+  assert.match((await models.checkCodexPreference('plan', 'missing-identifier', options)).error, /did not return the model identifier/);
+  assert.match((await models.checkCodexPreference('plan', 'bad\nmodel', options)).error, /Invalid Codex model/);
+  assert.equal(script.calls[0].command, executable);
+  assert.deepEqual(script.calls[0].args, ['-p', 'named', 'app-server']);
+  assert.equal(script.calls[0].options.cwd, '/project');
+  assert.equal(script.calls[0].options.env.CODEX_HOME, '/profiles/named');
+  assert.equal(store.writes(), 0);
+});
+
+test('codex: the JSON-RPC handshake order and payloads are exact', async () => {
+  const writes = [];
+  const plan = {
+    codex: () => ({
+      onWrite(line) { writes.push(JSON.parse(line)); },
+      onStart: (emit, child) => setImmediate(() => child.kill()),
+    }),
+  };
+  const script = scriptedSpawn(plan);
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('codex');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'Codex model discovery exited before returning a catalog');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].id, 1);
+  assert.equal(writes[0].method, 'initialize');
+  assert.equal(writes[0].params.clientInfo.name, 'dsh-agent-hub');
+});
+
+test('codex: saved goal refresh sends only a read and validates the native thread', async () => {
+  const goal = { threadId: 'thread', objective: 'Check the implementation', status: 'active', tokensUsed: 4, timeUsedSeconds: 1, createdAt: 1, updatedAt: 2, tokenBudget: 10 };
+  const requests = [];
+  const script = scriptedSpawn({
+    'named-codex': () => ({
+      onWrite(line, emit) {
+        const frame = JSON.parse(line);
+        requests.push(frame);
+        if (frame.method === 'initialize') emit({ id: 1, result: {} });
+        if (frame.method === 'thread/goal/get') emit({ id: 2, result: { goal } });
+      },
+    }),
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const options = { cwd: '/project', connection: { executable: 'named-codex', env: { CODEX_HOME: '/profiles/named' } } };
+  assert.deepEqual(await models.readSavedCodexGoal('thread', options), { ok: true, goal });
+  assert.deepEqual(requests.map((frame) => frame.method), ['initialize', 'initialized', 'thread/goal/get']);
+  assert.deepEqual(requests[2].params, { threadId: 'thread' });
+  assert.deepEqual(script.calls[0].args, ['app-server', '--enable', 'goals']);
+  assert.equal(script.calls[0].options.env.CODEX_HOME, '/profiles/named');
+  const wrong = await models.readSavedCodexGoal('different-thread', options);
+  assert.deepEqual(wrong, { ok: false, error: 'Codex returned an invalid goal snapshot.' });
+});
+
+test('codex: a JSON-RPC error and an invalid frame are short failures', async () => {
+  const errored = scriptedSpawn({
+    codex: () => ({ onWrite: (line, emit) => { if (JSON.parse(line).id === 1) emit({ id: 1, error: { message: 'boom' } }); } }),
+  });
+  const first = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: errored.spawnProcess });
+  const entry = await first.discoverAgent('codex');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'Codex refused model discovery');
+
+  const bad = scriptedSpawn({
+    codex: () => ({ onWrite: (line, emit) => { if (JSON.parse(line).id === 1) emit('{not json'); } }),
+  });
+  const second = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: bad.spawnProcess });
+  const invalid = await second.discoverAgent('codex');
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error, 'Codex model discovery returned invalid JSON');
+});
+
+test('agents without a verified source are reported and not invented', async () => {
+  const store = makeStore();
+  const models = makeDiscovery({ store, fetchImpl: null });
+  const entry = await models.discoverAgent('harbor');
+  assert.deepEqual(entry, { ok: false, models: [], fetchedAt: START, error: 'no verified model source' });
+  assert.equal(models.list().agents.harbor.error, 'no verified model source');
+  assert.equal((await models.discoverAgent('')).error, 'unknown agent');
+});
+
+/* --------------------------------------------------------- plan line-ups */
+
+test('glm: the documented Coding Plan line-up is static and plan-dependent', async () => {
+  // No process and no network: the ids are Z.AI's documented plan line-up.
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null });
+  const entry = await models.discoverAgent('glm');
+  assert.equal(entry.ok, true);
+  assert.deepEqual(entry.models.map((model) => model.id), [
+    'default', 'glm-5.3', 'glm-5.3-flash', 'glm-5.3[1m]', 'glm-5.3-flash[1m]', 'glm-5-turbo',
+  ]);
+  assert.deepEqual(entry.models.map((model) => model.name), [
+    'Default', 'GLM-5.3', 'GLM-5.3-Flash', 'GLM-5.3 · 1M context', 'GLM-5.3-Flash · 1M context', 'GLM-5-Turbo',
+  ]);
+  assert.equal(entry.models[1].description, 'Current flagship. Availability depends on your plan.');
+  assert.equal(entry.models[3].description, 'Flagship with the extended 1M-token context window. Availability depends on your plan.');
+  assert.ok(entry.models.every((model) => model.source === 'glm'));
+  assert.ok(entry.models.every((model) => model.reasoningEfforts.length === 0));
+  assert.ok(entry.models.every((model) => model.contextWindow === null));
+  assert.deepEqual(models.list().agents.glm, entry);
+});
+
+test('mimo: the documented Token Plan line-up is static and plan-dependent', async () => {
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null });
+  const entry = await models.discoverAgent('mimo');
+  assert.equal(entry.ok, true);
+  assert.deepEqual(entry.models.map((model) => model.id), [
+    'default', 'mimo-v2.6-pro', 'mimo-v2.6-pro[1m]', 'mimo-v2.6-flash', 'mimo-v2.5-pro', 'mimo-v2.5',
+  ]);
+  assert.equal(entry.models[1].name, 'MiMo-V2.6-Pro');
+  assert.equal(entry.models[1].description, 'Flagship. Token Plan and pay-as-you-go. Availability depends on your plan.');
+  assert.equal(entry.models[3].description, "Fast and a third of Pro's credit cost. Availability depends on your plan.");
+  assert.ok(entry.models.every((model) => model.source === 'mimo'));
+  assert.ok(entry.models.every((model) => model.reasoningEfforts.length === 0));
+});
+
+/* ----------------------------------------------------------------- Kimi */
+
+const KIMI_STDOUT = JSON.stringify({
+  providers: { managed: { api_key: 'PRIVATE_TEST_SECRET' } },
+  models: {
+    'kimi-code/k3.1-pro': {
+      model: 'k3.1-pro',
+      capabilities: ['thinking', 'always_thinking'],
+      supportEfforts: ['low', 'high', 'max'],
+      defaultEffort: 'high',
+    },
+    'moonshot-ai/kimi-k2.6': {
+      model: 'kimi-k2.6',
+      displayName: 'Kimi K2.6',
+      capabilities: ['thinking'],
+      maxContextSize: 262144,
+    },
+    a: {
+      model: 'custom-model-v2',
+      displayName: 'Original',
+      capabilities: ['thinking'],
+      overrides: { displayName: 'Custom v2', supportEfforts: ['low', 'none'], defaultEffort: 'low' },
+    },
+    default: { model: 'reserved' },
+    'bad\n': { model: 'control' },
+  },
+});
+
+test('kimi: provider list --json argv, alias ids and declared metadata', async () => {
+  const calls = [];
+  const models = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    runCommand: async (command, args, options) => {
+      calls.push({ command, args, options });
+      return { ok: true, code: 0, stdout: KIMI_STDOUT, stderr: '' };
+    },
+  });
+  const entry = await models.discoverAgent('kimi');
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, 'kimi');
+  assert.deepEqual(calls[0].args, ['provider', 'list', '--json']);
+  assert.equal(calls[0].options.timeoutMs, 8_000);
+  assert.equal(entry.ok, true);
+  // `default` and control-character aliases are skipped; BTreeMap order is kept.
+  assert.deepEqual(entry.models.map((model) => model.id), [
+    'default', 'a', 'kimi-code/k3.1-pro', 'moonshot-ai/kimi-k2.6',
+  ]);
+  const custom = entry.models[1];
+  assert.equal(custom.name, 'Custom v2');
+  assert.equal(custom.description, 'custom-model-v2');
+  assert.deepEqual(custom.reasoningEfforts.map((effort) => effort.id), ['low']);
+  assert.equal(custom.defaultReasoningEffort, 'low');
+  const k3 = entry.models[2];
+  assert.equal(k3.name, 'k3.1-pro');
+  assert.deepEqual(k3.reasoningEfforts.map((effort) => effort.id), ['low', 'high', 'max']);
+  assert.equal(k3.defaultReasoningEffort, 'high');
+  const k26 = entry.models[3];
+  assert.equal(k26.name, 'Kimi K2.6');
+  assert.equal(k26.contextWindow, 262144);
+  // A thinking model without declared levels has nothing our adapters can pass.
+  assert.deepEqual(k26.reasoningEfforts, []);
+  assert.ok(entry.models.every((model) => model.source === 'kimi'));
+  assert.equal(JSON.stringify(entry).includes('PRIVATE_TEST_SECRET'), false);
+  assert.equal(JSON.stringify(entry).includes('api_key'), false);
+});
+
+test('kimi: an exit code or invalid JSON is a short failure', async () => {
+  const failing = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    runCommand: async () => ({ ok: false, code: 3, stdout: '', stderr: 'stack trace with PRIVATE_TEST_SECRET' }),
+  });
+  const entry = await failing.discoverAgent('kimi');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'Kimi model discovery exited with code 3');
+  assert.equal(JSON.stringify(entry).includes('PRIVATE_TEST_SECRET'), false);
+
+  const invalid = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    runCommand: async () => ({ ok: true, code: 0, stdout: '{"models":"PRIVATE_TEST_SECRET"}', stderr: '' }),
+  });
+  const bad = await invalid.discoverAgent('kimi');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.error, 'Kimi returned an invalid model catalog');
+
+  const offline = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    runCommand: async () => ({ ok: false, code: null, timedOut: true, stdout: '', stderr: '' }),
+  });
+  assert.equal((await offline.discoverAgent('kimi')).error, 'Kimi model discovery timed out');
+});
+
+/* ------------------------------------------------------------ Pi / omp RPC */
+
+const PI_ARGS = [
+  '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills',
+  '--no-prompt-templates', '--no-mcp', '--no-context-files', '--offline',
+];
+const OMP_ARGS = [
+  '--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills',
+  '--no-rules', '--no-lsp', '--no-title',
+];
+
+const PI_MODELS_RESPONSE = {
+  type: 'response',
+  id: 'pandacode-models',
+  success: true,
+  data: {
+    models: [
+      { provider: 'anthropic', id: 'claude-sonnet-5', name: 'Claude Sonnet 5', reasoning: true, contextWindow: 200_000 },
+      { provider: 'openai', id: 'gpt-6.2', name: 'GPT 6.2' },
+      { provider: 'openai', id: 'gpt-6.2', name: 'duplicate' },
+    ],
+  },
+};
+
+test('pi: rpc argv, get_available_models request and provider/model ids', async () => {
+  const writes = [];
+  const script = scriptedSpawn({
+    pi: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        writes.push(message);
+        if (message.type === 'get_available_models') emit(PI_MODELS_RESPONSE);
+      },
+    }),
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('pi');
+
+  assert.equal(entry.ok, true, entry.error ?? 'pi discovery failed');
+  assert.deepEqual(script.calls[0].args, PI_ARGS);
+  assert.deepEqual(writes, [{ type: 'get_available_models', id: 'pandacode-models' }]);
+  assert.deepEqual(entry.models.map((model) => model.id), ['default', 'anthropic/claude-sonnet-5', 'openai/gpt-6.2']);
+  const sonnet = entry.models[1];
+  assert.equal(sonnet.name, 'Claude Sonnet 5');
+  assert.equal(sonnet.description, 'anthropic');
+  assert.equal(sonnet.contextWindow, 200_000);
+  // Pi's own levels, minus the ones our adapters cannot pass (off/minimal).
+  assert.deepEqual(sonnet.reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(entry.models[2].reasoningEfforts, []);
+  assert.ok(entry.models.every((model) => model.source === 'pi'));
+});
+
+test('omp: ready frame, protocol v2 chunks and a refused catalog', async () => {
+  const writes = [];
+  const payload = Buffer.from(JSON.stringify(PI_MODELS_RESPONSE), 'utf8');
+  const half = Math.ceil(payload.length / 2);
+  const parts = [payload.subarray(0, half), payload.subarray(half)];
+  const script = scriptedSpawn({
+    omp: () => ({
+      onStart: (emit) => emit({ type: 'ready', supportedProtocolVersions: [2] }),
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        writes.push(message);
+        if (message.type === 'negotiate_protocol') {
+          emit({ type: 'response', id: 'pandacode-protocol', success: true, result: { protocolVersion: 2 } });
+        }
+        if (message.type !== 'get_available_models') return;
+        parts.forEach((part, index) => emit({
+          type: 'rpc_chunk',
+          chunkId: 'chunk-1',
+          index,
+          count: parts.length,
+          byteLength: payload.length,
+          data: part.toString('base64'),
+        }));
+      },
+    }),
+  });
+  const spawnProcess = (command, args, options) => {
+    assert.equal(path.dirname(options.cwd), os.tmpdir());
+    assert.deepEqual(fs.readdirSync(options.cwd), []);
+    return script.spawnProcess(command, args, options);
+  };
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess });
+  const entry = await models.discoverAgent('omp');
+
+  assert.equal(entry.ok, true, entry.error ?? 'omp discovery failed');
+  assert.deepEqual(script.calls[0].args, OMP_ARGS);
+  assert.equal(fs.existsSync(script.calls[0].options.cwd), false);
+  assert.deepEqual(writes.map((message) => message.type), ['negotiate_protocol', 'get_available_models']);
+  assert.equal(writes[0].protocolVersion, 2);
+  assert.deepEqual(entry.models.map((model) => model.id), ['default', 'anthropic/claude-sonnet-5', 'openai/gpt-6.2']);
+  assert.ok(entry.models.every((model) => model.source === 'omp'));
+});
+
+test('pi and omp: a refused request, an invalid id and a broken chunk are short failures', async () => {
+  const refused = scriptedSpawn({
+    pi: () => ({
+      onWrite(line, emit) {
+        if (JSON.parse(line).type === 'get_available_models') {
+          emit({ type: 'response', id: 'pandacode-models', success: false, error: 'not signed in' });
+        }
+      },
+    }),
+  });
+  const first = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: refused.spawnProcess });
+  const entry = await first.discoverAgent('pi');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'Pi could not load models');
+  assert.equal(JSON.stringify(entry).includes('not signed in'), false);
+
+  const invalidId = scriptedSpawn({
+    pi: () => ({
+      onWrite(line, emit) {
+        if (JSON.parse(line).type !== 'get_available_models') return;
+        emit({ type: 'response', id: 'pandacode-models', success: true, data: { models: [{ provider: 'p', id: '' }] } });
+      },
+    }),
+  });
+  const second = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: invalidId.spawnProcess });
+  assert.equal((await second.discoverAgent('pi')).error, 'Invalid Pi model ID');
+
+  const brokenChunk = scriptedSpawn({
+    omp: () => ({
+      onStart: (emit) => emit({ type: 'ready', supportedProtocolVersions: [1] }),
+      onWrite(line, emit) {
+        if (JSON.parse(line).type !== 'get_available_models') return;
+        // A second chunk that does not follow the first is fatal, not guessed at.
+        emit({ type: 'rpc_chunk', chunkId: 'c', index: 1, count: 2, byteLength: 10, data: 'e30=' });
+      },
+    }),
+  });
+  const third = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: brokenChunk.spawnProcess });
+  assert.equal((await third.discoverAgent('omp')).error, 'Oh My Pi sent an invalid response chunk');
+});
+
+/* -------------------------------------------------------------- Muse Code */
+
+test('muse: serve argv, MUSE_LOGIN=0 and the model/list projection', async () => {
+  const writes = [];
+  const script = scriptedSpawn({
+    muse: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        writes.push(message);
+        if (message.method === 'initialize') emit({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } });
+        if (message.method === 'model/list') {
+          emit({
+            jsonrpc: '2.0',
+            id: 2,
+            result: {
+              models: [
+                {
+                  modelId: 'muse-code-1',
+                  displayLabel: 'Muse Code One',
+                  description: 'flagship',
+                  variants: ['none', 'low', 'high'],
+                  defaultReasoningEffort: 'high',
+                  contextLimit: 200_000,
+                },
+                { modelId: 'muse-code-2', displayLabel: 'Muse Code Two' },
+                { modelId: 'bad\ncontrol' },
+              ],
+            },
+          });
+        }
+      },
+    }),
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('muse');
+
+  assert.equal(entry.ok, true, entry.error ?? 'muse discovery failed');
+  assert.equal(script.calls[0].command, 'muse');
+  assert.deepEqual(script.calls[0].args, ['serve', '--no-session-log']);
+  // A memory-only host: no session log and never a sign-in prompt.
+  assert.deepEqual(script.calls[0].options, { env: { MUSE_LOGIN: '0' } });
+  assert.deepEqual(writes.map((message) => message.method ?? 'initialized'), ['initialize', 'initialized', 'model/list']);
+  assert.match(writes[0].params.clientInfo.name, /^[a-z0-9_]+$/);
+  assert.equal(writes[0].params.capabilities.requestedCapabilities[0], 'sessionMcp');
+  assert.deepEqual(entry.models.map((model) => model.id), ['default', 'muse-code-1', 'muse-code-2']);
+  assert.equal(entry.models[1].name, 'Muse Code One');
+  assert.equal(entry.models[1].description, 'flagship');
+  assert.equal(entry.models[1].contextWindow, 200_000);
+  assert.deepEqual(entry.models[1].reasoningEfforts.map((effort) => effort.id), ['low', 'high']);
+  assert.equal(entry.models[1].defaultReasoningEffort, 'high');
+  assert.deepEqual(entry.models[2].reasoningEfforts, []);
+  assert.ok(entry.models.every((model) => model.source === 'muse'));
+});
+
+test('muse: an error result is a short failure', async () => {
+  const script = scriptedSpawn({
+    muse: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        if (message.method === 'initialize') emit({ jsonrpc: '2.0', id: 1, result: {} });
+        if (message.method === 'model/list') emit({ jsonrpc: '2.0', id: 2, error: { code: -32603, message: 'boom' } });
+      },
+    }),
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('muse');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'Muse could not list its models');
+  assert.equal(JSON.stringify(entry).includes('boom'), false);
+});
+
+/* ----------------------------------------------------------------- ZCode */
+
+test('Windows ZCode discovery reports a refused batch launcher before spawning', {
+  skip: process.platform !== 'win32',
+}, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-zcode-refused-'));
+  const launcher = path.join(directory, 'zcode.cmd');
+  try {
+    fs.writeFileSync(launcher, '@echo off\r\nexit /b 17\r\n');
+    const discovery = createModelDiscovery({
+      store: makeStore(),
+      fetchImpl: null,
+      executableFor: () => launcher,
+    });
+    const entry = await discovery.discoverAgent('zcode', { force: true });
+    assert.equal(entry.ok, false);
+    assert.equal(entry.error, 'This batch launcher is unsupported. Select the native harness executable instead.');
+  } finally {
+    fs.unlinkSync(launcher);
+    fs.rmdirSync(directory);
+  }
+});
+
+const ZCODE_SESSION = {
+  id: 1,
+  result: {
+    session: { sessionId: 'zcode-session-1' },
+    settings: {
+      model: {
+        current: { label: 'zcode-flagship' },
+        available: [
+          {
+            label: 'zcode-flagship',
+            providerLabel: 'ZCode',
+            contextWindow: 200_000,
+            reasoning: { levels: [{ value: 'low' }, { value: 'high', description: 'deep' }, { value: 'ultra' }], defaultLevel: 'high' },
+          },
+          { label: 'zcode-fast', providerLabel: 'ZCode Fast' },
+          { label: 'zcode-flagship' },
+          { label: '' },
+        ],
+      },
+    },
+  },
+};
+
+test('zcode: app-server session/create argv, declined requests and the settings projection', async () => {
+  const writes = [];
+  const script = scriptedSpawn({
+    zcode: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        writes.push(message);
+        if (message.method !== 'session/create') return;
+        // The server blocks on client requests; declining unblocks the create.
+        emit({ id: 99, method: 'runtime/preferences', params: {} });
+        setImmediate(() => emit(ZCODE_SESSION));
+      },
+    }),
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('zcode');
+
+  assert.equal(entry.ok, true, entry.error ?? 'zcode discovery failed');
+  assert.equal(script.calls[0].command, 'zcode');
+  assert.deepEqual(script.calls[0].args, ['app-server']);
+  const create = writes[0];
+  assert.equal(create.id, 1);
+  assert.equal(create.method, 'session/create');
+  assert.equal(create.params.mode, 'plan');
+  assert.equal(create.params.persistence, 'deferred');
+  assert.equal(create.params.titleGenerationEnabled, false);
+  assert.equal(create.params.workspace.workspaceKey, create.params.workspace.workspacePath);
+  assert.deepEqual(writes.find((message) => message.id === 99), {
+    id: 99, error: { code: -32601, message: 'Method not found' },
+  });
+  assert.deepEqual(writes.find((message) => message.method === 'session/close'), {
+    id: 2, method: 'session/close', params: { sessionId: 'zcode-session-1' },
+  });
+  assert.deepEqual(entry.models.map((model) => model.id), ['default', 'zcode-flagship', 'zcode-fast']);
+  assert.equal(entry.models[1].name, 'zcode-flagship');
+  assert.equal(entry.models[1].description, 'ZCode');
+  assert.equal(entry.models[1].contextWindow, 200_000);
+  assert.deepEqual(entry.models[1].reasoningEfforts.map((effort) => effort.id), ['low', 'high']);
+  assert.equal(entry.models[1].reasoningEfforts[1].description, 'deep');
+  assert.equal(entry.models[1].defaultReasoningEffort, 'high');
+  assert.ok(entry.models.every((model) => model.source === 'zcode'));
+});
+
+test('zcode: a session/create error is a short failure', async () => {
+  const script = scriptedSpawn({
+    zcode: () => ({
+      onWrite(line, emit) {
+        if (JSON.parse(line).method !== 'session/create') return;
+        emit({ id: 1, error: { message: 'PRIVATE_TEST_SECRET' } });
+      },
+    }),
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('zcode');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'ZCode could not open a discovery session');
+  assert.equal(JSON.stringify(entry).includes('PRIVATE_TEST_SECRET'), false);
+});
+
+/* ------------------------------------------------------------ ACP harnesses */
+
+/** A `session/new` result shaped like the recorded ACP catalogs. */
+const ACP_SESSION = {
+  sessionId: 'acp-session-1',
+  configOptions: [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: 'model-b',
+      options: [
+        {
+          group: 'group-a',
+          name: 'Group A',
+          options: [
+            { value: 'model-a', name: 'Model A', description: 'first' },
+            { value: 'model-b', name: 'Model B', description: 'second' },
+          ],
+        },
+        { value: 'bad\ncontrol', name: 'Bad' },
+        { value: ' ', name: 'Blank' },
+      ],
+    },
+    {
+      id: 'thought_level',
+      name: 'Reasoning effort',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: 'high',
+      options: [
+        { value: 'off', name: 'Off' },
+        { value: 'low', name: 'Low' },
+        { value: 'high', name: 'High', description: 'deep' },
+        { value: 'max', name: 'Max' },
+      ],
+    },
+  ],
+};
+
+/** Scripted ACP server: `initialize` → `session/new` → `session`. */
+function acpPlan(command, session = ACP_SESSION, initialize = { protocolVersion: 1, authMethods: [] }) {
+  return {
+    [command]: () => ({
+      onWrite(line, emit) {
+        let message;
+        try { message = JSON.parse(line); } catch { emit('not json'); return; }
+        if (message.method === 'initialize') {
+          emit({ jsonrpc: '2.0', id: message.id, result: initialize });
+        }
+        if (message.method === 'session/new') {
+          emit({ jsonrpc: '2.0', id: message.id, result: session });
+        }
+      },
+    }),
+  };
+}
+
+/** The models of the Devin server below, as a recorded `session/new` lists them (shortened from 112). */
+const DEVIN_MODELS = [
+  { value: 'devin-model-1', name: 'Devin One', _meta: { 'cognition.ai/supportsImages': false } },
+  { value: 'devin-model-2', name: 'Devin Two' },
+  { value: 'fusion-2', name: 'Fusion' },
+];
+const devinLevel = (currentValue, values) => ({ id: 'thought_level', category: 'thought_level', type: 'select', currentValue, options: values.map((value) => ({ value })) });
+
+/**
+ * Devin's ACP server as discovery talks to it (`devin.rs` `probe`): four
+ * sessions, a `thought_level` option in the answer to a model switch
+ * (`levels[model]`), and the sessions deleted at the end. One server per
+ * process; `servers` says what each did.
+ */
+function devinPlan({ models = DEVIN_MODELS, levels = {}, initialize = { protocolVersion: 1 }, sessionError = null, switchError = {}, answerDeletes = true } = {}) {
+  const servers = [];
+  return {
+    servers,
+    plan: {
+      devin: () => {
+        const server = { sessions: 0, switches: [], deleted: [], wrote: [] };
+        servers.push(server);
+        return {
+          onWrite(line, emit) {
+            server.wrote.push(line);
+            let message;
+            try { message = JSON.parse(line); } catch { return; }
+            if (message.method === 'initialize') return emit({ jsonrpc: '2.0', id: message.id, result: initialize });
+            if (message.method === 'session/new') {
+              if (sessionError) return emit({ jsonrpc: '2.0', id: message.id, error: sessionError });
+              server.sessions += 1;
+              return emit({
+                jsonrpc: '2.0', id: message.id,
+                result: {
+                  sessionId: `devin-${servers.indexOf(server)}-${server.sessions}`,
+                  configOptions: [
+                    { id: 'model', category: 'model', type: 'select', currentValue: 'devin-model-2', options: models },
+                    devinLevel('medium', ['low', 'medium', 'high']),
+                  ],
+                },
+              });
+            }
+            if (message.method === 'session/set_config_option') {
+              server.switches.push([message.params.configId, message.params.value]);
+              if (switchError[message.params.value]) return emit({ jsonrpc: '2.0', id: message.id, error: switchError[message.params.value] });
+              const option = levels[message.params.value];
+              return emit({ jsonrpc: '2.0', id: message.id, result: option === undefined ? {} : { configOptions: [option] } });
+            }
+            if (message.method === 'session/delete') {
+              server.deleted.push(message.params.sessionId);
+              if (answerDeletes) emit({ jsonrpc: '2.0', id: message.id, result: {} });
+            }
+          },
+        };
+      },
+    },
+  };
+}
+
+/** Antigravity's standalone ACP server on this platform (`providers.rs` `executable_name`). */
+const ACP_SERVER = process.platform === 'win32' ? 'agy_acp_server' : 'agy_acp_server.par';
+
+const ACP_ARGV = [
+  ['deepseek', 'dsh', ['--profile', 'acp']],
+  ['commandcode', 'command-code', ['acp']],
+  ['cline', 'cline', ['--acp']],
+  ['kilo', 'kilo', ['acp']],
+  ['github-copilot', 'copilot', ['--no-auto-update', '--acp', '--stdio']],
+  ['devin', 'devin', ['acp']],
+  ['hermes', 'hermes', ['acp']],
+  ['antigravity', ACP_SERVER, []],
+];
+
+test('ACP harnesses: the exact discovery argv and the advertised catalog', async () => {
+  for (const [id, command, args] of ACP_ARGV) {
+    // Devin asks each model for its own levels in a second process (`devin.rs` `models`).
+    const devin = devinPlan({ models: [{ value: 'model-a', name: 'Model A' }, { value: 'model-b', name: 'Model B' }] });
+    const script = scriptedSpawn(id === 'devin' ? devin.plan : acpPlan(command));
+    const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+    const entry = await models.discoverAgent(id);
+    assert.equal(entry.ok, true, `${id}: ${entry.error ?? 'discovery failed'}`);
+    assert.equal(script.calls.length, id === 'devin' ? 2 : 1, `${id}: probes`);
+    assert.equal(script.calls[0].command, command, `${id}: command`);
+    assert.deepEqual(script.calls[0].args, args, `${id}: argv`);
+    assert.deepEqual(
+      entry.models.map((model) => model.id),
+      ['default', 'model-a', 'model-b'],
+      `${id}: ids`,
+    );
+    assert.equal(entry.models[1].name, 'Model A', `${id}: name`);
+    assert.ok(entry.models.every((model) => model.source === id), `${id}: source`);
+    // kilo disables its auto-update in the probe environment only, and Devin's
+    // host-credentials variable is cleared so its own sign-in is used.
+    if (id === 'kilo') assert.deepEqual(script.calls[0].options, { env: { KILO_DISABLE_AUTOUPDATE: 'true' } });
+    else if (id === 'devin') assert.deepEqual(script.calls[0].options, { envRemove: ['ACP_BACKEND'], cwd: path.join(os.tmpdir(), 'agent-hub-devin-discovery') });
+    else assert.equal(script.calls[0].options, undefined, `${id}: no environment override`);
+  }
+});
+
+test('ACP harnesses: model options, per-provider efforts and default-only catalogs', async () => {
+  // dsh shares one effort option across every model; others report the current model's.
+  const deepseek = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: scriptedSpawn(acpPlan('dsh')).spawnProcess,
+  });
+  const dshEntry = await deepseek.discoverAgent('deepseek');
+  for (const model of dshEntry.models.slice(1)) {
+    assert.deepEqual(model.reasoningEfforts.map((effort) => effort.id), ['low', 'high', 'max']);
+    assert.equal(model.defaultReasoningEffort, 'high');
+  }
+  assert.equal(dshEntry.models[1].name, 'Model A');
+  assert.equal(dshEntry.models[1].description, 'first');
+
+  // Only the current model advertises its levels elsewhere.
+  const kilo = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: scriptedSpawn(acpPlan('kilo')).spawnProcess,
+  });
+  const kiloEntry = await kilo.discoverAgent('kilo');
+  assert.deepEqual(kiloEntry.models[1].reasoningEfforts, []);
+  assert.deepEqual(kiloEntry.models[2].reasoningEfforts.map((effort) => effort.id), ['low', 'high', 'max']);
+
+  // Cline takes `--thinking` for every model, so every row (Default included) offers it.
+  const cline = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: scriptedSpawn(acpPlan('cline')).spawnProcess,
+  });
+  const clineEntry = await cline.discoverAgent('cline');
+  for (const model of clineEntry.models) {
+    assert.deepEqual(model.reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high', 'xhigh']);
+  }
+
+  // Copilot CLI advertises no model option: the Default choice stays alone.
+  const copilot = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: scriptedSpawn(acpPlan('copilot', {
+      sessionId: 'copilot-session',
+      configOptions: [{
+        type: 'select', id: 'allow_all', name: 'Allow All', category: 'permissions', currentValue: 'off',
+        options: [{ value: 'on', name: 'On' }, { value: 'off', name: 'Off' }],
+      }],
+    })).spawnProcess,
+  });
+  const copilotEntry = await copilot.discoverAgent('github-copilot');
+  assert.deepEqual(copilotEntry.models.map((model) => model.id), ['default']);
+});
+
+test('devin: the plan default row, text-only rows and the current model efforts', async () => {
+  // `devin.rs` `probe`: each process takes every other model (Fusion left out: it
+  // is listed without efforts), and the answer to its switch is that model's own levels.
+  const devin = devinPlan({
+    levels: {
+      'devin-model-1': devinLevel('max', ['low', 'high', 'max']),
+      'devin-model-2': devinLevel('high', ['low', 'medium', 'high']),
+    },
+  });
+  const script = scriptedSpawn(devin.plan);
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('devin');
+
+  assert.equal(entry.ok, true, entry.error ?? 'devin discovery failed');
+  assert.equal(script.calls.length, 2, 'two processes');
+  assert.equal(devin.servers.length, 2);
+  for (const server of devin.servers) {
+    const first = JSON.parse(server.wrote[1]);
+    assert.equal(first.method, 'session/new');
+    assert.equal(first.params.cwd, path.join(os.tmpdir(), 'agent-hub-devin-discovery'), 'an empty folder of discovery\'s own');
+    assert.deepEqual(first.params.mcpServers, []);
+    assert.equal(server.sessions, 4, 'four empty sessions');
+    assert.equal(server.deleted.length, 4, 'and all four deleted afterwards');
+  }
+  // Model one is one process's share, model two the other's; none is switched to twice.
+  assert.deepEqual(devin.servers.map((server) => server.switches), [[['model', 'devin-model-1']], [['model', 'devin-model-2']]]);
+  assert.equal(entry.models[0].description, "Use the model set in Devin (agent.model, or your plan's default)");
+  assert.equal(entry.models[1].description, 'Text only');
+  assert.deepEqual(entry.models[1].reasoningEfforts.map((effort) => effort.id), ['low', 'high', 'max'], 'its own levels, not the ones the session opened with');
+  assert.equal(entry.models[1].defaultReasoningEffort, 'max');
+  assert.deepEqual(entry.models[2].reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high']);
+  assert.equal(entry.models[2].defaultReasoningEffort, 'high');
+  assert.equal(entry.models[3].id, 'fusion-2');
+  assert.deepEqual(entry.models[3].reasoningEfforts, [], 'Fusion is never switched to');
+  assert.ok(entry.models.every((model) => model.source === 'devin'));
+});
+
+test('devin: a model the account cannot switch to, a server that leaves, and nobody signed in', async () => {
+  // A switch that is refused keeps the model's name without efforts.
+  const refused = devinPlan({ levels: { 'devin-model-2': devinLevel('high', ['low', 'high']) }, switchError: { 'devin-model-1': { code: 100, message: 'not on your plan' } } });
+  const refusedEntry = await makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: scriptedSpawn(refused.plan).spawnProcess }).discoverAgent('devin');
+  assert.deepEqual([refusedEntry.ok, refusedEntry.models.map((model) => [model.id, model.reasoningEfforts.length])], [true, [['default', 0], ['devin-model-1', 0], ['devin-model-2', 2], ['fusion-2', 0]]]);
+  assert.equal(refused.servers[0].deleted.length + refused.servers[1].deleted.length, 8);
+
+  // The sessions need not answer their deletion: the catalog is ready all the same.
+  const silent = devinPlan({ answerDeletes: false });
+  const silentEntry = await makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: scriptedSpawn(silent.plan).spawnProcess }).discoverAgent('devin');
+  assert.deepEqual([silentEntry.ok, silentEntry.models.length], [true, 4]);
+
+  // One process failing costs nothing while another learned the catalog: its share
+  // (model one) is simply listed without efforts.
+  const failing = devinPlan({ levels: { 'devin-model-2': devinLevel('high', ['low', 'high']) } });
+  let spawns = 0;
+  const mixedPlan = {
+    devin: () => {
+      spawns += 1;
+      return spawns > 1 ? failing.plan.devin() : { onWrite: (line, emit) => emit({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'ACP host has not authenticated.' } }) };
+    },
+  };
+  const mixed = await makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: scriptedSpawn(mixedPlan).spawnProcess }).discoverAgent('devin');
+  assert.deepEqual([mixed.ok, mixed.models.map((model) => [model.id, model.defaultReasoningEffort])], [true, [['default', null], ['devin-model-1', null], ['devin-model-2', 'high'], ['fusion-2', null]]]);
+
+  // Nobody is signed in (`devin.rs` `session_error`), or a Devin too old for protocol v1.
+  const signedOut = devinPlan({ sessionError: { code: -32000, message: 'ACP host has not authenticated.' } });
+  const signedOutEntry = await makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: scriptedSpawn(signedOut.plan).spawnProcess }).discoverAgent('devin');
+  assert.equal(signedOutEntry.error, 'Devin is not signed in. Run `devin auth login` in a terminal, then send again.');
+  const old = devinPlan({ initialize: { protocolVersion: 2 } });
+  const oldEntry = await makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: scriptedSpawn(old.plan).spawnProcess }).discoverAgent('devin');
+  assert.equal(oldEntry.error, 'This Devin version does not support ACP protocol v1. Update Devin.');
+});
+
+test('hermes and antigravity: argv follows the resolved executable', async () => {
+  // `hermes-acp` takes no subcommand; the `hermes` CLI needs `acp`.
+  const plainHermes = scriptedSpawn(acpPlan('hermes'));
+  const first = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: plainHermes.spawnProcess,
+    resolveExecutable: async (name) => (name === 'hermes' ? 'C:/bin/hermes.exe' : null),
+  });
+  const plainEntry = await first.discoverAgent('hermes');
+  assert.equal(plainEntry.ok, true, plainEntry.error ?? 'hermes discovery failed');
+  assert.equal(plainHermes.calls[0].command, 'hermes');
+  assert.deepEqual(plainHermes.calls[0].args, ['acp']);
+
+  const hermesAcp = scriptedSpawn(acpPlan('hermes-acp'));
+  const second = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: hermesAcp.spawnProcess,
+    resolveExecutable: async (name) => (name === 'hermes-acp' ? 'C:/bin/hermes-acp.exe' : null),
+  });
+  assert.equal((await second.discoverAgent('hermes')).ok, true);
+  assert.equal(hermesAcp.calls[0].command, 'hermes-acp');
+  assert.deepEqual(hermesAcp.calls[0].args, []);
+
+  // The standalone ACP server takes no subcommand; the `agy` CLI serves ACP from `acp`.
+  const standalone = scriptedSpawn(acpPlan('agy_acp_server'));
+  const third = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: standalone.spawnProcess,
+    resolveExecutable: async (name) => (name === 'agy_acp_server' ? 'C:/bin/agy_acp_server.exe' : null),
+  });
+  assert.equal((await third.discoverAgent('antigravity')).ok, true);
+  assert.equal(standalone.calls[0].command, 'agy_acp_server');
+  assert.deepEqual(standalone.calls[0].args, []);
+
+  const agy = scriptedSpawn(acpPlan('agy'));
+  const fourth = makeDiscovery({
+    store: makeStore(),
+    fetchImpl: null,
+    spawnProcess: agy.spawnProcess,
+    resolveExecutable: async (name) => (name === 'agy' ? 'C:/bin/agy.cmd' : null),
+  });
+  assert.equal((await fourth.discoverAgent('antigravity')).ok, true);
+  assert.equal(agy.calls[0].command, 'agy');
+  assert.deepEqual(agy.calls[0].args, ['acp']);
+});
+
+test('ACP harnesses: sign-in, no session, a refused handshake and an early exit are short failures', async () => {
+  const signIn = scriptedSpawn({
+    cline: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        if (message.method === 'initialize') emit({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } });
+        if (message.method === 'session/new') {
+          emit({ jsonrpc: '2.0', id: 2, error: { code: -32000, message: 'Authentication is required' } });
+        }
+      },
+    }),
+  });
+  const first = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: signIn.spawnProcess });
+  const entry = await first.discoverAgent('cline');
+  assert.equal(entry.ok, false);
+  // `cline.rs::SIGN_IN`, the line the reference answers when nobody is signed in.
+  assert.equal(entry.error, 'Cline is not signed in. Run `cline auth` in a terminal, then send again.');
+  assert.equal(JSON.stringify(entry).includes('Authentication'), false, 'the server\'s own words are not shown');
+
+  const noSession = scriptedSpawn({
+    kilo: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        if (message.method === 'initialize') emit({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } });
+        if (message.method === 'session/new') emit({ jsonrpc: '2.0', id: 2, result: { sessionId: '' } });
+      },
+    }),
+  });
+  const second = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: noSession.spawnProcess });
+  assert.equal((await second.discoverAgent('kilo')).error, 'Kilo model discovery did not return a session ID');
+
+  const refused = scriptedSpawn({
+    copilot: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        emit({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'PRIVATE_TEST_SECRET' } });
+      },
+    }),
+  });
+  const third = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: refused.spawnProcess });
+  const refusedEntry = await third.discoverAgent('github-copilot');
+  assert.equal(refusedEntry.error, 'GitHub Copilot CLI model discovery refused the ACP handshake');
+  assert.equal(JSON.stringify(refusedEntry).includes('PRIVATE_TEST_SECRET'), false);
+
+  const exited = scriptedSpawn({
+    kilo: () => ({ onStart: (emit, child) => setImmediate(() => child.kill()) }),
+  });
+  const fourth = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: exited.spawnProcess });
+  assert.equal(
+    (await fourth.discoverAgent('kilo')).error,
+    'Kilo model discovery exited before returning a catalog',
+  );
+});
+
+/* ------------------------------------------------------------- Grok Build */
+
+const GROK_ARGS = ['--no-auto-update', 'agent', 'stdio'];
+
+const GROK_INITIALIZE = {
+  protocolVersion: 1,
+  authMethods: [{ id: 'cached_token', name: 'Cached token' }],
+  _meta: {
+    modelState: {
+      availableModels: [
+        {
+          modelId: 'grok-4.1',
+          name: 'Grok 4.1',
+          description: 'flagship',
+          _meta: {
+            totalContextTokens: 256_000,
+            reasoningEfforts: [
+              { id: 'high', label: 'High', description: 'deepest' },
+              { id: 'low', label: 'Low' },
+              { id: 'medium', label: 'Medium', default: true },
+            ],
+          },
+        },
+        { modelId: 'grok-4.1-mini', name: 'Grok 4.1 Mini' },
+      ],
+    },
+  },
+};
+
+test('grok: initialize modelState supplies the catalog without a session', async () => {
+  const writes = [];
+  const script = scriptedSpawn({
+    grok: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        writes.push(message);
+        if (message.method === 'initialize') emit({ jsonrpc: '2.0', id: message.id, result: GROK_INITIALIZE });
+      },
+    }),
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('grok');
+
+  assert.equal(entry.ok, true, entry.error ?? 'grok discovery failed');
+  assert.deepEqual(script.calls[0].args, GROK_ARGS);
+  assert.deepEqual(writes.map((message) => message.method), ['initialize']);
+  assert.deepEqual(entry.models.map((model) => model.id), ['default', 'grok-4.1', 'grok-4.1-mini']);
+  const flagship = entry.models[1];
+  assert.equal(flagship.name, 'Grok 4.1');
+  assert.equal(flagship.description, 'flagship');
+  assert.equal(flagship.contextWindow, 256_000);
+  assert.deepEqual(flagship.reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high']);
+  assert.equal(flagship.defaultReasoningEffort, 'medium');
+  assert.deepEqual(entry.models[2].reasoningEfforts, []);
+  assert.ok(entry.models.every((model) => model.source === 'grok'));
+});
+
+test('grok: without a modelState it falls back to an authenticated metadata session', async () => {
+  const first = [];
+  const second = [];
+  let spawned = 0;
+  const base = scriptedSpawn({
+    grok: () => {
+      spawned += 1;
+      const writes = spawned === 1 ? first : second;
+      return {
+        onWrite(line, emit) {
+          const message = JSON.parse(line);
+          writes.push(message);
+          if (message.method === 'initialize') {
+            emit({
+              jsonrpc: '2.0',
+              id: message.id,
+              result: { protocolVersion: 1, authMethods: [{ id: 'cached_token', name: 'Cached token' }] },
+            });
+          }
+          if (message.method === 'authenticate') emit({ jsonrpc: '2.0', id: message.id, result: {} });
+          if (message.method === 'session/new') {
+            emit({
+              jsonrpc: '2.0',
+              id: message.id,
+              result: {
+                sessionId: 'grok-session',
+                configOptions: [{
+                  id: 'model', category: 'model', type: 'select', currentValue: 'grok-4.1',
+                  options: [{ value: 'grok-4.1', name: 'Grok 4.1' }],
+                }],
+              },
+            });
+          }
+        },
+      };
+    },
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: base.spawnProcess });
+  const entry = await models.discoverAgent('grok');
+
+  assert.equal(entry.ok, true, entry.error ?? 'grok fallback failed');
+  assert.equal(spawned, 2);
+  assert.deepEqual(first.map((message) => message.method), ['initialize']);
+  // Grok Build refuses sessions without `authenticate` for its cached sign-in.
+  assert.deepEqual(second.map((message) => message.method), ['initialize', 'authenticate', 'session/new']);
+  assert.equal(second[1].params.methodId, 'cached_token');
+  assert.deepEqual(entry.models.map((model) => model.id), ['default', 'grok-4.1']);
+});
+
+test('grok: a refused handshake is a short failure', async () => {
+  const script = scriptedSpawn({
+    grok: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        emit({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'PRIVATE_TEST_SECRET' } });
+      },
+    }),
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('grok');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'Grok model discovery refused the ACP handshake');
+  assert.equal(JSON.stringify(entry).includes('PRIVATE_TEST_SECRET'), false);
+});
+
+/* ------------------------------------------------------------ discoverAll */
+
+test('discoverAll fills providers and agents once, in one bounded pass', async () => {
+  const clock = fakeClock(START);
+  const fetchCalls = [];
+  const runCalls = [];
+  const providers = [
+    PROVIDER,
+    { id: 'beta', enabled: true, baseUrl: 'https://beta.example.com', keyEnv: 'BETA_KEY' },
+  ];
+  const base = scriptedSpawn({
+    claude: (_args, emit) => claudeHandlers(emit),
+    codex: (_args, emit) => codexHandlers(emit),
+    pi: (_args, emit) => ({
+      onWrite(line, e) {
+        if (JSON.parse(line).type === 'get_available_models') e(PI_MODELS_RESPONSE);
+      },
+    }),
+    omp: (_args, emit) => ({
+      onStart: (e) => e({ type: 'ready', supportedProtocolVersions: [1] }),
+      onWrite(line, e) {
+        if (JSON.parse(line).type === 'get_available_models') e(PI_MODELS_RESPONSE);
+      },
+    }),
+    muse: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        if (message.method === 'initialize') emit({ jsonrpc: '2.0', id: 1, result: {} });
+        if (message.method === 'model/list') {
+          emit({ jsonrpc: '2.0', id: 2, result: { models: [{ modelId: 'muse-code-1', displayLabel: 'Muse One' }] } });
+        }
+      },
+    }),
+    zcode: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        if (message.method === 'session/create') emit(ZCODE_SESSION);
+      },
+    }),
+    grok: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        if (message.method === 'initialize') emit({ jsonrpc: '2.0', id: message.id, result: GROK_INITIALIZE });
+      },
+    }),
+    dsh: acpPlan('dsh').dsh,
+    'command-code': acpPlan('command-code')['command-code'],
+    cline: acpPlan('cline').cline,
+    kilo: acpPlan('kilo').kilo,
+    copilot: acpPlan('copilot').copilot,
+    devin: devinPlan({ models: [{ value: 'model-a', name: 'Model A' }, { value: 'model-b', name: 'Model B' }] }).plan.devin,
+    hermes: acpPlan('hermes').hermes,
+    // Antigravity is reached through its standalone ACP server (`providers.rs` `executable_name`).
+    [ACP_SERVER]: acpPlan(ACP_SERVER)[ACP_SERVER],
+  });
+  // Count how many probes are inside a spawn at once: the pass stays bounded.
+  let active = 0;
+  let peak = 0;
+  const spawnProcess = async (command, args, options) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      active -= 1;
+    };
+    const child = await base.spawnProcess(command, args, options);
+    const kill = child.kill?.bind(child);
+    child.kill = () => {
+      settle();
+      return kill?.();
+    };
+    return child;
+  };
+  const models = makeDiscovery({
+    clock,
+    store: makeStore({ providers }),
+    secrets: makeSecrets({ ACME_KEY: KEY, BETA_KEY: 'beta-secret' }),
+    spawnProcess,
+    fetchImpl: async (url) => {
+      fetchCalls.push(url);
+      return url.includes('beta')
+        ? jsonResponse({ models: [{ id: 'beta-1' }] })
+        : jsonResponse({ data: [{ id: 'acme-1', name: 'Acme One' }] });
+    },
+    runCommand: async (command, args) => {
+      runCalls.push(command);
+      if (command === 'kimi') return { ok: true, code: 0, stdout: KIMI_STDOUT, stderr: '' };
+      return { ok: true, code: 0, stdout: 'openai/gpt-5.4' + String.fromCharCode(10), stderr: '' };
+    },
+  });
+
+  const catalog = await models.discoverAll();
+  assert.equal(catalog.updatedAt, START);
+  assert.deepEqual(Object.keys(catalog.providers).sort(), ['acme', 'beta']);
+  assert.deepEqual(catalog.providers.acme.models.map((model) => model.id), ['acme-1']);
+  assert.deepEqual(catalog.providers.beta.models.map((model) => model.id), ['beta-1']);
+  assert.deepEqual(catalog.agents.opencode.models.map((model) => model.id), ['openai/gpt-5.4']);
+  // Every live catalog lands in the same pass.
+  assert.deepEqual(catalog.agents.claude.models.map((model) => model.id), ['default', 'opus', 'sonnet', 'haiku']);
+  assert.deepEqual(catalog.agents.codex.models.map((model) => model.id), ['default', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-5.2-codex']);
+  assert.equal(catalog.agents.glm.ok, true);
+  assert.equal(catalog.agents.mimo.ok, true);
+  assert.deepEqual(catalog.agents.kimi.models.map((model) => model.id), [
+    'default', 'a', 'kimi-code/k3.1-pro', 'moonshot-ai/kimi-k2.6',
+  ]);
+  assert.deepEqual(catalog.agents.pi.models.map((model) => model.id), ['default', 'anthropic/claude-sonnet-5', 'openai/gpt-6.2']);
+  assert.deepEqual(catalog.agents.omp.models.map((model) => model.id), ['default', 'anthropic/claude-sonnet-5', 'openai/gpt-6.2']);
+  assert.deepEqual(catalog.agents.muse.models.map((model) => model.id), ['default', 'muse-code-1']);
+  assert.deepEqual(catalog.agents.zcode.models.map((model) => model.id), ['default', 'zcode-flagship', 'zcode-fast']);
+  assert.deepEqual(catalog.agents.grok.models.map((model) => model.id), ['default', 'grok-4.1', 'grok-4.1-mini']);
+  for (const id of ['deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'devin', 'hermes', 'antigravity']) {
+    assert.equal(catalog.agents[id].ok, true, `${id}: ${catalog.agents[id].error ?? 'not filled'}`);
+    assert.deepEqual(catalog.agents[id].models.map((model) => model.id), ['default', 'model-a', 'model-b'], id);
+  }
+  assert.equal(catalog.agents.harbor.ok, false);
+  assert.equal(catalog.agents.harbor.error, 'no verified model source');
+  assert.deepEqual(Object.keys(catalog.agents).sort(), CATALOG.map((row) => row.id).sort());
+
+  // No more than three CLI probes run at once; more than one does (it is a pass, not a queue).
+  // Devin's probe is two processes (`devin.rs`), so four programs at most.
+  assert.ok(peak <= 4, `at most 4 concurrent programs, saw ${peak}`);
+  assert.ok(peak > 1, `probes run concurrently, saw ${peak}`);
+
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(runCalls.filter((command) => command === 'kimi').length, 1);
+  const firstPass = base.calls.length;
+  await models.discoverAll();
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(runCalls.filter((command) => command === 'kimi').length, 1);
+  assert.equal(base.calls.length, firstPass);
+  await models.discoverAll({ force: true });
+  assert.equal(fetchCalls.length, 4);
+  assert.equal(runCalls.filter((command) => command === 'kimi').length, 2);
+  assert.equal(base.calls.length, firstPass * 2);
+
+  const snapshot = models.list();
+  snapshot.providers.acme.models[0].id = 'mutated';
+  snapshot.agents.claude.models[0].name = 'mutated';
+  snapshot.providers.injected = { ok: true, models: [], fetchedAt: 0, error: null };
+  const fresh = models.list();
+  assert.equal(fresh.providers.acme.models[0].id, 'acme-1');
+  assert.equal(fresh.agents.claude.models[0].name, 'Default');
+  assert.equal('injected' in fresh.providers, false);
+  assert.equal(fresh.providers.acme.models[0].name, 'Acme One');
+});
+
+test('an existing section is reused while its entries are fresh', async () => {
+  const section = {
+    updatedAt: START,
+    providers: {
+      acme: { ok: true, models: [{ id: 'cached', name: 'Cached', source: 'api' }], fetchedAt: START, error: null },
+    },
+    agents: {},
+  };
+  let calls = 0;
+  const models = makeDiscovery({
+    store: makeStore({ providers: [PROVIDER], section }),
+    secrets: makeSecrets({ ACME_KEY: KEY }),
+    fetchImpl: async () => {
+      calls += 1;
+      return jsonResponse({ data: [{ id: 'fresh' }] });
+    },
+  });
+  const entry = await models.discoverProvider('acme');
+  assert.deepEqual(entry.models.map((model) => model.id), ['cached']);
+  assert.equal(calls, 0);
+});
+
+test('a CLI provider with no Base URL falls back to the installed CLI source', async () => {
+  let fetches = 0;
+  const calls = [];
+  const models = makeDiscovery({
+    store: makeStore({
+      providers: [{ id: 'opencode', agent: 'opencode', enabled: true, baseUrl: '', keyEnv: 'OPENAI_API_KEY' }],
+    }),
+    fetchImpl: async () => {
+      fetches += 1;
+      throw new Error('CLI provider must not call /models');
+    },
+    runCommand: async (command, args) => {
+      calls.push({ command, args });
+      return { ok: true, code: 0, stdout: 'opencode-go/deepseek-v4.1-flash\nopencode-go/kimi-k3\n', stderr: '' };
+    },
+  });
+
+  const entry = await models.discoverProvider('opencode');
+  assert.equal(entry.ok, true);
+  assert.equal(fetches, 0);
+  assert.equal(calls[0].command, 'opencode');
+  assert.deepEqual(calls[0].args, ['models']);
+  assert.deepEqual(entry.models.map((model) => model.id), ['opencode-go/deepseek-v4.1-flash', 'opencode-go/kimi-k3']);
+  assert.ok(entry.models.every((model) => model.source === 'opencode'));
+  assert.deepEqual(models.list().providers.opencode.models.map((model) => model.id), entry.models.map((model) => model.id));
+});
+
+test('a provider with a Base URL but no key falls back to the CLI source too', async () => {
+  let fetches = 0;
+  const script = scriptedSpawn(CODEX_PLAN);
+  const models = makeDiscovery({
+    store: makeStore({
+      providers: [{ id: 'codex', agent: 'codex', enabled: true, baseUrl: 'https://api.example.com/v1', keyEnv: 'OPENAI_API_KEY' }],
+    }),
+    spawnProcess: script.spawnProcess,
+    fetchImpl: async () => {
+      fetches += 1;
+      throw new Error('no key must not call /models');
+    },
+  });
+
+  const entry = await models.discoverProvider('codex');
+  assert.equal(entry.ok, true);
+  assert.equal(fetches, 0);
+  assert.equal(script.calls[0].command, 'codex');
+  assert.deepEqual(script.calls[0].args, ['app-server']);
+  assert.ok(entry.models.some((model) => model.id === 'gpt-6.2-astra'));
+  assert.equal(entry.models.find((model) => model.id === 'gpt-6.2-astra').source, 'codex');
+});
+
+test('a CLI provider with no verified source still reports the missing endpoint', async () => {
+  const models = makeDiscovery({
+    store: makeStore({
+      providers: [{ id: 'kimi', agent: 'kimi', enabled: true, baseUrl: '', keyEnv: 'KIMI_KEY' }],
+    }),
+  });
+  const entry = await models.discoverProvider('kimi');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'invalid base URL');
+});
+
+test('ACP discovery gives its server what the reference gives it: a key saved in the hub, or Cline\'s stored sign-in', async (t) => {
+  // deepseek.rs:63-66 and commandcode.rs:55-62 `models` hand the saved key to the
+  // process they ask; cline.rs:372-374 gives Cline its stored sign-in.
+  const saved = { DEEPSEEK_API_KEY: 'sk-saved-deepseek', COMMAND_CODE_API_KEY: 'cmd-saved' };
+  const secrets = {
+    source: (name) => (name in saved ? 'saved' : 'none'),
+    get: (name) => saved[name] ?? '',
+  };
+  const none = { source: () => 'none', get: () => '' };
+  const ask = async (id, command, overrides) => {
+    const script = scriptedSpawn(acpPlan(command));
+    const models = makeDiscovery({ spawnProcess: script.spawnProcess, secrets: none, ...overrides });
+    return { entry: await models.discoverAgent(id), options: script.calls[0]?.options };
+  };
+
+  // A saved key wins over the environment's.
+  const both = await ask('deepseek', 'dsh', { secrets, env: { DEEPSEEK_API_KEY: 'sk-from-env' } });
+  assert.equal(both.entry.ok, true, both.entry.error);
+  assert.deepEqual(both.options, { env: { DEEPSEEK_API_KEY: 'sk-saved-deepseek' } });
+  const command = await ask('commandcode', 'command-code', { secrets });
+  assert.equal(command.entry.ok, true, command.entry.error);
+  assert.deepEqual(command.options, { env: { COMMAND_CODE_API_KEY: 'cmd-saved' } });
+
+
+  // The environment\'s key reaches the process by inheritance, so nothing is added for it.
+  assert.equal((await ask('deepseek', 'dsh', { env: { DEEPSEEK_API_KEY: 'sk-from-env' } })).options, undefined);
+  assert.equal((await ask('deepseek', 'dsh')).options, undefined);
+  // Nothing saved and nothing in the environment: nothing is added.
+  assert.deepEqual((await ask('kilo', 'kilo', { secrets })).options, { env: { KILO_DISABLE_AUTOUPDATE: 'true' } }, 'another harness gets what it always got');
+
+  // A saved key that is no key is refused before anything starts (deepseek.rs:9-17).
+  const bad = makeDiscovery({
+    spawnProcess: async () => { throw new Error('must not start'); },
+    secrets: { source: () => 'saved', get: () => 'a control character' + String.fromCharCode(1) },
+  });
+  const refused = await bad.discoverAgent('deepseek');
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error, 'Enter a valid API key.');
+
+  // The same answers, straight from the launch table's helper.
+  assert.deepEqual(acpDiscoveryEnvironment('commandcode', { baseEnv: { COMMAND_CODE_API_KEY: 'sk-from-env' }, keys: { commandcode: ' cmd-saved ' } }), { env: { COMMAND_CODE_API_KEY: 'cmd-saved' }, redact: ['cmd-saved'] });
+  assert.deepEqual(acpDiscoveryEnvironment('commandcode', { baseEnv: {}, keys: {} }), { env: {}, redact: [] });
+  assert.deepEqual(acpDiscoveryEnvironment('kilo', { baseEnv: {}, keys: { deepseek: 'sk-x' } }), { env: {}, redact: [] }, 'not its key to give');
+
+  // Cline: with no key in the environment, the sign-in it stored itself is given.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-cline-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const data = path.join(home, '.cline', 'data');
+  fs.mkdirSync(path.join(data, 'settings'), { recursive: true });
+  fs.writeFileSync(path.join(data, 'settings', 'providers.json'), '{"lastUsedProvider":"openrouter","providers":{"openrouter":{"settings":{"apiKey":"sk-direct","model":"recursive/flint"}}}}');
+  const homeEnv = { USERPROFILE: home, HOME: home };
+  const cline = await ask('cline', 'cline', { env: homeEnv });
+  assert.equal(cline.entry.ok, true, cline.entry.error);
+  assert.deepEqual(cline.options, { env: { CLINE_API_KEY: 'sk-direct', CLINE_PROVIDER: 'openrouter', CLINE_MODEL: 'recursive/flint' } });
+  const active = path.join(home, 'alternate');
+  fs.mkdirSync(path.join(active, 'settings'), { recursive: true });
+  fs.writeFileSync(path.join(active, 'settings', 'providers.json'), '{"lastUsedProvider":"openai-compatible","providers":{"openai-compatible":{"settings":{"apiKey":"selected-fixture","model":"gpt-4o"}}}}');
+  const configured = await ask('cline', 'cline', { env: homeEnv, environmentFor: () => ({ CLINE_DATA_DIR: active }) });
+  assert.equal(configured.entry.ok, true, configured.entry.error);
+  assert.deepEqual(configured.options, { env: { CLINE_DATA_DIR: active, CLINE_API_KEY: 'selected-fixture', CLINE_PROVIDER: 'openai-compatible', CLINE_MODEL: 'gpt-4o' } });
+  // A key already in the environment is left alone.
+  assert.deepEqual((await ask('cline', 'cline', { env: { ...homeEnv, CLINE_API_KEY: 'sk-from-env' } })).options, undefined);
+});

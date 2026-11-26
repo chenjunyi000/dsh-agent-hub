@@ -1,0 +1,109 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStore } from '../src/store.js';
+import { createPrompt } from '../src/prompt.js';
+
+function fixture() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-prompt-'));
+  const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
+  const sections = [];
+  const ctx = {
+    systemPrompt: {
+      section(section) {
+        sections.push(section);
+        return () => {
+          const index = sections.indexOf(section);
+          if (index >= 0) sections.splice(index, 1);
+        };
+      },
+    },
+  };
+  return { store, ctx, sections };
+}
+
+test('the prompt contains rules, roster and lead guidance', () => {
+  const { store, ctx, sections } = fixture();
+  const state = store.get();
+  store.saveProfiles([{
+    ...state.profiles[0],
+    leadGuidance: 'Only coordinate; never edit files.',
+    workers: [
+      { id: 'w1', name: 'Builder', provider: 'claude', model: 'default', enabled: true },
+      { id: 'w2', name: 'Reviewer', provider: 'codex', model: 'gpt-5.4', enabled: false },
+    ],
+  }], 'default');
+  const prompt = createPrompt({ store });
+  prompt.register(ctx);
+  assert.equal(sections.length, 1);
+  const section = sections[0];
+  assert.equal(section.name, 'agent-hub:team');
+  assert.equal(section.order, 3050);
+  assert.equal(section.interpolate, false);
+  assert.match(section.text, /Agent Hub team/);
+  assert.match(section.text, /Builder: claude/);
+  assert.match(section.text, /Reviewer: codex \/ gpt-5.4 \(disabled\)/);
+  assert.match(section.text, /Only coordinate; never edit files/);
+  assert.match(section.text, /agent_hub_run_parallel/);
+  assert.match(section.text, /Maximum parallel workers: unlimited\./, 'the default setup has no limit');
+  // The reference's batching rule (`architect.rs:739`), on the agent_hub tools.
+  assert.match(section.text, /together in one batch, then review results and changes before finishing/);
+  assert.match(section.text, /resolve failed or stopped workers explicitly/);
+  assert.ok(!/\[truncated\]/.test(section.text), 'the rules, the setup and the guidance all fit');
+  assert.ok(section.text.length <= 4000);
+});
+
+test('a limited setup states its limit in the reference\'s sentence', () => {
+  const { store, ctx, sections } = fixture();
+  const state = store.get();
+  store.saveProfiles([{
+    ...state.profiles[0],
+    maxParallel: 3,
+    workers: [{ id: 'w1', name: 'Builder', provider: 'claude', model: 'default', enabled: true }],
+  }], 'default');
+  createPrompt({ store }).register(ctx);
+  assert.match(sections[0].text, /Maximum parallel workers: 3\./);
+});
+
+test('refresh disposes the previous section and applies a changed setup', () => {
+  const { store, ctx, sections } = fixture();
+  const prompt = createPrompt({ store });
+  prompt.register(ctx);
+  const state = store.get();
+  store.saveProfiles([{ ...state.profiles[0], leadGuidance: 'First guidance' }], 'default');
+  prompt.refresh(ctx);
+  assert.equal(sections.length, 1);
+  assert.match(sections[0].text, /First guidance/);
+  store.saveProfiles([{ ...state.profiles[0], leadGuidance: 'Second guidance' }], 'default');
+  prompt.refresh(ctx);
+  assert.equal(sections.length, 1);
+  assert.match(sections[0].text, /Second guidance/);
+  prompt.dispose();
+  assert.equal(sections.length, 0);
+});
+
+test('a CLI architect is named and points at agent_hub_plan', () => {
+  const { store, ctx, sections } = fixture();
+  const state = store.get();
+  store.saveProfiles([{
+    ...state.profiles[0],
+    architect: { mode: 'cli', agent: 'claude', model: 'claude-opus-4-1', effort: null },
+  }], 'default');
+  const prompt = createPrompt({ store });
+  prompt.register(ctx);
+  assert.match(sections[0].text, /CLI planner/);
+  assert.match(sections[0].text, /agent_hub_plan/);
+});
+
+test('no workers and no guidance registers nothing', () => {
+  const { store, ctx, sections } = fixture();
+  const state = store.get();
+  store.saveProfiles([{ ...state.profiles[0], workers: [], leadGuidance: '' }], 'default');
+  const prompt = createPrompt({ store });
+  prompt.register(ctx);
+  assert.equal(prompt.text(), '');
+  assert.equal(sections.length, 0);
+  prompt.dispose();
+});

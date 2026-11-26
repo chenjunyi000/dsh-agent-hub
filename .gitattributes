@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.png binary
+src/catalog.js text eol=crlf
+src/detect.js text eol=crlf
+src/model-discovery.js text eol=crlf
+src/runner.js text eol=crlf
+test/adapters-permissions.test.mjs text eol=crlf
+test/detect.test.mjs text eol=crlf
+test/model-discovery.test.mjs text eol=crlf
+test/routes-p5.test.mjs text eol=crlf
+test/runner.test.mjs text eol=crlf
+test/tasks.test.mjs text eol=crlf
+test/workers-approval.test.mjs text eol=crlf

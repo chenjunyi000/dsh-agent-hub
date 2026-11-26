@@ -1,0 +1,613 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { TASK_STAGES, TASK_APPROVALS, normalizeTask, createTasks } from '../src/tasks.js';
+
+const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+
+/** Map-backed stand-in for the integration store's generic section methods. */
+function makeStore({ defaults = { agent: 'claude', model: 'claude-sonnet-4-5' }, sections } = {}) {
+  const map = new Map(Object.entries(sections ?? {}));
+  const writes = [];
+  return {
+    map,
+    writes,
+    get() {
+      return { defaults: { ...defaults } };
+    },
+    getSection(name) {
+      return clone(map.get(name));
+    },
+    setSection(name, value) {
+      writes.push(name);
+      map.set(name, clone(value));
+      return clone(value);
+    },
+  };
+}
+
+/** Scriptable fake worker layer: start / followup / read / cancel. */
+function makeWorkers() {
+  const calls = { start: [], followup: [], read: [], cancel: [] };
+  const state = {
+    status: 'idle',
+    output: '',
+    error: null,
+    sessionId: 'sess-1',
+    throwStart: null,
+    gate: null,
+    records: new Map(),
+  };
+  let counter = 0;
+
+  const outcome = (input, record) => ({
+    ...record,
+    status: input.wait === false ? 'running' : state.status,
+    lastOutput: input.wait === false ? '' : state.output,
+    error: input.wait === false ? null : state.error,
+    sessionId: state.sessionId,
+  });
+
+  const workers = {
+    async start(input) {
+      calls.start.push(input);
+      if (state.throwStart) throw new Error(state.throwStart);
+      if (state.gate) await state.gate;
+      counter += 1;
+      const record = outcome(input, { id: `worker-${counter}`, status: 'running', lastOutput: '', error: null, sessionId: null });
+      state.records.set(record.id, record);
+      return { ...record };
+    },
+    async followup(input) {
+      calls.followup.push(input);
+      if (state.gate) await state.gate;
+      const previous = state.records.get(input.id) ?? { id: input.id, status: 'idle', lastOutput: '', error: null, sessionId: null };
+      const record = outcome(input, previous);
+      state.records.set(input.id, record);
+      return { ...record };
+    },
+    read(id) {
+      calls.read.push(id);
+      const record = state.records.get(id);
+      return record ? { ...record } : null;
+    },
+    cancel(id) {
+      calls.cancel.push(id);
+      const record = state.records.get(id) ?? { id, status: 'running', lastOutput: '', error: null, sessionId: null };
+      const next = { ...record, status: 'cancelled' };
+      state.records.set(id, next);
+      return { ...next };
+    },
+  };
+
+  return { workers, calls, state };
+}
+
+const START = 1_700_000_000_000;
+
+function fixture(options = {}) {
+  const store = makeStore(options);
+  const { workers, calls, state } = makeWorkers();
+  let current = options.now ?? START;
+  const clock = {
+    now: () => current,
+    advance(ms) {
+      current += ms;
+      return current;
+    },
+    set(value) {
+      current = value;
+      return current;
+    },
+  };
+  const tasks = createTasks({ store, workers, now: clock.now });
+  return { store, workers, calls, state, clock, tasks };
+}
+
+test('exports the panda stages, approvals and normalizes a task', () => {
+  assert.deepEqual(TASK_STAGES, ['pending', 'in_progress', 'review', 'completed']);
+  assert.deepEqual(TASK_APPROVALS, ['ask', 'auto', 'review', 'plan', 'full']);
+
+  const task = normalizeTask({ title: '  Build board  ', agent: 'codex', approval: 'auto', files: ['src/a.js'] }, 500);
+  assert.equal(task.id.startsWith('task-'), true);
+  assert.equal(task.title, 'Build board');
+  assert.equal(task.description, '');
+  assert.equal(task.stage, 'pending');
+  assert.equal(task.approval, 'auto');
+  assert.equal(task.effort, null);
+  assert.equal(task.agent, 'codex');
+  assert.equal(task.model, 'default');
+  assert.deepEqual(task.files, ['src/a.js']);
+  assert.equal(task.worktreeId, null);
+  assert.equal(task.workerId, null);
+  assert.equal(task.sessionId, null);
+  assert.equal(task.error, null);
+  assert.equal(task.createdAt, 500);
+  assert.equal(task.updatedAt, 500);
+  assert.equal(task.startedAt, null);
+  assert.equal(task.completedAt, null);
+  assert.deepEqual(task.runs, []);
+
+  assert.throws(() => normalizeTask({ title: '' }), /title is required/);
+  assert.throws(() => normalizeTask({ title: 'x', agent: 'harbor' }), /cannot run/);
+  assert.throws(() => normalizeTask({ title: 'x', effort: 'turbo' }), /effort must be one of/);
+
+  const withEffort = normalizeTask({ title: 'Deep', effort: ' XHigh ' }, 600);
+  assert.equal(withEffort.effort, 'xhigh');
+  assert.equal(withEffort.createdAt, 600);
+});
+
+test('effort is optional, validated and persisted on create and update', () => {
+  const { tasks } = fixture();
+  const plain = tasks.create({ title: 'Plain' });
+  assert.equal(plain.effort, null);
+
+  const raised = tasks.create({ title: 'Raised', effort: ' HIGH ' });
+  assert.equal(raised.effort, 'high');
+  assert.equal(tasks.get(raised.id).effort, 'high');
+  assert.equal(tasks.create({ title: 'Blank', effort: '' }).effort, null);
+
+  assert.throws(() => tasks.create({ title: 'x', effort: 'turbo' }), /effort must be one of low, medium, high, xhigh, max or null/);
+  assert.throws(() => tasks.create({ title: 'x', effort: 7 }), /effort must be a string or null/);
+
+  assert.equal(tasks.update(raised.id, { effort: 'max' }).effort, 'max');
+  // A patch without effort keeps the stored level.
+  assert.equal(tasks.update(raised.id, { title: 'Renamed' }).effort, 'max');
+  // An explicit null clears it back to the CLI default.
+  assert.equal(tasks.update(raised.id, { effort: null }).effort, null);
+  assert.equal(tasks.get(raised.id).effort, null);
+  assert.throws(() => tasks.update(raised.id, { effort: 'ultra' }), /effort must be one of/);
+  assert.equal(tasks.get(raised.id).effort, null, 'a rejected update writes nothing');
+});
+
+test('create applies store defaults and persists the board', () => {
+  const { store, tasks } = fixture();
+  assert.equal(store.getSection('tasks'), undefined);
+
+  const task = tasks.create({ title: 'First task' });
+  assert.equal(task.stage, 'pending');
+  assert.equal(task.approval, 'ask');
+  assert.equal(task.agent, 'claude');
+  assert.equal(task.model, 'claude-sonnet-4-5');
+  assert.equal(task.description, '');
+  assert.equal(task.cwd, '');
+  assert.deepEqual(task.files, []);
+  assert.equal(task.worktreeId, null);
+  assert.equal(task.workerId, null);
+  assert.equal(task.sessionId, null);
+  assert.equal(task.error, null);
+  assert.equal(task.startedAt, null);
+  assert.equal(task.completedAt, null);
+  assert.deepEqual(task.runs, []);
+
+  const persisted = store.getSection('tasks');
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0].id, task.id);
+  assert.deepEqual(store.writes, ['tasks']);
+
+  const other = tasks.create({ title: 'Codex task', agent: 'codex' });
+  assert.equal(other.model, 'default');
+});
+
+test('create and update validate caps and reject unknown fields', () => {
+  const { store, tasks } = fixture();
+  assert.throws(() => tasks.create(), /task must be an object/);
+  assert.throws(() => tasks.create({}), /title is required/);
+  assert.throws(() => tasks.create({ title: 'x'.repeat(201) }), /at most 200/);
+  assert.throws(() => tasks.create({ title: 'x', description: 'y'.repeat(20_001) }), /at most 20000/);
+  assert.throws(() => tasks.create({ title: 'x', approval: 'yolo' }), /approval must be one of/);
+  assert.throws(() => tasks.create({ title: 'x', agent: 'nope' }), /unknown agent/);
+  assert.throws(() => tasks.create({ title: 'x', files: new Array(33).fill('a.js') }), /at most 32 files/);
+  assert.throws(() => tasks.create({ title: 'x', files: ['a'.repeat(501)] }), /at most 500/);
+  assert.throws(() => tasks.create({ title: 'x', cwd: 'c'.repeat(1_001) }), /at most 1000/);
+  assert.throws(() => tasks.create({ title: 'x', worktreeId: 5 }), /worktreeId/);
+  assert.throws(() => tasks.create({ title: 'x', stage: 'review' }), /unknown field stage/);
+  assert.equal(store.getSection('tasks'), undefined);
+
+  const task = tasks.create({ title: 'Real', description: 'Do work' });
+  assert.throws(() => tasks.update(task.id, { stage: 'completed' }), /unknown field stage/);
+  assert.throws(() => tasks.update(task.id, { workerId: 'worker-9' }), /unknown field workerId/);
+  assert.equal(tasks.update('task-missing', { title: 'nope' }), null);
+  assert.equal(tasks.get('task-missing'), null);
+
+  const updated = tasks.update(task.id, { title: 'Renamed', approval: 'plan', agent: 'codex', files: ['b.js'] });
+  assert.equal(updated.title, 'Renamed');
+  assert.equal(updated.approval, 'plan');
+  assert.equal(updated.agent, 'codex');
+  assert.equal(updated.model, 'default');
+  assert.equal(updated.stage, 'pending');
+  assert.deepEqual(updated.files, ['b.js']);
+});
+
+test('list returns newest first, filters by stage and validates the limit', () => {
+  const { tasks, clock } = fixture();
+  const a = tasks.create({ title: 'A' });
+  clock.advance(1_000);
+  const b = tasks.create({ title: 'B' });
+  clock.advance(1_000);
+  const c = tasks.create({ title: 'C' });
+
+  assert.deepEqual(tasks.list().map((task) => task.id), [c.id, b.id, a.id]);
+  assert.equal(tasks.list()[0].title, 'C');
+
+  tasks.settle(a.id);
+  assert.deepEqual(tasks.list({ stage: 'pending' }).map((task) => task.id), [c.id, b.id]);
+  assert.deepEqual(tasks.list({ stage: 'completed' }).map((task) => task.id), [a.id]);
+
+  assert.equal(tasks.list({ limit: 2 }).length, 2);
+  assert.throws(() => tasks.list({ stage: 'archived' }), /stage must be one of/);
+  assert.throws(() => tasks.list({ limit: 0 }), /limit must be an integer/);
+  assert.throws(() => tasks.list({ limit: 201 }), /limit must be an integer/);
+});
+
+test('start refuses an approval mode the harness cannot map', async () => {
+  const { tasks, calls } = fixture();
+  const task = tasks.create({ title: 'Plan it', description: 'Do not write', agent: 'opencode', approval: 'plan' });
+
+  await assert.rejects(() => tasks.start(task.id), /does not support approval mode "plan"/);
+  assert.equal(calls.start.length, 0);
+  assert.equal(calls.followup.length, 0);
+  assert.equal(tasks.get(task.id).stage, 'pending');
+});
+
+test('start with wait=true moves a fresh task to review and records the run', async () => {  const { tasks, workers, calls, state } = fixture();
+  const task = tasks.create({ title: 'Board', description: 'Build the kanban', cwd: 'C:\\work', approval: 'auto' });
+  state.output = 'done building';
+
+  const started = await tasks.start(task.id);
+  assert.equal(calls.start.length, 1);
+  assert.equal(calls.followup.length, 0);
+
+  const call = calls.start[0];
+  assert.equal(call.agent, 'claude');
+  assert.equal(call.model, 'claude-sonnet-4-5');
+  assert.equal(call.name, 'Board');
+  assert.equal(call.cwd, 'C:\\work');
+  assert.equal(call.approval, 'auto');
+  assert.equal(call.wait, true);
+  assert.equal(call.timeoutSeconds, undefined);
+  assert.equal(call.prompt, '# Board\n\nBuild the kanban');
+
+  assert.equal(started.stage, 'review');
+  assert.equal(started.error, null);
+  assert.equal(started.workerId, 'worker-1');
+  assert.equal(started.sessionId, 'sess-1');
+  assert.equal(started.startedAt, START);
+  assert.equal(started.runs.length, 1);
+  assert.equal(started.runs[0].workerId, 'worker-1');
+  assert.equal(started.runs[0].status, 'done');
+  assert.equal(started.runs[0].outputPreview, 'done building');
+  assert.equal(started.runs[0].endedAt, START);
+  assert.equal(started.runs[0].error, null);
+  assert.equal(tasks.get(task.id).stage, 'review');
+});
+
+test('start reuses an idle linked worker through followup', async () => {
+  const { tasks, calls, state } = fixture();
+  const task = tasks.create({ title: 'Two turns', description: 'Two turns: keep going' });
+
+  const first = await tasks.start(task.id);
+  assert.equal(first.workerId, 'worker-1');
+  assert.equal(calls.start[0].prompt, 'Two turns: keep going');
+
+  const record = state.records.get('worker-1');
+  record.status = 'idle';
+  record.sessionId = 'sess-1';
+  state.output = 'second answer';
+
+  const second = await tasks.start(task.id);
+  assert.equal(calls.start.length, 1);
+  assert.equal(calls.followup.length, 1);
+  assert.equal(calls.followup[0].id, 'worker-1');
+  assert.equal(calls.followup[0].wait, true);
+  assert.equal(calls.followup[0].prompt, 'Two turns: keep going');
+  assert.equal(second.stage, 'review');
+  assert.equal(second.workerId, 'worker-1');
+  assert.deepEqual(second.runs.map((run) => run.status), ['done', 'done']);
+  assert.equal(second.runs[1].outputPreview, 'second answer');
+});
+
+test('start forwards the task effort to a fresh worker only', async () => {
+  const { tasks, calls, state } = fixture();
+  const task = tasks.create({ title: 'Deep work', description: 'Deep work: think', effort: 'xhigh' });
+
+  await tasks.start(task.id);
+  assert.equal(calls.start.length, 1);
+  assert.equal(calls.start[0].effort, 'xhigh');
+  assert.equal(calls.followup.length, 0);
+
+  // A resume keeps the effort stored on the worker, so no flag is re-sent.
+  const record = state.records.get('worker-1');
+  record.status = 'idle';
+  record.sessionId = 'sess-1';
+  await tasks.start(task.id);
+  assert.equal(calls.start.length, 1);
+  assert.equal(calls.followup.length, 1);
+  assert.equal('effort' in calls.followup[0], false);
+
+  // A task without an effort sends null, so the CLI default applies.
+  const plain = tasks.create({ title: 'Plain', description: 'Plain work' });
+  await tasks.start(plain.id);
+  assert.equal(calls.start.at(-1).effort, null);
+});
+
+test('start with wait=false stays in_progress and sync is idempotent', async () => {
+  const { tasks, calls, state, store, clock } = fixture();
+  const task = tasks.create({ title: 'Async', description: 'Run later' });
+
+  const started = await tasks.start(task.id, { wait: false, timeoutSeconds: 30 });
+  assert.equal(calls.start[0].wait, false);
+  assert.equal(calls.start[0].timeoutSeconds, 30);
+  assert.equal(started.stage, 'in_progress');
+  assert.equal(started.workerId, 'worker-1');
+  assert.equal(started.runs[0].status, 'running');
+  assert.equal(started.runs[0].endedAt, null);
+
+  const pending = tasks.sync(task.id);
+  assert.equal(pending.stage, 'in_progress');
+  assert.equal(pending.runs[0].status, 'running');
+
+  const record = state.records.get('worker-1');
+  record.status = 'idle';
+  record.lastOutput = 'finished';
+  record.sessionId = 'sess-9';
+  clock.advance(5_000);
+
+  const synced = tasks.sync(task.id);
+  assert.equal(synced.stage, 'review');
+  assert.equal(synced.sessionId, 'sess-9');
+  assert.equal(synced.runs[0].status, 'done');
+  assert.equal(synced.runs[0].outputPreview, 'finished');
+  assert.equal(synced.runs[0].endedAt, clock.now());
+
+  const writes = store.writes.length;
+  const again = tasks.sync(task.id);
+  assert.deepEqual(again, synced);
+  assert.equal(store.writes.length, writes);
+  assert.equal(tasks.sync('task-missing'), null);
+});
+
+test('sync applies a failed wait=false turn only once', async () => {
+  const { tasks, state, store } = fixture();
+  const task = tasks.create({ title: 'Late fail', description: 'Nope' });
+  await tasks.start(task.id, { wait: false });
+
+  const record = state.records.get('worker-1');
+  record.status = 'failed';
+  record.error = 'boom';
+
+  const synced = tasks.sync(task.id);
+  assert.equal(synced.stage, 'in_progress');
+  assert.equal(synced.error, 'boom');
+  assert.equal(synced.runs[0].status, 'failed');
+  assert.equal(synced.runs[0].error, 'boom');
+
+  const writes = store.writes.length;
+  assert.deepEqual(tasks.sync(task.id), synced);
+  assert.equal(store.writes.length, writes);
+});
+
+test('a failed worker keeps the task in_progress with an error and can be retried', async () => {
+  const { tasks, calls, state } = fixture();
+  const task = tasks.create({ title: 'Fails', description: 'Try' });
+  state.status = 'failed';
+  state.error = 'exit code 1';
+
+  const failed = await tasks.start(task.id);
+  assert.equal(failed.stage, 'in_progress');
+  assert.equal(failed.error, 'exit code 1');
+  assert.equal(failed.runs[0].status, 'failed');
+  assert.equal(failed.runs[0].error, 'exit code 1');
+  assert.equal(failed.runs[0].outputPreview, '');
+
+  state.status = 'idle';
+  state.error = null;
+  const retried = await tasks.start(task.id);
+  assert.equal(calls.start.length, 2);
+  assert.equal(retried.stage, 'review');
+  assert.equal(retried.error, null);
+  assert.deepEqual(retried.runs.map((run) => run.status), ['failed', 'done']);
+});
+
+test('a cancelled worker stays in_progress with error cancelled', async () => {
+  const { tasks, state } = fixture();
+  const task = tasks.create({ title: 'Cancel me', description: 'Work' });
+  state.status = 'cancelled';
+
+  const result = await tasks.start(task.id);
+  assert.equal(result.stage, 'in_progress');
+  assert.equal(result.error, 'cancelled');
+  assert.equal(result.runs[0].status, 'cancelled');
+  assert.equal(result.runs[0].error, 'cancelled');
+
+  const stamp = result.updatedAt;
+  const synced = tasks.sync(task.id);
+  assert.equal(synced.stage, 'in_progress');
+  assert.equal(synced.updatedAt, stamp);
+  assert.equal(synced.runs[0].status, 'cancelled');
+});
+
+test('a start that throws leaves the task in_progress and rethrows', async () => {
+  const { tasks, state } = fixture();
+  const task = tasks.create({ title: 'Boom', description: 'Explode' });
+  state.throwStart = 'spawn failed';
+
+  await assert.rejects(tasks.start(task.id), /spawn failed/);
+  const after = tasks.get(task.id);
+  assert.equal(after.stage, 'in_progress');
+  assert.equal(after.error, 'spawn failed');
+  assert.equal(after.workerId, null);
+  assert.equal(after.runs[0].status, 'failed');
+  assert.equal(after.runs[0].error, 'spawn failed');
+
+  state.throwStart = null;
+  const ok = await tasks.start(task.id);
+  assert.equal(ok.stage, 'review');
+  assert.equal(ok.error, null);
+});
+
+test('start persists the running state before awaiting the worker turn', async () => {
+  const { tasks, store, state } = fixture();
+  const task = tasks.create({ title: 'Slow', description: 'Take your time' });
+  let release;
+  state.gate = new Promise((resolve) => {
+    release = resolve;
+  });
+
+  const promise = tasks.start(task.id, { wait: true });
+  const persisted = store.getSection('tasks').find((item) => item.id === task.id);
+  assert.equal(persisted.stage, 'in_progress');
+  assert.equal(persisted.runs[0].status, 'running');
+  assert.equal(persisted.updatedAt, persisted.startedAt);
+
+  release();
+  const settled = await promise;
+  assert.equal(settled.stage, 'review');
+  assert.equal(settled.runs[0].status, 'done');
+});
+
+test('start refuses empty descriptions and concurrent runs', async () => {
+  const { tasks, calls, state } = fixture();
+  const blank = tasks.create({ title: 'Blank' });
+  await assert.rejects(tasks.start(blank.id), /description/);
+  assert.equal(calls.start.length, 0);
+
+  const task = tasks.create({ title: 'Busy', description: 'Work work' });
+  const first = tasks.start(task.id, { wait: false });
+  await assert.rejects(tasks.start(task.id, { wait: false }), /already running/);
+  await first;
+
+  await assert.rejects(tasks.start(task.id, { wait: false }), /already running/);
+  state.records.get('worker-1').status = 'idle';
+
+  const third = await tasks.start(task.id, { wait: false });
+  assert.equal(third.stage, 'in_progress');
+  assert.equal(third.workerId, 'worker-1');
+  assert.equal(calls.followup.length, 1);
+  assert.equal(calls.followup[0].wait, false);
+});
+
+test('settle completes, reopen returns to review and stop cancels the worker', async () => {
+  const { tasks, calls, state, clock } = fixture();
+  const task = tasks.create({ title: 'Flow', description: 'Ship it' });
+  await tasks.start(task.id, { wait: false });
+
+  clock.advance(1_000);
+  const stopped = tasks.stop(task.id);
+  assert.equal(stopped.stage, 'in_progress');
+  assert.equal(stopped.error, 'stopped');
+  assert.equal(stopped.runs[0].status, 'cancelled');
+  assert.equal(stopped.runs[0].endedAt, clock.now());
+  assert.deepEqual(calls.cancel, ['worker-1']);
+  assert.equal(state.records.get('worker-1').status, 'cancelled');
+
+  clock.advance(1_000);
+  const settled = tasks.settle(task.id);
+  assert.equal(settled.stage, 'completed');
+  assert.equal(settled.completedAt, clock.now());
+
+  const reopened = tasks.reopen(task.id);
+  assert.equal(reopened.stage, 'review');
+  assert.equal(reopened.completedAt, null);
+  assert.equal(reopened.workerId, 'worker-1');
+
+  assert.throws(() => tasks.settle('task-missing'), /unknown task/);
+  assert.throws(() => tasks.stop('task-missing'), /unknown task/);
+
+  const idle = tasks.create({ title: 'Idle' });
+  assert.equal(tasks.stop(idle.id).error, 'stopped');
+  assert.equal(tasks.stop(idle.id).runs.length, 0);
+});
+
+test('remove refuses while the linked worker is running', async () => {
+  const { tasks, state } = fixture();
+  const task = tasks.create({ title: 'Keep', description: 'Run' });
+  await tasks.start(task.id, { wait: false });
+
+  assert.throws(() => tasks.remove(task.id), /running worker/);
+  assert.equal(tasks.get(task.id).id, task.id);
+
+  state.records.get('worker-1').status = 'idle';
+  assert.equal(tasks.remove(task.id), true);
+  assert.equal(tasks.get(task.id), null);
+  assert.equal(tasks.remove('task-missing'), false);
+  assert.deepEqual(tasks.list(), []);
+});
+
+test('run output preview is capped at 2000 characters', async () => {
+  const { tasks, state } = fixture();
+  const task = tasks.create({ title: 'Long', description: 'Talk a lot' });
+  state.output = 'z'.repeat(3_000);
+
+  const started = await tasks.start(task.id);
+  assert.equal(started.runs[0].outputPreview.length, 2_000);
+  assert.equal(started.runs.length, 1);
+});
+
+test('the board is capped at 200 tasks, dropping the oldest', () => {
+  const { tasks } = fixture();
+  for (let index = 0; index < 201; index += 1) tasks.create({ title: `Task ${index}` });
+  const list = tasks.list({ limit: 200 });
+  assert.equal(list.length, 200);
+  assert.equal(list[0].title, 'Task 200');
+  assert.equal(list[list.length - 1].title, 'Task 1');
+});
+
+test('providerId is optional, validated against the agent and persisted', () => {
+  const { tasks, store } = fixture();
+  const plain = tasks.create({ title: 'Plain' });
+  assert.equal(plain.providerId, null, 'no saved default, no row');
+
+  const glm = tasks.create({ title: 'GLM work', agent: 'claude', providerId: ' glm ' });
+  assert.equal(glm.providerId, 'glm');
+  assert.equal(tasks.get(glm.id).providerId, 'glm');
+  assert.equal(store.getSection('tasks').find((task) => task.id === glm.id).providerId, 'glm');
+
+  // A row owned by another harness, an unknown id or a blank string is null.
+  assert.equal(tasks.create({ title: 'x', agent: 'codex', providerId: 'glm' }).providerId, null);
+  assert.equal(tasks.create({ title: 'x', providerId: 'not-a-provider' }).providerId, null);
+  assert.equal(tasks.create({ title: 'x', providerId: '' }).providerId, null);
+  assert.throws(() => tasks.create({ title: 'x', providerId: 7 }), /providerId must be a string or null/);
+
+  assert.equal(tasks.update(glm.id, { providerId: 'mimo' }).providerId, 'mimo');
+  assert.equal(tasks.update(glm.id, { title: 'Renamed' }).providerId, 'mimo', 'a patch without providerId keeps it');
+  assert.equal(tasks.update(glm.id, { providerId: null }).providerId, null, 'an explicit null clears it');
+  assert.equal(tasks.update(glm.id, { providerId: 'glm' }).providerId, 'glm');
+  // Switching the agent re-resolves the provider row for that agent.
+  assert.equal(tasks.update(glm.id, { agent: 'codex' }).providerId, null);
+  assert.equal(tasks.get(glm.id).providerId, null);
+});
+
+test('the saved default providerId is applied only when it fits the task agent', () => {
+  const { tasks } = fixture({
+    defaults: { agent: 'claude', model: 'claude-sonnet-4-5', providerId: 'glm' },
+  });
+  assert.equal(tasks.create({ title: 'default claude' }).providerId, 'glm');
+  assert.equal(tasks.create({ title: 'explicit claude', agent: 'claude', providerId: 'mimo' }).providerId, 'mimo');
+  assert.equal(tasks.create({ title: 'codex work', agent: 'codex' }).providerId, null, 'glm belongs to claude');
+});
+
+test('start forwards the task providerId to a fresh worker', async () => {
+  const { tasks, calls } = fixture();
+  const task = tasks.create({ title: 'GLM work', description: 'Do GLM work', providerId: 'glm' });
+
+  await tasks.start(task.id);
+  assert.equal(calls.start.length, 1);
+  assert.equal(calls.start[0].providerId, 'glm');
+  assert.equal(calls.start[0].agent, 'claude');
+
+  const plain = tasks.create({ title: 'Plain', description: 'Plain work' });
+  await tasks.start(plain.id);
+  assert.equal(calls.start.at(-1).providerId, null);
+
+  // A resume reuses the worker record, so no provider is re-sent.
+  assert.equal(calls.followup.length, 0);
+});
+
+test('an explicit blank providerId clears instead of inheriting the saved default', () => {
+  const { tasks } = fixture({ defaults: { agent: 'claude', model: 'claude-sonnet-4-5', providerId: 'glm' } });
+  assert.equal(tasks.create({ title: 'inherit' }).providerId, 'glm');
+  assert.equal(tasks.create({ title: 'blank', providerId: '   ' }).providerId, null);
+  const task = tasks.create({ title: 'clear later' });
+  assert.equal(task.providerId, 'glm');
+  assert.equal(tasks.update(task.id, { providerId: '' }).providerId, null);
+});

@@ -1,0 +1,527 @@
+# 会话引擎与全部 CLI：设计、事实与移植规则
+
+这份文档是三样东西：**做了什么**（设计）、**核实过的事实**（接口与输出格式，都注明出处）、**还没做的怎么接**（移植规则）。
+新接手的人或子智能体先读这一份。`HANDOFF.md` 讲的是前几轮的事。
+
+## 1. 会话引擎是什么
+
+在 DSH 的模型选择器里选「Claude Code · Claude Opus」，这个对话就由 Claude Code 这个 CLI 来回答。
+
+机制是 DSH 自己的 provider 接缝，和 `@jingyi0605/codingns4dsh` 用的是同一套（读它的 `data/build/dist/host/cli-adapters/feature.js` 第 642 行起、`dsh-virtual-providers.js`、`native-session-bridge.js`）：
+
+1. 每个能读输出的 CLI 注册成一条 provider 路由（`agent-hub:claude` 等），走 `ctx.llm.registerAdapter(providers, adapter)`。它的模型于是出现在 DSH 的模型目录里，可以像别的模型一样被选中。
+2. `llm/stream` 是宿主包住每次模型调用的 waterfall。请求落在我们的路由上时，监听器**不调 `next()`**，自己跑 CLI 并 yield 回复。DSH 的 agent loop 仍然管着回合、步骤、取消和持久化。
+3. CLI 已经自己执行过工具了，所以工具**不**以 `tool-call` 块 yield 出去（那样 DSH 会再执行一遍）。每个工具写进打开的步骤里：一条 `tool/call` 加一条 `tool/result`，DSH 用自己的工具卡片渲染。
+
+落在别的 provider 上的请求原样交给 `next()`，没选过 CLI 的会话永远不会跑到 CLI。
+
+### 1.1 曾经写错的两个结论（已更正）
+
+- “DSH 里会话引擎只有 DSH 自己的 agent，插件换不了外部 CLI”——**错**。当时只查了 287 个官方包里有没有 ACP 引擎，漏了 `@deepseek-ai/dsh-llm` 自己声明的扩展点。
+- “PandaCode 里架构师就是当前对话的模型（DSH 会话模型）”——**错**。PandaCode 的 `launch_team_task` → `launch_operation_admitted` 起的是一个 `RunningAgent`（带 `input` 通道、`approvals`、`pending_requests` 的 CLI 进程）。在那边“对话智能体选 Claude Code”就是“这个对话由 Claude Code 进程来跑”。
+
+## 2. DSH 宿主的接口事实（0.2.0-rc.2，都读过源码）
+
+包在 `C:/Users/30397/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/`。
+
+| 事实 | 出处 |
+|---|---|
+| `ctx.llm: LlmRuntime`；`registerAdapter(providers, adapter) → disposer`，disposer 带 `.replace(providers)` | `dsh-llm/lib/types/index.d.ts` |
+| `'llm/stream'(options, next): AsyncIterable<StreamChunk>`，waterfall；“call `next()` to reach the resolved adapter's stream, or yield your own chunks to short-circuit” | 同上，`interface Events` |
+| provider 名非空；`providerInfo(p)` 必须返回 `{ id: p, name }`；同一名字注册两次抛 `DUPLICATE_ADAPTER` | `dsh-llm/lib/index.js` `prepareRoutes` |
+| `listModels(p)` 每项 `{ provider, id, name }`，id 不能重复、不能为空；**空列表的 provider 在目录里不显示** | `dsh-llm` `listModels`、`dsh-api-session-controller` `buildModelCatalog` |
+| `resolveModel(p, m)` 必须原样返回 `provider` 和 `id`，`name` 非空 | `dsh-llm` `normalizeModelInfo` |
+| 请求带 `reasoningEffort` 而模型没声明 `reasoning` → 整个请求被拒 `UNSUPPORTED_REASONING_EFFORT`；声明了则必须在 `efforts` 里 | `dsh-llm` `resolveCallWithInfo` |
+| 宿主默认对失败请求自动重试最多 5 次（`RATE_LIMIT`/`SERVER`/`TIMEOUT`/`TRANSPORT`/空响应）。adapter 的 `providerRetryPolicy()` 可以关掉 | `dsh-llm/lib/types/retry-policy.js`、`dsh-llm-retry` |
+| 模型目录 = `llm.listProviders()` × `listModels()`；注册变化时宿主发 `llm/adapters-updated`，客户端 `ModelCatalogDirectory.refresh()` | `dsh-api-session-controller/lib/index.js`、`dsh-client-ui-model-selection/lib/client.js` |
+| `ctx.sessions: SessionStore`，`sessions.get(id)` → `Session`；`session.append(type, data, opts)` 返回带 `seq` 的事件 | `dsh-session/lib/types/index.d.ts` |
+| `'tool/call': { turn, step, callId, name, arguments }`；`'tool/result': { turn, step, message: ToolResultMessage, error?, meta? }` + `{ surfaceOp: 'append', sourceEventSeqs: [callSeq] }`；`'assistant/message'` 带 `stream: []` 和 `source: { kind: 'model', provider, model }` | `dsh-session/lib/types/types.d.ts` |
+| 关系规则只有：这三类事件必须落在**打开的 turn/step** 里；`tool/result` 之前同一 step 里要有它的 `tool/call`；`error` 只能跟在 `isError: true` 的结果上；`step/end` 清空挂起的调用 | `dsh-session/lib/invariant.js` |
+| 人写的消息 `role === 'user'` 且 `source.kind === 'user'`；其他来源的 user 角色消息是注入的上下文 | `dsh-llm/lib/types/message.d.ts` `MessageSourceMap` |
+| `ctx.sandboxPolicy.resolve({ session })` → `{ mode }`，模式 `read-only` / `workspace-write` / `danger-full-access`，读不到时默认 `read-only` | `dsh-sandbox-policy/lib/types/index.d.ts` |
+| `ctx.approval` 的策略 `ask` / `never`；**`never` 是“不问、直接拒绝”**，不是自动放行 | `dsh-user-approval/lib/types/index.d.ts` |
+| `ctx.agents.get(sessionId)` → Agent，有 `inject` / `steer` / `followup`；`ctx.approval.request({ agent, toolName, … })`、`ctx.userQuestions.ask({ agent, questions })` 可把 CLI 的权限和提问转给 DSH 的界面 | codingns4dsh `native-session-bridge.js` 的用法；`dsh-agent/lib/types/runtime-types.d.ts` |
+| 标题生成失败只是 `logger.warn`，会话用首条消息截断的标题 | `dsh-session-title/lib/index.js` |
+| 压缩失败会写 `compaction/end` 带 `error` | `dsh-compaction-basic/lib/index.js` |
+| agent loop 的 inbox（`ReactLoopInbox`）有两条持久队列：`nextTurn`（追问，`agent.followup`）和 `nextStep`（插话，`agent.steer` / `inject`）。每个 step 边界上 loop 的 `preStep` 调 `inbox.claim(target, turn)`，把领到的消息追加后调用 `llm/stream`。CLI 工具结束可触发宿主开下一步并续读原进程。聊天输入框的「排队发送」进 `nextTurn`，「插话发送」进 `nextStep`（Ctrl/Cmd+Enter 把排队的全部转成插话）。没有可见内容的 assistant step 被标 `visibility: "hidden"` | `@deepseek-ai/dsh-agent-loop/lib/index.js`；`test/engine.test.mjs`、`test/engine-dsh-session.test.mjs`、独立 DSH 桌面会话日志 |
+
+`Session.create(id, seed?, header?)` 可以脱离宿主建一个真实会话（header 需要 `{ version: 4, id, createdAt, isSeeded: false, cwd }`），`test/engine-dsh-session.test.mjs` 就是这样用真实的 `Session.append` 校验引擎写的事件。
+
+## 3. 模块
+
+| 文件 | 职责 |
+|---|---|
+| `src/engine.js` | provider adapter、`llm/stream` 监听器、会话绑定、权限映射、工具写入、标题/压缩的辅助调用；宿主的审批卡片（`hostApproval`）、问题卡片（`hostQuestions`）、附件库里的图片（`turnImages`）都在这里接到驱动上。**对话中途插话**也在这里：一轮进行中盯 inbox 的 `nextStep`（`startSteerWatch`，200 毫秒一次），新来的人写的消息交给驱动的 `steer()`，已转交的记在会话绑定里（`steered`，最多 32 条）；驱动回了 `delivered` 的消息，DSH 随后为它开的那个 step 立即以 `finish` 结束，不再问 CLI 一遍。Claude Code 自己的对话回合由这里直接交给 `startClaudeTurn`（持久 worker 也使用此驱动，入口在 `runner-drivers.js`） |
+| `src/engine-driver.js` | 驱动接口 + stdout 形式的驱动（提示词进一次、逐行解码）。它启动进程时带 `fromDriver: true`（见 `runner-drivers.js`） |
+| `src/claude-driver.js` | Claude Code 的**流式输入**形式（原版 `providers.rs` 的 Claude 运行循环和 `providers/steering.rs` 的 Claude 状态机）：`-p --input-format stream-json --permission-prompt-tool stdio --replay-user-messages`，先握手（`initialize` 控制请求），开场提示词作为一条 user 消息写进 stdin（带图时图片块在文字前面），`--replay-user-messages` 的回声说明一条插话被收下；一轮在它的 `result` 结束，除非还有欠着的（没被回声的实时插话、已结束的后台 agent、子 agent 的后台命令），每种等待都有上限；子 agent 的转录（`parent_tool_use_id`）不是主回复；进程在一轮结束后退出是干净的结束，中途退出算失败；权限请求（`can_use_tool`）按 §3.3 应答。`steer({ id, text })` → `{ ok: true, mode }` 或 `{ ok: false, error }` |
+| `src/plan-reads.js` | 原版 `providers/plan_reads.rs`：只读会话（计划模式）下，Claude 的只读工具在哪些路径上不用问就放行。凭据、密钥、浏览器配置、应用数据的路径，和可能走过它们的搜索，都交给用户。测试是原版那四组 |
+| `src/launch.js` | 原版 `providers/launch.rs` 的移植：程序去哪里找（`searchDirectories`：PATH 之后依次是用户目录下的 `.local/bin` 等 10 个工具目录、版本管理器装的 Node、Windows 的 `%APPDATA%\npm` / WinGet / `%ProgramFiles%\nodejs` / PowerShell（别的平台是 Homebrew 和系统目录）、npm 与 pnpm 的全局目录）、随桌面应用打包的 CLI（ZCode 的 `resources/glm/zcode.cjs`、Devin 的 app bundle；`bundledCommand`）、ZCode 的那份跑在应用自己的 Electron 上（`electronRuntime`，`ELECTRON_RUN_AS_NODE=1`）、npm 的 `.cmd` shim 不经 cmd.exe 而直接启动它所在包声明的入口（`resolveLaunch`）、给子进程的 PATH 补上这些目录（`widenPath`）。查文件走一个可以替换的小对象（`diskIo`），测试用一张文件表替身 |
+| `src/harness-settings.js` | 原版 `provider_settings.rs` 的移植：每家 CLI 的**程序路径覆盖**（`executablePaths`，Claude 的位置也是 GLM / MiMo 的）、**全局环境变量**与**每家自己的环境变量**（`environment`、`globalEnvironmentDisabled`）。值先校验（名字、长度、上限 64 条）再保存；读的时候也校验，手改过的 state 里的垃圾进不了启动。运行、模型发现、检测版本都带上；启动自己加的（登录、端点）在它之后、盖过它。检测器与 runner 通过 `executableOverride` / `environmentFor` 读它 |
+| `src/engine-events.js` | 各 CLI 的 stdout → 引擎事件（claude、codex、opencode、pi、grok） |
+| `src/jsonrpc-stdio.js` | stdio 上的 JSON-RPC 进程：请求、通知、对方发来的请求、取消、空闲看门狗 |
+| `src/hub-mcp.js` | 为 Claude 生成 MCP 启动参数。团队对话与独立架构师使用每回合 HTTP 配置，旧版独立调用保留 stdio 配置 |
+| `src/lead-prompt.js` | 主控的简报（工具说明 + 九条规则）；架构师和会话引擎共用 |
+| `src/runner-drivers.js` | “驱动版 runner”：对有驱动的 CLI 用驱动跑一轮，汇报成和 `runner.js` 一样的 `RunResult`。worker / 架构师因此一行不用改就能用上任何有驱动的 CLI。驱动自己经 `runner.run` 启动进程时带 `fromDriver: true`，这样的运行直接交给被包住的 runner，不再交回驱动（否则一轮会在自己里面再起一轮） |
+| `src/detect.js` | 找程序、探 `--version`、`toSpawnTarget`（命令 → 能 `spawn` 的目标）。查找目录和启动方式来自 `launch.js`；`claudeListsHookEvents` 问一次 `--help`，记下这个 CLI 认不认 `--include-hook-events`（2.1.0 没有、2.1.100 起有，未知参数会让 CLI 一启动就退出），答案挂在检测结果的 `hookEvents` 上 |
+| `src/claude-family.js` | GLM / MiMo：照 `glm.rs`、`mimo.rs`，用 `claude` 命令 + 各自的端点和密钥 + `--settings` 隔离 |
+| `src/line-process.js` | “每行一个 JSON 对象”的进程底座（不做 JSON-RPC 的假设）。Pi / omp 的 RPC 帧是带类型的、id 是调用方自己起的字符串，所以不能用 `jsonrpc-stdio.js` |
+| `src/pi-rpc-driver.js` | Pi / omp 的 RPC 驱动：`get_state` 握手（等扩展报告 ready 才发 `prompt`）、校验会话 id / 模型 / 思考强度、事件帧 → 引擎事件、`agent_settled` 与 omp 的 `prompt_result` 收尾、`abort` |
+| `src/turn-mcp.js` | 按回合签发宿主工具连接。ACP / Muse 走带 Bearer 的 loopback HTTP，Codex 的团队工具走原生动态工具。宿主固定工具调用者的默认工作目录和可用目录，回合结束时关闭连接 |
+| `bin/agent-hub-pi-bridge.mjs` | Pi / omp 扩展：从宿主注册并执行工具，读取凭据后从环境中移除。内置 CLI 工具仍走 `plan`、`auto`、`full` 和 `ctx.ui.confirm` |
+| `src/connections.js` | 保存命名连接和会话分配。密钥值进入单独的 secrets 文件，公开快照只含密钥名。更换连接时重新建立原生会话并带上聊天上下文 |
+| `src/pooled-runner.js` | 架构师和 worker 共用的账号池入口。按各自任务绑定连接，复用原生会话迁移，跨重试保留权限、MCP、取消信号与超时预算 |
+| `src/acp-driver.js` | ACP 的一轮：握手（协议版本、缓存登录）、`session/new` / `resume` / `load`、设置模式和模型、`session/prompt`、`session/update` → 引擎事件、`session/cancel`；对话中途插话（原版 `acp.rs:1211-1327`：OpenCode 和 Devin 的 `session/prompt` 在下一个工具边界并进正在跑的一轮，算实时；其他家先存着，本轮结束后作为同一会话的下一轮发出；最多 16 条、每条 16 MiB）。**握手用本机真实的 OpenCode 1.19.6 验证过**（`opencode.cmd acp`，`initialize` 返回协议版本 1 和会话能力）；完整的一轮（纯文本、写文件、续接、只读、带图片、插话）在真实的 OpenCode 和 DeepSeek Harness 上跑过（§8.1） |
+| `src/acp-client.js` | ACP 客户端侧：唯一应答的 agent 请求是 `session/request_permission`，按各家规则和任务模式决定；其余一律 `-32601` |
+| `src/acp-harnesses.js` | 11 个 ACP CLI 的启动表：可执行文件名、参数、环境、模式 id、各自的特例；`acpLaunch(harness, options)` |
+| `src/zcode-driver.js` | ZCode 的 app-server：`session/create` → 设置模式和模型 → 订阅 → 提示词，事件帧 → 引擎事件，权限应答按原版的选项顺序。它的帧没有 `jsonrpc` 字段、id 是固定的，所以用 `line-process.js` |
+| `src/muse-driver.js` | Muse Code 的 JSON-RPC：`initialize` → 就绪 → `turn/start`，通知帧 → 引擎事件，审批和提问经 `approve` / `handleRequest`。同样用 `line-process.js`（它要自己指定请求 id） |
+| `src/codex-appserver-driver.js` | Codex 的 app-server：`initialize` → 线程（新建或续接）→ `turn/start`，通知帧 → 引擎事件，审批 / 提问 / 宿主工具请求经 `handleRequest`。`timeoutMs` 在这里是“多久没有帧”的空闲看门狗，不是整轮的上限 |
+| `src/harness-drivers.js` | 驱动表：把上面这些拼起来（GLM/MiMo、Pi/omp、Codex、11 个 ACP、ZCode），并做原版之外宿主要做的事：把各驱动的审批接到 DSH 的卡片上、把 Codex / Muse 的提问接到 DSH 的问题卡片上、进程结束后清理 ACP 的临时目录、失败信息里抹掉密钥 |
+| `src/host-questions.js`、`src/private-questions.js` | 把原生问题交给 DSH 卡片，含私密字段的整组问题改为当前会话的密码表单。多选与自由文本由原生协议校验。私密表单和答复在当次请求内处理，取消或回合结束即清理 |
+| `src/images.js` | 原版 `providers/attachments.rs` 的 `load` 的移植：DSH 附件库里的图片按 harness 变成它收的图片块（Claude 这一支的 SDK 图片块——放在流式输入的 user 消息里、Codex 的 `localImage`、Cline 的文字引用、Muse 的内联图片、ACP 和 Pi / omp 的 image 块），上限照原版（4 张、每张 5 MB、共 12 MB）；`takesImages(harness)` 也决定路由是否声明图片输入。ZCode、Harbor 不收图 |
+| `src/index.js` | 组合根：`createHarnessDrivers` → `withDrivers(runner)` 给 worker / 架构师 / 引擎共用；`ctx.inject(['llm'], …)` 里 `engine.attach(scope)`、`engine.register(llm)`、`llmCtx.on('llm/stream', engine.stream)`；探测完调 `engine.warm()`。**引擎拿到的也是包过驱动的那个 runner**，和 `tools/e2e/engine-turn.mjs` 的接法一样（`test/harness-drivers.test.mjs` 有一条按这个接法写的测试） |
+
+路由：`GET /plugin/dsh-agent-hub/engine` → `engine.status()`；`overview` 里也带 `engine`。每家的设置：`GET /plugin/dsh-agent-hub/harness-settings` → `{ configuration }`，`PUT /harness-settings/executable`、`PUT|DELETE /harness-settings/environment`、`PUT|DELETE /harness-settings/global-environment`、`PUT /harness-settings/use-global`；设置页「提供方」下面的「CLI 程序与环境变量」就是它（`client/client.js` 的 `HarnessSettingsPanel`）。
+
+「关闭智能体遥测」由同一设置面板的 `PUT /harness-settings/telemetry` 保存。依据原版 `providers/privacy.rs`，启用后新启动的 CLI 进程继承各厂商的退出变量。Codex 还会收到放在子命令前的配置覆盖，Muse 在 `serve` 后收到覆盖。适用入口包括 CLI 对话、worker、架构师、版本探测、模型发现和登录。只保存插件偏好，CLI 配置留在各自目录。
+
+### 3.1 引擎事件（驱动 → 引擎）
+
+```
+{ type: 'reasoning', text }
+{ type: 'text', text }
+{ type: 'tool-start', callId, name, input }        input 是 JSON 字符串
+{ type: 'tool-end', callId, name, output, isError, error }
+{ type: 'usage', usage }                           累计值，inputTokens 只含未缓存部分
+{ type: 'session', id }                            CLI 自己的会话 id
+{ type: 'steer', id, status, mode }                插话：status = pending | delivered | failed，mode = live | next-turn
+{ type: 'error', message }
+```
+
+### 3.2 驱动接口（一个驱动 = 一个 CLI 的一轮）
+
+```
+startXxxTurn(options) → {
+  state:    { decoded, textEvents, toolCalls, usage, sessionId, error, readerErrors },
+  events:   既是 AsyncIterable 也是自己的 iterator（next()），
+            最后一次 next() 返回 { done: true, value: { result } | { error } | { cancelled: true } }
+  stdout:   () => 迄今的原始输出（给最终文本回退用）
+  cancel(): 结束进程树
+  steer({ id, text })?  → { ok: true, mode } | { ok: false, error }   有输入通道的驱动才有
+}
+options: { runner, harness, entry, id, prompt, model, effort, cwd, resumeSessionId, approval,
+           approve, askQuestions, images, extraArgs, env, envRemove, sandbox, signal, timeoutMs, launch,
+           liveInput, hookEvents }
+```
+
+`approve` 是宿主的审批（`( { toolName, title, message, reason } ) → boolean`），`askQuestions` 是宿主的问题卡片（`(questions) → { answers }`，表单见 `src/host-questions.js`），`images` 是已经按这个 harness 做好的图片块（`src/images.js`）。`liveInput: true` 让 Claude 系列用流式输入，DSH 对话借此接收插话和图片，持久 worker 借此接收紧急消息。`hookEvents` 来自检测器对 `--help` 的探测，只向支持的程序传 `--include-hook-events`。
+
+`result` 的字段和 `src/runner.js` 的 `RunResult` 一样：`{ ok, error, cancelled, timedOut, sessionId }`。路由 = 能读输出的 5 个 ∪ 调用方追加的 ∪ 有驱动的。
+
+**插话怎么做到不重复发送**（原版 `steering.rs` 的事件和各家的 `steer`，DSH 这一半是插件自己的）：引擎只**读** `agents.get(sessionId).inbox.nextStep`，把其中新出现的人写的消息（`role === 'user'`、`source.kind === 'user'`）原样交给 `driver.steer({ id, text })`，并在会话绑定里记下 id。CLI 回 `delivered`（回声了这条消息、或实时那一路收下了）的，DSH 在这一轮结束后为这条消息开 step 时，引擎发现请求里只有这些消息，就不再启动 CLI，立即 `finish`；`failed` 的和被取消的回合什么都不算送达，那些消息按普通的回合各发一遍。`nextTurn` 里的追问永远不插话。绑定里最多记 32 条（`keepSteered`），一个还列着旧消息的 inbox 不会让它发第二遍。
+
+驱动表在 `src/harness-drivers.js`，`createEngine({ harnesses, drivers })` 和 `withDrivers(runner, { drivers })` 共用此表。原生 `claude` 的对话由 `engine.js` 直接启动流式驱动，worker 由 `runner-drivers.js` 在调用显式请求流式输入并且底层能提供 stdin 时启动同一驱动。驱动启动实际进程时用 `fromDriver` 标记，保留 worker 的审批模式和 MCP 参数。独立架构师继续使用一次性形式。
+
+“协议驱动”和“命令行驱动”的区别：协议驱动（ACP、app-server）自己拿 `sandbox` 去设会话模式；命令行驱动（GLM / MiMo 走的是 Claude 的 argv）由引擎照 `turnPermissions` 给权限参数。
+
+引擎的约定：
+
+- `state.decoded === 0` 时才用 `parseOutput` 读原始输出当回复（流完全没认出来）。认出来了就不读原始行。
+- 流里必须有且只有最后一个 `finish`；`usage` 在它之前。
+- 回合结束时引擎把没结束的工具补一条失败结果，不让卡片停在“运行中”。
+- 中止：引擎让“等下一个事件”和“中止信号”赛跑，不等驱动自己结束。
+- 失败的回合不推进“已送达消息”，重试会把消息再发一遍；但记住已经拿到的 CLI 会话 id。
+
+### 3.3 权限映射（宁严不松）
+
+| DSH 会话的沙箱 | claude | codex | opencode | pi | grok |
+|---|---|---|---|---|---|
+| `read-only`（含读不到） | `--permission-mode plan` | `--sandbox read-only` | `--agent plan` | `--tools read,grep,find,ls` | **拒绝**（没有只读形式） |
+| `workspace-write` | `acceptEdits` | `--sandbox workspace-write` | 默认（权限请求被自动拒绝） | 默认 | 默认 |
+| `danger-full-access` | `bypassPermissions` | 完全放开 | `--auto` | 默认 | 默认 |
+
+权限请求转给 DSH 的审批界面，现在所有协议驱动都接了：Pi / omp（扩展的 `confirm`）、ACP（`acp-client.js`）、Codex（`item/*/requestApproval`）、ZCode（`session/request_permission`）都经驱动拿到的 `approve` 选项到 `engine.js` 的 `hostApproval`，也就是 DSH 自己的审批卡片（`approval.request`，只有 `allowed-once` 算同意）；拿不到宿主服务时一律拒绝。**把 agent 的提问接到 DSH 的问题界面（`userQuestions.ask`）**：原版只对 Codex（`item/tool/requestUserInput`、`mcpServer/elicitation/request`）和 Muse（`userInput/request`）提问（`providers/host_inputs.rs`），ZCode 的一律谢绝，ACP 不声明任何客户端能力所以不会被问。插件里 Codex 和 Muse 的提问已经接到 DSH 的问题卡片上（`engine.js` 的 `hostQuestions`，经 `scope.get('userQuestions')`），拿不到宿主服务、用户关掉卡片、回合已经结束时都是“取消”这一种回答（§9）。
+
+Pi 的沙箱映射走扩展的模式：`read-only`（含读不到）→ `plan`，`workspace-write` → `auto`，`danger-full-access` → `full`。omp 一律以 `--approval-mode yolo` 启动，因为这个扩展是它唯一的闸门（原版如此）。
+
+Claude 这一支的权限分两层。argv 那一层照上表（`--permission-mode plan` / `acceptEdits` / `bypassPermissions`）。对话回合还带 `--permission-prompt-tool stdio`，于是 Claude Code 在流上问“这个工具能不能跑”（`can_use_tool`，原版 `providers.rs` 2788–2818）：`AskUserQuestion` 一律谢绝并让它把问题写在回复里（一个布尔值不能代替结构化的回答）；只读会话（计划模式）里，只读工具在安全的路径上直接放行（原版 `plan_reads.rs`，移植在 `src/plan-reads.js`：解析 `~`、相对路径、`..`、符号链接，按组件不分大小写比较；可能碰到凭据、密钥、浏览器配置、应用数据的，以及从家目录或更上层开始的搜索，都交给用户）；其余的都交给 DSH 的审批卡片（`hostApproval`，卡片上显示的是命令本身，没有命令时是工具名），同意了原样放行并把它自己的输入带回去，拒绝了回 `Declined by the user`。没有宿主服务时一律拒绝——和沙箱已经允许的范围一致，不会更松。Claude 收回问题（`control_cancel_request`）或回合已结束时，迟到的回答不再写回去。别的控制请求一律回 `Control request unsupported`，不让它干等。**在真实的 Claude Code 2.1.325 上验过**：需要批准的 `node -e …` 命令，同意 → 跑了并答出输出；拒绝 → Claude 答说命令被拒绝了（§8.1）。持久 worker 有宿主审批时也通过此参数回传审批，独立运行保留 CLI 自身权限。
+
+## 4. 各家 CLI 的协议归属（照 PandaCode）
+
+`providers.rs` 的 `configure_command`（约 3229–3305 行）。原版名单（`providers.rs:100-119`）是 **19 个 CLI**；我们目录里的第 20 行 Harbor Agent 在原版里不存在，只是“仅检测”，没有可移植的东西。
+
+| 协议 | CLI | PandaCode 源码 | 我们的状态 |
+|---|---|---|---|
+| Claude stream-json（双向 stdin：`--input-format stream-json --permission-prompt-tool stdio --replay-user-messages`） | claude、glm、mimo | `providers.rs` `_ =>` 分支、`glm.rs`、`mimo.rs`、`steering.rs`、`claude_stream_tests.rs`、`plan_reads.rs` | ✅ 双向的流式输入已接（`src/claude-driver.js`，原版 `steering.rs` 的 Claude 状态机逐个函数移植，夹具是原版从 2.1.308 / 2.1.317 录下的帧；24 项驱动测试 + 引擎一层的测试）：对话回合走流式输入，带图片、接受插话、权限请求转给 DSH 的审批卡片（§3.3）；持久 worker 也走流式输入并接收紧急消息。glm / mimo 走同一份驱动加各自的端点、密钥和 `--settings` 隔离（`src/claude-family.js`）。**Claude Code 2.1.325 上真实跑过**：纯文本、写文件、续接、带图、插话、批准与拒绝一条命令（§8.1） |
+| Codex app-server（`codex app-server --enable goals`） | codex | `providers.rs` `Protocol`、`codex_stream_tests.rs`、`goals.rs` | ✅ 已接（`src/codex-appserver-driver.js`，27 项测试；集成测试 `test/harness-drivers-codex.test.mjs`）。**握手用本机真实的 Codex 0.169.1 验证过**（启动参数、`initialize`、`model/list`），驱动用到的全部方法名在它的程序文件里都在；创建线程之后的部分没有在真实 Codex 上跑过。`engine-events.js` 仍能读 `codex exec --json`：把 `codex` 从驱动表里去掉就回到那个形式 |
+| Pi RPC（`pi --mode rpc` + `bin/agent-hub-pi-bridge.mjs`） | pi、omp | `pi.rs`、`pi-extension.mjs` | ✅ 已接（`src/pi-rpc-driver.js`）。**用本机真实的 Pi 1.5.2 验证过握手**：扩展加载并报告 ready，`get_state` 返回合法会话 id，模型校验通过。完整的一轮已在桌面端之外跑过：纯文本、写文件、续接第二轮（§8.1）。omp 未安装，只有按原版测试夹具写的测试 |
+| 各自的协议 | zcode、muse | `zcode.rs`、`muse.rs` | 都已接驱动和插话。ZCode 先保存插话，在原生当前轮结束后用同一会话发出；Muse 的 `turn/steer` 有独立 `commandId`。真实 ZCode 0.18.0 已验收回复、续接、插话和只读拒绝。Muse 未安装 |
+| **ACP**（stdio 上的 JSON-RPC） | opencode、antigravity、grok、deepseek、commandcode、cline、kilo、github-copilot、devin、hermes、kimi（`kimi acp`） | `acp.rs`、`acp_catalog.rs`、各提供方模块及 `providers.rs` 中的 `Protocol::kimi` | 已接入回合、插话、权限应答、启动参数和宿主 MCP。驱动、客户端与启动表在 `src/harness-drivers.js` 组合，集成测试在 `test/harness-drivers-acp.test.mjs`。真实 CLI 和独立桌面覆盖见 §8.1。Devin 的模型发现照 `devin.rs::models` 实现，按模型切换读取思考档位，用完关闭探测会话。 |
+
+PandaCode 的可执行文件名（`providers.rs` `executable_name`）：glm 和 mimo 用 `claude`；antigravity 在 Windows 上是 `agy_acp_server`、否则 `agy_acp_server.par`，都找不到再退到 `agy`（它用 `agy acp` 提供 ACP），**从不找 `antigravity`**（那是编辑器）；deepseek → `dsh`；commandcode → `command-code`；github-copilot → `copilot`；hermes 找不到时用 `hermes-acp`；其余同名。
+
+程序去哪里找、怎么启动（`providers.rs` `executable`、`providers/launch.rs`，移植在 `src/launch.js`）：
+
+- 找的目录（`search_directories`）：先 PATH；然后用户目录下的 `.local/bin`、`.kimi-code/bin`、`.kimi-code/Scripts`、`.opencode/bin`、`.kilo/bin`、`.cargo/bin`、`.bun/bin`、`.grok/bin`、`.volta/bin`、`.npm-global/bin`；然后版本管理器装的 Node（fnm、nvm、mise、asdf、nvm-windows：默认版本优先，否则最新的）；Windows 上再是 `%APPDATA%\npm`、`LOCALAPPDATA%\Microsoft\WinGet\Links`、`LOCALAPPDATA%\pi-node\current`、`%ProgramFiles%\nodejs`、PowerShell 的目录，别的平台是 `/opt/homebrew/bin`、`/usr/local/bin`、`/usr/bin`、`/bin`；最后是 npm 的全局目录（`NPM_CONFIG_PREFIX`、`~/.npmrc` 的 `prefix`，否则真实 `node` 所在的前缀）和 pnpm 的全局目录。重复的只留第一个。
+- 检测和启动都选第一个找到匹配文件的目录。同一个 Windows 目录内按 `.exe`、`.com`、`.cmd`、`.bat`、`.ps1`、`PATHEXT` 的其他扩展名、无后缀的顺序查找。Unix 上要求文件有可执行位。
+- PATH 上都没有时，找桌面应用自带的那份（`bundled`）：ZCode 在 `%LOCALAPPDATA%\Programs\{ZCode,zcode}`、`%ProgramFiles%\{ZCode,zcode}`（Windows）、`/opt/{ZCode,zcode}`（Linux）、`/Applications` 和 `~/Applications` 下的 `ZCode.app`（macOS）里的 `resources/glm/zcode.cjs`；Devin 只有 macOS 的 app bundle 里有。**这台机器的 ZCode 装在 `D:\Program Files\Zcode`，不在这些默认位置**，所以这里也找不到自带的那份（原版同样找不到）。
+- 启动（`resolve`）：随应用的 `glm/zcode.cjs` 走其 Electron 运行时和 `ELECTRON_RUN_AS_NODE=1`。其他 Node 脚本在 Windows 上用 `node.exe`。npm 的 `.cmd` / `.bat` shim 直接启动 `package.json` 声明的入口；pnpm 的 shim 目标必须匹配包的声明，pi.dev 的安装器可启动同目录的 `pi-launcher.js`。无法验证入口、目标为 shell、越出包目录或缺少 Node 时，照 `providers/launch.rs` 报错，设置页可改用明确的可执行文件或 Node 入口。
+- 子进程的 PATH 是继承来的那一份加上面这些目录（`widen_process_path`）：原来列的保持顺序，不会因此换掉哪个程序。
+
+### 4.1 ACP 客户端侧的事实（都对照过 Rust）
+
+- PandaCode 在每一处 `initialize` 里声明的都是 `clientCapabilities: {}`（`providers.rs:1980`、`acp.rs:973`、`acp.rs:1111`）。它**从不**替 agent 读文件、写文件或执行命令，也没有 `fs/*`、`terminal/*`、`session/request_input` 的处理：唯一应答的 agent 请求是 `session/request_permission`，其余一律回 `-32601 "Client capability not supported"`（`providers.rs:2503`）。`src/acp-client.js` 照此移植。
+- 伪装成权限请求的提问（`allow_once` 选项多于一个，或选项 id 形如 `q<数字>_opt_…`）被取消，并记一条状态 “The agent requested structured input. Answer in chat when the turn finishes.”。
+- 批准时选的顺序是 `allow_once` 再 `allow_always`。各家有自己的分支：Kilo、DeepSeek、Grok（只读工具放行）、Copilot、Hermes、Cline、没有计划模式的回退、full / auto 的通用规则、Devin。
+- ACP 启动超时是 60 秒（`acp.rs::DISCOVERY_STARTUP`）。插件原来的 45 秒已改正。
+- 沙箱到模式的映射：`read-only`（含读不到）→ `plan`，`workspace-write` → `auto`，`danger-full-access` → `full`（`acpMode(sandbox, mode)`）。
+
+接入驱动时要由集成方维护的客户端状态：`client.sessionId`（`session/new` / `load` 之后）、`client.planFallback`（只在 plan 下、来自 `mode_fallback`）、`toolName(toolCallId)`（由 `tool_call` 更新喂入）、`onStatus(text)`。`acpLaunch(harness, { path, sandbox, model, effort, env, savedEnv, connection, keys, dataDir, mcpServer, fsImpl })` 返回 `{ command, args, env, envRemove, mode, redact, tempDirs }`：进程结束后要用 `removeAgentTemp` 清掉 `tempDirs`，失败信息里要把 `redact` 的值抹掉。Cline 要传 `hostToolPrefix: 'agent-hub__'`。
+
+命名连接已应用到附有连接的 DSH 对话。模型发现和 PandaCode 的 `lib.rs::list_provider_models`、`main.ts` 一样按 harness 读取目录，连接选择在当前对话的模型弹层。Cline 的宿主工具通过临时 `CLINE_MCP_SETTINGS_PATH` 文件提供，文件在回合结束后清理。提供方级环境继续用于运行、探测和模型发现。
+
+`src/model-discovery.js` 里仍和原版有出入的地方：`clientInfo.name` 是 `dsh-agent-hub` 而不是 `pandacode`；Cline 的思考档位是给每个模型都加上 `cline --thinking` 的那一组（原版 `cline.rs` 的发现也是这样）。Cline 发现前的 `configure_environment`、DeepSeek / Command Code 发现时带的保存密钥、Devin 逐个模型读自己的思考档位，都已经照原版做了。
+
+GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs::ENDPOINT`；`open.bigmodel.cn` 在原版整个代码库里不存在，提供方行的默认值已照原版改正）。MiMo 必须先选集群：原版是设置里一项，我们用提供方行的接口地址，填四个集群 URL 之一（`https://token-plan-cn|sgp|ams.xiaomimimo.com/anthropic` 或 `https://api.xiaomimimo.com/anthropic`），没填就按原版的话报错。
+
+**GLM / MiMo 没有自己的程序**：`detect.js` 把它们当 Claude Code 的配置别名，永远报 `installed: false`。所以引擎找可执行文件时查的是它们所属的 `claude`（`engine.js` `harnessEntry`），用“全部已安装”的假检测器测不出这一点，`test/harness-drivers.test.mjs` 专门有一条按真实检测器的行为写的测试。
+
+## 5. 移植一个 CLI 的规则
+
+每个驱动一个文件、一个测试文件，不要改别人的文件：
+
+- 驱动 `src/<name>-driver.js`，导出 `start<Name>Turn(options)`，形状照 §3.2。进程用 `src/jsonrpc-stdio.js` 开（协议是 JSON-RPC 的）或自己 `spawn`（不是的）。
+- 测试 `test/<name>-driver.test.mjs`：**用假的 `spawnImpl`**，绝不启动真实 CLI。夹具（事件行）从 PandaCode 对应的 `*_stream_tests.rs` 里抄真实的行，每条夹具注明出处（文件 + 测试函数名）。
+- 先读 Rust 源码再写。源码里有的行为都要有；源码里没有的不要发明。
+- 不新增依赖；不动 `src/adapters.js`、`src/catalog.js` 以外的共享表（要加行就在报告里写明要加什么，由集成的人加）。
+- 文件用 LF；注释里不要用反引号包 CSS。
+- 完成标准：`node --test test/<name>-driver.test.mjs` 全过，`npm test` 和 `npm run check` 全过。
+
+## 6. 已核实的输出格式（读的是本机已安装的程序文件）
+
+| CLI | 版本 | 无头形式 | 事实 |
+|---|---|---|---|
+| Claude Code | 2.1.325 | 一次性：`-p --output-format stream-json --verbose --include-partial-messages`，提示词走 stdin。对话回合：`-p --output-format stream-json --verbose --include-partial-messages --input-format stream-json --permission-prompt-tool stdio --replay-user-messages --include-hook-events` | 事件 `system/init`、`stream_event`（`content_block_delta` 的 `text_delta` / `thinking_delta` / `input_json_delta`）、完整的 `assistant`、`user`（`tool_result`）、`result`（`usage` 是整轮累计）。流式输入上另有：握手 `{"type":"control_request","request_id":…,"request":{"subtype":"initialize","hooks":null}}` → `control_response`；`--replay-user-messages` 把它收下的 user 消息回显成 `{"type":"user","isReplay":true,…}`；需要批准时发 `can_use_tool`，答 `control_response`（`behavior: allow` + `updatedInput`，或 `deny` + `message`）。`--help` 里有 `--include-hook-events`（检测器的 `hookEvents`）。`--effort` 取值 `low / medium / high / max`（**没有 `xhigh`**）。`--tools ""` 关掉全部内建工具。`--permission-mode`：`acceptEdits` `auto` `bypassPermissions` `manual` … |
+| Codex | 0.169.1 | `exec --json` | 新：`thread.started`（`thread_id`）、`turn.started`、`item.started/updated/completed`（`{ type, item }`，类型 `agent_message` `reasoning` `command_execution` `file_change` `mcp_tool_call` `web_search` `todo_list`）、`turn.completed`（`usage.input_tokens` 含 `cached_input_tokens`）。旧：`msg.type` = `task_started` `agent_message` `agent_reasoning` `exec_command_begin/end` `patch_apply_begin/end` `mcp_tool_call_begin/end` `token_count` `task_complete` `error` `turn_aborted` |
+| OpenCode | 1.19.6 | `run --format json [--thinking] [--agent plan] [--auto] [-s <id>]` | 每个**完成的**部件一行 `{ type, timestamp, sessionID, part }`：`text`、`reasoning`（要 `--thinking`）、`tool_use`（完成或出错时）、`step_start`、`step_finish`（`part.tokens = { input, output, reasoning, cache: { read, write } }`）、`error`。不带 `--auto` 时权限请求被**自动拒绝**。内建 `plan` 智能体禁止所有编辑工具 |
+| Pi | 1.5.2 | `-p --mode json` | 先输出会话头，再是 agent 事件：`message_update`（`assistantMessageEvent.type` = `text_delta` `thinking_delta` `toolcall_start/delta/end` `error`）、`tool_execution_start/end`、`message_end`（`message.usage = { input, output, cacheRead, cacheWrite, totalTokens }`、`stopReason`、`errorMessage`）、`agent_end`。`--thinking <level>`：`off minimal low medium high xhigh max`。`--session <id>` 续接；`--no-tools`；`--tools <allowlist>`。源码在 `~/.pi/agent/install/releases/1.5.2/node_modules/@earendil-works/pi-coding-agent/dist/modes/print-mode.js`、`json-event.js` 和 `pi-agent-core/dist/types.d.ts` |
+| ZCode | 0.18.0 | `zcode app-server`（照 `zcode.rs`） | JSON-RPC，帧没有 `jsonrpc` 字段、id 固定（1–5，停止用 2^40）。驱动 `src/zcode-driver.js`。在真实程序上抓过的帧：`session/create` 之后服务器反请求 `session/requestRuntimePreferences`（两个 scope）和 `interaction/requestOfficialMcpAuthHeaders`，都照原版回 `-32601`；会话就绪前订阅会得到 `-32004 runtimeNotReady`；一轮失败不发 `turn.completed`（§7 第 10 条） |
+| DeepSeek Harness | 0.2.0-rc.2（`dsh --profile acp`） | ACP | `session/new` 的 `configOptions` 里 `model` 选项的值是 JSON 串（如 `"[\"ds\",\"deepseek-v4.1-flash\"]"`），原版和我们都用它当模型 id。真实跑过一轮和续接（§8.1） |
+| Kilo、Cline、Kimi、GitHub Copilot、Hermes、Grok、Antigravity | 版本见 §8.1 | ACP | 使用临时安装的官方 CLI 和本地模型服务完成验证。 |
+| Oh My Pi | 19.2.0 | `omp --mode rpc` | 使用临时安装的官方 CLI 和本地模型服务完成验证。 |
+| grok、antigravity、commandcode、muse、devin、hermes、harbor | 真实覆盖见 §8.1 | — | 源码、替身进程和实际程序的各自覆盖范围见验收清单。 |
+| 这台机器的 npm shim | `claude.cmd`、`opencode.cmd`、`codex.cmd`、`dsh.cmd` 和 `~/.pi/agent/bin/pi.cmd` 已验证直接启动其入口。`~/.local/bin/zcode.cmd` 会被拒绝，可在设置指定 `~/.zcode/cli-bin/zcode.cjs` | 本机检测器验证直接入口返回 ZCode 0.18.0；此前已验证 DSH CLI 经直接入口接到多行提示词（§8.1） |
+| glm、mimo | 作为 Claude Code 的配置别名 | Claude Code 的程序 + 各自的端点 | 没有保存这两家的密钥，没有跑过真实的一轮；它们走的是 Claude Code 那一份驱动，在那之上验证过 |
+
+## 7. 没做的（按价值排序）
+
+19 个 CLI 都有驱动并接进了驱动表；原版的 18 个 harness 在插件里都能当 worker、架构师和任务来跑（ZCode 另算，见第 10 条）。还没做的：
+
+1. **真实 DSH 桌面端验证**。正式安装入口、独立桌面和真实 CLI 的覆盖范围分别见 §8.1、§8.2 和 §9。Codex、Pi 与 Oh My Pi 已在正式桌面复验插话顺序。Claude Code、ZCode、Muse 和 OpenCode 已在隔离配置的正式安装版通过同项验收。各驱动的范围见 §9。
+2. **提问和图片已经做了，与原版有几处出入**（做法见 §3，验证见 §8.1、§9）：
+   - 提问：普通问题走 DSH 卡片。含 `isSecret` 或原生卡片无法限制选择数的一组问题走独立表单。私密字段隐藏选项，多选显示最少和最多选择数，混合请求须答完整组或取消。该表单的答复直接交给正在等待的 CLI，插件不把提交内容记为会话消息。Claude 的 `AskUserQuestion` 依原版谢绝并让它把问题写进回复。
+   - 图片：图片来源是 DSH 的附件库，不是原版窗口截的截图，所以图片保留自己的种类（PNG / JPEG / WebP / GIF），原版只收 PNG；上限照原版（4 张、每张 5 MB、共 12 MB）。
+   - Claude 这一支（含 GLM / MiMo）的对话回合走流式输入，开场那条 user 消息带图片块，所以这些路由现在声明图片输入。持久 worker 工具目前仍未接入图片附件（`adapters.js` `buildInvocation` 照旧拒绝）。ZCode、Harbor 不收图。
+   - Codex 和 Cline 要的是文件路径：宿主把图片存成文件就用宿主那份；没有文件时写一份私有副本到系统临时目录，回合结束就删。
+   - 真实 DSH 已通过 Codex 问题卡片、Muse 多选表单和 Claude Code 的桌面图片测试。其余 CLI 附件见 §8.1。
+3. **对话中途插话**。发送规则按原版协议实现：ACP（`acp.rs:1211-1327`）、Codex（`turn/steer`）、Pi（`steer` 命令）、Muse（`turn/steer`）、ZCode（同一原生会话的下一条提示）、Claude 系列（`steering.rs` 的流式输入状态机）。宿主的插话先进入 inbox。驱动能确认消费位置时，在同一宿主回合分步写入插话，再从原生流继续读回复。其余情况下，宿主在原生流结束后为已交付的输入开一步，绑定用最近 32 个 id 防止重复发送。OpenCode 和 Devin 的即时 ACP 插话按原版的提交时间分步。具体边界和验证范围见第 7 条与 §9。
+4. **宿主工具**。团队会话、架构师和使用内置桥的 worker 已接入 ACP、Muse、Codex、Pi / omp。OpenCode、Pi、Codex 已通过实机测试，Kilo、omp、Cline、Kimi、GitHub Copilot CLI、Hermes、Grok、Antigravity 和 Muse 已用真实程序与本地模型服务通过测试。ACP 按 HTTP MCP 能力决定是否注册。Hermes v0.23.4 的原生回包省略整个 MCP 能力字段，但支持 HTTP MCP，已验证其会话启动和恢复使用的注册路径。明确声明 HTTP 不可用时仍拒绝注册。Muse 1.4.25 需要显式申请接入会话 MCP。新建和恢复会话都核对原生确认，然后发送提示。旧版沿用原版的 MSP 配置。Cline 读临时设置文件。用 `agy acp` 启动 Antigravity 时，附带宿主工具的回合加 `--process-per-session`，真实 CLI 才声明并接收 HTTP MCP。ZCode 的 `session/create` 不接此桥，和参考实现一致。Codex 的动态工具随原生线程创建，启用团队之前建立的 Codex 线程需新建才能获得这份目录。
+5. **命名连接及 Codex 控制**。
+   - 命名连接覆盖程序、参数、配置目录、普通变量和密钥。手动更换或删除连接后，对话、架构师和 worker 在新配置中开启原生会话并交接已有文字历史。旧版架构师 sidecar 只保存了原生 ID，首次更换时仍可以用当前团队资料重新开场。Claude Code 与 Codex 的账号池可在「设置 → 智能体 → 提供方 → 命名连接」启用。接近限额时优先在回合开头换到可用成员。收到结构化限额且回合失败时，迁移原生会话记录并在同一回合续跑。成员排除、限额暂停和解除暂停可单独管理。「添加账号」用独立目录启动原生登录，支持 Claude 验证码和取消。
+   - Codex 的 `/compact`、`/review` 和 `/goal` 走原生 app-server 请求。模型弹层有计划协作、快速模式、目标控制与子线程详情。空闲时保存的协作和速度设置在下次回合应用，运行中通过 Codex 确认后保存。子线程详情按 `subagents.ts` 和 `lib.rs::get_subagent` 展示父子关系、任务、回复与工具轨迹，任务与回复可复制。工具与文本按子线程和所属回合归档，较早的调用会按缓存上限裁剪。PandaCode 的完整独立会话入口另外用于 `/btw` 等已经独立创建的会话。
+6. **启动方式**（§4）：Windows 批处理入口按原版验证运行。插件对明确选择的 `.ps1` 使用 PowerShell 执行。
+   - 对照 PandaCode `provider_settings.rs::provider_set_executable`，保存或清除程序覆盖时立即清除受影响的模型目录，重读程序检测结果，并通知 DSH 刷新模型选择器。Claude Code 的程序设置也覆盖 GLM 和 MiMo。真实 Kilo 已通过隔离 HTTP 后端和正式桌面的模型选择器复验。
+7. **分步**：外部工具完成后，支持宿主 `agent.inject` 和驱动插话的会话可以结束当前 DSH step，并在同一回合的下一步续读原进程。Codex、Claude 系列、Pi / omp 和 Muse 确认已收到的插话时也可以分步。Codex、ACP、Pi / omp、ZCode 和 Muse 把延后的插话作为下一条原生提示时标记边界，直接用待处理的用户消息启动下一步。并行工具全部结束才分步。会话取消时清理挂起的流。
+8. **`src/model-discovery.js` 和原版剩余的出入**（§4.1 末尾）。Devin 的模型发现照原版移植，已用真实 CLI 验证无登录时握手、创建会话和默认模型项。完整目录和各模型的思考档位仍待登录后验收。
+9. **Kimi 的模式映射**：Kimi Code 2.7.3 的真实 ACP 日志确认 DSH 的只读、工作区内修改、完全权限分别发送 `plan`、`yolo`、`auto`，与 PandaCode 源码一致。三种模式用同一个普通文件写入请求验证。只读没有写入，另外两种在隔离目录内按预期写入。敏感操作规则仍以 Kimi 自身的权限配置为准。
+10. **ZCode 在这台机器上的事实**（2026-11-25 实测，都是环境造成的，不是驱动的问题）：
+   - 当前指定 `~/.zcode/cli-bin/zcode.cjs` 后，独立入口返回 `deepseek-flash` 和 `deepseek-v4-pro` 两个模型。`deepseek-flash` 已完成真实 CLI 回合和真实 DSH 桌面会话。桌面内置入口的 Windows 安装将 provider 配置放在 `resources/config/provider`。插件发现内置入口旁没有配置时，向该 CLI 提供安装内的配置文件。使用内置入口和应用自带的 Electron 已通过模型发现、真实回复和同一原生会话续接。
+   - 这台机器的 ZCode 把 `plan` **静默当成 `build`**（创建和 `session/setMode` 都是，不报错；`edit / build / yolo / guarded` 才生效）。原版和我们都要求设置的模式被如实应用，所以 DSH 的只读会话在 ZCode 上会立刻以“ZCode did not apply the selected access mode”结束——方向是宁严不松。
+   - 0.18 有一轮在模型回答前就失败时，**不发**原版等待的 `turn.completed`，而是 `session/event`（没有类型、带 `error`）加 `state.updated`（`reason: "prompt_failed"`）。照原版写会挂到超时；驱动现在见到这两帧就带着 ZCode 的原话结束（实测 3.7 秒）。
+   - 0.18 偶发在创建会话之后立刻回 `-32004 Session runtime is not ready`（它的会话重启了一次）。驱动现在把这种请求存起来，等它报告 ready 或隔半秒再发，最多 30 秒。
+10. **路由和原版的出入**（其余都照 `panda_router`、`model_routing.rs`、`architect/routing.rs` 移植，248 条路由和 31 份画像的期望值逐个对上）：
+    - `agent_hub_run` 和 `agent_hub_run_parallel` 遵循 `routing.rs::by_default`。路由开启且存在可用的已评级模型时，省略 agent、model 和 provider_id 的 worker 任务会进入路由；`model: "auto"` 也可显式触发。
+    - ONNX profiler 不随插件发布，永远走关键词启发式。原版在 x86_64 Windows 上同样如此。
+    - 中文关键词是插件加的扩展，原版只有英文。原版按空白分词，中文没有空格，所以中文短句会被判成“需求模糊”，难度混向先验：24 个中文样例里有 4 个比对应的英文样例难度差一档（`test/keyword-router.test.mjs` 里有一条固定这个已知界限的测试）。
+    - GLM 和 MiMo 使用各自的原版模型目录参与路由，执行时共用 Claude Code 程序。自动选模要求 Claude Code 可用、计划已启用且已配置密钥，MiMo 还须配置有效集群。
+    - 繁体中文关键词没有收录。
+11. **每轮结束后检查项目**。开关已连接到宿主 shell 和会话权限。DSH 会在队列里保留修复消息五秒，随后发送；这是给原生编辑和删除控件留的操作时间。桌面验收见 §9。
+
+## 8. 人来验证的清单
+
+重启 `desktop` profile 后：
+
+1. DSH 的 `/model` 和插件的模型位里出现各 CLI 的分组（「Claude Code」「Codex」「OpenCode」「Pi」…），模型是该 CLI 报告的。
+2. 选 Claude Code 的一个模型 → 发一条消息 → 回复由 Claude Code 给出，思考过程和工具卡片显示在对话里；`GET /plugin/dsh-agent-hub/engine` 里 `sessions` 变成 1。
+3. 再发一条 → 不重发上一条（CLI 续接它自己的会话）；`engine-sessions.json` 里 `lastMessageId` 跟着走。
+4. 点停止 → 回合立刻停，CLI 进程结束，没跑完的工具卡片标成失败。
+5. 会话权限切到只读 → CLI 以只读 / 计划模式运行；切到完全访问 → 放开。
+6. 中途从 DeepSeek 切到 Claude Code → 第一轮带着之前的对话作为背景。
+7. 没选 CLI 的会话一切照旧。
+8. 团队弹层：带着已保存的 CLI 架构师切到「使用外部 CLI」→ 对话立刻切到它，composer 的模型位跟着变。
+9. 换几种协议各试一轮：**Pi**（RPC）、**Codex**（app-server）、**OpenCode**（ACP）。让它改一个文件：需要批准时，DSH 自己的审批卡片出现。**Claude Code** 的模型也一样：让它跑一条 shell 命令（比如 `node -e "…"`)→ 审批卡片出现，卡片上写着这条命令；点同意 → 它跑出结果，点拒绝 → 它答说命令被拒绝了。
+10. 用一个以前“仅检测”的 CLI（比如 Kimi、Cline、Hermes）当 worker 派一个任务，确认它跑起来了。
+11. 设置 → 模型路由：切模式、拖最低成功率、「试一试」看选中的模型；让一个模型失败一次，看它出现在「不可用的模型」里，「立即允许」后消失。
+12. 团队：「使用单智能体」后名单还在、再打开弹层是保存的配置；设置里的「主导指导」对每个团队生效，团队自己的指导盖过它。
+13. 选 **Codex** 的一个模型（或 Muse），验证普通选择题的原生卡片、提交和取消。含私密字段时验证独立密码表单和 Esc 取消，并检查提交内容未写入会话日志。
+
+14. 选 **OpenCode**、**Codex** 或 **Claude Code** 的一个模型，贴一张图问「图里是什么颜色」→ 模型看得见图；贴五张 → 这一轮以「Attach up to 4 images per message」结束，不会悄悄只发文字。ZCode 的模型附图会被 DSH 拒绝（那条路由只声明文字）。
+15. **对话中途插话**：选 **Claude Code**、**OpenCode** 或 **Pi** 的模型，发一句「数到十再回答」这样的长问题，在它回答时用「插话发送」（Ctrl/Cmd+Enter）再发一句「先只回答一个词：收到」→ 第二句在**同一轮**里被回答（比如回复里出现“收到”，后面才是原来的答案）；这一轮结束后对话里**不会再多出一轮**问同样的话。用「排队发送」的那条则照常作为下一轮发出。
+16. **从桌面端启动 DSH 时找得到 CLI**：如果你的 DSH 不是从终端启动的（开始菜单 / 资源管理器），设置里的 CLI 列表应当仍然列出装在 `%APPDATA%\npm`、`~\.local\bin` 这些地方的 CLI（§4 的查找目录）。
+17. **每家 CLI 的设置**（设置 → 提供方 → 最下面的「CLI 程序与环境变量」）：展开 ZCode，填上 `D:\Program Files\Zcode\resources\glm\zcode.cjs` → 保存后这一行写「已指定程序」，检测行显示的就是它；清空 → 回到「自动查找」。给某一家加一个 `HTTPS_PROXY`、关掉「使用全局环境变量」→ 只有这一家的运行、模型发现、版本检测带它（模型发现能连上就说明生效）。填一个非法变量名（如 `1BAD`）→ 页面上出现原版那句话。
+
+### 8.1 验证状态
+
+桌面端之外的真实验证用 `node tools/e2e/engine-turn.mjs <harness> [--model] [--prompt] [--tools] [--image <file>] [--resume] [--sandbox] [--steer [<text>] [--steer-after <ms>]] [--approve]`：真实的 DSH `Session` + 插件的引擎、检测器、包过驱动的 runner、驱动表（和 `src/index.js` 的接法一样），只让一个真实的 CLI 回答一句很短的话。状态文件是脱敏的副本，放在临时目录里；CLI 的历史留在它自己的目录里（任何一次 CLI 运行都会留），每一轮花该 CLI 一次模型调用的钱。`--image` 用附件库的替身把一张图放进消息，所以它验的是引擎和驱动这一段，不是 DSH 自己的附件库。`--steer` 用 inbox 的替身，在回合进行到一半时（默认 4 秒后）排一条插话，再照 DSH 的 loop 那样在这一轮结束后把它领走、再问引擎一次：好的结果是回复里两句话都答了，而那第二次只得到一个 `finish`。`--approve` 让审批的替身一律答“同意一次”，不带它则一律拒绝。
+
+| 验证过 | 怎么验的 |
+|---|---|
+| 引擎写进 DSH 会话日志的工具事件 | 用本机 DSH 0.2.0-rc.2 的真实 `Session` 实现（`test/engine-dsh-session.test.mjs`） |
+| 各家 CLI 的输出格式 | Claude Code、Codex、OpenCode、Pi：读本机已安装程序的文件；Pi 的 RPC 帧读的是它的源码 |
+| Pi 1.5.2 的 RPC 握手 + 我们移植的扩展 | 真实握手（不调用模型） |
+| OpenCode 1.19.6 的 ACP 握手 | 真实握手，走我们自己的传输层 |
+| Codex 0.169.1 的 app-server 握手 | 真实的 `initialize` 和 `model/list`；驱动用到的全部方法名在它的程序文件里都在 |
+| **Claude Code：完整的一轮** | 真实一轮：纯文本回 “OK”；让它写一个文件（工具卡片 `write`，文件真的写出来了）；同一会话第二轮答出只在第一轮出现过的数字（续接成功）。这几项在换成流式输入、换成直接启动 `claude.exe` 之后各又跑了一遍 |
+| **Claude Code：流式输入上的几样** | 带图：一张纯红的 64×64 PNG，模型答 `Red`（10.1 秒）；插话：ONE 之后在同一轮里答出 TWO，DSH 为那条插话开的 step 只用 2 毫秒就以 `finish` 结束；权限：让它跑 `node -e "…"`，审批替身答同意 → 跑了并答出输出，答拒绝 → 它答“命令被拒绝了，没有输出可报” |
+| **GLM 和 MiMo 经 Claude Code 2.1.325** | 启动夹具先核对生产参数的 Z.AI Coding Plan 与 MiMo 新加坡集群端点、默认模型、Haiku 槽位、各自的测试认证和隔离设置，再把测试请求改送本机模拟服务。真实 Claude Code 在两条路由均完成了流式对话、同一个原生会话两轮续接及 PNG 逐字节转发。 |
+| **OpenCode（ACP）：完整的一轮** | 真实一轮（要指定一个可用的模型，如 `opencode-go/deepseek-v4.1-flash`）；写文件；续接第二轮；**只读会话**下它进入计划模式、拒绝写文件、没有任何工具卡片 |
+| **Pi（RPC）：完整的一轮** | 真实一轮（有用量上报）；写文件（卡片带完整参数）；续接第二轮。换成直接启动 `node.exe … pi-launcher.js` 之后又跑了一遍 |
+| **Oh My Pi 19.2.0（RPC）** | 从临时目录启动官方 Windows 二进制。通过模型发现、原生会话续接和宿主工具；隔离 DSH 桌面从「当前对话」选中模型后收到正确回复。模型请求走本地模拟服务。首次模型发现曾达到 PandaCode 同样使用的 15 秒上限，随后握手和目录返回正常。 |
+| **DeepSeek Harness（`dsh --profile acp`，ACP）：完整的一轮** | 真实一轮（用该配置档里的 `glm-5.3-flash`）；续接第二轮，会话 id 按 `id#沙箱` 的形式保存 |
+| **DeepSeek 切到 Claude Code** | 同一个真实 DSH `Session` 先用 DeepSeek ACP 的 `["glm","glm-5.3-flash"]`，再改选 Claude Code。两轮都是真实 CLI 和上游回复。Claude 获得新的原生会话 ID，并从 DSH 交接的历史答出第一轮的数字。这里验的是引擎换路由，桌面操作另见本节其他记录。 |
+| **Kilo Code 7.8.32（ACP）** | 从临时目录启动官方 Windows 二进制。通过模型发现、原生会话续接及宿主工具审批。拒绝时工具未执行，放行时宿主返回的标记出现在回复里。在真实 DSH Session 中用替身审批服务验证等待审批期间取消：回合返回 `aborted`，宿主工具未执行，临时 CLI 无残留进程。Kilo 此时还未发送工具开始事件。隔离 DSH 桌面从「当前对话」选择模型并收到了回复。模型请求走本地模拟服务。另验证了真实 CLI 向模型端点发送 PNG，字节与合成附件一致。 |
+| **Kilo Code 7.8.32 任务 worker** | 在临时项目中通过插件正式注册的任务与续接接口启动官方 CLI。任务进入待审查，worker 保持同一个原生会话，第二轮从原生历史答出第一轮的测试数字。模型请求走本地模拟服务。1440 × 1000 的独立浏览器预览使用同一个真实插件后端，通过看板添加任务、选择 Kilo 默认模型并启动，任务自动进入待审查。工作智能体抽屉里追问并收到测试数字，两轮原生会话 ID 一致，随后在任务详情中结算。正式 DSH Electron 又从模型选择器选中真实 Kilo 目录中的本地测试模型，完成相同流程。测试服务确认第二轮请求带有第一轮原生历史。 |
+| **Kilo Code 7.8.32 单次和并行派单** | 在隔离项目内，通过插件正式注册的 `agent_hub_run` 和 `agent_hub_run_parallel` 启动真实 CLI。单次任务和两条并行任务都返回各自的标记。并行请求以相反顺序抵达本地模拟模型服务，结果仍按提交顺序返回。 |
+| **Cline 3.0.75（ACP）** | 官方 Windows CLI 通过模型发现、原生会话续接和宿主 MCP。独立 DSH 桌面切换命名连接，本地服务验证两套配置各自的测试凭据，也验证命令审批「拒绝」与「允许一次」。模型请求走本地模拟服务。 |
+| **Kimi Code 2.7.3（ACP）** | 官方 npm CLI 通过模型发现、原生续接、PNG、宿主 MCP 和插话。插话后宿主下一步只回 `finish`。独立 DSH 桌面通过 `kimi.cmd` 选模并对话，同一会话切到「仅可查看」后拦截写入。模型请求走本地模拟服务。 |
+| **GitHub Copilot CLI 1.0.116（ACP）** | 官方 Windows CLI 以 `COPILOT_OFFLINE=true` 和本地模型服务验证模型发现、原生续接、PNG、宿主 MCP 审批及插话去重。相同的写文件请求在只读模式未创建文件，在工作区模式写入成功。独立 DSH 桌面选模后，在同一会话切到「仅可查看」，本地服务和文件检查确认写入已被拦截。 |
+| **Hermes Agent v0.23.4（ACP）** | 以官方发布源码构建 Windows CLI。分别用 `hermes acp` 和 `hermes-acp.exe` 验证模型发现和同一个原生会话两轮续接，宿主 MCP 经 Hermes 的工具搜索、参数查询和调用返回测试标记。独立 DSH 桌面从模型弹层选中自定义端点并收到回复。模型请求走本地模拟服务。 |
+| **外部架构师（Hermes、Kilo）** | 通过插件正式注册的 `agent_hub_architect_start` 启动临时目录里的真实 CLI。Hermes 从宿主目录搜索、查询并实际调用 `agent_hub_worker_list`，返回空工作智能体列表，插件记录成功调用。Kilo 向模型公开了同一宿主工具，工具申请在无人审批时被拒绝。模型请求走本地模拟服务。 |
+| **Grok Build 1.0.92（ACP）** | 用签名有效的官方 Windows CLI 验证了四项模型目录、原生续接、宿主 MCP 搜索与授权调用。相同的写文件请求在只读模式导致回合取消且未生成文件，在工作区模式写入成功。独立 DSH 桌面选中隔离配置的自定义模型并显示回复。模型请求走本地模拟服务。 |
+| **Muse Code 1.4.25（MSP）** | 用通过 Meta 清单校验和签名验证的 Windows CLI 验证启动、模型发现、登录提示、原生续接和宿主 MCP 审批。原生恢复后按该回合的端点重新接入工具。官方 SDK 示例格式的测试目录包含两个可见模型和一个隐藏模型，桌面只显示默认项与两个可见模型，选择 Muse Spark 1.3 后收到回复。插话进入当轮，宿主后续 step 只回 `finish`。本地模型服务收到与附件逐字节一致的 PNG。独立 DSH 桌面选择 Muse 后，真实 MSP 多选请求在零项或一项时禁止提交、选两项后禁选第三项并回传两个答案，另一个会话验证 Esc 取消。模型请求走本地模拟服务。 |
+| **Antigravity CLI 1.5.17（ACP）** | 用签名有效的官方 Windows `agy.exe` 验证九项模型目录、原生续接、PNG 逐字节转发和宿主 MCP 经审批执行。独立 DSH 桌面显示九项模型，选择默认项后收到回复。测试用官方 Gemini 自定义端点配置接入本地模拟服务。未配置凭据时，原生 `session/new` 和插件均提示登录。 |
+| **OpenCode（ACP）：带图片的一轮** | 真实一轮（`--image`）：一张上红下蓝的 64×64 PNG，模型答 `red, blue`（9.0 秒）。这一跑还抓到一个只在真实附件库上出现的问题（它给的是普通 `Uint8Array`，没有 Buffer 的 `.equals`），已修并补了测试 |
+| **对话中途插话：不重复发送** | OpenCode、Pi、Claude Code 各真实跑了一遍 `--steer`（见上）；在工具运行中插话（OpenCode，工具被批准后）→ 回答里带着插话的内容，那个 step 2 毫秒结束 |
+| **Codex 上的插话** | 真实 CLI 在当轮返回插话指定的文本。随后 DSH 为该消息开启的 step 在 2 毫秒内结束，未再次请求 CLI |
+| **npm shim 的直接启动** | 本机 Claude Code、Codex、OpenCode、Pi、DSH 的已验证入口可运行。ZCode 批处理启动器被拒绝；指定实际 Node 入口后，版本检测返回 0.18.0。DSH 的多行提示词保留换行 |
+| 提问和图片的映射 | `test/host-questions.test.mjs`、`test/images.test.mjs`：原版 `host_inputs.rs` 和 `attachments.rs` 的测试逐条改写，期望值取自 Rust 源码和 `@deepseek-ai/dsh-user-questions`、`dsh-attachment` 的类型与服务实现；接进引擎和 Codex / Muse 的那一层在 `test/engine.test.mjs`、`test/harness-drivers-codex.test.mjs`、`test/muse-driver.test.mjs` |
+| DeepSeek 会话 id 的 `#沙箱` 续接规则 | 读 `acp.rs:282`、`:360` 时发现我们没接上，已补（`test/acp-driver.test.mjs`） |
+| Claude 的流式输入、插话和权限 | `test/claude-driver.test.mjs`：原版 `steering.rs`、`claude_stream_tests.rs` 的测试和录下的帧，加上 `can_use_tool` 的几种应答；`test/plan-reads.test.mjs` 是原版 `plan_reads.rs` 的四组测试 |
+| 程序的查找与启动 | `test/launch.test.mjs`：原版 `launch.rs` 的测试在一页文件表上逐条改写（查找目录、版本管理器、npm 全局目录、随应用打包的 CLI、Electron 运行时、各种 shim），外加一项读真实磁盘的；`test/runner.test.mjs`、`test/jsonrpc-stdio.test.mjs`、`test/line-process.test.mjs` 里是启动这一侧的几条 |
+| **Devin CLI 3000.14.30821（ACP）** | 官方签名的 Windows CLI 已通过 `initialize`、`session/new` 和默认模型目录。无登录的原生 `session/prompt` 返回 `-32000`，DSH 显示登录指引。多模型及各思考档位继续由协议替身覆盖。 |
+| ZCode 0.18.0 的真实帧 | 创建会话、模式切换、失败路径都抓了真实的帧（见 §7 第 10 条） |
+| **ZCode 0.18.0 桌面内置 CLI** | 插件通过应用自己的 Electron 启动 `resources/glm/zcode.cjs`，返回 `deepseek-flash` 与 `deepseek-v4-pro`。用 `deepseek-flash` 完成两轮真实推理，原生会话 ID 一致，第二轮答出第一轮的数字。隔离数据目录也能正常打开和关闭探测会话，只返回默认项。 |
+| 各协议驱动的回合逻辑 | 协议回归基于 PandaCode Rust 源码和上游原生帧（夹具逐条注明出处） |
+| 关键词路由、模型分级、模型健康度 | 原版的测试逐条抄成 JS（`test/keyword-router.test.mjs`、`test/model-tiers.test.mjs`、`test/model-health.test.mjs`），期望值取自原版的 `parity.json` 和 Rust 测试 |
+
+| 没验证 | 原因 |
+|---|---|
+| **GLM / MiMo 上游账号推理** | 真实 Claude Code 的本地链路已验证。使用厂商端点进行推理仍缺两家的账号密钥。 |
+| **Devin 登录后的模型目录、推理及桌面** | 无登录的真实 CLI 只返回默认项，并在发送提示时要求登录。 |
+| **Command Code 1.93.3 的真实账号、续接及宿主工具** | 官方 npm CLI 已在临时目录启动。正式桌面曾用隔离的合成凭据读取原生 ACP 目录并完成本地模型回合。无密钥的官方本地模式在创建 ACP 会话时要求登录，真实账号的推理、续接及宿主工具待验。 |
+| Kilo Code / Oh My Pi / Cline / Kimi Code / GitHub Copilot CLI / Hermes / Grok / Muse / Antigravity 的真实模型供应商 | 已用官方 Windows CLI 和本地模拟模型验证协议、续接与桌面交互。各 CLI 的宿主工具覆盖见上表。上游供应商的推理仍需各自账号。 |
+| `ds` 这个提供方的 DeepSeek 模型 | 该配置档里 `ds` 的卡密过期了（`403 卡密已过期`）；同一配置档里的 glm 模型能跑 |
+| **图片在其余 ACP CLI 上** | 使用模拟进程验证发送帧。OpenCode、Claude Code、Codex、Pi 已验收图片输入，Kilo、Kimi、GitHub Copilot、Muse 和 Antigravity 的真实 CLI 已向本地模型服务转交 PNG。 |
+| 其他未安装 CLI 上的宿主工具和桌面测试 | 已接入可测的协议路径。各 CLI 的实际能力与本机可用性仍需按 §8 验证 |
+
+### 8.2 桌面验收记录
+
+§8.1 和 §9 中的独立桌面指真实 DSH Electron 进程。下表单独标明本地模拟模型服务、替身协议、浏览器预览与正式安装入口的验证范围。
+
+| §8 项 | 已验证 | 待复验 |
+|---|---|---|
+| 1 模型目录 | 正式桌面的插件模型弹层报告 308 个模型、16 个框架。正式宿主 `/model` 已从 DeepSeek、OpenCode、Pi 和 Codex 分组选中模型并完成真实回合，也按模型名选中 ZCode 的 `deepseek-flash` 与 Oh My Pi 的本地测试模型。隔离安装版从宿主选模界面完成 Claude Code、Muse、Kilo、Kimi、GitHub Copilot、Grok、Cline、Antigravity、Command Code、GLM、MiMo 和 Hermes 的本地模型回合，核对了持久化模型与原生会话绑定。Devin 通过 Default 选择及选择事件持久化。 | Harbor 仅检测，本机无程序。Hermes 早期偶发超时原因待确认。上游账号前置条件见 §9。 |
+| 2 Claude 回复 | 正式桌面新会话选择 Claude Haiku 5.5 后收到真实回复，持久引擎记录 Claude 绑定。运行中显示思考与 Bash 卡片，停止后可展开查看失败状态。独立桌面另验证了真实 Claude 的命令审批。 | 已验证正式入口的回复、思考与工具卡片。 |
+| 3 续接 | 正式桌面第二轮答出仅第一轮输入的数字。`engine-sessions.json` 保持一个绑定及同一 `cliSessionId`，`lastMessageId` 更新。从应用菜单完全退出后，使用正式入口重开，桌面恢复原 DSH 会话，第三轮又正确答出测试数字的后三位。Claude 原生会话 ID 一致，日志里三条提示各出现一次。 | 已验证这条 Claude 续接路径。 |
+| 4 停止 | 正式桌面在真实 Claude 的 Bash 命令运行中点击停止。Claude、Bash、Node 共五个进程在定时命令到期前都已退出。界面显示「已停止」与失败工具卡片。DSH 日志核对原工具调用 ID 对应失败结果，回合为 `aborted`。 | 已验证正式入口的 Claude 停止与进程退出。 |
+| 5 权限 | 正式桌面在同一 Claude Opus 原生会话先选「仅可查看」，CLI 进入计划模式并拒绝写入，确认临时文件不存在。切回「完全权限」后重发同一请求，真实 Claude 写入，核对了文件内容。独立桌面另验证 Kimi、Copilot、ZCode 的只读限制和真实 OpenCode 的计划模式。 | 已验证正式入口的 Claude 权限切换。 |
+| 6 DeepSeek → Claude | 正式桌面在同一 DSH 会话从 DeepSeek ACP 切到 Claude Haiku 5.5。Claude 答出仅出现在前一轮的测试数字，两条原生会话 ID 不同，Claude 原生日志只收到一次带前两轮历史的首条请求。 | 已验证。 |
+| 7 宿主默认路由 | 正式桌面在新会话选择 DSH 宿主的 `glm/glm-5.3-flash` 完成一轮。会话日志确认回复来自 `glm`，该会话未建立外部 CLI 绑定。 | 已验证。 |
+| 8 切换外部领队 | 正式桌面将当前会话切到已保存的外部领队，Claude Opus 实际回复。DSH 消息来源和原生会话绑定均确认选中了 `agent-hub:claude` 的 `opus`。 | 已验证。 |
+| 9 审批 | 正式桌面的真实 Claude、OpenCode ACP、Pi RPC 和 Codex app-server 均显示命令审批卡片，已实测「拒绝」与「允许一次」。OpenCode、Pi 和 Codex 的文件验收确认拒绝后无文件，允许后内容正确。Claude 和 Pi 的原生日志也核对了调用与结果的数量。 | 已验证这四个正式桌面入口。 |
+| 10 新增 worker | 正式 DSH Electron 的插件看板用真实 Kilo 7.8.32 与本地模拟模型服务完成选模、新建、启动、待审查、原生追问和结算；同一看板流程也已用真实 Claude 验收。 | 已验证。 |
+| 11 路由和健康 | 正式桌面验证切换最便宜模式、保存阈值与本地预览。由真实 Kilo worker 触发单模型冷却，再从该模型行解除。插件通过真实 Codex 和本地模拟模型，验证预览及自动派单跳过冷却模型、解除后恢复首选。 | 正式入口已通过。 |
+| 12 团队名单和指导 | 正式桌面切到单智能体后，重新打开团队配置仍显示原领队和名单。在同一个真实 Claude Opus 原生会话里，验证了全局指导、团队覆盖、清空覆盖后回退到全局指导，以及清空全局指导。验收后恢复原配置。 | 已验证。 |
+| 13 提问 | 正式桌面的真实 Codex 普通问题可提交非默认选项或关闭。正式桌面另用真实 Codex 0.169.1、本地模拟模型和独立命名连接验证私密字段遮罩、提交、Esc 取消。DSH 的压缩会话日志无两组合成值，Codex 自己的 rollout 保留已提交的值。独立桌面用真实 Muse 验证多选，并用替身 Codex 覆盖混合表单。 | 已通过（私密测试使用合成值）。 |
+| 14 附件 | 独立桌面验证 Claude、Codex、OpenCode 的真实 PNG 输入及 Codex 五张上限。宿主 0.2.0-rc.2 的真实会话控制器配合当前插件，验证 ZCode、Harbor 的普通发送和插话均拒绝 PNG，拒绝发生在附件入库及消息排队前。 | 正式桌面已验证 ZCode 拒绝发送 PNG，并保留草稿、提示切换模型。 |
+| 15 插话与排队 | 正式桌面验证 Codex、Pi 和 Oh My Pi 的插话与排队。正式安装版的隔离桌面用真实 Claude Code、ZCode、Muse、OpenCode 和本地端点验证 Ctrl+Enter 插话、Enter 排队及回复顺序。过程和日志证据见 §9。 | Windows Recovery 快捷方式启动的当前配置待单独复核。 |
+| 16 非终端启动检测 | 从 Windows 注册的正式安装入口启动 DSH 后，设置刷新显示 Claude Code 2.1.325、Codex 0.169.1、OpenCode 1.19.6、Pi 1.5.2、DeepSeek 0.2.0-rc.2。限制 PATH 的插件路由测试及用户目录回退回归见 §9。 | 已验证非终端启动。 |
+| 17 CLI 程序与环境变量 | 正式桌面验证 ZCode 程序覆盖与清除、变量校验、专属变量保存与移除、切换全局继承。实际回合使用指定的 0.18.0 程序。隔离 HTTP 路由、真实 DSH 会话循环和真实 Codex 验证版本探测、模型发现与新一轮运行都应用保存的专属变量，另一 harness 的版本探测保持隔离。 | 正式桌面用真实 Kilo 复验路径变化刷新选择器、变量校验失败后保留专属表单草稿。全局表单在独立预览复验。 |
+
+本次使用 Windows 注册的 DeepSeek Harness 可执行程序启动正式桌面。启动后窗口延迟出现，随后通过系统进程归属和应用画面确认窗口身份。桌面配置链接本地插件。上述正式桌面检查在新会话中完成。
+
+正式 DSH Electron 已验收内嵌领队的后台审查恢复。新建测试会话中的真实 Claude Haiku 5.5 领队经宿主工具以 `wait:false` 向隔离目录派出两名真实 Claude worker。领队原回合已完成，快 worker 已完成，慢 worker 仍在运行。正式桌面完全退出后，宿主日志中的审查入队和消费计数均为零，批次仍在磁盘。重开应用后，无需手动发消息，原会话用同一个原生 CLI 会话接收一条审查，包含快 worker 的实际结果及慢 worker 的停止状态。再次退出、重开后，待恢复批次已清除。解压后的 DSH 持久会话日志显示同一消息 ID 仅入队一次、消费一次，审查回合仅有一条回复。追问复用同一个 Claude 会话并答出已完成 worker 的结果标记。另一个在退出前已审查的单 worker 批次也通过同样的入队与消费去重检查。独立架构师、直接 worker 的恢复证据见 §9。
+
+独立架构师的紧急消息恢复也已在隔离的正式安装版 DSH Desktop 0.2.1-rc.5 验证。真实 Claude Code 连接本地模拟模型，通过面板使用的 `POST /plugin/dsh-agent-hub/architect/start` 发起和恢复。这是早期的路由验收。后续正式桌面已点击「继续上次运行」，并验证按运行 ID 调用 `/architect/resume`，见 §9 的可视按钮记录。完整退出后重开，在原生会话中先确认一封紧急消息、再审查一次结算。重复发送与再次提交均未产生重复回执或审查。配置隔离和日志核对见 §9。
+
+## 9. 2026-11-26 本轮验证
+
+- 独立 DSH Electron 实例加载本地插件，修复了团队按钮与右侧栏争用单占位的问题。团队按钮移到官方 `conversation.session.header.utilities` 列表插槽。真实会话验证了 CLI 模型分组、Claude Code 回答与续接、命令审批、PNG 附件、停止生成、插话在当轮被接收，以及设置页保存和对话选择命名连接。Codex 计划协作设置生效后，问题卡片显示两项并正确回传选择。
+- `tools/e2e/engine-turn.mjs <harness> --host-tool` 给独立 DSH Session 提供单个验证工具。真实 Pi、OpenCode、Codex 都返回了工具标记，且会话日志中有 `tool/call` / `tool/result`。OpenCode 覆盖拒绝和放行两条审批路径。
+- 本机 Codex 0.171.0-alpha.13 已通过真实推理、动态工具、自定义原生 `/review` 和带预算的 `/goal`。桌面模型弹层触发原生 `/compact`，会话显示本轮完成。假 app-server 另覆盖服务档位、实时协作切换及子线程。桌面尺寸预览验证了命名连接保存和密钥遮盖。
+- 按 `providers.rs::codex_prompt`，审查入口留空时发送 `uncommittedChanges`，填写说明时发送 `custom`，保留说明内的换行。临时 Git 工作区中，真实 Codex 0.171.0-alpha.13 完成两类 `review/start`，均为 `inline`，未发送普通 `turn/start`。1440 × 1000 的预览用替身路由验证了两种入口及多行说明。回归测试还验证了带截图的原生命令与带参数的 `/compact` 会在读取附件或启动 CLI 前返回错误。
+- 按 `task_controls.rs::preference_gate`，同一会话的 Codex 计划协作和速度设置依请求顺序等待 CLI 确认并保存。不同会话可以各自保存。回归测试延迟第一条确认，验证了第二条设置等待，以及连接或模型更换后旧确认返回冲突且不会覆盖当前设置。模型比较使用 DSH 的当前选择，包含提供方、模型及推理档位。真实 DSH Session 配合替身确认还验证了等待期间只切换推理档位也会返回冲突。
+- 按 `command_operations.rs::fast_service_tier`，空闲会话启用快速模式前，插件使用当前会话的 Codex 连接和工作目录查询原生模型目录，按 `isDefault` 解析默认模型并支持分页。只有目录声明快速档位才会保存。用真实 Codex 0.171.0-alpha.13 验证默认项与 `gpt-6.2-sol` 支持快速档位，设置路由能保存、关闭，并拒绝目录中不存在的模型。已列出但不支持快速档位的模型由替身目录覆盖。1440 × 1000 的浏览器预览用替身路由确认，拒绝时设置页显示原因且开关保持关闭，保存成功后开关选中并清除旧错误。
+- 按 `task_controls.rs::set_task_preference` 和 `command_operations.rs::resolved_model`，空闲时开启或关闭计划协作均先核对当前连接的模型目录。真实 DSH Session 与 Codex 0.171.0-alpha.13 验证默认项解析为 `gpt-6.2-sol`，目录缺少当前选择时不改已有设置，恢复有效选择后可关闭。真实 app-server 在 `turn/start` 前确认了 `thread/settings/update`，两条请求都使用实际模型和同一协作设置。
+- 按 `task_controls.rs::task_goal` 与 `providers/goals.rs::goal_control`，运行中的 Codex 线程接受原生读取、保存、暂停、继续和清除。真实 Codex 0.171.0-alpha.13 验证了普通回合内读取空目标、设置带预算的目标、刷新和清除。只有清除发送了 `turn/interrupt`。协议回归覆盖暂停、继续以及只读取已存活跃目标时立即返回。1440 × 1000 的预览用替身路由验证了字段预填、预算受限时继续、刷新保留草稿、保存预算及清除后重置表单。
+- 按 `command_operations.rs::read_goal`，空闲会话的「刷新状态」通过独立 app-server 直接读取当前连接的原生目标。真实 Codex 0.171.0-alpha.13 只收到 `initialize`、`initialized` 和 `thread/goal/get`，将缓存中的活跃状态更新为暂停，真实 DSH Session 没有新增事件。回归覆盖线程校验、读取期间切换提供方和转从已启动的实时线程读取。1440 × 1000 预览用替身路由验证空闲点击刷新后显示暂停并启用继续按钮。
+- 用真实 Codex 0.171.0-alpha.13 和 `gpt-6.2-sol` 在只读会话中启动一个原生子线程。父线程等待并引用子线程的测试答案。重新读取会话文件后，插件的子线程列表和详情路由仍返回对应父线程、完成状态和原始答案。该版以 `subAgentActivity` 报告委派，帧里没有任务描述，原版也只在协议提供描述时显示。另按 `subagent_state.rs::finish` 补齐结算：父回合完成或取消时，未结束的子线程标记为停止；父回合失败时标为失败。未返回结果的子线程工具均标为失败。状态写入会话文件，回归测试验证了重载后的结果。
+- 按 `subagents.ts::agentName`，Codex 子线程缺少名称、名称是路径或仅为 `agent`/`subagent` 时显示 `#序号`，并在列表、详情及嵌套线程的父级标注中复用。同一会话的序号写入会话文件，刷新导致列表重新排序时仍保持一致。1440 × 1000 的浏览器预览用替身路由验证了打开详情、返回、刷新和父级标注。
+- 子线程用协议帧检验命令输出增量、跨回合工具 ID 隔离和日志重载。独立的真实 DSH 桌面实例从测试数据打开子线程详情，验收输入、结果、父子关系和复制，并确认重启恢复对话后模型弹层可用。模型弹层通过宿主 `remote.session` 解析会话的模型目录。
+- 命名连接账号池参照 PandaCode 的 `account_pool.rs`、`providers/pool.rs` 和 `providers/limits.rs`。隔离协议与文件测试覆盖结构化限额、成员去重与排除、迁移失败保留原账号、Claude 附带文件、Codex 双向换号及重载限额。独立 DSH 桌面用两套临时账号和替身 Codex 验证了仅由 `turn/completed` 报出限额时的同回合换号。原生会话文件已迁移，备用登录文件内容未变，宿主日志记录一个回合和一条手动提示，重新启动后仍由备用账号续接。真实账号额度触发仍待验收。
+- 独立 DSH 桌面用替身 Codex 验证了手动切换命名连接后触发限额的续接。新的原生线程先收到文字历史，备用账号接着恢复该线程并收到续接提示。第一条插话已由 Codex 回显确认，迁移后没有重发；第二条尚未确认，同一个备用进程在后续原生回合收到它，DSH 未再次启动 CLI。测试逐字节比对了两份原生记录。
+- 更换 harness 或命名连接时，按 PandaCode `context_recovery.rs` 交接至多 200 条、64 KiB 的历史 JSON。引擎使用 DSH 的消息投影，沿宿主压缩检查点找回原文，并保留显式替换后的版本。无法定位当前请求在会话日志中的位置时，使用宿主提供的模型输入。新原生会话失败或取消时保留恢复状态，下一条请求再交接。真实 DSH `Session` 测试覆盖嵌套压缩与显式替换。独立 DSH 桌面先执行宿主 `/compact`，再切换命名连接。持久会话日志与替身 Codex 的请求逐字节相符，确认还原了已被压缩的 115 行代码。
+- 架构师和 worker 的账号池与对话引擎遵循同一条原生续接规则。换连接交接历史时遇到用量上限，已产生的新原生线程迁移给备用账号后只发送续接提示。worker 回归用例逐次检查了提示、原生 ID、配置目录和迁移文件。
+- Cline 模型发现和对话启动使用生效的配置路径。凭据读取支持 `CLINE_DATA_DIR`、`CLINE_DIR` 和 `CLINE_PROVIDER_SETTINGS_PATH`，保留 PandaCode 的文件回退顺序与显式 `CLINE_API_KEY` 优先级。桌面测试在同一会话切换默认和命名配置，独立模型端点核验两份测试认证，Cline 通过临时 MCP 设置调用宿主工具。
+- Kimi Code 的安装提示和 npm 源指向官方 `@moonshot-ai/kimi-code`。Windows 解析 npm 的 `kimi.cmd` 时验证包声明的入口，再直接交给 Node。npm 更新在执行安装命令前核对全局前缀是否拥有选中的 Kimi 入口，避免修改另一套安装。更新命令与拒绝路径用隔离包布局测试。
+- 隔离测试通过正常 worker 和架构师入口触发限额。Claude worker 用原权限和参数在同一原生会话续跑，旧 worker 可迁入默认账号目录。Codex 架构师重建后继续复用已切换账号和原生会话。迁移不复制登录文件。
+- 命名连接直接登录参照 `account_sign_in.rs`、`connections.ts`。隔离路由测试覆盖 Claude 单行验证码、Codex 取消、默认配置隔离和登录状态刷新。真实 DSH 桌面通过模拟 Claude CLI 点验添加账号、提交验证码、账号池状态刷新及取消。
+- 删除连接参照 `connections.rs::fresh_context` 和 `context_recovery.rs`。隔离测试覆盖架构师、worker、失败后继续恢复以及回到默认配置时拒绝旧原生线程。真实 DSH 桌面删除了测试连接，Codex 清掉旧计划设置，使用不同的原生线程从交接历史正确答出测试标记。
+- 真实 Codex 0.171.0-alpha.13 和 Pi 1.5.2 都识别了测试 PNG 的颜色。真实 DSH 桌面的 Codex 会话把工具调用和结果写在第 1 步，最终回复写在同一回合第 2 步。隔离测试用真实 DSH Session 验证分步、迟到的插话、最终用量与取消。另用替身 CLI 在 `tool/call` 写入后中断，真实 Session 记录了对应的失败结果及取消原因。
+- 两个派单工具的替身测试验证默认路由、显式选择、开关和一次性账号池绑定回收。
+- 私密提问依据 `providers/host_inputs.rs` 与 `agent-input.ts`。真实 DSH 桌面用模拟 Codex app-server 验证混合问题、密码字段、提交和 Esc 取消，确认测试答案未进入压缩会话日志。
+- 真实 DSH 桌面指定 ZCode 的 Node 入口后显示版本 0.18.0，验证清除覆盖、CLI 专属变量、关闭全局变量继承和拒绝非法变量名。模型发现已使用保存的可执行入口，且换路径后改用新入口刷新目录。真实桌面的模型选择器显示两个 ZCode 模型，并用 `deepseek-flash` 答复。真实 CLI 在同一个原生会话续接并读到前文，插话对应的后续 DSH step 直接结束。在只读模式下，ZCode 未应用计划模式，引擎在推理前拒绝。
+- 按 PandaCode `providers/launch.rs::search_directories` 修复设置页检测器只扫描进程 PATH 的问题。将检测环境的 PATH 限为 Windows `System32` 后，正式提供方路由仍报告 Claude Code、Codex、DeepSeek、OpenCode 均已安装并返回各自的真实版本。回归测试还验证了用户目录下 `.local/bin` 的回退。此项复验直接调用插件路由，开始菜单启动待验。
+- 按 `providers/launch.rs::find_in_directories` 对齐多个安装的查找优先级。调换本机 Codex 的 npm shim 与临时目录中的官方二进制在 PATH 上的位置后，两次检测都与实际启动选中同一入口，并读取到版本 0.169.1。
+- 独立 DSH 桌面验证了启用外部 CLI 时切到已保存的主导模型、切回单智能体后保留名单。用模拟 Codex 验证团队指导覆盖全局指导、全局指导回退和一次 worker 失败进入冷却，并从路由页面解除冷却、试用最便宜模式和最低成功率设置。
+- 真实 DSH 附件库通过文件选择器将 PNG 交给 Codex 和 OpenCode，两者都答出了颜色。Codex 路由在桌面收到五张图时显示四张上限错误。
+- 独立 DSH 桌面验证了开启「关闭智能体遥测」、重启后恢复开启状态、展开各 CLI 的覆盖范围，以及关闭后恢复默认。Codex 0.169.1 接受原版两个覆盖并成功报告版本。模拟进程核实了 Codex 对话、worker 启动参数、登录、版本和模型探测，以及 Muse 模型探测和对话的参数位置。
+- GLM 和 MiMo 的路由候选按原版 `team-catalog.ts` 与两家计划的 Rust 模型目录补齐。替身测试验证从自动派单到 Claude Code 启动，核对两家的端点与隔离配置。独立 DSH 桌面用测试密钥验证模型分级和路由预览，MiMo 配置集群后显示于分级列表。
+- 回合后检查依据原版 `checks.rs` 和 `turn-checks.ts`。独立 DSH 桌面使用替身 Codex 和临时项目，真实执行了 npm 脚本。失败时可以编辑、删除原生队列里的修复消息；修复再次失败时停止；通过和只读回合没有新增修复消息，只读回合也没有执行脚本。Cargo 的选择、超时、权限变化和新消息打断由替身测试覆盖。
+- `/btw` 依据原版 `btw.ts`、`btw-panel.ts` 接入 DSH 原生命令和独立会话。独立桌面用替身 Codex 验证了用斜杠打开面板、继承主会话文本、重启后续接、增量追问、打开完整会话、新建旁路以及主回合生成中并行作答。
+- 编辑已发提示依据原版 `conversation_fork.rs::before_message`。独立 DSH 桌面用替身 Codex 验证了原提示预填、运行中不可编辑、选中之后的内容未出现在分支、改稿启动新的原生会话并收到保留的前文。原会话仍显示原回复，工作区测试文件一致。
+- 按原版 `muse.rs::muse_user_input` 对齐多选约束。独立 DSH 桌面连接替身 Muse，验证选择不足时不能提交、达到上限时不能继续勾选、正确回传两个标签，以及 Esc 发送取消帧。
+- Hermes 的原生 ACP 初始化回包省略 MCP 能力字段。仅对报出 `hermes-agent` 身份的 Hermes 允许按原生会话支持注册 HTTP MCP，回归用例覆盖新会话、恢复会话和显式拒绝。
+- Muse Code 1.4.25 按 MSP SS1.4.1 验证客户端标识，拒绝连字符。探测和对话现在共用 `dsh_agent_hub`，显示名仍为 DSH Agent Hub。
+- Antigravity 的官方 Windows CLI 在按会话启动工作进程时才声明 HTTP MCP。回归用例核对普通对话、需要宿主工具的对话、现有参数和独立 ACP 入口。
+- Muse 1.4.25 在 `initialize` 授予 `sessionMcp` 后仍默认暂缓接入。插件在需要宿主工具时启用原生接入选项，核对 `admittedSessionMcpServers`；回归测试覆盖新建、恢复和必需工具未接入的失败路径。
+- 按 PandaCode `providers.rs::executable`，worker 的每次启动优先使用已保存的 CLI 绝对路径。修复了检测缓存未完成或刚清空时回落到 PATH 的问题。
+- 单次和并行派单共用的启动路径也优先使用已保存的 CLI 路径。回归用例覆盖检测缓存缺失和缓存路径已过时的情况。
+- 按 PandaCode `architect.rs` 的结算审查逻辑，持久 worker 工具以 `wait:false` 从 DSH 团队会话或带宿主会话身份的 MCP 发起时，同批次全部结算后，只向发起会话续发一次审查。用户的待发送输入先处理，取消原回合或退出团队会丢弃待审查通知。两名真实 Kilo Code 7.8.32 worker 通过正式注册的 HTTP MCP 工具和本地模型服务完成回合，真实 DSH Session 接收一条含两份报告的续发，宿主 Agent 用替身。初次并发初始化同一隔离 Kilo 数据库时，一名 worker 的迁移报错也进入了同一条审查。用同步调用预热隔离数据库后，两名 worker 均成功。
+- 按 `providers/mcp_host.rs::claude_config`，Claude Code 系列的 DSH 团队会话使用绑定当前会话的 HTTP 桥。临时配置存放在独立目录，回合结束后关闭端点并清理配置。回归覆盖只读会话只能查询 worker。真实 Claude Code 2.1.325 经此桥以 `wait:false` 调用真实 Kilo worker，Kilo 使用本地模型服务，真实 DSH Session 收到一条属于当前会话的审查消息。宿主 Agent 仍使用替身。关闭回归验证正在结束的 worker 不再向已关闭的存储写入。
+- 独立架构师的每回合 MCP 桥收集 `wait:false` 的结果，同批结算后用同一原生会话发起审查。领队返回原生会话 ID 时，待审查的 worker、对应回合和归属会一并保存。重开插件后重新提交同目录、同目标和同连接的请求，先恢复待审查批次，已完成的 worker 返回结果，中断的回合标记为停止。审查成功后清除批次，审查失败或返回不同会话 ID 时保留批次。真实 Claude Code 2.1.325 委派真实 Kilo Code 7.8.32（本地模型服务），关闭并重新加载插件后复用了原生会话，仅运行一轮审查。若宿主在领队交回原生 ID 之前退出，独立架构师没有可恢复的批次。
+- DSH 内嵌领队按团队、会话、提供方和模型恢复尚未交给宿主的批次，等会话空闲且输入队列为空后发送审查。重开时核对 DSH 的 inbox 入队或用户消息记录，已交给原生队列的消息不会再提交。真实 Claude、Kilo 和 DSH Session 日志验证了首次重开恢复、再次重开不重复，宿主 Agent 在该集成中使用替身。正式 Electron 的真实 Agent 路径已验收，见 §8.2。
+- Claude 团队对话统一用 `providers/mcp_host.rs::claude_config` 的逐回合 HTTP 配置。缺少宿主 Agent 也会按当前会话的权限挂载工具，权限未知时使用只读目录。真实 Claude 在无宿主 Agent 的只读 DSH Session 上经批准查询成功，回归覆盖派单被拒绝、无权限信息以及端点随回合关闭。
+- 依 `architect.rs::host` 和 `sub_worker_catalog`，内置 worker 每轮的工具调用核对宿主保存的 worker ID 和运行 ID。直接 worker 能运行自己的子任务名册，子 worker 可使用团队邮件、便笺和自己的检查点。回归用真实 loopback 端点验证跨名册隔离、子 worker 无派单工具、消息发件人及检查点归属，以及取消后拒绝调用。
+- 依 `architect.rs::{validate_files, within, conflicts, eligible}`，持久 worker 和子任务保存项目相对文件范围，子任务继承父 worker 的目录和只读边界。写任务须位于父 worker 的文件范围内。目录匹配按组件区分大小写，写入冲突按不区分大小写的重叠范围判断，只读任务可以并行。与原版一样，逐文件范围用于派单校验、预留及 worker 指令，CLI 只读模式另行生效。`agent_hub_subagents` 的 `dispatch` 整批保存任务，按父 worker 和稳定键去重。
+- 依 `architect.rs::{resumable, child_results}`，直接 worker 派出的批次自动按并发上限、依赖和文件预留调度。父 worker 结束当前 CLI 回合后释放运行槽位，子任务结算后用原生会话 ID 续接。停驻状态和报告确认写入磁盘，重开时恢复尚未确认的报告。真实 Claude Code 在并发上限为 1 时后台调度两个 Kilo Code 子任务，随后用同一原生会话审核结果。测试覆盖部分报告已确认后的恢复、再次重开去重、取消父 worker 时停止活动子任务。
+- 依 `architect.rs::dispatch` 和 `architect/routing.rs::{replaceable, failed_chain}`，派单可用 `replaces` 和 `replace_reason` 替换同一名册里失败或验收未通过的任务。旧结果保留并显示后续任务，依赖仍引用原来的任务 ID。真实 Claude Code 在首个 Kilo Code 报告后派出替代任务，第三个原生回合收到了第二份报告。回归覆盖原子提交、重开去重、停止与跨名册拒绝，以及 HTTP 禁止手动结算后台任务。
+- 依 `architect.rs::fail_over` 和 `architect/routing.rs::failed_chain`，名册子任务遇到 CLI 故障时暂停该入口，并可在其他可用 CLI 的同一模型上新开原生会话。故障切换和替代派单共享三次预算，重开会保留耗用次数。自动路由只用验收未通过的已完成结果作为模型升级历史。用模拟启动失败和真实 Kilo 验证了同一任务、同一模型、新原生会话。回归验证了自动升级、取消后的行为及预算持久化。
+- 直接启动的持久 worker 也使用三次预算。切换保留 Hub worker ID、现有子任务和文件范围，在新 CLI 上清空旧原生会话和旧账号绑定，并保留当前任务请求。切换尚未启动时可随应用重开恢复，显式 followup 使用成功接手的 CLI 会话并重新计数。模拟首个 CLI 启动失败后，真实 Kilo 已接手并通过原生续接验证。修正了 Claude worker 与宿主审批和邮箱提示的接线，真实 Claude 通过替身宿主审批服务完成了本地命令。
+- 按 `architect/coordination.rs::{send, steer}`，团队紧急消息先写邮箱，稳定键在重开后也去重，同一发件人向同一收件人的即时通知限每分钟一次。支持插话的持久 worker 通过原生驱动收件，收到完整回执后标记已读。空闲的 DSH 团队领队通过原生输入队列唤醒，消息进入会话日志时确认。忙碌、不可投递或预览被截断时，完整消息仍在邮箱。真实 Codex 和 Claude Code worker 已在运行中收件、确认并返回测试标记，空闲 DSH 领队路径用替身 Agent 验证。
+- 依 `architect.rs` 的协调唤醒分支，独立架构师等待后台结算时可续接原生会话处理紧急消息，随后继续等待并审核结算。邮箱绑定项目、目标、领队模型及连接，worker 从宿主接收归属。协调成功才确认消息，每个架构师邮箱的唤醒间隔为一分钟。真实 Claude 在真实 Kilo 仍运行时完成协调，随后在同一原生会话接收结算报告。独立请求结束后，邮件保留到下一次启动。隔离安装版的完整桌面恢复已通过面板 POST 路由验收，证据见下文。
+- Claude 持久 worker 使用原生流式输入和上一次保存的会话 ID。独立运行保留 CLI 自身权限，有 DSH 宿主审批服务时沿用同一张审批卡片。回归覆盖保持原生 Plan 及按宿主拒绝决定回传 CLI。真实 Claude Code 切换为流式 worker 后仍能派发两个 Kilo 子任务，并在同一原生会话审核它们的结果。GLM/MiMo 已接入同一驱动和每回合 MCP，当前缺少真实凭据验证这两个入口。
+- 外部架构师直接使用已保存的 CLI 路径，回归用例覆盖检测缓存为空时仍可启动并接入宿主工具。
+- 任务看板预览复用正式客户端的 `useOverview`，因此模型刷新、任务状态轮询和工作智能体对话随真实插件状态更新。
+- Windows 的 ZCode 内置入口以安装目录里的 provider 配置为回退，优先级低于显式环境变量和脚本同目录配置。回归用例覆盖三个路径。
+- 端到端诊断按底层 CLI 解析程序覆盖值，对 GLM 与 MiMo 的 `--executable` 均交给实际运行的 Claude Code。
+- 真实切换可用 `node tools/e2e/engine-turn.mjs deepseek --model '["glm","glm-5.3-flash"]' --switch-to claude --switch-model default` 复验。诊断要求两个 CLI 会话 ID 不同，并核对第二轮回忆结果。
+- 对需要提交宿主工具审批的 CLI，可用 `node tools/e2e/engine-turn.mjs <harness> --host-tool --cancel-on-approval` 复验审批等待期间取消。诊断核对回合中止、宿主工具未执行，以及该回合已写入的工具调用均收到失败结果。
+- 按 PandaCode `agent_tools.rs::{task_page,task_get}`，重启时保留未结束 worker 的中断状态及原生会话身份。正式 DSH 桌面用真实 Kilo 和本地模拟模型服务验证：等待模型回复时完全退出，重开后团队菜单与看板均显示「需要关注」，未结束的回合未计入已完成回合数。主动追问沿用同一原生会话并恢复之前的测试数字，成功后状态更新为完成。回归测试验证读取和等待结算都保留中断状态，并核对主动追问仍传递先前的原生会话 ID。
+- 正式桌面的 Claude 停止测试发现 Windows 在 `taskkill /T /F` 读取进程树前先杀根进程，导致 Bash 与 Node 继续运行。按 PandaCode `providers.rs::kill_group` 的进程树优先规则，`detect.js` 等待 Windows 进程树终止工具的结果，失败时再终止根进程。回归覆盖成功、失败和任务终止工具启动异常。真实 Windows 进程树与正式桌面 Claude 的 Bash 子树均已验证。
+- 正式桌面发现 Claude 续接沿用首次追加的系统提示，设置中的新指导未生效。按 PandaCode `architect.rs::prompt`、`architect.rs::rules` 和 `architect/briefing.rs::needs_full` 的当前规则语义，DSH 每轮把当前团队规则放在用户请求之前，系统提示只声明规则的作用范围。旧 Claude 原生绑定在下次新消息时移交一次有界 DSH 历史，之后修改指导沿用同一原生会话。回归测试覆盖移交失败后重试、重开、团队覆盖、停用和插话去重。
+- 正式 Claude Bash 审批的原生记录证实只执行一次。此前 DSH 解析器在收到工具结果后又把迟到的 `assistant.tool_use` 快照显示为新调用，后续 step 会再写一张空结果卡片。按原版 `providers.rs::tool_update`，同一原生 ID 结束后保持关闭。测试覆盖成功和失败结果后的重放，以及下一个工具复用流索引。完全重开正式桌面并放行真实命令后，宿主和原生日志各有一条配对调用和结果。
+- 真实 OpenCode ACP 拒绝 Bash 后直接结束，宿主工具结果记录拒绝且磁盘未写入。重开正式桌面后复验，模型无文本时，兜底文案报告已发起的调用及失败或被拒绝的数量。两轮拒绝和一轮允许各有一条审批决定和配对的工具结果，仅允许的一轮写入了预期文件。验收文件已清理，团队默认模型已恢复。
+- 正式桌面通过宿主 `/model` 选择 Pi 的 DeepSeek V4.1 Flash、Codex 的 GPT-6.2-Sol。在两个独立会话中分别用「拒绝」和「允许一次」处理同类 Bash 写入。每个 CLI 的两轮沿用同一个原生会话，每轮有一条配对的宿主审批决定和工具结果。Pi 原生日志也各有一条配对调用和结果。拒绝时磁盘无文件，允许时核对了写入内容，Codex 还返回退出码 0。两组临时文件已清理。
+- 在正式 Codex 测试会话开启计划协作后，普通问题的提交和关闭都通过，持久日志确认同一原生线程分别回复 `Indigo` 和 `CANCELLED`。上游模型未发出私密请求。对本机 Codex 0.169.1 生成的 app-server schema 及真实二进制连本地模拟模型的请求做了核对。模型可见的 `request_user_input` 参数没有 `isSecret`，模拟模型在合法的非空选项和 `isSecret: true` 一起传入时，真实 app-server 转发了私密标志，并将合成测试答案返回模型端点。
+- 同一本地模拟模型也走通了真实 Codex 0.169.1、插件驱动、私密表单路由和真实 DSH Session 的两轮验证。私密字段无预设选项，其他会话读取不到。提交后本地模型收到合成值，取消时收到空答案。表单在两条路径上均已清理，旧请求再次提交返回 409，两轮沿用同一原生线程。合成值未进入宿主会话事件。此前普通问题测试会话的计划协作已恢复关闭。
+- 正式 DSH Windows 桌面使用新会话、独立命名连接、Codex 0.169.1 和本地模拟模型复验原生私密提问。密码字段初始聚焦，输入以圆点显示，CLI 提供的占位选项未显示。点击提交后，模拟模型核对收到正确值并返回 `PRIVATE_NATIVE_OK`。再次填写后按 Esc，模拟模型收到空答案并返回 `PRIVATE_NATIVE_CANCELLED`。解压的 DSH 会话日志包含两轮成功结束和模型回复，均无合成输入值；同一原生 Codex 线程的 rollout 保存了已提交值，未保存取消值。临时服务已停止，独立会话和命名连接保留作验收记录。
+- 按 PandaCode `providers/attachments.rs::load` 对齐不支持图片的提供方。ZCode、Harbor 在引擎入口拒绝带图请求，不读附件、不启动 CLI，也不把图片替换成文字。回归覆盖带文字的图片、单独图片以及带图的 ZCode 插话。使用真实 DSH `SessionController` 和插件模型适配器，替换会话、附件存储和队列服务，验证普通发送和插话返回 `MODEL_DOES_NOT_SUPPORT_IMAGES`，ZCode 纯文本仍能入队。
+- 正式桌面自动探测选中本机没有受支持入口的 `zcode.cmd`，旧版误报模型探测超时。按 PandaCode `providers/launch.rs::resolve`，未识别的批处理仍由启动层拒绝。模型发现现在立即返回该拒绝原因。正式窗口临时指定本机 `zcode.cjs` 后显示 0.18.0，首次刷新发现默认项、`deepseek-flash`、`deepseek-v4-pro`。两次重启均由宿主报 `Web authentication failed`，附件的正式 UI 复验待恢复后继续。正式进程退出后已把临时路径恢复为自动查找。
+- 刷新 harness 模型后更新宿主模型目录。使用真实 ZCode 0.18.0、本地安装的 DSH LLM 服务和会话模型目录，在同一进程从空目录调用插件发现路由。宿主只收到一次 `llm/adapters-updated`，在该事件中读取到默认项和两个 ZCode 模型。仅刷新非 harness 的 API 提供方不会发此事件。
+- 按 PandaCode `providers.rs` 的 Codex `item/started` 插话回执，对真实 DSH AgentLoop、JSONL 持久会话及 Codex 0.169.1 做组合验收。本地模拟模型收到开场消息、插话、排队消息各一次。原生帧依次是同一线程的 `turn/start`、`turn/steer`、`turn/start`，宿主记录两个完成回合，三条用户消息各只有一条持久记录。第一回合消费插话后的 DSH step 直接结束，没有再发送模型请求。
+- 按 PandaCode `providers.rs::emit_text` 和 `main.ts` 的 `message_start`，不同 Codex 消息各开一个 DSH 文本块。真实 Codex 0.169.1 连本地模拟模型，复跑插话和排队。DSH 实时帧与 JSONL 都将插话前后的回复写为两个文本块。回归另覆盖单条消息的分片、完成快照只追加遗漏内容、不同原生消息交错，以及辅助调用保留文本块边界。
+- 在恢复后的正式桌面使用真实 Codex、本机模型端点和先前的独立测试连接。打开第一轮回复流后用 Ctrl+Enter 插话，气泡立即出现。随后点击发送加入第三条，编辑器显示队列条目和「Cmd/Ctrl+Enter 插话发送全部排队消息」。第一轮完成后队列自动消失。日志确认三条用户消息各记录一次、两轮成功结束、模拟端点依次收到开场、插话、排队各一次，三条输入保存在同一 Codex rollout。
+- 对齐 PandaCode `main.ts` 的插话消息位置。Codex 回显用户消息且没有未结工具时，结束当前 DSH step，让 DSH 自己记录插话，再从同一个原生流读取后续文本。正式桌面复验按「开场消息 → 第一段回复 → 插话 → 插话回复 → 排队消息 → 下一轮回复」显示。持久日志确认前两段分别在第一轮的第 1、2 步，排队回复在第二轮，模型端点各收三条输入一次，Codex 只使用一个原生线程。
+- 参照 PandaCode `providers/steering.rs::claude_replay` 和 `providers/pi.rs` 的 `message_start`，Claude 系列与 Pi / omp 从真实用户回显标记插话位置。Pi / omp 转入下一条原生提示时也标记边界。用真实 Claude Code、Pi 1.5.2、Oh My Pi 19.2.0、真实 DSH AgentLoop 和各自的本地模型端点验证三条输入各发送一次、两个宿主回合成功，事件顺序均为开场、首段回复、插话、插话回复、排队消息、下一轮回复。Claude Code 后续的正式桌面结果见本节下方的四驱动验收。
+- 在恢复后的正式桌面用真实 Pi 1.5.2 和隔离的本机模型连接复验。Ctrl+Enter 立即显示插话，随后 Enter 显示下一轮队列。放行前端点仅收到开场。最终桌面依次显示开场、首段回复、插话、插话回复、排队消息、下一轮回复，共 2 轮 3 步。宿主持久日志验证每条输入出现一次，三个回复分别位于第 1 轮第 1、2 步及第 2 轮第 1 步。模型端点按同一顺序只收三次对话请求，Pi 保存一个原生会话。验收后移除临时命名连接并将新会话的模型选择恢复为 Codex Default。
+- 正式桌面发现 Oh My Pi 19.2.0 模型目录在 Windows 临时目录根部启动时，首个 RPC 消息超过原版 `providers/pi.rs::models` 的 15 秒上限。只将 omp 探测移到独立的空临时子目录，退出后清理，保持协议协商、读取超时和配置环境。改动后真实 CLI 约 2 秒返回目录。重启正式桌面，从「当前对话」选择本地测试模型后，Ctrl+Enter 的插话在首段回复后立即显示，Enter 的排队消息在第二轮执行。界面和宿主日志确认完成 2 轮 3 步，三个用户输入各记录一次，主对话在同一个 omp 原生会话。日志把宿主后台生成任务识别为独立的原生请求，随后用按用途计数的端点核对三条对话输入各收到一次。验收后清除程序与环境变量的临时覆盖，恢复 Codex Default。
+- 对照 PandaCode `providers/steering.rs::next_steered_turn`、`providers/acp.rs` 和 `providers/muse.rs::muse_steer_seen`，在 Codex、ACP、ZCode 和 Muse 提交延后插话时补上消息边界，Muse 确认收到插话时也发出边界。真实 Kilo 7.8.32、DSH AgentLoop 和本地模型端点验证三条对话请求在同一 ACP 会话各提交一次，首段和插话回复按顺序写在同一宿主回合，排队消息进入下一回合。Kilo 自己的标题请求单独计数。Codex、ZCode、Muse 和 ACP 忙时改作下一条的路径通过协议回归。OpenCode 和 Devin 的 ACP 即时发送没有给出对应的消费确认。
+- 对照 PandaCode `main.ts::steer` 在提交时显示用户插话，以及 `providers/acp.rs::acp_steer` 写出请求即报告交付，OpenCode 和 Devin 使用即时 ACP 请求的提交点分隔宿主记录，保留忙时转入下一条原生提示的行为。输出归属以协议到达顺序为准。真实 OpenCode 1.19.6、DSH AgentLoop、本地模型端点复验在首段文本到达后插话，三条主对话请求各发送一次，在同一 ACP 会话完成两个宿主回合。原生标题请求单独计数。OpenCode 后续的正式桌面结果见本节下方的四驱动验收。Devin 的登录回合待验。
+- 使用正式安装自带的 ZCode 0.18.0、Meta 签名的 Muse 1.4.25、真实 DSH AgentLoop 和独立的本地模型服务复验顺序。ZCode 的线协议为同一会话的三次 `session/send`，Muse 为同一会话的 `turn/start`、`turn/steer`、`turn/start`。两个端点均确认开场、插话、排队的对话请求各一次。会话事件均按开场、首段回复、插话、插话回复、排队消息、下一轮回复排列，两个宿主回合成功。Muse 自带的提醒观察请求单独计数。这两项使用隔离程序配置，后续正式桌面结果见本节下方的四驱动验收。
+- 按 PandaCode `provider_settings.rs::valid_vars` 和 `insert_var`，环境变量值最多 4096 个 UTF-8 字节，读取旧状态和保存使用同一校验。通过实际插件 HTTP 路由在临时状态写入合成的全局和 Codex 专属变量。命令入口仅记录这些测试变量，再启动真实 Codex 0.169.1。版本、模型目录和对话三个入口均验证专属值优先，关闭全局继承后只保留专属值。Pi 的版本探测替身只收到全局变量。两轮 Codex 模型请求均由本地服务应答。
+- 参照 PandaCode `account_pool.rs::config_dir`，原生账号探测先用保存的 CLI 环境，再读宿主进程环境及默认目录。回归验证指定 Codex 目录未登录时不误选宿主登录，登录后账号探测和任务启动共用该目录。隔离实测中，真实 Codex 的版本与普通任务启动均使用指定目录。
+- 参照 PandaCode `model_health.rs` 的失败冷却和 `model_routing.rs` 的筛选，使用真实插件派单工具、HTTP 路由、真实 Codex 及本地模拟模型。三个候选的目录使用测试数据。服务拒绝首选后，失败原因及十分钟冷却写入磁盘，新建 store 可读到记录。预览和实际自动派单均选择备用模型，清除首选模型的记录后预览恢复原选择。两个模型请求均由本地服务处理。
+- 在恢复后的正式桌面，真实 Kilo 7.8.32 通过插件任务看板启动专用测试模型，本机端点返回一次预期失败。健康记录持久化十分钟冷却，标记 `providerDown=false`。「模型路由 → 不可用的模型」显示该模型和剩余时间。点击该行「立即允许」后，记录即时消失，磁盘冷却记录恢复为空，历史成功时间和原路由配置保留。验收后清除了临时程序覆盖并停止本机模型端点。
+- 用 Windows 开始菜单注册的快捷方式重启 DSH Desktop 0.2.1-rc.5。宿主日志在启动阶段再次记录 `desktop welcome: Web authentication failed`。本地安装源码表明此处是 Electron 的欢迎页读取本地 Web Host 后的状态判断。未进入会话界面，正式桌面余项仍待复验。
+- 按 PandaCode `provider_settings.rs::persist`，插件限制整个 CLI 设置区的 UTF-8 序列化大小为 56 KiB。拒绝的更新不改动已存配置。旧版 DSH 中已有超过上限的配置可逐项缩减。回归覆盖跨全局和专属变量的预算、超额保存后的原值，以及原版允许的变量名按字面读写。
+- 按 PandaCode `providers/attachments.rs::load` 的 Kilo ACP 图片分支，用签名有效的 Kilo Code 7.8.32 和真实 DSH Session 发送合成 PNG。通过本地 OpenAI 兼容端点捕获一次流式请求，收到一个 `image_url`，解码后与输入 PNG 逐字节一致。端点返回验证标记，回合成功。附件读取服务由验证脚本提供。
+- 针对正式 DSH Desktop 0.2.1-rc.5 的本地欢迎页认证失败，用同一安装做两个启动对照。全新 DSH 数据目录加全新 Electron 配置可进入应用。使用原 DSH 数据目录并仅切换 Electron `--user-data-dir` 同样进入，工作区与既有会话在界面可见。建立另一个 Windows 开始菜单恢复入口，使用本机持久目录作为 Electron 配置。原快捷方式和配置保留。正式验收可以在恢复窗口继续，原配置具体故障未定位。
+- 在恢复后的正式桌面切换到「最便宜」，保存 60% 的成功率阈值，本地预览显示候选和预估成本。恢复「均衡」与 50% 后核对磁盘配置。预览未调用模型。
+- 在恢复后的正式桌面用宿主 `/model` 选择 ZCode 的 `deepseek-flash`，附加本地 PNG 后点击发送。编辑器提示「当前模型不支持图片，请切换支持图片的模型」并保留草稿。会话日志只有初始化与模型选择事件，没有用户消息、回合或引擎绑定。随后移除测试附件并恢复 Codex Default。
+- 在恢复后的正式桌面，通过「设置 → 智能体 → 提供方」为 ZCode 保存安装包内置入口，版本探测显示 0.18.0。桌面拒绝 `1BAD`，保存了一个合成的专属变量和关闭全局继承的设置。实际回合期间观察到 ZCode 随应用附带的 Electron 通过指定脚本启动 `app-server`，桌面收到精确的测试回复。验收后移除合成变量、恢复全局继承、清除路径覆盖并恢复 Codex Default。CLI 配置段的哈希与测试前一致。
+- PandaCode `src/provider-settings.ts` 在环境变量提交失败时保留草稿。插件的全局和专属变量表单现在等保存成功后再清空输入，错误在对应表单附近显示。在独立预览分别用真实插件 HTTP 路由验证了错误提示、输入保留、修正后保存和移除。
+- 正式桌面验收曾发现清除 Kilo 程序覆盖后，模型选择器还能看到旧程序发现的测试模型。修正后的设置路由会立即移除受影响 CLI 及依赖它的提供方目录，再重新公布宿主模型列表。正在运行的老探测不能写回模型或版本缓存。回归覆盖同一 CLI 的单独及批量发现、CLI 提供方回退、独立远程提供方和版本检测并发。用真实 Kilo 7.8.32 在隔离的插件后端先发现 `local-fixture/local-test`，换路径后发现 `local-fixture/health-507164`，清除路径后两者均未出现在 Kilo 目录。
+- 完全退出空闲的正式桌面，通过 Windows 开始菜单的 **DeepSeek Harness Recovery** 快捷方式直接打开 0.2.1-rc.5，确认原有工作区和会话可见。重载后的选择器起初还能搜索到上次验收的 Kilo 缓存模型。保存另一个 Kilo 启动路径后，旧条目消失，点击 Kilo 分组时发现新目录。清除路径覆盖后，新模型也从选择器和磁盘目录中移除，ZCode 目录保留。正式桌面同时复验 Kilo 专属环境变量校验，错误显示在字段下方，名称和值均保留。关闭表单后检查 CLI 配置段的哈希，与操作前一致。
+- 按 PandaCode `provider_settings.rs::refresh_provider` 和 `refresh_all`，保存、移除 CLI 环境变量或切换全局继承后，清除对应模型目录并通知 DSH 刷新；全局变量更新使各 CLI 的目录失效，直接从 API 端点读取的目录保持独立。失效前发出的探测结果不能重新写入缓存。用隔离配置和真实 OpenCode 验证，设置路由连续保存两套模型目录配置，下一次普通发现只返回当前配置中的测试模型。
+- 安装版 DSH Session 回归覆盖工具运行中收到已交付的插话。两个工具的结果留在原步，最后一个结束后在同一宿主回合开启下一步，先记录用户输入，再输出此前到达的回复与推理。原生流成功结束时会补齐未结算工具，再开启下一步。三组测试均核对插话只记录、投递一次，且只启动一次原生流。对照 PandaCode `providers/steering.rs` 的交付状态和 `src/main.ts::steer` 的用户消息顺序。
+- 独立浏览器预览用全新临时配置重新验证全局变量表单，非法变量名提示后保留输入，修正后能保存与移除。
+- 正式安装的 DSH Desktop 0.2.1-rc.5 使用独立 DSH 数据目录和 Electron 配置，从欢迎页的「添加 API Key → 稍后」进入工作区。用本机调试端口在真实渲染器输入开场，首段回复到达后按 Ctrl+Enter 插话、按 Enter 排队。Claude Code、ZCode、Muse 和 OpenCode 均显示「开场、首段回复、插话、插话回复、排队消息、下一轮回复」。四份 DSH 持久日志都记录两个完成的回合，三个回复分别位于第 1 轮第 1、2 步和第 2 轮第 1 步，三条用户输入各出现一次，并保存原生会话绑定。各 CLI 连接隔离的本地模型端点，三条主对话输入各收到一次。OpenCode 另外在独立原生会话请求标题，原生 SQLite 记录确认三条输入均属于绑定的同一个主会话。本次插话验收使用预设模型。Windows Recovery 快捷方式的启动复核及后续宿主选模覆盖见下文。
+- 工具执行中插话修复后的基线为 1463 项测试，1460 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 135 个文件。Windows 启动器回归按目录列表核对 PATH 的原顺序，适用于所需目录已齐全的宿主环境。
+- 对照 PandaCode `src/model-picker.ts::loadCatalogs` 的逐提供方更新，启动探测在每个新的非空目录准备好时立即通知宿主。回归核对首个目录在下一项探测开始前已公布。隔离正式桌面由宿主 `/model` 从 DeepSeek 默认项切换到实际探测出的 Claude Haiku 4.5 或 Muse Code Default。Muse 无模型缓存启动，首次探测写入目录后重新打开命令弹层即可选中，应用未重启。已打开的宿主弹层保留打开时的目录。两次选择均以真实 CLI、本地模型端点和持久会话绑定验证。
+- Windows 开始菜单 **DeepSeek Harness Recovery** 快捷方式使用隔离 DSH 数据目录启动，确认注册目标进程、窗口句柄及指定的独立 Electron 配置目录。原工作区恢复路径在本轮仅复核启动，既有会话的载入证据见上文。
+
+- **独立架构师紧急消息重启**（`dsh-urgent-restart-0ab2ca4c6d5e4f1fb6e429e14efed7ec/evidence.json`）。隔离安装版 DSH Desktop 0.2.1-rc.5 通过真实渲染器调用面板的 `POST /plugin/dsh-agent-hub/architect/start`。首次请求退出等待后，磁盘保留待审查批次和一封未读紧急消息。真实 Claude worker 用同一稳定键重发后，邮箱仍只有原消息。完全退出 Electron 后以同一隔离配置重开，恢复请求的 `sessionId` 和 `resumeId` 均与重启前保存的原生会话 ID 相同。原生 JSONL 在该会话内先记录一次回执（once-ack），再记录一次审查（once-review）。原邮件被标为已读，审查包含已完成 worker 的结果，待审查批次清空。再次提交只发出普通请求。DSH 数据、Electron 用户数据、Claude 配置和工作目录均位于临时目录，未改动用户设置。推理走本地模拟端点，面板可视按钮及 CSS 样式未纳入本项验收。
+- **宿主选模与本地回合**（`dsh-remaining-picker-{cvek2r,q42Nsr,5Te29q,53mg4A,dX4wqa,3U3LzC}/report.json`）。隔离安装版 Electron 从真实宿主界面选择模型后，用真实 CLI 向本机模拟端点发送请求并收到回复。九个通过项均核对了所选模型、持久化绑定的模型和 CLI 原生会话 ID。Command Code、GLM 和 MiMo 还核对了同一 DSH 会话的 `model/selection` 记录。GLM 和 MiMo 都选 Default，由真实 Claude Code 分别向本机 `/v1/messages` 发送 `glm-5.3` 和 `mimo-v2.6-pro`。这是桌面选模交互及本地协议验收，CSS 外观和上游推理另计。
+
+  | 报告目录后缀 | 通过的本地模型回合 | 其他结果 |
+  |---|---|---|
+  | `cvek2r` | Kilo、Kimi、GitHub Copilot | |
+  | `q42Nsr` | Grok、Cline、Antigravity | Hermes 未找到可选模型条目。 |
+  | `5Te29q` | Command Code | Devin 仅选中 Default 并持久化选择。本轮也记录了 GLM 和 MiMo 的 Default 选择。 |
+  | `53mg4A`、`dX4wqa` | GLM、MiMo | MiMo 在 `53mg4A` 等待回复超时，`dX4wqa` 独立复验完成。 |
+  | `3U3LzC` | | 早期 Hermes 探测在 ACP `session/new` 阶段超时，未发出本地模型请求。 |
+
+- **Hermes 正式桌面复验**（`hermes-desktop-cold-foseSC/report.json`、`native-proof.json` 及桌面截图）。隔离安装版 DSH Desktop 0.2.1-rc.5 使用 Hermes 0.23.4 冷启动，网关自动启动。约 42.54 秒后宿主公布目录，`/model` 选择并持久化 `agent-hub:hermes / custom:agent-hub-fixture`。普通提示通过本机模拟端点约 24.07 秒完成，宿主绑定与 Hermes SQLite 中的 ACP 会话 ID 一致，原生会话记录了原提示以及正常结束的回复。早期偶发超时本轮未复现，原因待确认。
+
+  Harbor 保持仅检测，本机未发现可运行的程序。上游验收仍需 GLM 和 MiMo 各自有效的专用凭据（MiMo 还需有效集群）、已登录的 Devin 环境以验证完整目录、思考档位及推理，以及能产生真实限额事件的账号池以验证实际换号和续接。账号池已有替身协议和临时账号证据，真实限额触发待验。
+
+- **重启后从可视按钮恢复独立架构师**（`dsh-architect-panel-confirm-6ba5e01d433b459ca00aa2e2614ed41d/panel-result.json` 及同目录 `evidence.json`）。空白会话输入区的「团队 → 任务看板 → 架构师 → 继续上次运行」已通过隔离正式安装版 Electron 复验。点击可见按钮后，面板向 `POST /architect/resume` 提交运行 ID。宿主当前目录与原项目不同时，真实 Claude 仍在原项目和同一原生会话先确认紧急消息，再审查后台结果。两项各一次，待审查批次已清空，再次提交普通请求也未重复处理。模型服务运行在本机。
+- 面板按运行 ID 取回目标、项目、团队和模型设置。双击恢复或尝试恢复已被替换的记录会返回 409。旧记录按唯一原生会话匹配已有设置。有多个匹配、团队不可用或原生会话已替换时，恢复会给出错误。对应路由和存储回归覆盖了 20,000 字目标重载及同名运行。
+- **带图插话**。按 PandaCode `main.ts::steerFromComposer` 的附件排队行为，运行中的文本插话通道遇到附件就把整条消息留给普通请求。排在该消息之后的文字也保留顺序。修复前，真实 Claude 收到了图注，模型请求的图块数为零。修复后，同一安装版 DSH AgentLoop、真实 Claude 和本机模型端点再次运行，开场、图文消息和后续排队消息各投递一次。图文请求包含一张与输入逐字节相同的 PNG，另两次均没有附图。此项验证覆盖宿主循环和真实 CLI。
+- **OpenCode、Kilo 的会话启动配置**。两家 CLI 在启动时使用最终生效的内联配置。命名连接优先于 CLI 专属设置，Windows 环境变量按大小写等价处理，运行权限取自宿主会话。真实 OpenCode 1.19.6 和 Kilo 7.8.32 分别通过原生配置检查，验证专属模型和命名连接模型都可选，命名连接里的权限不会覆盖宿主策略。
+- **OpenCode 桌面模型切换**（`dsh-opencode-env-picker-dxdCXM/report.json`）。通过正式设置路由修改专属环境变量后，在隔离安装版 Electron 的宿主 `/model` 中确认旧模型消失，选择新模型并重新打开核对选中状态。真实 OpenCode 向本地端点发出请求，宿主显示预期回复，落盘绑定为 `catalog-audit/after`。修复前该场景能选中新模型，但运行时 CLI 丢失模型配置。设置表单本身的覆盖见 §8.2 第 17 项。
+- 本轮全量测试 1468 项，1465 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 135 个文件。
+- **会话用量上限恢复**。对照原版 `src/usage-limit.ts` 和 `main.ts::continueAfterLimit`，结构化限额导致回合失败且账号池未成功接手时，在当前会话输入区显示上限提示。支持立即继续、切换同一 CLI 的其他命名连接后继续、关闭提示，以及在已知重置时间时勾选自动继续。调度意图保存在插件状态中，恢复提示使用稳定消息 ID，优先于已有的下一轮队列。普通 DSH 会话采用宿主调度。已启用团队或存在后台 worker 本身不会触发原版独立团队调度器的 held 行为。
+- 隔离正式安装版 Electron 使用真实 Codex 0.169.1 和回环模型端点，分别验证未知重置时间时的三种手动操作。关闭提示没有发出请求，切换连接后持久化了新归属。带明确重置时间的独立场景中，勾选自动继续后切到空白会话，完全退出并重开 Electron。宿主日志依次为原请求失败、恢复请求完成、旧队列消息完成。见 `dsh-limit-desktop-F9E4q7/proof.json` 和 `dsh-reset-desktop-DUvb9T/proof.json`。两项均使用本地 429，未消耗真实账号额度。另有定向回归覆盖归档期间到期的任务。归档时限额提示隐藏，调度器跳过该会话并保留用户的自动恢复选择。取消归档后原选择再次可用。插件卸载期间的回归另验证了迟到的事件和维护回调不会覆盖持久记录，也不会再发送恢复提示。
+- **桌面带图插话**。隔离正式安装版 Electron 通过真实编辑器文件输入附加 PNG，Ctrl+Enter 提交图文插话，Enter 将后续文字排队。宿主记录两个回合、三步和一份持久附件，真实 Claude 的本地端点只在图文请求中收到逐字节相同的图片。见 `dsh-image-steer-desktop-sUORqj/proof.json`。
+- 本轮全量测试 1477 项，1474 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 137 个文件。
+- **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
+- **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
+- **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。
+- **Codex 目标控制**（`dsh-goal-controls-desktop-KYa8hM/proof.json`）。正式安装版 Electron 的模型弹层中，在输出期间创建预算为 1400 token 的目标，依次暂停、继续和清除。逐次查询真实 Codex 同一线程的 `thread_goals` 表，状态依次为 active、paused、active，清除后记录消失，前三步预算均为 1400。暂停会结束当前原生回合，面板等宿主确认该回合结束后才允许点击继续。 暂停中的状态由引擎按驱动实例保存。回归测试保持回合未结束，验证提前恢复不会发送给驱动。桌面复验在暂停后关闭并重新打开模型弹层，再恢复和清除目标，同一线程的预算保持 1400（`dsh-goal-controls-desktop-eMuYhC/proof.json`）。
+- **空闲会话的目标正文**。桌面实测在预算留空时，旧版本把目标正文开头的 `--tokens=17` 转为预算并截掉该前缀。修复后，同一原生线程保存完整两行正文、预算为 null，清除成功（`dsh-goal-controls-desktop-bk7y0b/proof.json`）。回归测试另覆盖显式设置预算 500 的情况。
+- **目标编辑与预算**（`dsh-goal-controls-desktop-4papVb/proof.json`）。按原版 `src/command-center.ts::showGoalDialog` 支持多行目标和可留空的正整数预算。正式桌面在输出期间编辑两行目标后，同一原生线程中换行与原预算 1400 均保留；输入 0、1.5 和 9007199254740992 均触发字段校验。清空预算并保存后原生预算为 null，暂停、继续仍保持 null。
+- **上游验收条件**。本机 Devin CLI 状态为未登录，两家专用密钥和 MiMo 有效集群未配置，Claude/Codex 账号池均未启用且无就绪的备用账号。Command Code 的本地桌面选模和一次回复已观察到；该次隔离配置使用合成凭据，未验证供应商账号。官方本地模式及无密钥 BYOK 的独立复核中，ACP 握手成功，`session/new` 要求先登录，真实账号的续接和宿主工具待验。
+
+### 9.1 2026-11-26 凌晨交接基线
+
+驱动和引擎这一侧没有“做到一半”的东西了。这一轮补完的是：
+
+- **对话中途插话**（每种协议一份，做法见 §3.2）：ACP（`src/acp-driver.js`）、Codex（`turn/steer`，`src/codex-appserver-driver.js`）、Pi / omp（`steer` 命令，`src/pi-rpc-driver.js`）、Muse（`turn/steer`）、ZCode（先存着）、Claude 这一支（流式输入）。引擎里是 `startSteerWatch`：200 毫秒看一次 inbox 的 `nextStep`，新消息交给驱动，`delivered` 的记进绑定（最多 32 条），DSH 随后为它开的 step 立即 `finish`。
+- **Claude Code 的流式输入**（`src/claude-driver.js`）：原版 `providers.rs` 的 Claude 运行循环和 `providers/steering.rs` 的 Claude 状态机逐个函数移植（握手、开场提示词、回声、后台 agent 和子 agent 的后台命令的几种等待、`claude_end_idle` 等）。对话回合改走它（引擎的 `startTurn` 在 `liveInput` 下直接交给它），worker 的一次性 argv 不变。GLM / MiMo 走同一份驱动。
+- **Claude 这一支的权限**：对话回合带 `--permission-prompt-tool stdio`，`can_use_tool` 转给 DSH 的审批卡片；计划模式下安全的只读放行（`src/plan-reads.js`）；`AskUserQuestion` 谢绝（§3.3）。
+- **图片**：Claude 这一支的对话回合能带图了（`src/images.js` 里加了它的块，放在流式输入那条 user 消息里），这些路由声明图片输入。
+- **`--include-hook-events`** 由检测器问一次 `--help` 决定（`src/detect.js` `claudeListsHookEvents`，检测结果上的 `hookEvents`），驱动只读答案——没有测试会因此启动一个 CLI。
+- **一个只在插件自己的接线下才出现的问题**：`src/index.js` 给引擎的是包过驱动的 runner，GLM / MiMo 的驱动经它再启动进程时会被改派回自己，于是一轮在自己里面又起了一轮（内层是丢掉了 `extraArgs` 的一次性形式，外层读到的是纯文字）。以前外层靠“最终文本回退”碰巧还能显示回复，但没有流式、工具卡片、用量，也没有权限参数和主导简报；换成流式输入后直接失败。现在驱动启动进程时带 `fromDriver: true`，这样的运行直接交给被包住的 runner（`src/runner-drivers.js`）。`test/harness-drivers.test.mjs` 有一条按插件自己的接线写的测试，`tools/e2e/engine-turn.mjs` 也改成这个接法。
+- **程序的查找与启动**（`src/launch.js`，原版 `providers/launch.rs` 和 `providers.rs` `executable`）：查找目录从只有 PATH 扩到原版的那一串（用户目录下的工具目录、版本管理器的 Node、`%APPDATA%\npm`、WinGet、npm / pnpm 的全局目录……）；随桌面应用打包的 ZCode / Devin；ZCode 的那份跑在 Electron 上；npm 的 `.cmd` shim 直接启动它所在包声明的入口，不再经 cmd.exe（以前带换行的提示词会被截断、`%名字%` 会被展开）；子进程的 PATH 补上这些目录。此前的 cmd.exe 兜底后来已移除（§7 第 6 条）。
+- **Devin 的模型发现**（`src/model-discovery.js` `devinModels`）：照 `devin.rs` `models`，两个进程各开四个空会话、逐个切换模型读它自己的思考档位、用完删掉会话。
+- **每家 CLI 的设置**（`src/harness-settings.js`、`src/routes.js` 的 `/harness-settings*`、`client/client.js` 的 `HarnessSettingsPanel`）：程序路径的覆盖（可以是桌面应用自带的那份）、全局和每家自己的环境变量；运行、模型发现、检测版本都带上。设置页「提供方」下面能改，预览里点过、存过、拒过（非法变量名得到原版那句话）。
+- **实测脚本**：`tools/e2e/engine-turn.mjs` 多了 `--steer [<text>]`、`--steer-after <ms>`、`--approve`。
+
+全量测试 1358 项，1355 通过、0 失败、3 跳过（57 个测试文件）；`npm run check` 116 个文件通过。
+
+还没做的都在 §7 里；和原版的出入集中在 §7 第 2、3、5、6 条。只有你能在桌面端确认的在 §8（第 1–16 条）。
+
+## 10. 后续功能候选
+
+| 优先级 | 原版行为 | 在 DSH 中的落点 |
+| --- | --- | --- |
+| 已实现 | **回合结束后运行项目检查**。原版从项目清单选 `npm test` 或 `cargo check`，只在空闲的普通项目回合后运行。失败时生成一条可编辑、可取消的修复消息，同一次手动发送最多触发一次自动修复。见原版 `src-tauri/src/checks.rs` 和 `src/turn-checks.ts`。 | `src/turn-checks.js` 使用 DSH 的项目权限和原生会话输入队列。桌面实测见 §9。 |
+| 已实现 | **`/btw` 旁路提问**。独立对话只带主会话最近 24 KB 的文字，之后只同步新增内容。见原版 `src/btw.ts` 和 `src/btw-panel.ts`。 | DSH 复用原生会话、斜杠命令和工作区。旁路面板显示文字并支持追问、停止及新建；工具和审批通过「打开完整会话」使用宿主界面。完整会话会显示附加的上下文。 |
+| 已实现 | **编辑已发送的提示并回到发送前**。从该消息前创建一条新会话，预填文字草稿，再用复制的前文启动新的原生 CLI 会话。见原版 `src-tauri/src/conversation_fork.rs::before_message`。 | DSH 从会话头部列出已发送的提示。原生分支保留该边界之前的事件，分支创建时清理继承的待发送队列。早先的入队事件可能仍在诊断日志中，所选消息不进入分支正文或模型请求。 |
+| 优先候选 | **可复用任务流程**。原版从项目及全局 JSON 读取流程，同名时采用项目版本。运行前按提供方公布的斜杠命令和插话能力给出逐步结果。缺少命令时使用替代提示，存在阻断步骤就停止整组入队。`mcp` 是合法声明，当前 Rust 分支直接放行。见 `src-tauri/src/recipes.rs` 与 `src/recipes.ts`。 | 用 DSH 会话队列执行。首次接入应覆盖预检结果、重复提交和中途入队失败。原版将确认步骤转为一条要求模型询问用户的提示。 |
+| 第二候选 | **按回合查看团队改动**。原版保存文件变更、按需读取补丁，并用持久化的父子关系将已结算 worker 的变更归入所属回合。见 `src-tauri/src/turn_changes.rs`、`src-tauri/src/turn_changes/team.rs` 和 `src/turn-changes.ts`。 | 交接时能查到哪个 worker 在哪一轮改了什么。可复用工具日志、文件范围和后台结算记录，需补写入前后快照、文件归属及并发编辑处理。 |
+| 第三候选 | **项目参考图板**。原版按项目管理图像与图注，模型分页检索后按 ID 取图。见 `src-tauri/src/moodboards.rs` 和 `src/moodboards.ts`。 | 可复用图片附件通道及宿主工具桥，让同一项目的多个会话引用同组图片。需补项目级图板存储、缩略图及按 ID 读取图片的工具。 |
+
+原版 Token Saver 会探测并安装外部工具，带来跨平台分发依赖，优先级低于前三项。见原版 `src-tauri/src/token_saver.rs`。

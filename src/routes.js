@@ -1,0 +1,1449 @@
+/** 
+ * Host HTTP surface for the browser half.
+ *
+ * The server is a plain route owner: it never assumes a framework. `serveHttp`
+ * adapts Node's IncomingMessage/ServerResponse to the small request object
+ * `createRouteHandler` consumes, so the same logic is unit-testable without a
+ * socket.
+ */
+import { CATALOG, publicAgent } from './catalog.js';
+import { PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
+import { providerRows } from './providers.js';
+import { modelHealthClear } from './model-health.js';
+import { ROUTING_MODES, availablePool, modelRoutingTierModels, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
+
+export { ROUTE_PREFIX };
+
+const JSON_LIMIT = 64 * 1024;
+const VERSION = '0.1.0';
+
+function result(status, body) {
+  return { status, body };
+}
+
+function fail(status, code, message) {
+  return result(status, { ok: false, error: { code, message } });
+}
+
+function messageOf(error) {
+  if (!error) return 'unknown error';
+  if (typeof error === 'string') return error;
+  return typeof error.message === 'string' && error.message.length > 0
+    ? error.message
+    : String(error);
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** True only for a browser request that claims a different http(s) host. */
+export function isCrossSite({ origin, host } = {}) {
+  if (typeof origin !== 'string' || origin.length === 0) return false;
+  if (origin === 'null' || origin.startsWith('file:')) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return parsed.host !== host;
+  } catch {
+    return false;
+  }
+}
+
+function agentsWith(snapshot) {
+  return CATALOG.map((entry) => publicAgent(entry, snapshot?.[entry.id]));
+}
+
+/** Fields a task write may carry; everything else on a task is internal. */
+const TASK_FIELDS = ['title', 'description', 'agent', 'model', 'providerId', 'approval', 'cwd', 'files', 'worktreeId', 'effort'];
+
+/** Copy only the named fields that the caller actually sent. */
+function pickFields(source, keys) {
+  const picked = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) picked[key] = source[key];
+  }
+  return picked;
+}
+
+/** Best-effort read for the overview: a broken manager must not hide the rest. */
+function attempt(read, fallback) {
+  try {
+    const value = read();
+    return value === undefined || value === null ? fallback : value;
+  } catch {
+    return fallback;
+  }
+}
+
+/** The empty usage snapshot: what /overview shows when usage is unavailable. */
+function emptyUsage() {
+  return { updatedAt: 0, ttlMs: 0, refreshTtlMs: 0, timeoutMs: 0, providers: {} };
+}
+
+/** The zero sub-worker digest: what /overview shows when the roster is unavailable. */
+function emptySubagentDigest() {
+  return { total: 0, running: 0, ready: 0, blocked: 0, done: 0, failed: 0 };
+}
+
+/** The empty release snapshot: what /overview shows when updates are unavailable. */
+function emptyUpdates() {
+  return { checkedAt: 0, agents: {} };
+}
+
+/** Route bound for `POST /updates/check`: a pass that outlives it keeps running. */
+const UPDATES_CHECK_TIMEOUT_MS = 20_000;
+
+/**
+ * Resolve with the promise's settled value, or `null` once `timeoutMs` passes.
+ * The promise itself must already absorb rejections; this only bounds the wait.
+ */
+function bounded(promise, timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref?.();
+    promise.then(finish, () => finish(null));
+  });
+}
+
+/** Sub-workers hang off the architect by default, or off one direct worker. */
+function subagentParent(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : 'architect';
+}
+
+/**
+ * createRouteHandler({ store, detector, runner, tasks, worktrees, approvals,
+ *   models, coordination, subagents, accounts, usage, updates, now }) →
+ *   async ({ method, pathname, query, body, headers }) => { status, body }
+ *
+ * The P5 managers (and the sub-worker roster) are optional: a missing one only
+ * fails its own routes.
+ * `pathname` is relative to ROUTE_PREFIX (serveHttp strips it).
+ */
+export function createRouteHandler({
+  store, detector, runner, secrets, accounts, workers, architect,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind,
+  isConnectionActive = engine?.isActive,
+  now = Date.now,
+  updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
+} = {}) {
+  if (!store || !detector || !runner) throw new Error('createRouteHandler requires store, detector and runner');
+
+  const missing = (label, plural = true) => fail(500, 'INTERNAL', `${label} ${plural ? 'are' : 'is'} unavailable`);
+  const methodNotAllowed = (method) => fail(405, 'METHOD_NOT_ALLOWED', `${method} is not supported`);
+  const idIn = (body) => (typeof body.id === 'string' && body.id.trim().length > 0 ? body.id.trim() : '');
+  const codexPreferenceWrites = new Map();
+  const resumingArchitectRuns = new Set();
+
+  /** `task_controls.rs::preference_gate`: serialize acknowledgement and persistence for each task. */
+  async function saveCodexPreference(sessionId, action, enabled, connectionEpoch) {
+    const model = engine?.codexPreferenceModel?.(sessionId);
+    const preferenceConflict = () => {
+      if ((connections?.contextEpoch?.(sessionId) ?? null) !== connectionEpoch) {
+        return fail(409, 'BUSY', "The task's Codex connection changed. Open its settings again.");
+      }
+      if (engine?.codexPreferenceModel?.(sessionId) !== model) {
+        return fail(409, 'BUSY', "The task's model changed. Open its settings again.");
+      }
+      return null;
+    };
+    const apply = async () => {
+      const conflict = preferenceConflict();
+      if (conflict) return conflict;
+      if ((action === 'plan' || enabled) && !engine?.isActive?.(sessionId)) {
+        const answer = await engine?.codexCheckPreference?.(sessionId, action);
+        const catalogConflict = preferenceConflict();
+        if (catalogConflict) return catalogConflict;
+        if (!answer?.ok) return fail(400, 'INVALID_BODY', answer?.error ?? 'Codex model capabilities are unavailable.');
+      }
+      if (engine?.isActive?.(sessionId)) {
+        const answer = await engine.codexChangeSettings?.(sessionId, action, enabled);
+        const activeConflict = preferenceConflict();
+        if (activeConflict) return activeConflict;
+        if (!answer?.ok) return fail(409, 'BUSY', answer?.error ?? 'The active turn did not accept this setting.');
+      }
+      const records = new Map(Object.entries(store.getSection('codexSettings') ?? {}));
+      const { connectionEpoch: storedEpoch = null, ...existing } = records.get(sessionId) ?? {};
+      const settings = { ...(storedEpoch === connectionEpoch ? existing : {}), [action]: enabled };
+      records.delete(sessionId);
+      records.set(sessionId, connectionEpoch ? { ...settings, connectionEpoch } : settings);
+      if (records.size > 5000) records.delete(records.keys().next().value);
+      store.setSection('codexSettings', Object.fromEntries(records));
+      return result(200, { ok: true, settings });
+    };
+    const previous = codexPreferenceWrites.get(sessionId);
+    const pending = previous ? previous.then(apply, apply) : apply();
+    codexPreferenceWrites.set(sessionId, pending);
+    try {
+      return await pending;
+    } finally {
+      if (codexPreferenceWrites.get(sessionId) === pending) codexPreferenceWrites.delete(sessionId);
+    }
+  }
+
+  /**
+   * The per-harness settings (`src/harness-settings.js`): the program a harness
+   * is taken from, and the environment its processes carry. Each change answers
+   * with the whole configuration; what the settings refuse is said in their words.
+   */
+  function harnessSettingsRoute(pathname, body, method) {
+    if (!harnessSettings) throw missing('harness settings', false);
+    const text = (field) => (typeof body[field] === 'string' ? body[field] : '');
+    const refused = (message) => Object.assign(new Error(message), { code: 'AGENT_HUB_INVALID' });
+    const harness = () => {
+      if (text('provider').length === 0) throw refused('provider is required');
+      return text('provider');
+    };
+    /** One change: the whole configuration answers, or what the settings refused, in their words. */
+    const edit = (change) => Promise.resolve().then(change).then(
+      (configuration) => result(200, { ok: true, configuration }),
+      (error) => {
+        // A name that is not a variable's, a path that is not a program's, one variable too many.
+        if (error?.code === 'AGENT_HUB_INVALID') return fail(400, 'INVALID_BODY', messageOf(error));
+        throw error;
+      },
+    );
+    const writes = ['PUT', 'DELETE'];
+    if (method === 'PUT' && pathname === '/harness-settings/executable') {
+      return edit(async () => {
+        const id = harness();
+        const configuration = await harnessSettings.setExecutable(id, text('path'));
+        models?.invalidateAgents?.(id === 'claude' ? ['claude', 'glm', 'mimo'] : [id]);
+        return configuration;
+      });
+    }
+    // provider_settings.rs::refresh_provider / refresh_all: invalidate launch-dependent
+    // catalogs after saving, including any old probes still running.
+    const refreshEnvironment = (ids, configuration) => {
+      models?.invalidateAgents?.(ids);
+      engine?.refresh?.();
+      return configuration;
+    };
+    if (writes.includes(method) && pathname === '/harness-settings/environment') {
+      return edit(() => {
+        const id = harness();
+        const configuration = method === 'DELETE'
+          ? harnessSettings.removeEnvironmentVariable(id, text('name'))
+          : harnessSettings.setEnvironmentVariable(id, text('name'), text('value'));
+        return refreshEnvironment([id], configuration);
+      });
+    }
+    if (writes.includes(method) && pathname === '/harness-settings/global-environment') {
+      return edit(() => {
+        const configuration = method === 'DELETE'
+          ? harnessSettings.removeGlobalEnvironmentVariable(text('name'))
+          : harnessSettings.setGlobalEnvironmentVariable(text('name'), text('value'));
+        return refreshEnvironment(CATALOG.map(({ id }) => id), configuration);
+      });
+    }
+    if (method === 'PUT' && pathname === '/harness-settings/use-global') {
+      return edit(() => {
+        const id = harness();
+        return refreshEnvironment([id], harnessSettings.setUseGlobalEnvironment(id, body.useGlobal === true));
+      });
+    }
+    if (method === 'PUT' && pathname === '/harness-settings/telemetry') {
+      return edit(() => harnessSettings.setTelemetryOff(body.off));
+    }
+    return methodNotAllowed(method);
+  }
+
+  /** Live, unused approval for one dedupe key (approvals.list is newest first). */
+  function approvedFor(dedupeKey) {
+    const records = approvals?.list?.() ?? [];
+    if (!Array.isArray(records)) return null;
+    return records.find((record) => record
+      && record.status === 'approved'
+      && record.usedAt === null
+      && record.dedupeKey === dedupeKey) ?? null;
+  }
+
+  /**
+   * Run one already-assigned sub-worker row: hand the exact
+   * `runTurn(worker, { task, dependsOn, parentId })` input to the roster's
+   * injected runner and read the row back. The runner settles the row.
+   */
+  async function runSubagentTurn(roster, assigned) {
+    if (typeof roster.runTurn !== 'function') throw new Error('sub-worker turns are unavailable');
+    const input = roster.turnInput(assigned.id);
+    const turn = await roster.runTurn(input.worker, input.args);
+    const row = (attempt(() => roster.roster(assigned.parentId), []) ?? [])
+      .find((item) => item.id === assigned.id) ?? assigned;
+    return { subagent: row, worker: turn ?? null };
+  }
+
+  async function overview(query = new URLSearchParams()) {
+    const snapshot = await detector.snapshot();
+    // Reconcile wait:false task turns before reporting. The worker settles on
+    // its own; without this, a finished turn would stay "in_progress" until a
+    // caller remembered to hit /tasks/sync. sync() is idempotent and only
+    // touches in_progress tasks whose worker is idle/failed/cancelled.
+    if (tasks?.sync && tasks?.list) {
+      try {
+        for (const task of tasks.list({ stage: 'in_progress', limit: 200 })) {
+          try { tasks.sync(task.id); } catch { /* one bad task must not block overview */ }
+        }
+      } catch { /* overview still renders without reconciliation */ }
+    }
+    const state = store.get();
+    const active = state.profiles.find((profile) => profile.id === state.activeProfileId) ?? state.profiles[0];
+    return result(200, {
+      ok: true,
+      plugin: { id: PLUGIN_ID, version: VERSION },
+      host: {
+        platform: process.platform,
+        node: process.version,
+        cwd: process.cwd(),
+        now: now(),
+      },
+      agents: agentsWith(snapshot),
+      defaults: state.defaults,
+      profiles: state.profiles,
+      activeProfileId: state.activeProfileId,
+      // `TeamLibrary.enabled` (profiles.rs:83): false after "Use a single agent".
+      teamEnabled: state.teamEnabled !== false,
+      activeProfile: active,
+      providers: providerRows(state, secrets, snapshot),
+      routing: state.routing,
+      accounts: accounts?.state?.() ?? { accounts: [], active: {}, pools: {}, runs: [] },
+      accountPool: attempt(() => accounts?.snapshot?.(), null),
+      usage: attempt(() => usage?.cached?.(), emptyUsage()),
+      workers: workers?.list?.(30) ?? [],
+      architectRuns: store.listArchitectRuns(10),
+      runs: store.listRuns(20),
+      stats: store.stats(),
+      tasks: attempt(() => tasks?.list({ limit: 100 }), []),
+      worktrees: attempt(() => worktrees?.list(), []),
+      approvals: attempt(() => approvals?.list(), []),
+      pendingApprovals: attempt(() => approvals?.pendingCount(), 0),
+      models: attempt(() => models?.list(), { updatedAt: 0, providers: {}, agents: {} }),
+      // The session engine's provider routes; absent where no `llm` service is.
+      engine: attempt(() => engine?.status?.() ?? null, null),
+      // The cached release snapshot: a broken manager shows zeros, never a 500.
+      updates: attempt(() => updates?.state?.(), emptyUpdates()),
+      coordination: {
+        notes: attempt(() => coordination?.listNotes(), []).slice(0, 20),
+        messages: attempt(() => coordination?.listMessages({ limit: 20 }), []),
+        unread: attempt(() => coordination?.digest('architect'), { unread: 0, latest: null }),
+      },
+      // Sub-workers of the active parent: the architect unless ?parent_id= names
+      // one direct worker. A broken roster shows zeros instead of hiding the page.
+      subagents: attempt(
+        () => subagents.digest(subagentParent(query.get('parent_id'))),
+        emptySubagentDigest(),
+      ),
+    });
+  }
+
+  return async function handle(request = {}) {
+    const method = String(request.method ?? 'GET').toUpperCase();
+    const rawPath = String(request.pathname ?? '/');
+    const pathname = rawPath === '/' ? '/' : `/${rawPath.replace(/^\/+|\/+$/g, '')}`;
+    const body = request.body ?? {};
+    const query = request.query ?? new URLSearchParams();
+
+    try {
+      if (pathname === '/rewind') {
+        if (!rewind) throw missing('edit sent prompt', false);
+        if (method === 'GET') {
+          const before = query.get('before');
+          return result(200, { ok: true, ...await rewind.list(query.get('sessionId'), before === null ? undefined : Number(before)) });
+        }
+        if (method === 'POST') return result(200, { ok: true, ...await rewind.fork(body.sessionId, body.seq) });
+        return methodNotAllowed(method);
+      }
+      if (pathname === '/btw') {
+        if (!btw) throw missing('side conversation', false);
+        if (method === 'GET') return result(200, { ok: true, ...await btw.read(query.get('sessionId'), query.get('messages') === '1') });
+        if (method === 'POST') return result(200, { ok: true, ...await btw.send(body.sessionId, body.question) });
+        if (method === 'PUT') {
+          await btw.stop(body.sessionId);
+          return result(200, { ok: true });
+        }
+        if (method === 'DELETE') {
+          await btw.reset(body.sessionId);
+          return result(200, { ok: true });
+        }
+        return methodNotAllowed(method);
+      }
+      if (pathname === '/task-limit') {
+        if (method !== 'GET' && method !== 'POST') return methodNotAllowed(method);
+        const sessionId = query.get('sessionId');
+        if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 128) {
+          return fail(400, 'INVALID_BODY', 'A session ID is required.');
+        }
+        if (!taskLimits) return missing('task limits');
+        if (method === 'GET') return result(200, { ok: true, limit: await taskLimits.get(sessionId) });
+        if (!isPlainObject(body) || !idIn(body) || !['continue', 'switch', 'dismiss', 'schedule'].includes(body.action)) {
+          return fail(400, 'INVALID_BODY', 'Choose an action for the current limit.');
+        }
+        const fields = ['id', 'action'];
+        if (body.action === 'switch') fields.push('connectionId');
+        if (body.action === 'schedule') fields.push('enabled');
+        if (Object.keys(body).some((key) => !fields.includes(key))) {
+          return fail(400, 'INVALID_BODY', 'Unexpected field for this limit action.');
+        }
+        if (body.action === 'switch' && (typeof body.connectionId !== 'string' || !body.connectionId.trim())) {
+          return fail(400, 'INVALID_BODY', 'Choose a named connection.');
+        }
+        if (body.action === 'schedule' && typeof body.enabled !== 'boolean') {
+          return fail(400, 'INVALID_BODY', 'enabled must be a boolean.');
+        }
+        return result(200, { ok: true, limit: await taskLimits.act(sessionId, body) });
+      }
+      if (pathname === '/private-questions') {
+        if (!engine?.privateQuestions) throw missing('private question form', false);
+        const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
+        if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) return fail(400, 'INVALID_BODY', 'Unknown session.');
+        if (method === 'GET') return result(200, { ok: true, request: engine.privateQuestions.next(sessionId) });
+        if (method !== 'POST') return methodNotAllowed(method);
+        const answer = engine.privateQuestions.reply(sessionId, body.id, body.answers, body.cancelled);
+        return answer.ok ? result(200, { ok: true }) : answer.expired
+          ? fail(409, 'EXPIRED', 'This question is no longer waiting for an answer.')
+          : fail(400, 'INVALID_BODY', 'Answer every question within the allowed limits or cancel the request.');
+      }
+      if (['/connections/login', '/connections/login/code', '/connections/login/cancel'].includes(pathname)) {
+        if (!connections || !connectionPool || !accounts?.namedLogin) throw missing('named connection sign-in', false);
+        const id = method === 'GET' ? query.get('id') : body.id;
+        if (pathname === '/connections/login' && method === 'POST') {
+          const row = id ? connections.list().connections.find((item) => item.id === id) : connections.addAccount(body.provider);
+          if (!row) return fail(404, 'NOT_FOUND', 'Unknown connection.');
+          if (!connectionPool.privateLoginFolder(row)) {
+            return fail(400, 'INVALID_BODY', 'Give this Claude Code or Codex connection its own config folder before signing in.');
+          }
+          const launch = connections.launch(row);
+          const run = await accounts.startLogin(row.provider, {
+            id: row.id, folder: row.configDir,
+            executable: launch.executable ?? harnessSettings?.executableOverride?.(row.provider),
+            env: launch.env,
+            verify: () => connectionPool.savedLogin(row),
+          });
+          return result(200, { ok: true, run, ...connections.list() });
+        }
+        const run = accounts.namedLogin(id);
+        if (pathname === '/connections/login' && method === 'GET') return result(200, { ok: true, run });
+        if (method === 'POST' && run && ['waiting', 'needs-code'].includes(run.state)) {
+          if (pathname === '/connections/login/code') return result(200, { ok: true, run: accounts.submitCode(id, body.code) });
+          if (pathname === '/connections/login/cancel') {
+            accounts.cancel(id);
+            return result(200, { ok: true, run: accounts.namedLogin(id) });
+          }
+        }
+        return fail(409, 'BUSY', 'This connection is not signing in.');
+      }
+      if (['/connections/pool', '/connections/pool/member', '/connections/pool/hold'].includes(pathname)) {
+        if (!connections || !connectionPool) throw missing('connection pool', false);
+        const provider = method === 'GET' ? query.get('provider') : body.provider;
+        if (!['claude', 'codex'].includes(provider)) return fail(400, 'INVALID_BODY', 'Choose Claude Code or Codex.');
+        if (pathname === '/connections/pool' && method === 'PUT' && typeof body.enabled === 'boolean') {
+          connections.setPool(provider, body.enabled);
+        } else if (pathname === '/connections/pool/member' && method === 'PUT'
+          && typeof body.id === 'string' && typeof body.included === 'boolean') {
+          connections.setPoolMember(provider, body.id, body.included);
+        } else if (pathname === '/connections/pool/hold' && method === 'DELETE' && typeof body.id === 'string') {
+          connectionPool.clear(provider, body.id);
+        } else if (pathname !== '/connections/pool' || method !== 'GET') {
+          return methodNotAllowed(method);
+        }
+        return result(200, { ok: true, enabled: connectionPool.enabled(provider), members: connectionPool.status(provider) });
+      }
+      if (['/codex-task-state', '/codex-goal', '/codex-command'].includes(pathname)) {
+        const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
+        if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) {
+          return fail(400, 'INVALID_BODY', 'Unknown task.');
+        }
+        if (pathname === '/codex-task-state' && method === 'GET') {
+          if (!engine?.codexTaskState) throw missing('Codex task state', false);
+          const childId = query.get('childId');
+          if (childId !== null) {
+            const child = engine.codexTaskState(sessionId, childId);
+            return child ? result(200, { ok: true, child }) : fail(404, 'NOT_FOUND', 'Unknown Codex child thread.');
+          }
+          return result(200, { ok: true, ...engine.codexTaskState(sessionId) });
+        }
+        if (pathname === '/codex-goal' && method === 'PUT') {
+          if (!engine?.codexGoalAction) throw missing('Codex goal control', false);
+          const answer = await engine.codexGoalAction(sessionId, body.action, body.objective, body.tokenBudget);
+          return answer.ok ? result(200, answer) : fail(400, 'INVALID_BODY', answer.error);
+        }
+        if (pathname === '/codex-command' && method === 'PUT') {
+          if (!engine?.codexCommand) throw missing('Codex command control', false);
+          const answer = engine.codexCommand(sessionId, body.action, body.instructions);
+          return answer.ok ? result(200, answer) : fail(400, 'INVALID_BODY', answer.error);
+        }
+        return methodNotAllowed(method);
+      }
+      if (pathname === '/codex-settings') {
+        const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
+        if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) {
+          return fail(400, 'INVALID_BODY', 'Unknown task.');
+        }
+        const rows = store.getSection('codexSettings') ?? {};
+        const connectionEpoch = connections?.contextEpoch?.(sessionId) ?? null;
+        const { connectionEpoch: storedEpoch = null, ...saved } = Object.hasOwn(rows, sessionId) ? rows[sessionId] : {};
+        const existing = storedEpoch === connectionEpoch ? saved : {};
+        if (method === 'GET') return result(200, { ok: true, settings: existing });
+        if (method !== 'PUT') return methodNotAllowed(method);
+        if (!['plan', 'fast'].includes(body.action) || typeof body.enabled !== 'boolean') {
+          return fail(400, 'INVALID_BODY', 'Choose a Codex task setting.');
+        }
+        return await saveCodexPreference(sessionId, body.action, body.enabled, connectionEpoch);
+      }
+      if (pathname === '/connections' || pathname === '/connections/assignment') {
+        if (!connections) throw missing('named connections');
+        if (pathname === '/connections' && ['PUT', 'DELETE'].includes(method)
+          && ['waiting', 'needs-code'].includes(accounts?.namedLogin?.(body.id)?.state)) {
+          return fail(409, 'BUSY', 'Finish or cancel sign-in before changing this connection.');
+        }
+        let snapshot;
+        if (pathname === '/connections/assignment' && method === 'PUT') {
+          snapshot = connections.assign(body.sessionId, body.connectionId ?? null, isConnectionActive);
+        } else if (pathname === '/connections' && ['GET', 'HEAD'].includes(method)) {
+          const logins = accounts?.namedLogins?.() ?? [];
+          snapshot = { ...connections.list(), ...(logins.length ? { logins } : {}) };
+        } else if (pathname === '/connections' && method === 'PUT') {
+          snapshot = connections.save(body);
+        } else if (pathname === '/connections' && method === 'DELETE') {
+          snapshot = connections.remove(idIn(body), isConnectionActive);
+        } else {
+          return methodNotAllowed(method);
+        }
+        return result(200, { ok: true, ...snapshot });
+      }
+      if (method === 'GET' || method === 'HEAD') {
+        if (pathname === '/' || pathname === '/overview') return await overview(query);
+        if (pathname === '/profiles') {
+          const state = store.get();
+          return result(200, {
+            ok: true,
+            profiles: state.profiles,
+            activeProfileId: state.activeProfileId,
+            teamEnabled: state.teamEnabled !== false,
+          });
+        }
+        if (pathname === '/providers') {
+          const snapshot = await detector.snapshot();
+          return result(200, { ok: true, providers: providerRows(store.get(), secrets, snapshot) });
+        }
+        if (pathname === '/harness-settings') {
+          if (!harnessSettings) throw missing('harness settings', false);
+          return result(200, { ok: true, configuration: harnessSettings.configuration() });
+        }
+        if (pathname === '/routing') {
+          const state = store.get();
+          return result(200, { ok: true, routing: state.routing, status: routingStatus(state) });
+        }
+        if (pathname === '/routing/exclusions') {
+          // `model_routing_exclusions` (`model_routing.rs:320-323`).
+          return result(200, { ok: true, ...store.getRoutingExclusions() });
+        }
+        if (pathname === '/routing/health') {
+          // `model_health_list` (`model_health.rs:214-217`): the paused models, an outage worked out as asked.
+          return result(200, { ok: true, unhealthy: unhealthyModels(store.get()) });
+        }
+        if (pathname === '/routing/tiers') {
+          // `model_routing_tier_models` (`model_routing.rs:281-291`): the rankable models of the
+          // installed pool; ranks saved under a model's own key move to its card's. Switched-off
+          // models stay out of the list, as the reference's page hides them.
+          const state = store.get();
+          const snapshot = await detector.snapshot();
+          const pool = routingPool({ state, detection: snapshot, secrets });
+          const answer = modelRoutingTierModels(pool, { tiers: store.getRoutingTiers() });
+          if (!answer.ok) return fail(400, 'INVALID_BODY', answer.error);
+          if (answer.json !== null) store.saveRoutingTiers(answer.tiers);
+          // Switched-off and paused models stay out of the list (`model-tiers.ts` `setExclusions` / `setHealth`).
+          const shown = new Set(tierModelsOf(availablePool({ state, detection: snapshot, secrets })).map((model) => model.key));
+          return result(200, { ok: true, tiers: answer.tiers, models: answer.models.filter((model) => shown.has(model.key)) });
+        }
+        if (pathname === '/accounts') {
+          return result(200, {
+            ok: true,
+            ...(accounts?.state?.() ?? { accounts: [], active: {}, pools: {}, runs: [] }),
+            pool: attempt(() => accounts?.snapshot?.(), null),
+          });
+        }
+        if (pathname === '/usage') {
+          if (!usage) return missing('usage', false);
+          return result(200, { ok: true, usage: usage.cached() });
+        }
+        if (pathname === '/updates') {
+          if (!updates) return missing('updates');
+          return result(200, { ok: true, updates: updates.state() });
+        }
+        if (pathname === '/workers') {
+          return result(200, { ok: true, workers: workers?.list?.(30) ?? [] });
+        }
+        if (pathname === '/architect/runs') {
+          return result(200, { ok: true, architectRuns: store.listArchitectRuns(20) });
+        }
+        if (pathname === '/workers/read') {
+          const worker = workers?.read?.(query.get('id') ?? '') ?? null;
+          return worker ? result(200, { ok: true, worker }) : fail(404, 'NOT_FOUND', 'unknown worker');
+        }
+        if (pathname === '/tasks') {
+          if (!tasks) return missing('tasks');
+          const options = {};
+          const stage = query.get('stage');
+          if (stage !== null && stage.trim().length > 0) options.stage = stage.trim();
+          const limit = query.get('limit');
+          if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
+          return result(200, { ok: true, tasks: tasks.list(options) });
+        }
+        if (pathname === '/tasks/read') {
+          if (!tasks) return missing('tasks');
+          const task = tasks.get(String(query.get('id') ?? '').trim());
+          return task ? result(200, { ok: true, task }) : fail(404, 'NOT_FOUND', 'unknown task');
+        }
+        if (pathname === '/worktrees') {
+          if (!worktrees) return missing('worktrees');
+          const options = {};
+          const repo = query.get('repo');
+          if (repo !== null && repo.trim().length > 0) options.repo = repo.trim();
+          return result(200, { ok: true, worktrees: worktrees.list(options) });
+        }
+        if (pathname === '/worktrees/status') {
+          if (!worktrees) return missing('worktrees');
+          const id = String(query.get('id') ?? '').trim();
+          if (!id || !worktrees.get(id)) return fail(404, 'NOT_FOUND', 'unknown worktree');
+          return result(200, { ok: true, status: await worktrees.status(id) });
+        }
+        if (pathname === '/approvals') {
+          if (!approvals) return missing('approvals');
+          const status = query.get('status');
+          const options = status !== null && status.trim().length > 0 ? { status: status.trim() } : {};
+          return result(200, {
+            ok: true,
+            approvals: approvals.list(options),
+            pending: approvals.pendingCount(),
+          });
+        }
+        if (pathname === '/models') {
+          if (!models) return missing('model discovery', false);
+          return result(200, { ok: true, catalog: models.list() });
+        }
+        if (pathname === '/engine') {
+          return result(200, { ok: true, engine: engine?.status?.() ?? null });
+        }
+        if (pathname === '/coordination/notes') {
+          if (!coordination) return missing('coordination', false);
+          return result(200, { ok: true, notes: coordination.listNotes() });
+        }
+        if (pathname === '/coordination/messages') {
+          if (!coordination) return missing('coordination', false);
+          const options = {};
+          const to = query.get('to');
+          if (to !== null && to.trim().length > 0) options.to = to.trim();
+          const limit = query.get('limit');
+          if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
+          return result(200, { ok: true, messages: coordination.listMessages(options) });
+        }
+        if (pathname === '/subagents') {
+          if (!subagents) return missing('sub-agents');
+          const parentId = subagentParent(query.get('parent_id'));
+          return result(200, {
+            ok: true,
+            parentId,
+            subagents: subagents.roster(parentId),
+            digest: subagents.digest(parentId),
+          });
+        }
+        if (pathname === '/runs') {
+          return result(200, { ok: true, runs: store.listRuns(query.get('limit') ?? 20) });
+        }
+        if (pathname === '/health') {
+          return result(200, {
+            ok: true,
+            version: VERSION,
+            stateFile: store.file,
+            agents: CATALOG.length,
+            runnable: CATALOG.filter((entry) => entry.adapter).length,
+          });
+        }
+        return fail(404, 'NOT_FOUND', `unknown route ${pathname}`);
+      }
+
+      if (method !== 'POST' && method !== 'PUT' && method !== 'DELETE') {
+        return fail(405, 'METHOD_NOT_ALLOWED', `${method} is not supported`);
+      }
+      if (!isPlainObject(body)) return fail(400, 'INVALID_BODY', 'JSON body must be an object');
+
+      if (pathname === '/refresh') {
+        const snapshot = await detector.snapshot({ force: true });
+        return result(200, { ok: true, agents: agentsWith(snapshot) });
+      }
+
+      if (pathname === '/defaults') {
+        const defaults = store.setDefaults(body);
+        return result(200, { ok: true, defaults });
+      }
+
+      if (pathname === '/check-updates') {
+        const ids = Array.isArray(body.ids) ? body.ids : undefined;
+        // Fill the install cache first so rows without an npm feed still show
+        // their real installed state after the update pass.
+        await detector.snapshot();
+        const snapshot = await detector.checkUpdates({ force: true, ids });
+        return result(200, { ok: true, agents: agentsWith(snapshot) });
+      }
+
+      /**
+       * Saving setups is the reference's `architect_configure` + `remember`
+       * (profiles.rs:248-275): the setup that is applied turns the team on,
+       * and `teamEnabled: false` turns it off and keeps every setup.
+       */
+      if (pathname === '/profiles') {
+        if (!Array.isArray(body.profiles)) return fail(400, 'INVALID_BODY', 'profiles must be an array');
+        if (body.teamEnabled !== undefined && typeof body.teamEnabled !== 'boolean') {
+          return fail(400, 'INVALID_BODY', 'teamEnabled must be a boolean');
+        }
+        const state = store.saveProfiles(body.profiles, body.activeProfileId, body.teamEnabled);
+        return result(200, {
+          ok: true,
+          profiles: state.profiles,
+          activeProfileId: state.activeProfileId,
+          teamEnabled: state.teamEnabled,
+        });
+      }
+
+      /**
+       * Picking a named agent team in the model picker applies it (main.ts
+       * `onTeamSelect` -> `architect_configure` with the profile's setup and
+       * id -> `remember`, profiles.rs:248-275): it becomes the active setup
+       * and the team turns on.
+       */
+      if (pathname === '/profiles/activate') {
+        if (typeof body.id !== 'string' || body.id.trim().length === 0) {
+          return fail(400, 'INVALID_BODY', 'id is required');
+        }
+        store.activateProfile(body.id.trim());
+        const state = store.get();
+        return result(200, {
+          ok: true,
+          profiles: state.profiles,
+          activeProfileId: state.activeProfileId,
+          activeProfile: state.profiles.find((profile) => profile.id === state.activeProfileId) ?? null,
+          teamEnabled: state.teamEnabled,
+        });
+      }
+
+      /**
+       * The app-wide lead guidance (`architect_set_lead_guidance`,
+       * profiles.rs:337-376): every team that sets none follows it. Blank or
+       * absent clears it; a NUL byte is refused and nothing is written.
+       */
+      if (pathname === '/lead-guidance') {
+        if (body.guidance !== undefined && body.guidance !== null && typeof body.guidance !== 'string') {
+          return fail(400, 'INVALID_BODY', 'guidance must be a string or null');
+        }
+        const defaults = store.setDefaults({ leadGuidance: body.guidance ?? null });
+        return result(200, { ok: true, leadGuidance: defaults.leadGuidance ?? '', defaults });
+      }
+
+      if (pathname === '/runs/cancel') {
+        if (typeof body.id !== 'string' || body.id.length === 0) {
+          return fail(400, 'INVALID_BODY', 'id is required');
+        }
+        const cancelled = runner.cancel(body.id);
+        return result(200, { ok: true, cancelled });
+      }
+
+      if (pathname === '/providers') {
+        if (!Array.isArray(body.providers)) return fail(400, 'INVALID_BODY', 'providers must be an array');
+        store.saveProviders(body.providers);
+        const snapshot = await detector.snapshot();
+        return result(200, { ok: true, providers: providerRows(store.get(), secrets, snapshot) });
+      }
+
+      if (pathname === '/providers/key') {
+        const state = store.get();
+        const provider = state.providers.find((item) => item.id === body.id);
+        if (!provider) return fail(404, 'NOT_FOUND', 'unknown provider');
+        if (method === 'DELETE') {
+          secrets.remove(provider.keyEnv);
+        } else {
+          if (typeof body.key !== 'string' || body.key.trim().length === 0) {
+            return fail(400, 'INVALID_BODY', 'key is required');
+          }
+          if (body.key.length > 16_384) return fail(400, 'INVALID_BODY', 'key is too long');
+          secrets.set(provider.keyEnv, body.key.trim());
+        }
+        const snapshot = await detector.snapshot();
+        return result(200, { ok: true, providers: providerRows(store.get(), secrets, snapshot) });
+      }
+
+      if (pathname.startsWith('/harness-settings')) {
+        const answer = await harnessSettingsRoute(pathname, body, method);
+        // Where a program is taken from has changed: what was found follows.
+        if (pathname === '/harness-settings/executable' && answer.status === 200) {
+          await detector.snapshot();
+          engine?.refresh?.();
+        }
+        return answer;
+      }
+
+      // `model_routing_configure` (`model_routing.rs:798-817`): each field left out keeps the stored one.
+      if (pathname === '/routing') {
+        const patch = isPlainObject(body.routing) ? body.routing : body;
+        const minimum = patch.minP ?? patch.minSuccess;
+        if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean') {
+          return fail(400, 'INVALID_BODY', 'enabled must be a boolean');
+        }
+        if (patch.mode !== undefined && !ROUTING_MODES.includes(patch.mode) && !['cheap', 'best'].includes(patch.mode)) {
+          return fail(400, 'INVALID_BODY', `mode must be one of ${ROUTING_MODES.join(', ')}`);
+        }
+        if (minimum !== undefined && minimum !== null && typeof minimum !== 'number') {
+          return fail(400, 'INVALID_BODY', 'Minimum chance of success must be a number.');
+        }
+        if (minimum !== undefined && minimum !== null && !Number.isFinite(minimum)) {
+          return fail(400, 'INVALID_BODY', 'Minimum chance of success must be a number.');
+        }
+        const routing = store.saveRouting(patch);
+        return result(200, { ok: true, routing, status: routingStatus(store.get()) });
+      }
+
+      // `model_routing_set_exclusions` (`model_routing.rs:325-333`): a list that breaks a rule is refused.
+      if (pathname === '/routing/exclusions' && method === 'PUT') {
+        try {
+          return result(200, { ok: true, ...store.saveRoutingExclusions(body) });
+        } catch (error) {
+          return fail(400, 'INVALID_BODY', messageOf(error));
+        }
+      }
+
+      // `model_health_clear` (`model_health.rs:219-225`): one model, one harness, or everything; answers the list after.
+      if (pathname === '/routing/health/clear' && method === 'POST') {
+        for (const [name, value] of [['provider', body.provider], ['model', body.model]]) {
+          if (value !== undefined && value !== null && typeof value !== 'string') {
+            return fail(400, 'INVALID_BODY', `${name} must be a string or null`);
+          }
+        }
+        const cleared = modelHealthClear(store.getModelHealth(), body.provider ?? null, body.model ?? null);
+        store.saveModelHealth(cleared.registry);
+        return result(200, { ok: true, unhealthy: cleared.list });
+      }
+
+      // `model_routing_set_tiers` (`model_routing.rs:213-221`).
+      if (pathname === '/routing/tiers' && method === 'PUT') {
+        if (!isPlainObject(body.tiers)) return fail(400, 'INVALID_BODY', 'tiers must be an object of tier keys to S, A, B, C or D');
+        try {
+          return result(200, { ok: true, tiers: store.saveRoutingTiers(body.tiers) });
+        } catch (error) {
+          return fail(400, 'INVALID_BODY', messageOf(error));
+        }
+      }
+
+      if (pathname === '/accounts') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (method === 'DELETE') {
+          accounts.remove(body.id);
+          return result(200, { ok: true, ...accounts.state() });
+        }
+        return fail(404, 'NOT_FOUND', 'use /accounts/import, /accounts/login or /accounts/active');
+      }
+
+      if (pathname === '/accounts/import') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof body.provider !== 'string') return fail(400, 'INVALID_BODY', 'provider is required');
+        const state = typeof body.home === 'string' && body.home.trim().length > 0
+          ? accounts.importFolder(body.provider, body.home)
+          : accounts.importNative(body.provider);
+        return result(200, { ok: true, ...state });
+      }
+
+      if (pathname === '/accounts/login') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof body.provider !== 'string') return fail(400, 'INVALID_BODY', 'provider is required');
+        const run = await accounts.startLogin(body.provider);
+        return result(200, { ok: true, run, ...accounts.state() });
+      }
+
+      if (pathname === '/accounts/login/code') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof body.id !== 'string' || typeof body.code !== 'string') {
+          return fail(400, 'INVALID_BODY', 'id and code are required');
+        }
+        const run = accounts.submitCode(body.id, body.code);
+        return result(200, { ok: true, run, ...accounts.state() });
+      }
+
+      if (pathname === '/accounts/login/cancel') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof body.id !== 'string') return fail(400, 'INVALID_BODY', 'id is required');
+        return result(200, { ok: true, ...accounts.cancel(body.id) });
+      }
+
+      if (pathname === '/accounts/active') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof body.provider !== 'string') return fail(400, 'INVALID_BODY', 'provider is required');
+        return result(200, { ok: true, ...accounts.select(body.provider, body.id ?? null) });
+      }
+
+      if (pathname === '/accounts/pool') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof body.provider !== 'string') return fail(400, 'INVALID_BODY', 'provider is required');
+        return result(200, { ok: true, ...accounts.pool(body.provider, body.enabled) });
+      }
+
+      if (pathname === '/accounts/enabled') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof accounts.setEnabled !== 'function') return fail(500, 'INTERNAL', 'account inclusion is unavailable');
+        if (typeof body.id !== 'string' || body.id.length === 0) return fail(400, 'INVALID_BODY', 'id is required');
+        return result(200, { ok: true, ...accounts.setEnabled(body.provider ?? null, body.id, body.enabled !== false) });
+      }
+
+      if (pathname === '/accounts/rotate') {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof accounts.rotate !== 'function') return fail(500, 'INTERNAL', 'account rotation is unavailable');
+        if (typeof body.provider !== 'string') return fail(400, 'INVALID_BODY', 'provider is required');
+        const resetsAt = body.resets_at !== undefined ? body.resets_at : body.resetsAt;
+        const rotated = accounts.rotate(body.provider, {
+          current: typeof body.current === 'string' ? body.current : undefined,
+          hold: body.hold === true,
+          resetsAt: Number.isFinite(resetsAt) ? resetsAt : null,
+          window: typeof body.window === 'string' ? body.window : null,
+          reason: typeof body.reason === 'string' ? body.reason.slice(0, 200) : '',
+        });
+        return result(200, { ok: true, rotated, ...accounts.state() });
+      }
+
+      const useMatch = /^\/accounts\/([^/]+)\/use$/.exec(pathname);
+      if (useMatch) {
+        if (!accounts) return fail(500, 'INTERNAL', 'accounts are unavailable');
+        if (typeof accounts.use !== 'function') return fail(500, 'INTERNAL', 'account selection is unavailable');
+        let id = useMatch[1];
+        try { id = decodeURIComponent(id); } catch { /* keep the raw segment */ }
+        return result(200, { ok: true, ...accounts.use(id) });
+      }
+
+      if (pathname === '/usage/refresh') {
+        if (!usage) return missing('usage', false);
+        const requested = Array.isArray(body.providers)
+          ? body.providers.filter((id) => typeof id === 'string').slice(0, 16)
+          : undefined;
+        const snapshot = await usage.snapshot({ refresh: true, force: body.force === true, providers: requested });
+        return result(200, { ok: true, usage: snapshot });
+      }
+
+      if (pathname === '/updates/check') {
+        if (!updates) return missing('updates');
+        if (method !== 'POST') return methodNotAllowed(method);
+        const force = body.force === true;
+        // The manager coalesces passes and never throws; this guard only keeps a
+        // slow vendor feed from holding the request open (it keeps running).
+        const guarded = Promise.resolve()
+          .then(() => updates.check({ force }))
+          .then((value) => ({ value }), (error) => ({ error }));
+        const settled = await bounded(guarded, updatesCheckTimeoutMs);
+        if (!settled) {
+          return result(200, {
+            ok: true,
+            updates: attempt(() => updates.state(), emptyUpdates()),
+            pending: true,
+          });
+        }
+        if (settled.error) return fail(500, 'INTERNAL', messageOf(settled.error));
+        return result(200, {
+          ok: true,
+          updates: settled.value ?? attempt(() => updates.state(), emptyUpdates()),
+        });
+      }
+
+      if (pathname === '/updates/install') {
+        if (!updates) return missing('updates');
+        if (method !== 'POST') return methodNotAllowed(method);
+        const agentId = typeof body.agent_id === 'string' ? body.agent_id.trim() : '';
+        if (agentId.length === 0) return fail(400, 'INVALID_BODY', 'agent_id is required');
+        // `install()` answers with its own { ok, from, to, commands, error };
+        // a throw is the manager breaking, and the outer catch makes it a 500.
+        const outcome = await updates.install(agentId);
+        return result(200, { ok: true, result: outcome });
+      }
+
+      if (pathname === '/tasks') {
+        if (!tasks) return missing('tasks');
+        if (method === 'DELETE') {
+          const id = idIn(body);
+          if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+          return result(200, { ok: true, removed: tasks.remove(id) });
+        }
+        if (method === 'PUT') {
+          const id = idIn(body);
+          if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+          const task = tasks.update(id, pickFields(body, TASK_FIELDS));
+          return task ? result(200, { ok: true, task }) : fail(404, 'NOT_FOUND', 'unknown task');
+        }
+        if (method !== 'POST') return methodNotAllowed(method);
+        const task = tasks.create(pickFields(body, TASK_FIELDS));
+        return result(200, { ok: true, task });
+      }
+
+      if (pathname === '/tasks/start') {
+        if (!tasks) return missing('tasks');
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        const task = tasks.get(id);
+        if (!task) return fail(404, 'NOT_FOUND', 'unknown task');
+        // A full-access task is a real gate: nothing starts until a user has
+        // approved (and the approval is redeemed exactly once).
+        if (task.approval === 'full') {
+          if (!approvals) return missing('approvals');
+          const dedupeKey = `task:${task.id}:full`;
+          const approved = approvedFor(dedupeKey);
+          if (!approved) {
+            const pendingApproval = approvals.request({
+              kind: 'task.full',
+              summary: `Full-access task: ${task.title ?? task.id}`.slice(0, 200),
+              dedupeKey,
+              meta: { taskId: task.id },
+            });
+            return result(200, { ok: true, task, pendingApproval });
+          }
+          approvals.consume(approved.id);
+        }
+        const options = {};
+        if (typeof body.wait === 'boolean') options.wait = body.wait;
+        if (body.timeout_seconds !== undefined) options.timeoutSeconds = body.timeout_seconds;
+        const started = await tasks.start(task.id, options);
+        return result(200, { ok: true, task: started });
+      }
+
+      if (
+        pathname === '/tasks/sync'
+        || pathname === '/tasks/settle'
+        || pathname === '/tasks/reopen'
+        || pathname === '/tasks/stop'
+      ) {
+        if (!tasks) return missing('tasks');
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        if (!tasks.get(id)) return fail(404, 'NOT_FOUND', 'unknown task');
+        const action = pathname.slice('/tasks/'.length);
+        const task = action === 'sync' ? tasks.sync(id) : tasks[action](id);
+        return task ? result(200, { ok: true, task }) : fail(404, 'NOT_FOUND', 'unknown task');
+      }
+
+      if (pathname === '/worktrees') {
+        if (!worktrees) return missing('worktrees');
+        if (method !== 'POST') return methodNotAllowed(method);
+        const worktree = await worktrees.create({
+          repo: body.repo,
+          name: body.name,
+          startPoint: body.start_point,
+          taskId: body.task_id,
+        });
+        return result(200, { ok: true, worktree });
+      }
+
+      if (pathname === '/worktrees/remove') {
+        if (!worktrees) return missing('worktrees');
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        const worktree = worktrees.get(id);
+        if (!worktree) return fail(404, 'NOT_FOUND', 'unknown worktree');
+        const force = body.force === true;
+        // Forcing a dirty checkout is destructive, so it is gated the same way.
+        if (force) {
+          if (!approvals) return missing('approvals');
+          const dedupeKey = `worktree:${worktree.id}:force`;
+          const approved = approvedFor(dedupeKey);
+          if (!approved) {
+            const pendingApproval = approvals.request({
+              kind: 'worktree.force-remove',
+              summary: `Force remove worktree: ${worktree.branch ?? worktree.id}`.slice(0, 200),
+              dedupeKey,
+              meta: { worktreeId: worktree.id },
+            });
+            return result(200, { ok: true, result: null, pendingApproval });
+          }
+          approvals.consume(approved.id);
+        }
+        const removed = await worktrees.remove({
+          id: worktree.id,
+          force,
+          deleteBranch: body.delete_branch === true,
+        });
+        return result(200, { ok: true, result: removed });
+      }
+
+      if (pathname === '/worktrees/prune') {
+        if (!worktrees) return missing('worktrees');
+        return result(200, { ok: true, result: await worktrees.prune(body.repo) });
+      }
+
+      if (pathname === '/approvals') {
+        if (!approvals) return missing('approvals');
+        if (method !== 'POST') return methodNotAllowed(method);
+        const approval = approvals.request({
+          kind: body.kind,
+          summary: body.summary,
+          detail: body.detail,
+          meta: body.meta,
+          dedupeKey: body.dedupe_key,
+          ttlMs: body.ttl_ms,
+        });
+        return result(200, { ok: true, approval });
+      }
+
+      if (pathname === '/approvals/decide') {
+        if (!approvals) return missing('approvals');
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        const by = typeof body.by === 'string' && body.by.trim().length > 0 ? body.by.trim() : 'user';
+        return result(200, { ok: true, approval: approvals.decide(id, body.decision, by) });
+      }
+
+      if (pathname === '/models/discover') {
+        if (!models) return missing('model discovery', false);
+        const force = body.force === true;
+        let discovered;
+        if (typeof body.provider_id === 'string' && body.provider_id.trim().length > 0) {
+          discovered = await models.discoverProvider(body.provider_id.trim(), { force });
+        } else if (typeof body.agent_id === 'string' && body.agent_id.trim().length > 0) {
+          discovered = await models.discoverAgent(body.agent_id.trim(), { force });
+          engine?.refresh?.();
+        } else {
+          discovered = await models.discoverAll({ force });
+          engine?.refresh?.();
+        }
+        return result(200, { ok: true, result: discovered, catalog: models.list() });
+      }
+
+      if (pathname === '/coordination/notes') {
+        if (!coordination) return missing('coordination', false);
+        if (method === 'DELETE') {
+          if (typeof body.key !== 'string' || body.key.trim().length === 0) {
+            return fail(400, 'INVALID_BODY', 'key is required');
+          }
+          coordination.deleteNote(body.key.trim());
+          return result(200, { ok: true, notes: coordination.listNotes() });
+        }
+        if (method !== 'POST') return methodNotAllowed(method);
+        coordination.setNote(body.key, body.value);
+        return result(200, { ok: true, notes: coordination.listNotes() });
+      }
+
+      if (pathname === '/coordination/messages') {
+        if (!coordination) return missing('coordination', false);
+        if (method !== 'POST') return methodNotAllowed(method);
+        const input = {
+          from: body.from,
+          to: body.to,
+          text: body.text,
+          replyTo: body.reply_to,
+          key: body.key,
+          urgent: body.urgent,
+        };
+        const sessionId = typeof body.session_id === 'string' && body.session_id.length ? body.session_id : null;
+        const saved = sendTeamMessage ? sendTeamMessage(input, { userAction: true, agent: { session: { id: sessionId } } })
+          : input.key === undefined && input.urgent !== true ? { message: coordination.send(input) }
+            : coordination.sendTracked(input, { scope: sessionId ? `session:${sessionId}` : undefined });
+        return result(200, { ok: true, ...saved });
+      }
+
+      if (pathname === '/coordination/messages/read') {
+        if (!coordination) return missing('coordination', false);
+        const answer = coordination.readMailbox({
+          agent: body.agent,
+          cursor: body.cursor,
+          limit: body.limit,
+        });
+        return result(200, { ok: true, ...answer });
+      }
+
+      if (pathname === '/coordination/checkpoint') {
+        if (!coordination) return missing('coordination', false);
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        const checkpoint = coordination.checkpoint(id, {
+          summary: body.summary,
+          next: body.next,
+          blocker: body.blocker,
+        });
+        return result(200, { ok: true, checkpoint });
+      }
+
+      if (pathname === '/subagents') {
+        if (!subagents) return missing('sub-agents');
+        if (method !== 'POST') return methodNotAllowed(method);
+        const parentId = subagentParent(body.parent_id ?? body.parentId);
+        const subagent = subagents.spawn(parentId, {
+          id: body.id,
+          name: body.name,
+          agent: body.agent,
+          model: body.model,
+          effort: body.effort,
+          providerId: body.provider_id ?? body.providerId,
+          dependsOn: body.depends_on ?? body.dependsOn,
+        });
+        return result(200, { ok: true, subagent, digest: subagents.digest(parentId) });
+      }
+
+      if (pathname === '/subagents/next') {
+        if (!subagents) return missing('sub-agents');
+        if (method !== 'POST') return methodNotAllowed(method);
+        const parentId = subagentParent(body.parent_id ?? body.parentId);
+        const ready = subagents.nextReady(parentId, { automatic: false });
+        if (!ready) return result(200, { ok: true, subagent: null, worker: null, digest: subagents.digest(parentId) });
+        if (typeof subagents.runTurn !== 'function') return fail(500, 'INTERNAL', 'sub-worker turns are unavailable');
+        // `assign` owns the validation (a blank task is its error, not ours).
+        const assigned = subagents.assign(ready.id, body.task === undefined ? ready.task : body.task);
+        if (body.wait === false) {
+          // The runner settles the row on its own (done/failed); the browser polls.
+          void runSubagentTurn(subagents, assigned).catch(() => {});
+          return result(200, { ok: true, subagent: assigned, worker: null, pending: true });
+        }
+        try {
+          const started = await runSubagentTurn(subagents, assigned);
+          return result(200, { ok: true, ...started });
+        } catch (error) {
+          // The runner already settled the row as failed; report why.
+          const row = (attempt(() => subagents.roster(assigned.parentId), []) ?? [])
+            .find((item) => item.id === assigned.id) ?? assigned;
+          return result(200, { ok: true, subagent: row, worker: null, error: messageOf(error) });
+        }
+      }
+
+      const subagentAction = /^\/subagents\/([^/]+)\/(assign|checkpoint|complete|cancel)$/.exec(pathname);
+      if (subagentAction) {
+        if (!subagents) return missing('sub-agents');
+        if (method !== 'POST') return methodNotAllowed(method);
+        let id = subagentAction[1];
+        try { id = decodeURIComponent(id); } catch { /* keep the raw segment */ }
+        const action = subagentAction[2];
+        if (['assign', 'complete'].includes(action) && subagents.roster().some((row) => row.id === id && row.automatic)) {
+          return fail(409, 'BUSY', 'The scheduler manages this assignment.');
+        }
+        if (action === 'assign') return result(200, { ok: true, subagent: subagents.assign(id, body.task) });
+        if (action === 'checkpoint') {
+          const subagent = subagents.checkpoint(id, {
+            summary: body.summary,
+            nextSteps: body.next_steps ?? body.nextSteps ?? body.next,
+            blocker: body.blocker,
+          });
+          return result(200, { ok: true, subagent });
+        }
+        if (action === 'complete') {
+          return result(200, { ok: true, subagent: subagents.complete(id, { ok: body.ok }) });
+        }
+        const subagent = subagents.cancel(id, { reason: body.reason });
+        if (subagent.automatic) subagentScheduler?.cancelChild(id);
+        return result(200, { ok: true, subagent });
+      }
+
+      if (pathname === '/workers/followup') {
+        if (!workers) return fail(500, 'INTERNAL', 'workers are unavailable');
+        if (typeof body.id !== 'string' || typeof body.prompt !== 'string') {
+          return fail(400, 'INVALID_BODY', 'id and prompt are required');
+        }
+        const worker = await workers.followup({
+          id: body.id,
+          prompt: body.prompt,
+          wait: body.wait === true,
+          timeoutSeconds: body.timeout_seconds,
+        });
+        return result(200, { ok: true, worker });
+      }
+
+      if (pathname === '/workers/cancel') {
+        if (!workers) return fail(500, 'INTERNAL', 'workers are unavailable');
+        if (typeof body.id !== 'string') return fail(400, 'INVALID_BODY', 'id is required');
+        return result(200, { ok: true, worker: workers.cancel(body.id) });
+      }
+
+      if (pathname === '/architect/resume') {
+        if (method !== 'POST') return methodNotAllowed(method);
+        if (!architect) return fail(500, 'INTERNAL', 'external architect is unavailable');
+        if (typeof body.id !== 'string' || !body.id) return fail(400, 'INVALID_BODY', 'architect run id is required');
+        const latest = store.listArchitectRuns(1)[0];
+        if (!latest || latest.id !== body.id || latest.status === 'running'
+          || !(latest.paused || latest.silent || latest.status === 'failed') || resumingArchitectRuns.has(latest.id)) {
+          return fail(409, 'CONFLICT', 'This architect run is no longer available to resume. Refresh the panel.');
+        }
+        resumingArchitectRuns.add(latest.id);
+        try {
+          const answer = await architect.start({
+            goal: latest.goal, agent: latest.agent, model: latest.model, cwd: latest.cwd, force: true,
+          }, latest);
+          store.recordArchitectRun({ ...answer, goal: latest.goal });
+          return result(200, { ok: true, architect: answer });
+        } finally {
+          resumingArchitectRuns.delete(latest.id);
+        }
+      }
+
+      if (pathname === '/architect/start') {
+        if (!architect) return fail(500, 'INTERNAL', 'external architect is unavailable');
+        if (typeof body.goal !== 'string' || body.goal.trim().length === 0) {
+          return fail(400, 'INVALID_BODY', 'goal is required');
+        }
+        // The harness, model, effort and provider the caller names win; what it
+        // leaves out comes from the setup's architect (architect.js `start`).
+        const answer = await architect.start({
+          goal: body.goal,
+          agent: body.agent,
+          profileId: body.profile_id ?? body.profileId,
+          model: body.model,
+          effort: body.effort,
+          providerId: body.providerId ?? body.provider_id,
+          force: body.force === true,
+          cwd: body.cwd,
+          timeout_seconds: body.timeout_seconds,
+        });
+        store.recordArchitectRun({ ...answer, goal: body.goal });
+        return result(200, { ok: true, architect: answer });
+      }
+
+      // `model_routing_route` (`model_routing.rs:855-869`): the Settings preview, on the same
+      // context a team dispatch gets. Its own refusals come back as they are; routing off is
+      // the reference's own error and says `off`.
+      if (pathname === '/route' && method === 'POST') {
+        if (body.failed !== undefined && !Array.isArray(body.failed)) {
+          return fail(400, 'INVALID_BODY', 'failed must be an array of { provider, model }');
+        }
+        const snapshot = await detector.snapshot();
+        const route = routeTask({
+          state: store.get(),
+          text: typeof body.text === 'string' ? body.text : '',
+          files: Array.isArray(body.files) ? body.files.length : Number(body.files) || 0,
+          failed: body.failed,
+          detection: snapshot,
+          secrets,
+          mode: body.mode,
+        });
+        if (!route.ok && !route.off) return fail(400, 'INVALID_BODY', route.error);
+        return result(route.ok ? 200 : 400, route);
+      }
+
+      return fail(404, 'NOT_FOUND', `unknown route ${pathname}`);
+    } catch (error) {
+      if (error?.code === 'AGENT_HUB_CONFLICT') return fail(409, 'CONFLICT', messageOf(error));
+      const code = typeof error?.code === 'string' && error.code.startsWith('AGENT_HUB')
+        ? 'INVALID_BODY'
+        : 'INTERNAL';
+      return fail(code === 'INVALID_BODY' ? 400 : 500, code, messageOf(error));
+    }
+  };
+}
+
+/** Read at most JSON_LIMIT bytes and parse one JSON object. */
+export function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let settled = false;
+    const chunks = [];
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      size += buffer.length;
+      if (size > JSON_LIMIT) {
+        const error = new Error('request body is too large');
+        error.status = 413;
+        error.code = 'BODY_TOO_LARGE';
+        done(reject, error);
+        try { req.resume?.(); } catch { /* ignore */ }
+        return;
+      }
+      chunks.push(buffer);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (text.length === 0) {
+        done(resolve, {});
+        return;
+      }
+      try {
+        const value = JSON.parse(text);
+        if (!isPlainObject(value)) {
+          const error = new Error('JSON body must be an object');
+          error.status = 400;
+          error.code = 'INVALID_BODY';
+          done(reject, error);
+          return;
+        }
+        done(resolve, value);
+      } catch {
+        const error = new Error('invalid JSON body');
+        error.status = 400;
+        error.code = 'INVALID_BODY';
+        done(reject, error);
+      }
+    });
+    req.on('error', (error) => done(reject, error));
+  });
+}
+
+function sendJson(res, status, body) {
+  const payload = JSON.stringify(body ?? { ok: false });
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+/**
+ * Node adapter for createRouteHandler. Only paths under ROUTE_PREFIX are
+ * claimed; a cross-site write gets 403 before any handler runs.
+ */
+export async function serveHttp(req, res, handler) {
+  let url;
+  try {
+    url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+  } catch {
+    sendJson(res, 400, { ok: false, error: { code: 'BAD_URL', message: 'invalid request URL' } });
+    return;
+  }
+  if (!url.pathname.startsWith(ROUTE_PREFIX)) {
+    sendJson(res, 404, { ok: false, error: { code: 'NOT_FOUND', message: 'not an agent-hub route' } });
+    return;
+  }
+
+  const method = String(req.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && isCrossSite({ origin: req.headers.origin, host: req.headers.host })) {
+    sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'cross-origin request rejected' } });
+    return;
+  }
+
+  let body = {};
+  if (method !== 'GET' && method !== 'HEAD') {
+    try {
+      body = await readJsonBody(req);
+    } catch (error) {
+      sendJson(res, error?.status === 413 ? 413 : 400, {
+        ok: false,
+        error: { code: error?.code ?? 'INVALID_BODY', message: messageOf(error) },
+      });
+      return;
+    }
+  }
+
+  const subpath = url.pathname.slice(ROUTE_PREFIX.length) || '/';
+  let answer;
+  try {
+    answer = await handler({
+      method,
+      pathname: subpath,
+      query: url.searchParams,
+      body,
+      headers: req.headers,
+    });
+  } catch (error) {
+    answer = fail(500, 'INTERNAL', messageOf(error));
+  }
+  sendJson(res, answer?.status ?? 500, answer?.body ?? { ok: false });
+}

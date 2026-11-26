@@ -1,0 +1,2256 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createEngineEventParser, ENGINE_ADAPTERS } from '../src/engine-events.js';
+import { createCodexProtocol } from '../src/codex-appserver-driver.js';
+import { createConnectionPool } from '../src/connection-pool.js';
+import { createConnections } from '../src/connections.js';
+import { createSecrets } from '../src/secrets.js';
+import { createStore } from '../src/store.js';
+import { createRouteHandler } from '../src/routes.js';
+import {
+  activeStep,
+  auxiliaryPrompt,
+  canonicalToolName,
+  createEngine,
+  engineAdapterOf,
+  engineHarnessOf,
+  enginePrompt,
+  engineProviderId,
+  projectToolCall,
+  toolResultMeta,
+  turnInput,
+  turnPermissions,
+} from '../src/engine.js';
+
+/* ------------------------------------------------------------------ helpers */
+
+/** Lines of one CLI stream, split across chunks as a pipe would deliver them. */
+function feed(parser, lines, cut = 7) {
+  const out = [];
+  const stream = lines.join('\n') + '\n';
+  for (let index = 0; index < stream.length; index += cut) {
+    out.push(...parser.push(stream.slice(index, index + cut)));
+  }
+  out.push(...parser.flush());
+  // A reader that fails on an event would drop it silently; the count keeps that visible.
+  assert.equal(parser.state.readerErrors, 0, 'every event decoded without a reader failure');
+  return out;
+}
+
+const byType = (events, type) => events.filter((event) => event.type === type);
+const joined = (events, type) => byType(events, type).map((event) => event.text).join('');
+
+function fakeRunner(answer) {
+  const runs = [];
+  const cancels = [];
+  return {
+    runs,
+    cancels,
+    async run(options) {
+      runs.push(options);
+      const chunks = await answer(options, runs.length);
+      // A pipe delivers whole lines; the stream decoders read one event per line.
+      for (const chunk of chunks) options.onEvent?.({ type: 'stdout', text: chunk.endsWith('\n') ? chunk : `${chunk}\n` });
+      return { id: options.id, ok: true, output: '', error: null, cancelled: false, timedOut: false };
+    },
+    cancel(id) {
+      cancels.push(id);
+      return true;
+    },
+  };
+}
+
+function fakeDetector(installed = ['claude', 'codex', 'opencode', 'pi']) {
+  return {
+    get(id) {
+      return installed.includes(id) ? { installed: true, path: id, version: '2.1.325' } : { installed: false, path: null, version: null };
+    },
+    async snapshot() { return {}; },
+  };
+}
+
+function fakeModels() {
+  return {
+    list() {
+      return {
+        updatedAt: 1,
+        providers: {},
+        agents: {
+          claude: {
+            ok: true,
+            models: [
+              { id: 'default', name: 'Default · Claude Opus' },
+              { id: 'opus', name: 'Claude Opus', description: 'flagship', reasoningEfforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }, { id: 'ultra' }] },
+              { id: 'opus', name: 'Claude Opus again' },
+              { id: '', name: 'broken' },
+            ],
+          },
+          codex: { ok: true, models: [{ id: 'gpt', name: 'GPT', reasoningEfforts: [{ id: 'minimal' }, { id: 'high' }] }] },
+          pi: { ok: true, models: [{ id: 'pi-model', name: 'Pi Model' }] },
+          grok: { ok: false, models: [], error: 'not installed' },
+        },
+      };
+    },
+    async discoverAgent() {},
+  };
+}
+
+/** A DSH session as the engine reads and writes it: a log plus `header.cwd`. */
+function fakeSession() {
+  const log = [{ seq: 0, type: 'user/message', data: {} }, { seq: 1, type: 'turn/start', data: { turn: 1 } }, { seq: 2, type: 'step/start', data: { turn: 1, step: 1 } }];
+  return {
+    log,
+    header: { cwd: 'D:/work/project' },
+    snapshotEvents: () => log,
+    append(type, data, options) {
+      const event = { seq: log.length, type, data, ...(options ?? {}) };
+      log.push(event);
+      return event;
+    },
+  };
+}
+
+function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, services: extra } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-'));
+  const state = store ?? (() => {
+    // Only `get()` and `file` are read; a tiny stand-in keeps the test independent of the store.
+    const file = path.join(dir, 'state.json');
+    fs.writeFileSync(file, '{}');
+    return { file, get: () => ({ profiles: [{ id: 'default', name: 'Core', maxParallel: 2, workers: [{ name: 'Reviewer', provider: 'codex', model: 'gpt' }] }], activeProfileId: 'default' }) };
+  })();
+  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, sessionFile: path.join(dir, 'engine-sessions.json') });
+  const services = { sessions: session ? { get: (id) => (id === 'sess-1' ? session : undefined) } : undefined };
+  if (sandbox) services.sandboxPolicy = { resolve: () => ({ mode: sandbox }) };
+  // Any other host service a test stands in (`agents`, `userQuestions`, …).
+  Object.assign(services, extra);
+  engine.attach({ get: (name) => services[name] });
+  return { engine, dir, state };
+}
+
+async function collect(iterable) {
+  const chunks = [];
+  for await (const chunk of iterable) chunks.push(chunk);
+  return chunks;
+}
+
+const finishOf = (chunks) => chunks.find((chunk) => chunk.type === 'finish')?.reason ?? null;
+const message = (id, role, content, source) => ({ id, role, content, source });
+const user = (id, content) => message(id, 'user', [{ type: 'text', text: content }], { kind: 'user' });
+const assistant = (id, content) => message(id, 'assistant', [{ type: 'text', text: content }], { kind: 'model', provider: 'p', model: 'm' });
+
+test('a private CLI question waits for its own session, accepts the complete form, and leaves no transcript answer', async (t) => {
+  const session = fakeSession();
+  const answers = [];
+  let started;
+  let ready = new Promise((resolve) => { started = resolve; });
+  const { engine, state, dir } = makeEngine({ session, drivers: {
+    codex(options) {
+      const reply = options.askQuestions([
+        { id: 'private', question: 'Test value?', isSecret: true, options: [{ label: 'hidden' }] },
+        { id: 'choice', question: 'Choose one.', options: [{ label: 'A' }, { label: 'B' }] },
+      ]);
+      started();
+      return {
+        state: { decoded: 1, sessionId: 'private-native' }, stdout: () => '', cancel() {},
+        events: (async function* () { answers.push(await reply); yield { type: 'text', text: 'received' }; return { result: { ok: true } }; })(),
+      };
+    },
+  } });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const route = createRouteHandler({ store: state, detector: {}, runner: {}, engine });
+  const endpoint = '/private-questions';
+  const get = (sessionId = 'sess-1') => route({ pathname: endpoint, query: new URLSearchParams({ sessionId }) });
+  const send = (body) => route({ pathname: endpoint, method: 'POST', body: { sessionId: 'sess-1', ...body } });
+  const request = (signal) => ({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages: [user('q1', 'go')], signal });
+  const running = collect(engine.stream(request()));
+  await ready;
+  const { request: form } = (await get()).body;
+  assert.equal((await get('other')).body.request, null);
+  assert.equal(form.items[0].isSecret, true);
+  assert.equal(form.items[0].options, undefined);
+  assert.equal((await send({ sessionId: 'other', id: form.id, cancelled: true })).status, 409);
+  assert.equal((await send({ id: form.id, answers: [{ id: 'private', custom: 'partial' }] })).status, 400);
+  assert.equal((await get()).body.request.id, form.id);
+  const fixture = 'PORT-FIXTURE-3241';
+  assert.deepEqual((await send({ id: form.id, answers: [{ id: 'choice', selected: ['A'] }, { id: 'private', custom: fixture }] })).body, { ok: true });
+  const chunks = await running;
+  assert.deepEqual(answers, [{ answers: { private: [fixture], choice: ['A'] } }]);
+  assert.equal((await get()).body.request, null);
+  assert.equal(JSON.stringify({ chunks, events: session.log, binding: engine.bindingOf('sess-1') }).includes(fixture), false);
+
+  const stop = new AbortController();
+  ready = new Promise((resolve) => { started = resolve; });
+  const cancelled = collect(engine.stream(request(stop.signal)));
+  await ready;
+  assert.ok((await get()).body.request);
+  stop.abort();
+  assert.equal(finishOf(await cancelled).kind, 'aborted');
+  assert.equal((await get()).body.request, null);
+});
+
+test('a Codex usage limit carries the transcript, persists the new account and resumes the same DSH turn', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-pool-turn-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'state.json');
+  const store = createStore({ file: stateFile });
+  const secrets = createSecrets({ file: path.join(dir, 'secrets.json') });
+  const connections = createConnections({ store, secrets });
+  const native = path.join(dir, 'native');
+  const backup = path.join(dir, 'backup');
+  fs.mkdirSync(backup);
+  fs.writeFileSync(path.join(backup, 'auth.json'), '{}');
+  const nativeId = 'native-thread';
+  const relative = path.join('sessions', '2026', '11', '26', `rollout-fixture-${nativeId}.jsonl`);
+  const source = path.join(native, relative);
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.writeFileSync(source, 'fixture transcript');
+  const { connections: [next] } = connections.save({ provider: 'codex', name: 'Backup account', configDir: backup });
+  connections.setPool('codex', true);
+  const tick = 100_000;
+  const connectionPool = createConnectionPool({ connections, environmentFor: () => ({ CODEX_HOME: native }), now: () => tick });
+  const queue = [];
+  const calls = [];
+  const { engine } = makeEngine({ store, connections, connectionPool, drivers: {
+    codex(options) {
+      calls.push(options);
+      if (calls.length === 1 || calls.length === 3) {
+        queue.push({ done: false, value: { type: 'account-limit', window: null, resetsAt: tick + 15_000 } });
+        queue.push({ done: true, value: { result: { ok: false, error: 'quota reached' } } });
+      } else {
+        queue.push({ done: false, value: { type: 'text', text: 'continued' } });
+        queue.push({ done: true, value: { result: { ok: true } } });
+      }
+      return {
+        state: { decoded: 1, sessionId: nativeId }, events: { next: async () => queue.shift() },
+        stdout: () => '', cancel() {},
+      };
+    },
+  } });
+  const chunks = await collect(engine.stream({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages: [user('q1', 'go')] }));
+  assert.deepEqual(finishOf(chunks), { kind: 'stop' });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].resumeSessionId, nativeId);
+  assert.equal(calls[1].prompt, 'Continue where you left off.');
+  assert.equal(calls[1].env.CODEX_HOME, backup);
+  assert.match(joined(chunks, 'text-delta'), /Backup account.*continued/s);
+  assert.equal(fs.readFileSync(path.join(backup, relative), 'utf8'), 'fixture transcript');
+  assert.equal(fs.readFileSync(path.join(backup, 'auth.json'), 'utf8'), '{}');
+  assert.equal(connections.find('sess-1', 'codex').id, next.id);
+  assert.equal(engine.bindingOf('sess-1').lastMessageId, 'q1');
+  const persisted = createConnections({ store: createStore({ file: stateFile }), secrets });
+  assert.equal(persisted.list().poolHolds['codex/'], tick + 15_000);
+  assert.equal(connectionPool.status('codex').some(({ active }) => active > 0), false);
+
+  connectionPool.clear('codex', '');
+  const handBack = await collect(engine.stream({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1',
+    messages: [user('q1', 'go'), user('q2', 'continue')] }));
+  assert.deepEqual(finishOf(handBack), { kind: 'stop' });
+  assert.equal(calls[3].resumeSessionId, nativeId);
+  assert.equal(connections.find('sess-1', 'codex'), null);
+  assert.equal(engine.bindingOf('sess-1').connectionKey, null);
+  assert.equal(engine.bindingOf('sess-1').lastMessageId, 'q2');
+});
+
+test('a quota switch during connection recovery resumes the new transcript and preserves delivery of steers', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-pool-recovery-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createStore({ file: path.join(dir, 'state.json') });
+  const connections = createConnections({ store, secrets: createSecrets({ file: path.join(dir, 'secrets.json') }) });
+  const defaultHome = path.join(dir, 'default');
+  const namedHome = path.join(dir, 'named');
+  for (const home of [defaultHome, namedHome]) {
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, 'auth.json'), '{}');
+  }
+  const nativeId = 'recovered-thread';
+  const relative = path.join('sessions', '2026', '11', '26', `rollout-fixture-${nativeId}.jsonl`);
+  const source = path.join(namedHome, relative);
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.writeFileSync(source, 'recovered history and delivered steer');
+  const [named] = connections.save({ provider: 'codex', name: 'Named account', configDir: namedHome }).connections;
+  connections.setPool('codex', true);
+  const connectionPool = createConnectionPool({ connections, environmentFor: () => ({ CODEX_HOME: defaultHome }) });
+  const agent = { inbox: { nextStep: [] } };
+  const calls = [];
+  const { engine } = makeEngine({
+    store, connections, connectionPool, services: { agents: new Map([['sess-1', agent]]) },
+    drivers: {
+      codex(options) {
+        const steers = [];
+        const attempt = calls.push({ options, steers });
+        const queued = [];
+        return {
+          state: { decoded: 1, sessionId: attempt === 1 ? 'original-thread' : nativeId },
+          events: {
+            next: async () => queued.shift() ?? { done: true, value: { result: { ok: attempt !== 2, error: 'quota reached' } } },
+          },
+          stdout: () => '',
+          cancel() {},
+          steer({ id }) {
+            steers.push(id);
+            if (attempt !== 2 || id === 'sent') {
+              queued.push({ done: false, value: { type: 'steer', id, status: 'delivered' } });
+            }
+            if (attempt === 2 && id === 'waiting') {
+              queued.push({ done: false, value: { type: 'account-limit', resetsAt: Date.now() + 60_000 } });
+            }
+            return { ok: true };
+          },
+        };
+      },
+    },
+  });
+  const request = (messages) => ({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages });
+  const history = [user('q1', 'Original question'), assistant('a1', 'Saved answer'), user('q2', 'Please continue')];
+  await collect(engine.stream(request(history.slice(0, 1))));
+  connections.assign('sess-1', named.id);
+  agent.inbox.nextStep = [user('sent', 'Already delivered'), user('waiting', 'Still waiting')];
+  assert.equal(finishOf(await collect(engine.stream(request(history)))).kind, 'stop');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].options.resumeSessionId, null);
+  assert.match(calls[1].options.prompt, /Saved answer/);
+  assert.equal(calls[2].options.resumeSessionId, nativeId);
+  assert.equal(calls[2].options.prompt, 'Continue where you left off.');
+  assert.deepEqual(calls.map(({ steers }) => steers), [[], ['sent', 'waiting'], ['waiting']]);
+  assert.equal(fs.readFileSync(path.join(defaultHome, relative), 'utf8'), 'recovered history and delivered steer');
+  assert.equal(connections.find('sess-1', 'codex'), null);
+  assert.deepEqual(engine.bindingOf('sess-1').steered, ['sent', 'waiting']);
+  await collect(engine.stream(request([...history, ...agent.inbox.nextStep])));
+  assert.equal(calls.length, 3, 'the host step does not send the steers again');
+});
+
+test('changing the named connection starts a fresh native thread and sends the previous chat as context', async () => {
+  let selection = null;
+  const calls = [];
+  const launch = { executable: process.execPath, args: ['--fixture'], env: { CODEX_HOME: 'D:/named' }, secrets: [] };
+  const connections = {
+    find: () => selection,
+    launch: (row) => row ? launch : null,
+  };
+  const { engine } = makeEngine({
+    connections,
+    drivers: {
+      codex(options) {
+        calls.push(options);
+        return {
+          state: { decoded: 1, sessionId: options.resumeSessionId ?? `native-${calls.length}` },
+          events: { next: async () => ({ done: true, value: { result: { ok: true } } }) },
+          stdout: () => '',
+          cancel() {},
+        };
+      },
+    },
+  });
+  const request = (messages) => ({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages });
+  const history = [user('q1', 'original question'), assistant('a1', 'original answer')];
+  await collect(engine.stream(request(history.slice(0, 1))));
+  selection = { id: 'work', revision: 1 };
+  const second = user('q2', 'next question');
+  await collect(engine.stream(request([...history, second])));
+  await collect(engine.stream(request([...history, second, user('q3', 'same connection')])));
+  assert.equal(calls[1].resumeSessionId, null);
+  assert.equal(calls[1].entry.command, process.execPath);
+  assert.ok(calls[1].extraArgs.includes('--fixture'));
+  assert.equal(calls[1].env.CODEX_HOME, 'D:/named');
+  assert.match(calls[1].prompt, /original answer/);
+  assert.equal(calls[2].resumeSessionId, 'native-2');
+  assert.doesNotMatch(calls[2].prompt, /original answer/);
+});
+
+test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createStore({ file: path.join(dir, 'state.json') });
+  const connections = createConnections({ store, secrets: createSecrets({ file: path.join(dir, 'secrets.json') }) });
+  const [connection] = connections.save({ provider: 'codex', name: 'Temporary' }).connections;
+  const calls = [];
+  const { engine } = makeEngine({ store, connections, drivers: {
+    codex(options) {
+      const index = calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: options.resumeSessionId ?? `native-${index}` },
+        events: { next: async () => ({ done: true, value: { result: { ok: index !== 2, error: index === 2 ? 'startup failed' : null } } }) },
+        stdout: () => '', cancel() {},
+      };
+    },
+  } });
+  const request = (messages) => ({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages });
+  const history = [user('q1', 'Original question'), assistant('a1', 'Saved answer')];
+  await collect(engine.stream(request(history.slice(0, 1))));
+  connections.assign('sess-1', connection.id);
+  connections.remove(connection.id);
+  assert.match(engine.codexCommand('sess-1', 'compact').error, /restore the conversation/);
+  const blocked = await collect(engine.stream(request([...history, user('cmd', '/compact')])));
+  assert.equal(finishOf(blocked).kind, 'error');
+  assert.equal(calls.length, 1);
+  const failed = user('q2', 'Please continue');
+  await collect(engine.stream(request([...history, failed])));
+  assert.equal(engine.bindingOf('sess-1').cliSessionId, 'native-1');
+  const latest = user('q3', 'Try again');
+  await collect(engine.stream(request([...history, failed, latest])));
+  await collect(engine.stream(request([...history, failed, latest, user('q4', 'Next')])));
+  assert.deepEqual(calls.map(({ resumeSessionId }) => resumeSessionId), [null, null, null, 'native-3']);
+  assert.match(calls[1].prompt, /Saved answer/);
+  assert.match(calls[2].prompt, /Saved answer.*Please continue.*Try again/s);
+  assert.doesNotMatch(calls[3].prompt, /Saved answer/);
+});
+
+test('Codex child details stay in the owning session and survive reloading its binding', async () => {
+  const child = {
+    id: 'child', name: 'Check version', parent: 'native', status: 'completed',
+    prompt: 'Check Node', response: 'Version confirmed.',
+    tools: [{ id: 'command', name: 'Bash', status: 'completed', input: 'node --version', output: 'v22.19.0' }],
+  };
+  const unfinishedTool = { id: 'pending', name: 'Bash', status: 'running', input: 'node --version', output: '' };
+  const waiting = { id: 'waiting', name: 'Pending check', parent: 'native', status: 'waiting', response: '', tools: [unfinishedTool] };
+  const finishedWithOpenTool = { ...child, tools: [...child.tools, unfinishedTool] };
+  let reportedChildren = [finishedWithOpenTool, waiting];
+  let result = { ok: true };
+  const { engine, dir, state } = makeEngine({
+    drivers: { codex: () => ({
+      state: { decoded: 1, sessionId: 'native', children: new Map(reportedChildren.map((row) => [row.id, row])) },
+      events: { next: async () => ({ done: true, value: { result } }) },
+      stdout: () => '',
+      cancel() {},
+    }) },
+  });
+  const request = (messages) => ({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages });
+  await collect(engine.stream(request([user('q1', 'go')])));
+  const summary = { id: child.id, name: child.name, number: 1, status: child.status, parent: child.parent };
+  const stopped = { id: waiting.id, name: waiting.name, number: 2, status: 'stopped', parent: waiting.parent };
+  assert.deepEqual(engine.codexTaskState('sess-1').childThreads, [summary, stopped]);
+  const reopened = createEngine({
+    store: state, detector: fakeDetector(), runner: fakeRunner(async () => []), models: fakeModels(),
+    sessionFile: path.join(dir, 'engine-sessions.json'),
+  });
+  const failedTool = { ...unfinishedTool, status: 'failed' };
+  assert.deepEqual(reopened.codexTaskState('sess-1', child.id).tools, [...child.tools, failedTool]);
+  assert.deepEqual(reopened.codexTaskState('sess-1', waiting.id).tools, [failedTool]);
+  assert.equal(reopened.codexTaskState('sess-1', waiting.id).status, 'stopped');
+  assert.equal(reopened.codexTaskState('sess-1', waiting.id).number, 2);
+  assert.equal(reopened.codexTaskState('different-session', child.id), null);
+  reportedChildren = [waiting, finishedWithOpenTool];
+  result = { ok: false, error: 'parent failed' };
+  const failed = await collect(engine.stream(request([user('q1', 'go'), user('q2', 'fail')])));
+  assert.equal(finishOf(failed).kind, 'error');
+  assert.equal(engine.codexTaskState('sess-1', waiting.id).status, 'failed');
+  assert.equal(engine.codexTaskState('sess-1', waiting.id).number, 2);
+  assert.equal(engine.codexTaskState('sess-1', child.id).number, 1);
+  assert.equal(engine.codexTaskState('sess-1', child.id).status, 'completed');
+  result = { ok: false, cancelled: true };
+  const aborted = await collect(engine.stream(request([user('q1', 'go'), user('q2', 'fail'), user('q3', 'cancel')])));
+  assert.equal(finishOf(aborted).kind, 'aborted');
+  assert.equal(engine.codexTaskState('sess-1', waiting.id).status, 'stopped');
+});
+
+test('Idle Codex goal controls preserve a literal budget option in the objective', async () => {
+  const queued = [];
+  const { engine } = makeEngine({ services: {
+    agents: { get: () => ({ options: { provider: engineProviderId('codex') }, followup: (message) => queued.push(message) }) },
+  } });
+  const objective = '--tokens=17 keep this literal\nSecond line';
+  for (const tokenBudget of [null, 500]) {
+    const answer = await engine.codexGoalAction('sess-1', 'set', objective, tokenBudget);
+    assert.equal(answer.queued, true);
+    const protocol = createCodexProtocol({ prompt: queued.shift().content[0].text });
+    const request = protocol.receive({ id: 2, result: { thread: { id: 'thread' } } }).write[0];
+    assert.equal(request.method, 'thread/goal/set');
+    assert.deepEqual(request.params, { threadId: 'thread', objective, tokenBudget, status: 'active' });
+  }
+});
+
+test('Codex review controls queue the two native review targets with multiline instructions intact', async () => {
+  const queued = [];
+  const { engine, state } = makeEngine({ services: {
+    agents: { get: () => ({ options: { provider: engineProviderId('codex') }, followup: (message) => queued.push(message) }) },
+  } });
+  const handle = createRouteHandler({ store: state, detector: {}, runner: {}, engine });
+  const command = (action, instructions) => handle({ method: 'PUT', pathname: '/codex-command', body: { sessionId: 'sess-1', action, instructions } });
+  assert.equal((await command('review')).body.queued, true);
+  assert.equal((await command('review', '  Review the diff for regressions.\nCheck error paths.  ')).body.queued, true);
+  assert.equal((await command('review', {})).status, 400);
+  assert.equal((await command('compact', 'extra')).status, 400);
+  assert.deepEqual(queued.map(({ content }) => content[0].text), ['/review', '/review Review the diff for regressions.\nCheck error paths.']);
+});
+
+test('Invalid Codex native commands fail before reading screenshots or starting the CLI', async () => {
+  let imageReads = 0;
+  let driverStarts = 0;
+  const { engine } = makeEngine({ services: {
+    attachments: { readImage() { imageReads += 1; throw new Error('attachment should not be read'); } },
+  }, drivers: { codex() { driverStarts += 1; throw new Error('driver should not be started'); } } });
+  const screenshot = { type: 'image', attachment: { attachmentId: 'screen' } };
+  for (const [prompt, hasImage, expected] of [
+    ['/compact extra', false, /does not accept arguments/],
+    ['/compact', true, /do not accept screenshot attachments/],
+    ['/review Check error paths.', true, /do not accept screenshot attachments/],
+    ['/goal', true, /cannot include attachments/],
+  ]) {
+    const input = user('prompt', prompt);
+    if (hasImage) input.content.push(screenshot);
+    const chunks = await collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [input] }));
+    const reason = finishOf(chunks);
+    assert.equal(reason.kind, 'error');
+    assert.equal(reason.failure.code, 'AGENT_HUB_ENGINE_COMMAND');
+    assert.match(reason.failure.message, expected);
+  }
+  assert.equal(imageReads, 0);
+  assert.equal(driverStarts, 0);
+});
+
+test('Codex goal refresh reads and persists the saved thread without queuing another turn', async () => {
+  const session = fakeSession();
+  const goal = { threadId: 'native', objective: 'Detached goal', status: 'paused' };
+  const liveGoal = { ...goal, status: 'active' };
+  const queued = [];
+  const reads = [];
+  const commands = [];
+  let provider = engineProviderId('codex');
+  let releaseRead;
+  let releaseTurn;
+  let turnStarted;
+  let driverRuns = 0;
+  const enteredSecondTurn = new Promise((resolve) => { turnStarted = resolve; });
+  const models = { ...fakeModels(), readSavedCodexGoal(threadId, options) {
+    reads.push({ threadId, cwd: options.cwd });
+    return new Promise((resolve) => { releaseRead = resolve; });
+  } };
+  const agent = { session, followup: (message) => queued.push(message) };
+  const { engine, dir } = makeEngine({ session, models, services: {
+    agents: { get: (id) => id === 'sess-1' ? agent : null },
+    sessionProjections: { stateOf: () => ({ pending: { provider, model: 'gpt' } }) },
+  }, drivers: {
+    codex() {
+      const firstTurn = driverRuns++ === 0;
+      if (!firstTurn) turnStarted();
+      return {
+        state: { decoded: 1, sessionId: 'native' },
+        events: { next: () => firstTurn ? Promise.resolve({ done: true, value: { result: { ok: true } } })
+          : new Promise((resolve) => { releaseTurn = () => resolve({ done: true, value: { result: { ok: true } } }); }) },
+        stdout: () => '', cancel() {},
+        controlGoal(action) { commands.push(action); return { ok: true, goal: liveGoal }; },
+      };
+    },
+  } });
+  const request = (messages) => ({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages });
+  assert.deepEqual(await engine.codexGoalAction('sess-1', 'get'), { ok: true, goal: null });
+  assert.equal(reads.length, 0);
+  const first = user('q1', 'go');
+  await collect(engine.stream(request([first])));
+
+  const saved = engine.codexGoalAction('sess-1', 'get');
+  assert.equal(engine.isActive('sess-1'), false);
+  releaseRead({ ok: true, goal });
+  assert.deepEqual(await saved, { ok: true, goal });
+  assert.deepEqual(reads[0], { threadId: 'native', cwd: session.header.cwd });
+  const book = JSON.parse(fs.readFileSync(path.join(dir, 'engine-sessions.json'), 'utf8'));
+  assert.deepEqual(book.sessions['sess-1'].goal, goal);
+
+  const stale = engine.codexGoalAction('sess-1', 'get');
+  provider = engineProviderId('claude');
+  releaseRead({ ok: true, goal: null });
+  assert.match((await stale).error, /changed while its goal was being refreshed/);
+  assert.deepEqual(engine.bindingOf('sess-1').goal, goal);
+
+  provider = engineProviderId('codex');
+  const pending = engine.codexGoalAction('sess-1', 'get');
+  const live = collect(engine.stream(request([first, user('q2', 'continue')])));
+  await enteredSecondTurn;
+  releaseRead({ ok: true, goal: null });
+  assert.deepEqual(await pending, { ok: true, goal: liveGoal });
+  assert.deepEqual(commands, ['get']);
+  assert.deepEqual(engine.bindingOf('sess-1').goal, goal);
+  assert.equal((await engine.codexGoalAction('sess-1', 'pause')).ok, true);
+  assert.equal(engine.codexTaskState('sess-1').pauseSettling, true);
+  assert.equal((await engine.codexGoalAction('sess-1', 'resume')).ok, false);
+  assert.deepEqual(commands, ['get', 'pause']);
+  releaseTurn();
+  await live;
+  assert.equal(engine.codexTaskState('sess-1').pauseSettling, false);
+  assert.deepEqual(queued, []);
+});
+
+const CLAUDE_TURN = [
+  '{"type":"system","subtype":"init","session_id":"ses_abc","model":"opus"}',
+  '{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}}',
+  '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}',
+  '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me "}}}',
+  '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"look."}}}',
+  '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}',
+  '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}}}',
+  '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"file_path\\":"}}}',
+  '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\\"src/a.ts\\"}"}}}',
+  '{"type":"stream_event","event":{"type":"content_block_stop","index":1}}',
+  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Let me look."},{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"src/a.ts"}}],"usage":{"input_tokens":12,"output_tokens":5}}}',
+  '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"export const a = 1;","is_error":false}]}}',
+  '{"type":"stream_event","event":{"type":"message_start","message":{}}}',
+  '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}',
+  '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The file "}}}',
+  '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"exports `a`."}}}',
+  '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}',
+  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The file exports `a`."}],"usage":{"input_tokens":30,"output_tokens":6}}}',
+  '{"type":"result","subtype":"success","is_error":false,"result":"The file exports `a`.","session_id":"ses_abc","usage":{"input_tokens":42,"output_tokens":11,"cache_read_input_tokens":100,"cache_creation_input_tokens":4}}',
+];
+
+const provider = 'agent-hub:claude';
+const request = (messages, extra = {}) => ({ provider, model: 'opus', messages, sessionId: 'sess-1', ...extra });
+
+/* ------------------------------------------------------------------ parser */
+
+test('Claude stream: thinking, one tool, text once, usage and the session id', () => {
+  const parser = createEngineEventParser('claude');
+  const events = feed(parser, CLAUDE_TURN);
+  assert.equal(joined(events, 'reasoning'), 'Let me look.', 'thinking comes from the deltas only');
+  assert.equal(joined(events, 'text'), 'The file exports `a`.', 'the complete message and the result repeat text that already streamed');
+  assert.deepEqual(byType(events, 'tool-start'), [{ type: 'tool-start', callId: 'toolu_1', name: 'Read', input: '{"file_path":"src/a.ts"}' }]);
+  assert.deepEqual(byType(events, 'tool-end'), [{ type: 'tool-end', callId: 'toolu_1', name: 'Read', output: 'export const a = 1;', isError: false, error: '' }]);
+  assert.deepEqual(byType(events, 'session'), [{ type: 'session', id: 'ses_abc' }]);
+  // The result's usage is the whole turn and wins over the per-message sums.
+  assert.deepEqual(byType(events, 'usage').at(-1).usage, { inputTokens: 42, outputTokens: 11, cacheReadTokens: 100, cacheWriteTokens: 4 });
+  assert.equal(parser.state.error, null);
+});
+
+test('Claude stream without partial messages: text comes from the complete messages', () => {
+  const lines = [
+    '{"type":"system","subtype":"init","session_id":"s"}',
+    '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Plain reply."}],"usage":{"input_tokens":3,"output_tokens":2}}}',
+    '{"type":"result","subtype":"success","is_error":false,"result":"Plain reply.","session_id":"s","usage":{"input_tokens":3,"output_tokens":2}}',
+  ];
+  const events = feed(createEngineEventParser('claude'), lines);
+  assert.equal(joined(events, 'text'), 'Plain reply.');
+});
+
+test('Claude keeps a completed tool closed when its snapshot arrives after the result', () => {
+  const rows = [
+    { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'first', name: 'Bash' } } },
+    { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'first', content: '15737155' }] } },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'first', name: 'Bash', input: { command: 'node -e "console.log(925715 * 17)"' } }] } },
+    { type: 'stream_event', event: { type: 'message_start' } },
+    { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'next', name: 'Read' } } },
+    { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'next', content: 'denied', is_error: true }] } },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'next', name: 'Read', input: {} }] } },
+  ];
+  const events = feed(createEngineEventParser('claude'), rows.map((row) => JSON.stringify(row)));
+  assert.deepEqual(byType(events, 'tool-start').map(({ callId }) => callId), ['first', 'next']);
+  assert.deepEqual(byType(events, 'tool-end').map(({ callId, output, isError }) => [callId, output, isError]), [
+    ['first', '15737155', false], ['next', 'denied', true],
+  ]);
+});
+
+test('Claude stream: a failed result is an error, and its text is kept when nothing streamed', () => {
+  const lines = [
+    '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Execution error: rate limited","session_id":"s","usage":{"input_tokens":5,"output_tokens":0}}',
+  ];
+  const parser = createEngineEventParser('claude');
+  const events = feed(parser, lines);
+  assert.deepEqual(byType(events, 'error'), [{ type: 'error', message: 'Execution error: rate limited' }]);
+  assert.equal(parser.state.error, 'Execution error: rate limited');
+  assert.equal(joined(events, 'text'), 'Execution error: rate limited');
+});
+
+test('Codex stream: the item events of 0.16x', () => {
+  const lines = [
+    '{"id":"0","type":"thread.started","thread_id":"th_1"}',
+    '{"id":"1","type":"turn.started"}',
+    '{"id":"2","type":"item.started","item":{"id":"item_0","type":"command_execution","command":"ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}',
+    '{"id":"3","type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"ls","aggregated_output":"a.ts\\nb.ts","exit_code":0,"status":"completed"}}',
+    '{"id":"4","type":"item.updated","item":{"id":"item_1","type":"reasoning","text":"List"}}',
+    '{"id":"5","type":"item.updated","item":{"id":"item_1","type":"reasoning","text":"Listing files"}}',
+    '{"id":"6","type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"Listing files"}}',
+    '{"id":"7","type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Two files."}}',
+    '{"id":"8","type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":100,"output_tokens":8}}',
+  ];
+  const parser = createEngineEventParser('codex');
+  const events = feed(parser, lines);
+  assert.deepEqual(byType(events, 'session'), [{ type: 'session', id: 'th_1' }]);
+  assert.equal(joined(events, 'reasoning'), 'Listing files', 'a growing snapshot reports only its new part');
+  assert.equal(joined(events, 'text'), 'Two files.');
+  assert.deepEqual(byType(events, 'tool-start'), [{ type: 'tool-start', callId: 'item_0', name: 'Bash', input: '{"command":"ls"}' }]);
+  assert.deepEqual(byType(events, 'tool-end'), [{ type: 'tool-end', callId: 'item_0', name: 'Bash', output: 'a.ts\nb.ts', isError: false, error: '' }]);
+  // Codex folds cached reads into its input total; DSH counts them separately.
+  assert.deepEqual(byType(events, 'usage').at(-1).usage, { inputTokens: 20, outputTokens: 8, cacheReadTokens: 100, totalTokens: 128 });
+});
+
+test('Codex stream: the older msg events, a failing command and an error', () => {
+  const lines = [
+    '{"id":"0","msg":{"type":"task_started"}}',
+    '{"msg":{"type":"agent_reasoning_delta","delta":"Hmm"}}',
+    '{"msg":{"type":"agent_message_delta","delta":"Hi"}}',
+    '{"msg":{"type":"exec_command_begin","call_id":"c1","command":["npm","test"],"cwd":"/x"}}',
+    '{"msg":{"type":"exec_command_end","call_id":"c1","formatted_output":"1 failing","stderr":"assert","exit_code":1}}',
+    '{"msg":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"cached_input_tokens":10,"output_tokens":5}}}}',
+    '{"msg":{"type":"task_complete","last_agent_message":"Hi"}}',
+  ];
+  const parser = createEngineEventParser('codex');
+  const events = feed(parser, lines);
+  assert.equal(joined(events, 'reasoning'), 'Hmm');
+  assert.equal(joined(events, 'text'), 'Hi', 'task_complete repeats the message');
+  assert.deepEqual(byType(events, 'tool-start'), [{ type: 'tool-start', callId: 'c1', name: 'Bash', input: '{"command":"npm test"}' }]);
+  assert.equal(byType(events, 'tool-end')[0].isError, true, 'a non-zero exit is a failed tool');
+  assert.deepEqual(byType(events, 'usage').at(-1).usage, { inputTokens: 40, outputTokens: 5, cacheReadTokens: 10, totalTokens: 55 });
+  const failed = feed(createEngineEventParser('codex'), ['{"type":"error","message":"unauthorized"}']);
+  assert.deepEqual(byType(failed, 'error'), [{ type: 'error', message: 'unauthorized' }]);
+});
+
+test('OpenCode stream: finished parts, usage with cache, and an error line', () => {
+  const lines = [
+    '{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{"type":"step-start","id":"st_1"}}',
+    '{"type":"tool_use","timestamp":2,"sessionID":"ses_1","part":{"type":"tool","id":"prt_1","callID":"call_1","tool":"read","state":{"status":"completed","input":{"filePath":"x.ts"},"output":"contents","time":{"start":1,"end":2}}}}',
+    '{"type":"text","timestamp":3,"sessionID":"ses_1","part":{"type":"text","id":"prt_2","text":"Hello","time":{"start":2,"end":3}}}',
+    '{"type":"text","timestamp":3,"sessionID":"ses_1","part":{"type":"text","id":"prt_3","text":" again","time":{"start":2,"end":3}}}',
+    '{"type":"step_finish","timestamp":4,"sessionID":"ses_1","part":{"type":"step-finish","id":"st_2","tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":60,"write":10}}}}',
+  ];
+  const parser = createEngineEventParser('opencode');
+  const events = feed(parser, lines);
+  assert.deepEqual(byType(events, 'session'), [{ type: 'session', id: 'ses_1' }]);
+  assert.equal(joined(events, 'text'), 'Hello again');
+  assert.deepEqual(byType(events, 'tool-start'), [{ type: 'tool-start', callId: 'call_1', name: 'read', input: '{"filePath":"x.ts"}' }]);
+  assert.deepEqual(byType(events, 'tool-end')[0], { type: 'tool-end', callId: 'call_1', name: 'read', output: 'contents', isError: false, error: '' });
+  assert.deepEqual(byType(events, 'usage').at(-1).usage, { inputTokens: 30, outputTokens: 20, cacheReadTokens: 60, cacheWriteTokens: 10, totalTokens: 120 });
+  const failed = feed(createEngineEventParser('opencode'), [
+    '{"type":"tool_use","timestamp":2,"sessionID":"ses_1","part":{"type":"tool","id":"p","callID":"c","tool":"bash","state":{"status":"error","input":{"command":"ls"},"error":"denied"}}}',
+    '{"type":"error","timestamp":5,"sessionID":"ses_1","error":{"name":"APIError","data":{"message":"rate limited"}}}',
+  ]);
+  assert.equal(byType(failed, 'tool-end')[0].isError, true);
+  assert.equal(byType(failed, 'tool-end')[0].output, '', 'a tool that did not run has no output');
+  assert.equal(byType(failed, 'error')[0].message, 'rate limited');
+});
+
+test('Pi stream: the agent session events', () => {
+  const usage = { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 1 };
+  const lines = [
+    '{"type":"session","id":"pi_1","cwd":"/x"}',
+    '{"type":"message_start","message":{"role":"assistant"}}',
+    `{"type":"message_update","usage":${JSON.stringify(usage)},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"Hmm"}}`,
+    `{"type":"message_update","usage":${JSON.stringify(usage)},"assistantMessageEvent":{"type":"toolcall_end","contentIndex":1,"toolCall":{"id":"tc_1","name":"edit","arguments":{"path":"a.ts","oldText":"x","newText":"y"}}}}`,
+    '{"type":"tool_execution_start","toolCallId":"tc_1","toolName":"edit","args":{"path":"a.ts","oldText":"x","newText":"y"}}',
+    '{"type":"tool_execution_end","toolCallId":"tc_1","toolName":"edit","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}',
+    `{"type":"message_update","usage":${JSON.stringify(usage)},"assistantMessageEvent":{"type":"text_delta","contentIndex":2,"delta":"Done"}}`,
+    '{"type":"message_end","message":{"role":"assistant","usage":{"input":10,"output":4,"cacheRead":2,"cacheWrite":1,"totalTokens":14},"stopReason":"stop"}}',
+    '{"type":"agent_end","messages":[]}',
+  ];
+  const parser = createEngineEventParser('pi');
+  const events = feed(parser, lines);
+  assert.deepEqual(byType(events, 'session'), [{ type: 'session', id: 'pi_1' }]);
+  assert.equal(joined(events, 'reasoning'), 'Hmm');
+  assert.equal(joined(events, 'text'), 'Done');
+  assert.equal(byType(events, 'tool-start').length, 1, 'tool_execution_start does not start the call twice');
+  assert.deepEqual(byType(events, 'tool-start')[0], { type: 'tool-start', callId: 'tc_1', name: 'edit', input: '{"path":"a.ts","oldText":"x","newText":"y"}' });
+  assert.deepEqual(byType(events, 'tool-end')[0], { type: 'tool-end', callId: 'tc_1', name: 'edit', output: 'ok', isError: false, error: '' });
+  assert.deepEqual(byType(events, 'usage').at(-1).usage, { inputTokens: 10, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 1, totalTokens: 14 });
+});
+
+test('A parser survives what a CLI may print around its events', () => {
+  const parser = createEngineEventParser('claude');
+  assert.deepEqual(parser.push(''), []);
+  assert.deepEqual(parser.push('not json at all\n[1,2,3]\n{"broken":\n'), []);
+  assert.deepEqual(parser.push('\u001B[32m{"type":"result","subtype":"success","result":"ok"}\u001B[0m'), []);
+  // A line without a newline is decoded by flush().
+  const events = parser.flush();
+  assert.equal(joined(events, 'text'), 'ok');
+  assert.deepEqual(parser.flush(), []);
+  // A harness without a reader decodes nothing; the engine keeps its raw-text fallback.
+  assert.deepEqual(feed(createEngineEventParser('zcode'), CLAUDE_TURN), []);
+  assert.deepEqual(feed(createEngineEventParser('nope'), CLAUDE_TURN), []);
+});
+
+test('A snapshot part that is a delta, or that loses its prefix, is still read without loss', () => {
+  const parser = createEngineEventParser('codex');
+  const events = feed(parser, [
+    '{"type":"item.started","item":{"id":"i","type":"agent_message","text":""}}',
+    '{"type":"item.updated","id":"i","delta":"He"}',
+    '{"type":"item.updated","id":"i","delta":"llo"}',
+    '{"type":"item.updated","id":"i","delta":" world"}',
+  ]);
+  assert.equal(joined(events, 'text'), 'Hello world');
+});
+
+/* ------------------------------------------------------------ tool projection */
+
+test('Tool names and arguments are written in DSH vocabulary', () => {
+  assert.equal(canonicalToolName('Read'), 'read');
+  assert.equal(canonicalToolName('read_file'), 'read');
+  assert.equal(canonicalToolName('Write'), 'write');
+  assert.equal(canonicalToolName('str_replace'), 'edit');
+  assert.equal(canonicalToolName('str_replace_based_edit_tool'), 'str_replace_based_edit_tool', 'a name the table does not know is kept');
+  assert.equal(canonicalToolName('Bash'), 'bash');
+  assert.equal(canonicalToolName('run_terminal_command'), 'bash');
+  assert.equal(canonicalToolName('mcp__agent-hub__agent_hub_agents'), 'mcp__agent-hub__agent_hub_agents');
+  assert.equal(canonicalToolName(''), 'tool');
+
+  const edit = projectToolCall('Edit', '{"path":"a.ts","oldString":"x","newString":"y"}');
+  assert.deepEqual(edit, { name: 'edit', arguments: '{"file_path":"a.ts","old_string":"x","new_string":"y"}' });
+  assert.deepEqual(toolResultMeta(edit), { meta: { diffs: [{ path: 'a.ts', oldText: 'x', newText: 'y' }] } });
+
+  const write = projectToolCall('Write', { file_path: 'b.ts', content: 'new' });
+  assert.deepEqual(write, { name: 'write', arguments: '{"file_path":"b.ts","content":"new"}' });
+  assert.deepEqual(toolResultMeta(write), { meta: { diffs: [{ path: 'b.ts', oldText: null, newText: 'new' }] } });
+
+  assert.deepEqual(projectToolCall('Bash', { command: ['npm', 'test'] }), { name: 'bash', arguments: '{"command":"npm test"}' });
+  assert.deepEqual(projectToolCall('Bash', 'ls -la'), { name: 'bash', arguments: '{"command":"ls -la"}' }, 'a bare command string is kept as the command');
+  assert.deepEqual(projectToolCall('Custom', 'not json'), { name: 'Custom', arguments: '{"input":"not json"}' });
+  assert.deepEqual(projectToolCall('Custom', undefined), { name: 'Custom', arguments: '{"input":""}' });
+  // An MCP tool's arguments object is kept as it is.
+  assert.deepEqual(projectToolCall('mcp__s__t', '{"x":1}'), { name: 'mcp__s__t', arguments: '{"x":1}' });
+  assert.deepEqual(toolResultMeta({ name: 'read', arguments: '{}' }), {}, 'only edits and writes carry a diff');
+  // A field is bounded before it enters the session log.
+  assert.ok(projectToolCall('Read', { file_path: 'x'.repeat(40_000) }).arguments.length < 33_000);
+});
+
+/* --------------------------------------------------------------- permissions */
+
+test('The DSH sandbox mode decides what the CLI may do, and never grants more', () => {
+  for (const harness of ['claude', 'codex', 'opencode', 'pi']) {
+    assert.equal(turnPermissions(harness, 'read-only').approval, 'plan', `${harness}: read-only`);
+    assert.equal(turnPermissions(harness, null).approval, 'plan', `${harness}: an unknown mode is read-only`);
+    assert.equal(turnPermissions(harness, 'something-new').approval, 'plan');
+    assert.equal(turnPermissions(harness, 'danger-full-access').approval, 'full');
+    assert.equal(turnPermissions(harness, 'read-only').refused, '');
+  }
+  assert.deepEqual(turnPermissions('opencode', 'read-only').extraArgs, ['--agent', 'plan']);
+  assert.deepEqual(turnPermissions('pi', 'read-only').extraArgs, ['--tools', 'read,grep,find,ls']);
+  assert.deepEqual(turnPermissions('opencode', 'danger-full-access').extraArgs, ['--auto']);
+  assert.equal(turnPermissions('codex', 'workspace-write').approval, 'ask', 'codex: the workspace-write sandbox, not approve-for-me');
+  assert.equal(turnPermissions('claude', 'workspace-write').approval, 'auto');
+  // A harness with no read-only form is refused instead of running unrestricted.
+  assert.match(turnPermissions('grok', 'read-only').refused, /Grok Build has no read-only form/);
+  assert.equal(turnPermissions('grok', 'workspace-write').refused, '');
+  assert.match(turnPermissions('zcode', null).refused, /ZCode has no read-only form/, 'an unknown mode is read-only, and ZCode cannot be held to it');
+  assert.match(turnPermissions('deepseek', 'read-only').refused, /DeepSeek has no read-only form/);
+  assert.equal(turnPermissions('zcode', 'workspace-write').refused, '');
+  // The model rows of a provider-only harness (DeepSeek) are read from the `providers` side of the catalog.
+});
+
+/* -------------------------------------------------------------------- input */
+
+test('turnInput sends only what the CLI has not been given', () => {
+  const log = [user('u1', 'first'), assistant('a1', 'answer'), user('u2', 'second'), assistant('a2', 'reply'), user('u3', 'third')];
+  const first = turnInput(log, null);
+  assert.deepEqual(first.fresh.map((row) => row.id), ['u3'], 'the first turn sends the last message');
+  assert.equal(first.needsTranscript, true);
+  assert.equal(first.transcript, '用户：first\n助手：answer\n用户：second\n助手：reply');
+  assert.equal(first.lastMessageId, 'u3');
+
+  const later = turnInput(log, { lastMessageId: 'u1' });
+  assert.deepEqual(later.fresh.map((row) => row.id), ['u2', 'u3'], 'both undelivered messages go together');
+  assert.equal(later.needsTranscript, false, 'the CLI already has the earlier turns in its own session');
+  assert.equal(later.first, false);
+
+  const settled = turnInput(log, { lastMessageId: 'u3' });
+  assert.deepEqual(settled.fresh, [], 'a re-run of a delivered step has nothing new to send');
+  assert.equal(settled.lastMessageId, 'u3');
+
+  // The known message left the log (DSH compacted it): the last message is
+  // taken as new, and the rest is context again.
+  const compacted = turnInput([user('summary', 'earlier…'), user('u9', 'new')], { lastMessageId: 'u3' });
+  assert.deepEqual(compacted.fresh.map((row) => row.id), ['u9']);
+  assert.equal(compacted.needsTranscript, true);
+
+  // A sub-agent session has no human message: every user-role message is input.
+  const relay = message('r1', 'user', [{ type: 'text', text: 'task' }], { kind: 'relay' });
+  assert.deepEqual(turnInput([relay], null).fresh.map((row) => row.id), ['r1']);
+  assert.deepEqual(turnInput([], null).fresh, []);
+  assert.deepEqual(turnInput('nope', null).fresh, []);
+});
+
+test('enginePrompt carries the briefing, the earlier conversation and the new message', () => {
+  const log = [user('u1', 'first'), assistant('a1', 'answer'), user('u2', 'second')];
+  const prompt = enginePrompt({ ...turnInput(log, null), briefing: 'BRIEFING' });
+  const briefing = prompt.indexOf('BRIEFING');
+  const context = prompt.indexOf('<conversation>');
+  const messageAt = prompt.indexOf('<user_message>');
+  assert.ok(briefing >= 0 && briefing < context && context < messageAt, 'briefing, then context, then the message');
+  assert.match(prompt, /用户：first\n助手：answer/);
+  assert.match(prompt, /<user_message>\nsecond\n<\/user_message>/);
+
+  // A later turn sends the message alone.
+  const bare = enginePrompt(turnInput(log, { lastMessageId: 'u1' }));
+  assert.equal(bare, 'second');
+
+  // Nothing new to send: the CLI is asked to finish its answer.
+  assert.equal(enginePrompt(turnInput(log, { lastMessageId: 'u2' })), 'Your previous reply may have been cut off before it was complete. Continue from where you stopped and finish the answer to my last message. If it was already complete, reply with exactly: 已完成。');
+
+  // A long transcript keeps its newest part.
+  const long = enginePrompt({
+    fresh: [user('u', 'now')],
+    transcript: new Array(80).fill('x'.repeat(1_500)).join('\n'),
+    needsTranscript: true,
+  });
+  assert.ok(long.length < 20_000, `transcript stays bounded (${long.length})`);
+});
+
+test('auxiliaryPrompt states the request and the conversation', () => {
+  const title = auxiliaryPrompt({ purpose: 'session-title', messages: [
+    { role: 'system', content: [{ type: 'text', text: 'Title the conversation.' }] },
+    user('u1', 'fix the login page'),
+  ] });
+  assert.match(title, /short title/);
+  assert.match(title, /系统：Title the conversation\./);
+  assert.match(title, /用户：fix the login page/);
+  assert.match(auxiliaryPrompt({ purpose: 'compaction', messages: [] }), /summarize/);
+});
+
+/* ------------------------------------------------------------------- engine */
+
+test('Provider routes: ids, the harness they name, and the models they advertise', async () => {
+  assert.equal(engineProviderId('claude'), 'agent-hub:claude');
+  assert.equal(engineAdapterOf('agent-hub:claude'), 'claude');
+  assert.equal(engineAdapterOf('agent-hub:zcode'), null, 'only harnesses whose output can be read');
+  assert.equal(engineAdapterOf('deepseek-account'), null);
+  assert.equal(engineAdapterOf('agent-hub:'), null);
+  assert.equal(engineAdapterOf(undefined), null);
+  assert.deepEqual([...ENGINE_ADAPTERS], ['claude', 'codex', 'opencode', 'pi', 'grok']);
+
+  const { engine } = makeEngine();
+  const { adapter } = engine;
+  assert.deepEqual(adapter.providerInfo('agent-hub:claude'), { id: 'agent-hub:claude', name: 'Claude Code' });
+
+  const models = await adapter.listModels('agent-hub:claude');
+  assert.deepEqual(models.map((model) => model.id), ['default', 'opus'], 'unique, non-empty ids');
+  assert.deepEqual(models[1], { provider: 'agent-hub:claude', id: 'opus', name: 'Claude Opus', description: 'flagship', inputModalities: ['text', 'image'] });
+
+  // DSH requires the exact id back, a non-empty name, and efforts the argv can carry.
+  const opus = await adapter.resolveModel('agent-hub:claude', 'opus');
+  assert.equal(opus.id, 'opus');
+  assert.equal(opus.provider, 'agent-hub:claude');
+  assert.deepEqual(opus.reasoning, { efforts: [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }, { id: 'max', name: 'max' }] }, "'ultra' is not a level the CLI takes");
+  const custom = await adapter.resolveModel('agent-hub:claude', 'some-unlisted-model');
+  assert.equal(custom.name, 'some-unlisted-model', 'an unlisted id routes with its own name');
+  assert.equal(custom.reasoning, undefined);
+  const gpt = await adapter.resolveModel('agent-hub:codex', 'gpt');
+  assert.deepEqual(gpt.reasoning, { efforts: [{ id: 'high', name: 'high' }] }, "'minimal' has no flag in this plugin, so it is not offered");
+  assert.equal((await adapter.resolveModel('agent-hub:pi', 'pi-model')).reasoning, undefined, 'Pi has no effort flag here');
+  // A route declares image input only where the harness takes images (`images.js`): DSH sends a model none otherwise.
+  assert.deepEqual(gpt.inputModalities, ['text', 'image'], 'Codex takes images');
+  assert.deepEqual(opus.inputModalities, ['text', 'image'], "the Claude family takes images on the stream input of a conversation turn");
+  // A harness with no models stays out of DSH's catalog rather than failing it.
+  assert.deepEqual(await adapter.listModels('agent-hub:grok'), []);
+  await assert.rejects(adapter.listModels('other-provider'), /unknown agent-hub provider/);
+
+  // A CLI turn is never re-run by the host on its own.
+  const policy = adapter.providerRetryPolicy('agent-hub:claude');
+  assert.equal(policy.maxRetries, 0);
+  assert.equal(policy.retryableCodes.includes('RATE_LIMIT'), false);
+  // The adapter's own stream is never the one that runs.
+  await assert.rejects(collect(adapter.stream({})), /NOT_INTERCEPTED/);
+});
+
+test('A protocol driver offers the levels its harness listed; the family plans offer the levels of Claude\'s argv', async () => {
+  // Each driver hands the effort to its harness and refuses one it does not take before anything
+  // runs (`acp.rs::acp_effort`, `pi.rs`, `codex-appserver-driver.js`, `zcode.rs::listsLevel`), so what
+  // the harness reported for the model can be offered as it is.
+  const fakeDriver = () => ({
+    state: {},
+    events: { [Symbol.asyncIterator]() { return this; }, async next() { return { done: true, value: { result: { ok: true } } }; } },
+    stdout: () => '',
+    cancel() {},
+  });
+  const listing = () => ({
+    updatedAt: 1,
+    providers: {},
+    agents: {
+      pi: { ok: true, models: [{ id: 'pi-model', name: 'Pi Model', reasoningEfforts: [{ id: 'off' }, { id: 'high' }, { id: 'xhigh' }] }] },
+      codex: { ok: true, models: [{ id: 'gpt', name: 'GPT', reasoningEfforts: [{ id: 'minimal' }, { id: 'high' }] }] },
+      glm: { ok: true, models: [{ id: 'glm-5.3', name: 'GLM-5.3', reasoningEfforts: [{ id: 'low' }, { id: 'ultra' }] }] },
+    },
+  });
+  const models = { list: listing, async discoverAgent() {} };
+  const installed = ['claude', 'codex', 'pi', 'glm'];
+  const start = () => () => fakeDriver();
+  const { engine } = makeEngine({ models, installed, drivers: { pi: start(), codex: start(), glm: start() } });
+  const efforts = async (provider, model) => (await engine.adapter.resolveModel(provider, model)).reasoning;
+  assert.deepEqual(await efforts('agent-hub:pi', 'pi-model'), { efforts: [{ id: 'off', name: 'off' }, { id: 'high', name: 'high' }, { id: 'xhigh', name: 'xhigh' }] });
+  assert.deepEqual(await efforts('agent-hub:codex', 'gpt'), { efforts: [{ id: 'minimal', name: 'minimal' }, { id: 'high', name: 'high' }] }, 'the app-server takes the level `model/list` reported');
+  // GLM and MiMo run Claude's argv through a family driver: only the levels its `--effort` takes.
+  assert.deepEqual(await efforts('agent-hub:glm', 'glm-5.3'), { efforts: [{ id: 'low', name: 'low' }] }, "'ultra' is not a level the CLI takes");
+
+  // Without a driver the same lists offer only what an argv form can carry (the plugin's own stdout reader).
+  const plain = makeEngine({ models, installed });
+  assert.equal((await plain.engine.adapter.resolveModel('agent-hub:pi', 'pi-model')).reasoning, undefined);
+  assert.equal((await plain.engine.adapter.resolveModel('agent-hub:codex', 'gpt')).reasoning.efforts.length, 1, "'minimal' has no flag in this plugin");
+});
+
+test('A request on another provider reaches the host adapter untouched', async () => {
+  const { engine } = makeEngine();
+  let passed = 0;
+  const own = [{ type: 'finish', reason: { kind: 'stop' } }];
+  const chunks = await collect(engine.stream({ provider: 'deepseek-account', model: 'x', messages: [] }, () => { passed += 1; return own; }));
+  assert.equal(passed, 1);
+  assert.deepEqual(chunks, own);
+  assert.deepEqual(await collect(engine.stream({}, () => own)), own, 'a request without a provider passes through too');
+});
+
+test('A conversation turn: the CLI answers, its tools become session events, later turns resume', async () => {
+  const runner = fakeRunner(async (options, count) => (count === 1 ? CLAUDE_TURN : ['{"type":"result","subtype":"success","result":"Second answer.","session_id":"ses_abc","usage":{"input_tokens":7,"output_tokens":2}}']));
+  const session = fakeSession();
+  const { engine, dir } = makeEngine({ runner, session, sandbox: 'workspace-write' });
+
+  const chunks = await collect(engine.stream(request([user('u1', 'read a.ts')]), () => { throw new Error('next() must not be reached'); }));
+  assert.deepEqual(chunks.map((chunk) => chunk.type), ['block-start', 'reasoning-delta', 'reasoning-delta', 'block-end', 'block-start', 'text-delta', 'text-delta', 'block-end', 'usage', 'finish']);
+  assert.equal(chunks[1].text, 'Let me ');
+  assert.equal(chunks[0].blockType, 'reasoning');
+  assert.deepEqual(chunks[3].block, { type: 'reasoning', text: 'Let me look.' });
+  assert.deepEqual(chunks[7].block, { type: 'text', text: 'The file exports `a`.' });
+  assert.deepEqual(chunks[8], { type: 'usage', usage: { inputTokens: 42, outputTokens: 11, cacheReadTokens: 100, cacheWriteTokens: 4 } });
+  assert.deepEqual(finishOf(chunks), { kind: 'stop' });
+  assert.equal(chunks.filter((chunk) => chunk.type === 'finish').length, 1, 'finish is the one closing chunk');
+
+  // The tool is in the session log as DSH's own events, inside the open step.
+  const written = session.log.slice(3).map((event) => event.type);
+  assert.deepEqual(written, ['assistant/message', 'tool/call', 'tool/result']);
+  const [declaration, call, result] = session.log.slice(3);
+  assert.deepEqual(declaration.data.message.content, [{ type: 'tool-call', id: 'toolu_1', name: 'read', arguments: '{"file_path":"src/a.ts"}' }]);
+  assert.deepEqual(declaration.data.message.source, { kind: 'model', provider, model: 'opus' });
+  assert.deepEqual([call.data.turn, call.data.step, call.data.callId, call.data.name], [1, 1, 'toolu_1', 'read']);
+  assert.deepEqual(result, {
+    seq: 5,
+    type: 'tool/result',
+    data: { turn: 1, step: 1, message: { id: 'toolu_1-result', role: 'tool', toolCallId: 'toolu_1', content: [{ type: 'text', text: 'export const a = 1;' }], source: { kind: 'tool', callId: 'toolu_1' } } },
+    surfaceOp: 'append',
+    sourceEventSeqs: [4],
+  });
+
+  // The invocation: the session's cwd, the sandbox's permission, streaming text.
+  const first = runner.runs[0];
+  assert.equal(first.cwd, 'D:/work/project');
+  assert.equal(first.model, 'opus');
+  assert.equal(first.approval, 'auto');
+  assert.equal(first.resumeSessionId, null);
+  assert.equal(first.timeoutMs, 30 * 60 * 1000);
+  assert.ok(first.extraArgs.includes('--include-partial-messages'));
+  assert.equal(first.prompt, 'read a.ts', 'the first turn sends the message; there is no earlier conversation');
+  assert.equal(runner.runs[0].entry.command, 'claude');
+
+  // The binding keeps the CLI's own session id and the delivered message.
+  const binding = engine.bindingOf('sess-1');
+  assert.equal(binding.adapter, 'claude');
+  assert.equal(binding.cliSessionId, 'ses_abc');
+  assert.equal(binding.lastMessageId, 'u1');
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'engine-sessions.json'), 'utf8'));
+  assert.equal(saved.sessions['sess-1'].cliSessionId, 'ses_abc');
+
+  // The second turn resumes the CLI session and sends only the new message.
+  const second = await collect(engine.stream(request([user('u1', 'read a.ts'), assistant('a1', 'The file exports `a`.'), user('u2', 'now b.ts')])));
+  assert.equal(joined(second, 'text-delta'), 'Second answer.');
+  assert.deepEqual(finishOf(second), { kind: 'stop' });
+  assert.equal(runner.runs[1].resumeSessionId, 'ses_abc');
+  assert.equal(runner.runs[1].prompt, 'now b.ts');
+  assert.equal(engine.bindingOf('sess-1').lastMessageId, 'u2');
+
+  assert.deepEqual(runner.cancels, [], 'a turn that ends by itself is not cancelled');
+});
+
+test('A first turn after a model switch sends the earlier conversation as context', async () => {
+  const runner = fakeRunner(async () => ['{"type":"result","subtype":"success","result":"ok","session_id":"s2","usage":{"input_tokens":1,"output_tokens":1}}']);
+  const { engine } = makeEngine({ runner });
+  const log = [user('u1', 'earlier question'), assistant('a1', 'earlier answer'), user('u2', 'new question')];
+  await collect(engine.stream(request(log)));
+  assert.equal(runner.runs[0].prompt, '下面是你接手之前这段对话里已有的内容，当时由另一个模型回答。只作为背景了解，不要复述，也不要单独回应：\n<conversation>\n用户：earlier question\n助手：earlier answer\n</conversation>\n\n<user_message>\nnew question\n</user_message>');
+});
+
+test('a harness switch keeps recovery pending until the new native thread accepts the bounded history', async () => {
+  const calls = [];
+  const runner = fakeRunner(async () => ['{"type":"result","subtype":"success","result":"ok","session_id":"original","usage":{"input_tokens":1,"output_tokens":1}}']);
+  const { engine } = makeEngine({ runner, drivers: {
+    codex(options) {
+      const attempt = calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: `codex-${attempt}` },
+        events: { next: async () => ({ done: true, value: { result: { ok: attempt !== 1, error: 'startup failed' } } }) },
+        stdout: () => '',
+        cancel() {},
+      };
+    },
+  } });
+  const previous = Array.from({ length: 210 }, (_, index) => user(`user-${index}`, `History ${index}`));
+  await collect(engine.stream(request(previous.slice(0, 1))));
+  const originalBinding = engine.bindingOf('sess-1');
+  assert.equal(originalBinding.cliSessionId, 'original');
+  const code = `\n\n\`\`\`js\n${'console.log("你好😊");\n'.repeat(130)}\`\`\`\n`;
+  const history = [...previous, assistant('a1', code), message('ctx', 'user', ['Injected context'], { kind: 'system' })];
+  const codex = (messages) => ({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages });
+  const ask = user('q1', 'Current question');
+  const again = user('q2', 'Try again');
+  assert.equal(finishOf(await collect(engine.stream(codex([...history, ask])))).kind, 'error');
+  assert.deepEqual(engine.bindingOf('sess-1'), originalBinding);
+  assert.equal(finishOf(await collect(engine.stream(codex([...history, ask, again])))).kind, 'stop');
+  assert.deepEqual(calls.map(({ resumeSessionId }) => resumeSessionId), [null, null]);
+  for (const { prompt } of calls) {
+    const encoded = prompt.split('历史对话（JSON）\n')[1].split('\n\n<user_message>')[0];
+    const entries = JSON.parse(encoded);
+    assert.equal(entries.length, 200);
+    assert.ok(entries.some(({ role, content }) => role === 'assistant' && content === code));
+    assert.doesNotMatch(encoded, /Injected context/);
+    assert.match(prompt, /可能已省略或缩短/);
+  }
+  assert.match(calls[1].prompt, /Current question/);
+  assert.equal(engine.bindingOf('sess-1').cliSessionId, 'codex-2');
+});
+
+test('recovery applies the JSON byte limit to escaped Unicode and keeps the latest entries', () => {
+  const long = '"😊\\\n'.repeat(30_000);
+  const log = [user('old', 'Older message'), assistant('large', long), user('recent', 'Recent message'), user('new', 'Next')];
+  const { transcript } = turnInput(log, null, true);
+  assert.ok(Buffer.byteLength(transcript.json) <= 64 * 1024);
+  assert.equal(transcript.truncated, true);
+  const entries = JSON.parse(transcript.json);
+  assert.equal(entries.at(-1).content, 'Recent message');
+  const shortened = entries.at(-2).content.replace(/\n\[Message shortened\]$/, '');
+  assert.ok(shortened.length < long.length && long.startsWith(shortened));
+  assert.ok(shortened.isWellFormed());
+});
+
+test('A failed turn is an error finish, and the message is sent again on retry', async () => {
+  let attempt = 0;
+  const runner = fakeRunner(async () => {
+    attempt += 1;
+    return attempt === 1
+      ? ['{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Execution error: not logged in","session_id":"s1"}']
+      : ['{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Works now."}}}', '{"type":"result","subtype":"success","is_error":false,"result":"Works now.","session_id":"s1"}'];
+  });
+  const { engine } = makeEngine({ runner });
+  const failed = await collect(engine.stream(request([user('u1', 'hello')])));
+  assert.deepEqual(finishOf(failed), { kind: 'error', failure: { message: 'Execution error: not logged in', code: 'PROVIDER_ERROR' } });
+  assert.equal(engine.bindingOf('sess-1').lastMessageId, null, 'a failed turn leaves the message undelivered');
+  assert.equal(engine.bindingOf('sess-1').cliSessionId, 's1', 'but keeps the CLI session it opened');
+
+  const retried = await collect(engine.stream(request([user('u1', 'hello')])));
+  assert.deepEqual(finishOf(retried), { kind: 'stop' });
+  assert.equal(runner.runs[1].resumeSessionId, 's1');
+  assert.equal(runner.runs[1].prompt, 'hello');
+  assert.equal(engine.bindingOf('sess-1').lastMessageId, 'u1');
+});
+
+test('A process that fails or prints nothing is reported, never silently empty', async () => {
+  const runner = fakeRunner(async () => { throw new Error('spawn ENOENT'); });
+  const { engine } = makeEngine({ runner });
+  const thrown = await collect(engine.stream(request([user('u1', 'hello')])));
+  assert.equal(finishOf(thrown).kind, 'error');
+  assert.equal(finishOf(thrown).failure.message, 'spawn ENOENT');
+
+  const failed = {
+    async run(options) {
+      options.onEvent({ type: 'stdout', text: 'plain text reply\n' });
+      return { id: options.id, ok: false, error: 'exited with code 1: quota exceeded', cancelled: false };
+    },
+    cancel() { return true; },
+  };
+  const quota = makeEngine({ runner: failed });
+  const chunks = await collect(quota.engine.stream(request([user('u1', 'hello')])));
+  assert.deepEqual(finishOf(chunks), { kind: 'error', failure: { message: 'exited with code 1: quota exceeded', code: 'PROVIDER_ERROR' } });
+
+  // A harness whose stream is not readable still gets its reply through the final-text parser
+  // (Codex on its one-shot stdout here). A conversation turn of Claude runs on the stream
+  // input, which carries frames only: a program that leaves without one ends the turn with the
+  // reference's words.
+  const textOnly = {
+    async run(options) {
+      options.onEvent({ type: 'stdout', text: 'A plain reply.\n' });
+      return { id: options.id, ok: true, error: null, cancelled: false };
+    },
+    cancel() { return true; },
+  };
+  const plain = makeEngine({ runner: textOnly, installed: ['codex'] });
+  const streamed = await collect(plain.engine.stream(request([user('u1', 'hello')], { provider: 'agent-hub:codex' })));
+  assert.equal(joined(streamed, 'text-delta'), 'A plain reply.');
+  assert.deepEqual(finishOf(streamed), { kind: 'stop' });
+  const unframed = makeEngine({ runner: textOnly, installed: ['claude'] });
+  const bare = await collect(unframed.engine.stream(request([user('u1', 'hello')])));
+  assert.equal(joined(bare, 'text-delta'), 'A plain reply.', 'what was printed is shown, as the one-shot form shows it');
+  assert.deepEqual(finishOf(bare), { kind: 'error', failure: { message: 'Agent exited before completing its response', code: 'PROVIDER_ERROR' } });
+
+  const silent = makeEngine({ runner: fakeRunner(async () => ['{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"s"}']) });
+  const empty = await collect(silent.engine.stream(request([user('u1', 'hello')])));
+  assert.equal(joined(empty, 'text-delta'), '（Claude Code 没有返回内容。）');
+});
+
+test('A silent OpenCode turn reports that the attempted tool failed or was denied', async () => {
+  const session = fakeSession();
+  const runner = fakeRunner(async () => [JSON.stringify({ type: 'tool_use', sessionID: 's', part: {
+    type: 'tool', callID: 'denied', tool: 'bash', state: {
+      status: 'error', input: { command: 'node -v' }, error: 'The user rejected permission to use this specific tool call.',
+    },
+  } })]);
+  const { engine } = makeEngine({ runner, session, sandbox: 'workspace-write' });
+  const events = await collect(engine.stream({ provider: 'agent-hub:opencode', model: 'test', sessionId: 'sess-1', messages: [user('ask', 'Run node -v')] }));
+  assert.equal(finishOf(events).kind, 'stop');
+  assert.equal(joined(events, 'text-delta'), '（OpenCode 发起了 1 次工具调用，其中 1 次失败或被拒绝，没有返回文本。）');
+  const result = session.snapshotEvents().find(({ type }) => type === 'tool/result');
+  assert.equal(result.data.message.isError, true);
+});
+
+test('Cancelling the turn ends it at once, stops the CLI and closes what it left open', async () => {
+  const TOOL_START = [
+    '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Bash","input":{}}}}',
+    '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"command\\":\\"sleep 9\\"}"}}',
+    '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}',
+  ].join('\n') + '\n';
+  // A driver that does not settle when it is told to stop: the engine must
+  // still end the turn, and must still tell it to stop.
+  const stubborn = {
+    runs: [],
+    cancels: [],
+    async run(options) {
+      this.runs.push(options);
+      options.onEvent({ type: 'stdout', text: TOOL_START });
+      await new Promise(() => {});
+    },
+    cancel(id) { this.cancels.push(id); return true; },
+  };
+  const session = fakeSession();
+  const { engine } = makeEngine({ runner: stubborn, session });
+  const controller = new AbortController();
+  const collected = collect(engine.stream(request([user('u1', 'go')], { signal: controller.signal })));
+  await new Promise((resolve) => { setTimeout(resolve, 20); });
+  assert.ok(session.log.some((event) => event.type === 'tool/call'), 'the tool card was written while the CLI worked');
+
+  controller.abort();
+  const chunks = await collected;
+  assert.deepEqual(finishOf(chunks), { kind: 'aborted', failure: { message: 'the turn was cancelled', code: 'ABORTED' } });
+  assert.deepEqual(stubborn.cancels, [stubborn.runs[0].id], 'the CLI process is told to stop');
+  const result = session.log.find((event) => event.type === 'tool/result');
+  assert.equal(result.data.message.isError, true, 'a tool still running at the end is closed as failed');
+  assert.equal(result.data.error.code, 'EXTERNAL_TOOL_FAILED');
+  assert.equal(engine.status().active, 0);
+
+  // A consumer that walks away without aborting must not leave the CLI running
+  // either. The turn is paused at a chunk it just yielded when it is dropped.
+  const pausing = fakeRunner(async (options) => {
+    options.onEvent({ type: 'stdout', text: '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"start"}}}\n' });
+    await new Promise((resolve) => { setTimeout(resolve, 60); });
+    return ['{"type":"result","subtype":"success","result":"late","session_id":"s"}'];
+  });
+  const other = makeEngine({ runner: pausing });
+  const iterator = other.engine.stream(request([user('u1', 'go')]));
+  assert.equal((await iterator.next()).value.type, 'block-start', 'the turn started and yielded its first chunk');
+  await iterator.return(undefined);
+  await new Promise((resolve) => { setTimeout(resolve, 120); });
+  assert.equal(pausing.cancels.length, 1, 'the run is cancelled when nobody listens any more');
+  assert.equal(other.engine.status().active, 0);
+});
+
+test('The session sandbox reaches the CLI, and a turn that cannot be held to it is refused', async () => {
+  const runner = fakeRunner(async () => ['{"type":"result","subtype":"success","result":"ok","session_id":"s","usage":{"input_tokens":1,"output_tokens":1}}']);
+  const readOnly = makeEngine({ runner, sandbox: 'read-only' });
+  await collect(readOnly.engine.stream(request([user('u1', 'go')])));
+  assert.equal(runner.runs[0].approval, 'plan');
+
+  const full = makeEngine({ runner, sandbox: 'danger-full-access' });
+  await collect(full.engine.stream(request([user('u1', 'go')])));
+  assert.equal(runner.runs[1].approval, 'full');
+
+  const unknown = makeEngine({ runner });
+  await collect(unknown.engine.stream(request([user('u1', 'go')])));
+  assert.equal(runner.runs[2].approval, 'plan', 'an unreadable mode is the safe side');
+
+  const grok = makeEngine({ runner, installed: ['claude', 'grok'] });
+  const refused = await collect(grok.engine.stream(request([user('u1', 'go')], { provider: 'agent-hub:grok', model: 'x' })));
+  assert.equal(finishOf(refused).kind, 'error');
+  assert.equal(finishOf(refused).failure.code, 'AGENT_HUB_ENGINE_PERMISSION');
+  assert.equal(runner.runs.length, 3, 'nothing was started');
+});
+
+test('A harness that is not installed, a busy session and an empty request end with a clear error', async () => {
+  const runner = fakeRunner(async () => []);
+  const { engine } = makeEngine({ runner, installed: ['codex'] });
+  const missing = await collect(engine.stream(request([user('u1', 'go')])));
+  assert.deepEqual(finishOf(missing), { kind: 'error', failure: { message: 'Claude Code is not installed', code: 'AGENT_HUB_ENGINE_UNAVAILABLE' } });
+
+  // An engine where the harness is installed: a request with no user message.
+  const ready = makeEngine({ runner });
+  const noInput = await collect(ready.engine.stream(request([])));
+  assert.equal(finishOf(noInput).failure.code, 'AGENT_HUB_ENGINE_NO_INPUT');
+
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const slow = {
+    async run(options) { await gate; return { id: options.id, ok: true, error: null, cancelled: false }; },
+    cancel() { return true; },
+  };
+  const busy = makeEngine({ runner: slow });
+  // The first turn is in flight (a generator runs once something reads it).
+  const first = collect(busy.engine.stream(request([user('u1', 'one')])));
+  await new Promise((resolve) => { setTimeout(resolve, 20); });
+  assert.equal(busy.engine.status().active, 1);
+  const overlap = await collect(busy.engine.stream(request([user('u2', 'two')])));
+  assert.equal(finishOf(overlap).failure.code, 'AGENT_HUB_ENGINE_BUSY');
+  release();
+  await first;
+  assert.equal(busy.engine.status().active, 0);
+});
+
+test('A title or a summary is one turn with no tools, on a fresh CLI session', async () => {
+  const runner = fakeRunner(async (options, count) => [`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${count === 1 ? 'Fix login page' : 'Summary of earlier work'}"}}}\n`, `{"type":"result","subtype":"success","is_error":false,"session_id":"aux-${count}","result":"same","usage":{"input_tokens":2,"output_tokens":1}}\n`]);
+  const session = fakeSession();
+  const { engine } = makeEngine({ runner, session, sandbox: 'workspace-write' });
+  const messages = [{ role: 'system', content: [{ type: 'text', text: 'Title this.' }] }, user('u1', 'fix the login page')];
+
+  const title = await collect(engine.stream(request(messages, { purpose: 'session-title' })));
+  assert.equal(joined(title, 'text-delta'), 'Fix login page');
+  assert.deepEqual(finishOf(title), { kind: 'stop' });
+  assert.equal(runner.runs[0].resumeSessionId, null);
+  assert.equal(runner.runs[0].extraArgs.includes('--tools'), true, 'Claude runs with no built-in tool');
+  assert.equal(runner.runs[0].extraArgs.at(-1), '');
+  assert.equal(runner.runs[0].approval, 'auto', 'an auxiliary turn follows the session sandbox like any other');
+  assert.match(runner.runs[0].prompt, /short title/);
+
+  await collect(engine.stream(request(messages, { purpose: 'compaction' })));
+  assert.match(runner.runs[1].prompt, /summarize/);
+  // An auxiliary turn never binds the session.
+  assert.equal(engine.bindingOf('sess-1'), null);
+  assert.deepEqual(session.log.slice(3), [], 'and writes no tool card');
+});
+
+test('The Claude lead gets scoped hub tools, a stable system policy, and the current briefing', async () => {
+  const runner = fakeRunner(async ({ extraArgs }, run) => {
+    if (run === 1) {
+      const config = JSON.parse(fs.readFileSync(extraArgs[extraArgs.indexOf('--mcp-config') + 1], 'utf8'));
+      assert.equal(config.mcpServers['agent-hub'].type, 'http');
+    }
+    return ['{"type":"result","subtype":"success","result":"ok","session_id":"s","usage":{"input_tokens":1,"output_tokens":1}}'];
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-'));
+  const file = path.join(dir, 'state.json');
+  fs.writeFileSync(file, '{}');
+  const mcp = { tools: new Map([['agent_hub_worker_start', { name: 'agent_hub_worker_start' }], ['agent_hub_architect_start', { name: 'agent_hub_architect_start' }]]) };
+  const engine = createEngine({
+    store: { file, get: () => ({ profiles: [{ id: 'default', name: 'Core', maxParallel: 0, workers: [{ name: 'Reviewer', provider: 'codex', model: 'gpt' }] }], activeProfileId: 'default' }) },
+    detector: fakeDetector(),
+    runner,
+    models: fakeModels(),
+    mcp,
+    sessionFile: path.join(dir, 'engine-sessions.json'),
+  });
+  engine.attach({ get: (name) => name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write' }) } : undefined });
+  await collect(engine.stream(request([user('u1', 'plan this')])));
+  const args = runner.runs[0].extraArgs;
+  assert.ok(args.includes('--mcp-config'), 'the hub MCP server is attached');
+  assert.ok(args.includes('--strict-mcp-config'));
+  const allowedAt = args.indexOf('--allowedTools');
+  // `--allowedTools` is last, so it runs to the end of the argv.
+  assert.ok(allowedAt > args.indexOf('--append-system-prompt'));
+  assert.deepEqual(args.slice(allowedAt + 1), ['mcp__agent-hub__agent_hub_worker_start'], 'a lead never gets the tool that starts another lead');
+  const promptAt = args.indexOf('--append-system-prompt');
+  assert.match(args[promptAt + 1], /Earlier briefings expire/);
+  const briefing = runner.runs[0].prompt;
+  assert.match(briefing, /^<dsh-current-team-briefing>\nYou are the lead of this DSH Agent Hub team \(Core\), answering the user directly/);
+  assert.match(briefing, /When you delegated work, end your reply with/);
+  assert.match(briefing, /Maximum parallel workers: unlimited\./);
+  assert.doesNotMatch(briefing, /^Goal:/m);
+  assert.match(briefing, /<user_message>\nplan this\n<\/user_message>$/);
+
+  // Without the hub tools a lead gets no briefing about them.
+  const bare = makeEngine({ runner });
+  await collect(bare.engine.stream(request([user('u1', 'plain')])));
+  assert.equal(runner.runs[1].prompt, 'plain');
+});
+
+test('A live Claude team uses an owned per-turn MCP bridge and expires it after the turn', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-claude-team-test-'));
+  const session = fakeSession();
+  const agent = { session, followup() {} };
+  const seen = [];
+  const tools = new Map(['agent_hub_worker_start', 'agent_hub_worker_read'].map((name) => [name, { name,
+    execute(_args, exec) {
+      seen.push(exec.reviewAgent);
+      assert.equal(exec.agent.session.header.cwd, session.header.cwd);
+      return { marker: name };
+    },
+  }]));
+  let mode = 'workspace-write';
+  let hasAgent = true;
+  const bridges = [];
+  const runner = fakeRunner(async ({ extraArgs }) => {
+    const configFile = extraArgs[extraArgs.indexOf('--mcp-config') + 1];
+    const config = JSON.parse(fs.readFileSync(configFile, 'utf8')).mcpServers['agent-hub'];
+    assert.equal(config.type, 'http');
+    assert.equal(extraArgs.some((arg) => arg.includes(config.headers.Authorization)), false);
+    const post = async (method, params) => (await fetch(config.url, {
+      method: 'POST', headers: { ...config.headers, 'content-type': 'application/json' }, body: JSON.stringify({ id: 1, method, params }),
+    })).json();
+    assert.deepEqual((await post('tools/list')).result.tools.map(({ name }) => name), mode === 'workspace-write'
+      ? ['agent_hub_worker_start', 'agent_hub_worker_read'] : ['agent_hub_worker_read']);
+    const reply = await post('tools/call', { name: 'agent_hub_worker_start', arguments: {} });
+    if (mode !== 'workspace-write') assert.match(reply.error.message, /not allowed/);
+    else assert.equal(JSON.parse(reply.result.content[0].text).marker, 'agent_hub_worker_start');
+    bridges.push({ configFile, post });
+    return ['{"type":"result","subtype":"success","result":"ok","session_id":"s"}'];
+  });
+  const engine = createEngine({ store: { file: path.join(dir, 'state.json'), get: () => ({ profiles: [{ id: 'team' }] }) },
+    detector: fakeDetector(), runner, models: fakeModels(), mcp: { tools } });
+  const services = { agents: { get: () => hasAgent ? agent : undefined }, sessions: { get: () => session }, sandboxPolicy: { resolve: () => ({ mode }) } };
+  engine.attach({ get: (name) => services[name] });
+  const first = user('one', 'Dispatch verification');
+  assert.equal(finishOf(await collect(engine.stream(request([first])))).kind, 'stop');
+  assert.match(runner.runs[0].prompt, /background workers settle/);
+  mode = 'read-only';
+  assert.equal(finishOf(await collect(engine.stream(request([first, user('two', 'Plan only')])))).kind, 'stop');
+  hasAgent = false;
+  assert.equal(finishOf(await collect(engine.stream(request([first, user('three', 'Plan without a registered Agent')])))).kind, 'stop');
+  mode = null;
+  assert.equal(finishOf(await collect(engine.stream(request([first, user('four', 'Proceed without a reported workspace mode')])))).kind, 'stop');
+  assert.deepEqual(seen, [agent]);
+  assert.equal(new Set(bridges.map((bridge) => bridge.configFile)).size, 4);
+  for (const bridge of bridges) {
+    await assert.rejects(bridge.post('tools/list'));
+    for (let attempts = 0; fs.existsSync(bridge.configFile) && attempts < 20; attempts++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(fs.existsSync(bridge.configFile), false);
+  }
+});
+
+test('A task without a team gets no team tools; a named team\'s briefing names its own models and the guidance that applies', async () => {
+  // architect.rs `rules` (`:702-741`) and `configure_state` with no config (`:877-902`); profiles.rs `set_lead_guidance` (`:337-376`).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-'));
+  const file = path.join(dir, 'state.json');
+  fs.writeFileSync(file, '{}');
+  const mcp = { ready: Promise.resolve(), file: path.join(dir, 'mcp.json'), tools: new Map([['agent_hub_worker_start', { name: 'agent_hub_worker_start' }]]) };
+  const named = {
+    id: 'review', name: 'Reviewers', rosterOnly: true, maxParallel: 2,
+    architect: { mode: 'cli', agent: 'claude', providerId: 'claude', model: 'opus', effort: null },
+    workers: [
+      { id: 'w1', name: 'First', provider: 'codex', providerId: 'codex', model: 'gpt', effort: null, enabled: true },
+      { id: 'w2', name: 'Second', provider: 'claude', providerId: 'claude', model: 'opus', effort: null, enabled: true },
+    ],
+  };
+  const stateOf = (extra) => () => ({ profiles: [named], activeProfileId: 'review', ...extra });
+  const runner = fakeRunner(async () => ['{"type":"result","subtype":"success","result":"ok","session_id":"s","usage":{"input_tokens":1,"output_tokens":1}}']);
+  const build = (state) => createEngine({ store: { file, get: state }, detector: fakeDetector(), runner, models: fakeModels(), mcp, sessionFile: path.join(dir, 'engine-sessions.json') });
+  const briefingOf = async (engine, text) => {
+    engine.attach({ get: (name) => name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write' }) } : undefined });
+    await collect(engine.stream(request([user('u1', text)])));
+    const { extraArgs: args, prompt } = runner.runs.at(-1);
+    const briefing = /^<dsh-current-team-briefing>\n([\s\S]*?)\n<\/dsh-current-team-briefing>/.exec(prompt)?.[1] ?? '';
+    return { args, briefing };
+  };
+
+  // "Use a single agent": the team is off, and with it the team's tools and rules.
+  const single = await briefingOf(build(stateOf({ teamEnabled: false })), 'alone');
+  assert.equal(single.briefing, '');
+  assert.equal(single.args.includes('--mcp-config'), false, 'no team tools either');
+
+  // A named team: led by its own model, using only the models it lists. With routing on and a rated
+  // model in the team, the routing note follows that sentence and "omit them" is not said
+  // (`architect.rs:712-714`, `routing.rs::prompt_note`). With no guidance saved, none is spoken of.
+  const team = await briefingOf(build(stateOf({ teamEnabled: true })), 'review this');
+  assert.match(team.briefing, /^You are the lead of this DSH Agent Hub team \(Reviewers\), answering the user directly/);
+  assert.match(team.briefing, /You lead the Reviewers team with your own model \(opus via claude\)\. Use only these models for workers, never any other\. Router first: use model "auto" or omit agent, model and provider_id so Panda Router picks from this team's 1 rated models, /);
+  assert.doesNotMatch(team.briefing, /or omit them to use your own model/);
+  assert.match(team.briefing, /Maximum parallel workers: 2\./);
+  assert.doesNotMatch(team.briefing, /Team guidance from the user/);
+
+  // Routing off: no note, and the team lists the lead's model, so it may be asked for by omission.
+  const unrouted = await briefingOf(build(stateOf({ teamEnabled: true, routing: { enabled: false } })), 'review this');
+  assert.match(unrouted.briefing, /never any other\. To pick one, name the agent and model of one of these entries, or omit them to use your own model\./);
+  assert.doesNotMatch(unrouted.briefing, /Router first:/);
+
+  // The guidance that applies: the team's own, else the app-wide one from Settings.
+  const own = { ...named, leadGuidance: 'Review every change twice.' };
+  const withOwn = await briefingOf(build(stateOf({ profiles: [own], defaults: { leadGuidance: 'GLOBAL' } })), 'review this');
+  assert.match(withOwn.briefing, /\n\nTeam guidance from the user \(follow it alongside these rules, every turn\):\nReview every change twice\.$/);
+  const global = await briefingOf(build(stateOf({ defaults: { leadGuidance: 'Prefer small diffs.' } })), 'review this');
+  assert.match(global.briefing, /\n\nTeam guidance from the user \(follow it alongside these rules, every turn\):\nPrefer small diffs\.$/);
+});
+
+test('Claude migrates cached legacy guidance once, then refreshes team rules on the same native thread', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-claude-guidance-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessionFile = path.join(dir, 'engine-sessions.json');
+  fs.writeFileSync(sessionFile, JSON.stringify({ sessions: { 'sess-1': {
+    adapter: 'claude', cliSessionId: 'legacy', lastMessageId: 'old', steered: ['steer'],
+  } } }));
+  const team = { id: 'team', name: 'Reviewers' };
+  const state = { profiles: [team], activeProfileId: 'team', teamEnabled: true, defaults: { leadGuidance: 'global rule' } };
+  const runner = fakeRunner(async (_options, attempt) => [attempt === 1
+    ? '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"retry","session_id":"failed"}'
+    : '{"type":"result","subtype":"success","result":"ok","session_id":"current"}']);
+  const build = () => {
+    const engine = createEngine({ store: { file: path.join(dir, 'state.json'), get: () => state },
+      detector: fakeDetector(), runner, models: fakeModels(), sessionFile,
+      mcp: { tools: new Map([['agent_hub_worker_start', { name: 'agent_hub_worker_start' }]]) } });
+    engine.attach({ get: (name) => name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write' }) } : undefined });
+    return engine;
+  };
+  const log = [user('old', 'earlier question'), assistant('answer', 'earlier answer'), user('steer', 'already steered')];
+  const ask = async (engine, id, body) => {
+    if (id) log.push(user(id, body));
+    return finishOf(await collect(engine.stream(request(log)))).kind;
+  };
+  let engine = build();
+  assert.equal(await ask(engine), 'stop');
+  assert.equal(runner.runs.length, 0, 'legacy steering still deduplicates before migration');
+  assert.equal(await ask(engine, 'one', 'fresh question'), 'error');
+  assert.equal(engine.bindingOf('sess-1').cliSessionId, 'legacy');
+  assert.equal(await ask(engine), 'stop');
+  assert.deepEqual(runner.runs.map(({ resumeSessionId }) => resumeSessionId), [null, null]);
+  assert.match(runner.runs[1].prompt, /global rule[\s\S]*历史对话（JSON）[\s\S]*earlier answer[\s\S]*<user_message>\nfresh question/);
+
+  engine = build();
+  team.leadGuidance = 'team override';
+  assert.equal(await ask(engine, 'two', 'second question'), 'stop');
+  assert.match(runner.runs[2].prompt, /team override/);
+  assert.doesNotMatch(runner.runs[2].prompt, /global rule/);
+  state.teamEnabled = false;
+  assert.equal(await ask(engine, 'three', 'third question'), 'stop');
+  assert.match(runner.runs[3].prompt, /No team briefing applies to this turn/);
+  assert.equal(runner.runs[3].extraArgs.includes('--mcp-config'), false);
+  assert.equal(await ask(engine, 'four', 'fourth question'), 'stop');
+  assert.equal(runner.runs[4].prompt, 'fourth question');
+  assert.deepEqual(runner.runs.slice(2).map(({ resumeSessionId }) => resumeSessionId), ['current', 'current', 'current']);
+  assert.equal(new Set(runner.runs.map(({ extraArgs }) => extraArgs[extraArgs.indexOf('--append-system-prompt') + 1])).size, 1);
+});
+
+test('Routes: register, refresh after a catalog change, status and dispose', async () => {
+  const { engine } = makeEngine();
+  assert.equal(engine.status().registered, false);
+  assert.equal(engine.register({}), false, 'a host without registerAdapter registers nothing');
+  const calls = [];
+  const dispose = () => { calls.push('dispose'); };
+  dispose.replace = (providers) => { calls.push(['replace', ...providers]); };
+  assert.equal(engine.register({ registerAdapter(providers, adapter) { calls.push(['register', ...providers]); return dispose; } }), true);
+  assert.equal(engine.register({ registerAdapter() { throw new Error('second'); } }), false, 'registered once');
+  assert.deepEqual(calls[0], ['register', 'agent-hub:claude', 'agent-hub:codex', 'agent-hub:opencode', 'agent-hub:pi', 'agent-hub:grok']);
+  assert.equal(engine.status().registered, true);
+  engine.refresh();
+  assert.equal(calls[1][0], 'replace');
+  engine.refresh();
+  assert.equal(calls.length, 3);
+
+  const status = engine.status();
+  assert.equal(status.prefix, 'agent-hub:');
+  assert.deepEqual(status.providers.map((row) => [row.adapter, row.installed, row.models]), [
+    ['claude', true, 2], ['codex', true, 1], ['opencode', true, 0], ['pi', true, 1], ['grok', false, 0],
+  ]);
+  assert.equal(status.sessions, 0);
+
+  engine.dispose();
+  assert.deepEqual(calls.at(-1), 'dispose');
+  assert.equal(engine.status().registered, false);
+  engine.refresh();
+  assert.equal(calls.length, 4, 'nothing to announce once released');
+});
+
+test('warm() lists the models of an installed harness that has none, then announces', async () => {
+  const probed = [];
+  const models = fakeModels();
+  models.discoverAgent = async (id) => { probed.push(id); models.list = () => ({ agents: { ...fakeModels().list().agents, [id]: { ok: true, models: [{ id: 'found', name: 'Found' }] } } }); };
+  const { engine } = makeEngine({ models, installed: ['claude', 'opencode'] });
+  const calls = [];
+  engine.register({ registerAdapter(providers) { calls.push(providers); const dispose = () => {}; dispose.replace = (next) => { calls.push(['replace', ...next]); }; return dispose; } });
+  await engine.warm();
+  assert.deepEqual(probed, ['opencode'], 'a harness that already lists its models is not probed');
+  assert.equal(calls.length, 2, 'the catalog change is announced');
+  assert.equal(engine.adapter.providerInfo('agent-hub:opencode').name, 'OpenCode');
+  assert.deepEqual((await engine.adapter.listModels('agent-hub:opencode')).map((row) => row.id), ['found']);
+});
+
+test('A protocol driver adds its harness: a route, its own turns, the sandbox passed through', async () => {
+  assert.equal(engineHarnessOf('agent-hub:kimi'), 'kimi', 'any catalog harness can be named by a route');
+  assert.equal(engineHarnessOf('agent-hub:nope'), null);
+  assert.equal(engineHarnessOf('deepseek-account'), null);
+  assert.equal(engineHarnessOf('agent-hub:'), null);
+
+  // A driver has the shape of `engine-driver.js`: engine events, then one result.
+  const started = [];
+  const fakeDriver = (options) => {
+    started.push(options);
+    const queue = [{ type: 'text', text: 'From ACP.' }, { type: 'session', id: 'acp-sess-1' }, { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } }];
+    return {
+      state: { decoded: 3, textEvents: 1, toolCalls: 0, usage: { inputTokens: 3, outputTokens: 2 }, sessionId: 'acp-sess-1', error: null, readerErrors: 0 },
+      events: {
+        next: async () => (queue.length > 0
+          ? { done: false, value: queue.shift() }
+          : { done: true, value: { result: { id: options.id, ok: true, error: null, cancelled: false } } }),
+        [Symbol.asyncIterator]() { return this; },
+      },
+      stdout: () => '',
+      cancel() { started.push('cancel'); return true; },
+    };
+  };
+  const runner = fakeRunner(async () => []);
+  const { engine } = makeEngine({ runner, installed: ['claude', 'kimi'], drivers: { kimi: fakeDriver } });
+  const calls = [];
+  engine.register({ registerAdapter(providers) { calls.push(providers); const dispose = () => {}; dispose.replace = () => {}; return dispose; } });
+  assert.ok(calls[0].includes('agent-hub:kimi'), 'a harness with a driver gets a route without being in the stdout list');
+  assert.equal(engine.adapter.providerInfo('agent-hub:kimi').name, 'Kimi Code');
+
+  const kimi = { provider: 'agent-hub:kimi', model: 'kimi-k2', sessionId: 'sess-1', messages: [user('u1', 'hello')] };
+  const chunks = await collect(engine.stream(kimi));
+  assert.equal(joined(chunks, 'text-delta'), 'From ACP.');
+  assert.deepEqual(chunks.find((chunk) => chunk.type === 'usage'), { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } });
+  assert.deepEqual(finishOf(chunks), { kind: 'stop' });
+  assert.equal(started.length, 1, 'the turn ran through the driver');
+  assert.equal(runner.runs.length, 0, 'not through the stdout runner');
+  // The driver holds the sandbox itself: it is handed the session's mode, not argv flags.
+  assert.equal(started[0].sandbox, null, 'an unreadable mode is passed as read, for the driver to treat as read-only');
+  assert.equal(started[0].approval, null);
+  assert.deepEqual(started[0].extraArgs, []);
+  assert.equal(started[0].prompt, 'hello');
+  assert.equal(started[0].model, 'kimi-k2');
+  assert.deepEqual(chunks[0].source, undefined, 'the chunks carry no source of their own');
+
+  // The session id the driver reported is what the next turn resumes.
+  assert.equal(engine.bindingOf('sess-1').cliSessionId, 'acp-sess-1');
+  await collect(engine.stream({ ...kimi, messages: [user('u1', 'hello'), assistant('a1', 'From ACP.'), user('u2', 'more')] }));
+  assert.equal(started[1].resumeSessionId, 'acp-sess-1');
+  assert.equal(started[1].prompt, 'more');
+
+  // A harness without a driver still runs through stdout.
+  await collect(engine.stream(request([user('u1', 'hello')])));
+  assert.equal(runner.runs.length, 1);
+
+  // An explicit list adds to the harnesses whose stdout can be read; it never drops them.
+  const wider = makeEngine({ runner, harnesses: ['claude', 'kimi'] });
+  const seen = [];
+  wider.engine.register({ registerAdapter(providers) { seen.push(providers); return () => {}; } });
+  assert.deepEqual(seen[0], ['agent-hub:claude', 'agent-hub:codex', 'agent-hub:opencode', 'agent-hub:pi', 'agent-hub:grok', 'agent-hub:kimi']);
+});
+
+test('Native assistant items remain separate text blocks in the host stream', async () => {
+  const start = () => ({
+    state: { decoded: 3, error: null, sessionId: null, readerErrors: 0 },
+    stdout: () => '',
+    cancel: () => true,
+    events: (async function* () {
+      yield { type: 'text', text: 'First ', boundary: true };
+      yield { type: 'text', text: 'reply.' };
+      yield { type: 'text', text: 'Second reply.', boundary: true };
+      return { result: { ok: true, error: null, cancelled: false } };
+    })(),
+  });
+  const { engine } = makeEngine({ installed: ['codex'], drivers: { codex: start }, session: fakeSession() });
+  const request = { provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages: [user('u1', 'hello')] };
+  for (const purpose of [undefined, 'session-title']) {
+    const chunks = await collect(engine.stream({ ...request, purpose }));
+    assert.deepEqual(chunks.filter(({ type }) => type === 'block-end'), [
+      { type: 'block-end', index: 0, block: { type: 'text', text: 'First reply.' } },
+      { type: 'block-end', index: 1, block: { type: 'text', text: 'Second reply.' } },
+    ]);
+    assert.deepEqual(finishOf(chunks), { kind: 'stop' });
+  }
+});
+
+test('activeStep finds the open step of a session log', () => {
+  const log = (steps) => steps.map(([type, step], seq) => ({ seq, type, data: { turn: 1, step } }));
+  assert.deepEqual(activeStep({ snapshotEvents: () => log([['step/start', 1], ['step/end', 1], ['step/start', 2]]) }), { turn: 1, step: 2 });
+  assert.equal(activeStep({ snapshotEvents: () => log([['step/start', 1], ['step/end', 1]]) }), null);
+  assert.equal(activeStep({ snapshotEvents: () => log([]) }), null);
+  assert.equal(activeStep(null), null);
+  assert.equal(activeStep({ snapshotEvents: () => { throw new Error('cold'); } }), null);
+  assert.equal(activeStep({}), null);
+});
+
+test('warm() lists the models of an installed harness that has none, aliases included', async () => {
+  // The real detector reports GLM and MiMo as configuration aliases of Claude
+  // Code (`installed: false`): what is installed for them is Claude Code itself.
+  const probed = [];
+  const publishedBeforeProbe = [];
+  let published = 0;
+  const models = fakeModels();
+  models.discoverAgent = async (id) => {
+    probed.push(id);
+    publishedBeforeProbe.push(published);
+    const { agents } = models.list();
+    models.list = () => ({ agents: { ...agents, [id]: { ok: true, models: [{ id: 'found', name: 'Found' }] } } });
+  };
+  const detector = {
+    get: (id) => (id === 'claude'
+      ? { installed: true, path: 'claude', version: '2.1.325' }
+      : { installed: false, path: null, version: null }),
+    async snapshot() { return {}; },
+  };
+  const engine = createEngine({
+    store: { file: '', get: () => ({}) },
+    detector,
+    runner: fakeRunner(async () => []),
+    models,
+    harnesses: ['glm', 'mimo', 'codex'],
+    sessionFile: '',
+  });
+  engine.register({ registerAdapter() {
+    const dispose = () => {};
+    dispose.replace = () => { published += 1; };
+    return dispose;
+  } });
+  await engine.warm();
+  assert.ok(probed.includes('glm') && probed.includes('mimo'), `the aliases are probed through Claude Code: ${probed.join(',')}`);
+  assert.equal(probed.includes('codex'), false, 'a harness whose program is not installed is not probed');
+  assert.deepEqual(publishedBeforeProbe, [0, 1], 'the first directory is announced before the next probe starts');
+  assert.equal(published, 2, 'each directory is announced once');
+});
+
+test('A question of a harness goes to DSH\'s question card for the session\'s agent, or is cancelled', async () => {
+  // engine.js `hostQuestions` with `host-questions.js`: what the host adds for a CLI that asks the user
+  // something, as `hostApproval` is for a CLI that asks to run a tool.
+  const started = [];
+  const fakeDriver = (options) => {
+    started.push(options);
+    return {
+      state: { decoded: 0, textEvents: 0, toolCalls: 0, usage: null, sessionId: null, error: null, readerErrors: 0 },
+      events: {
+        next: async () => ({ done: true, value: { result: { id: options.id, ok: true, error: null, cancelled: false } } }),
+        [Symbol.asyncIterator]() { return this; },
+      },
+      stdout: () => '',
+      cancel() { return true; },
+    };
+  };
+  const agent = {};
+  const asked = [];
+  let reply = { answers: [{ id: 'q', selected: ['A'] }] };
+  const card = {
+    async ask(request) {
+      asked.push(request);
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+  };
+  const services = { agents: { get: (id) => (id === 'sess-1' ? agent : undefined) }, userQuestions: card };
+  const make = (extra) => makeEngine({ installed: ['codex'], drivers: { codex: fakeDriver }, session: fakeSession(), services: { ...services, ...extra } }).engine;
+  const engine = make();
+  const call = { provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages: [user('u1', 'hello')] };
+  assert.deepEqual(finishOf(await collect(engine.stream(call))), { kind: 'stop' });
+  const ask = started[0].askQuestions;
+  assert.equal(typeof ask, 'function', 'the turn of a session can ask');
+  const question = { id: 'q', header: 'Choice', question: 'Which?', isOther: false, isSecret: false, options: [{ label: 'A', description: 'First' }] };
+
+  // The card is asked for the agent of the session, in the card's own questions; its answer comes back in the form.
+  assert.deepEqual(await ask([question]), { answers: { q: ['A'] } });
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].agent, agent);
+  assert.deepEqual(asked[0].questions, [{ id: 'q', question: 'Which?', header: 'Choice', options: [{ label: 'A', description: 'First' }] }]);
+  assert.equal('signal' in asked[0], false, 'the stream gave the turn no signal to abort by');
+  // The turn's own signal rides along: a turn cancelled while the card is open ends the question.
+  const controller = new AbortController();
+  assert.deepEqual(finishOf(await collect(engine.stream({ ...call, signal: controller.signal }))), { kind: 'stop' });
+  await started.at(-1).askQuestions([question]);
+  assert.equal(asked.at(-1).signal, controller.signal);
+
+  // What the card throws (`@deepseek-ai/dsh-user-questions` `ask`): dismissed by the user, nobody to answer,
+  // the turn already gone. Each is the cancel, the question never left open.
+  for (const code of ['ASK_CANCELLED', 'NO_PROVIDER', 'ASK_ABORTED', 'DELEGATED_CALLER']) {
+    reply = Object.assign(new Error(code), { code });
+    assert.deepEqual(await ask([question]), { answers: {} }, code);
+  }
+  assert.equal(asked.length, 6, 'each was shown to the card once');
+  // A request the card cannot show is not shown: a private question, no question at all.
+  reply = { answers: [] };
+  assert.deepEqual(await ask([{ ...question, isSecret: true }]), { answers: {} });
+  assert.deepEqual(await ask([{ ...question, id: '__proto__' }]), { answers: {} });
+  assert.deepEqual(await ask([]), { answers: {} });
+  assert.equal(asked.length, 6, 'nothing was shown');
+  // An answer that is not one of the form (a skipped question, a choice not offered) cancels the request.
+  reply = { answers: [{ id: 'q', selected: [] }] };
+  assert.deepEqual(await ask([question]), { answers: {} }, 'skipped on the card');
+  reply = { answers: [{ id: 'q', selected: ['Z'] }] };
+  assert.deepEqual(await ask([question]), { answers: {} }, 'not an offered choice');
+  assert.equal(asked.length, 8);
+
+  // Without the agent of the session, or without the card, nothing is asked and the question is cancelled.
+  for (const missing of [{ agents: undefined }, { userQuestions: undefined }, { userQuestions: { ask: 'not a function' } }]) {
+    const bare = make(missing);
+    await collect(bare.stream(call));
+    assert.deepEqual(await started.at(-1).askQuestions([question]), { answers: {} }, JSON.stringify(missing));
+  }
+  // A host service that throws is the same.
+  const throwing = make({ userQuestions: { ask: () => { throw new TypeError('scope disposed'); } } });
+  await collect(throwing.stream(call));
+  assert.deepEqual(await started.at(-1).askQuestions([question]), { answers: {} });
+  assert.equal(asked.length, 8, 'the card was not asked again');
+
+  // A turn that is not a session's (a worker's) has nobody to ask.
+  await collect(make().stream({ provider: 'agent-hub:codex', model: 'gpt', messages: [user('u1', 'hello')] }));
+  assert.equal(started.at(-1).askQuestions, null);
+});
+
+test('New images are delivered to supported harnesses and fail before startup otherwise', async () => {
+  // engine.js `turnImages` with `images.js`: what DSH stored for a message (`ctx.attachments`) becomes the CLI's image
+  // blocks, in the reference's shapes (`providers/attachments.rs` `load`).
+  const started = [];
+  const fakeDriver = (options) => {
+    started.push(options);
+    // Whether a file the harness is given was there while its turn ran.
+    options.seen = (options.images ?? []).map((image) => (image.path ? fs.existsSync(image.path) : null));
+    return {
+      state: { decoded: 0, textEvents: 0, toolCalls: 0, usage: null, sessionId: null, error: null, readerErrors: 0 },
+      events: {
+        next: async () => ({ done: true, value: { result: { id: options.id, ok: true, error: null, cancelled: false } } }),
+        [Symbol.asyncIterator]() { return this; },
+      },
+      stdout: () => '',
+      cancel() { return true; },
+    };
+  };
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
+  const PNG = png.toString('base64');
+  /** `ImageAttachmentRef`: the durable reference of the stored image. */
+  const REF = Object.freeze({ attachmentId: 'img-1', mediaType: 'image/png', bytes: png.length, width: 1, height: 1 });
+  /** A human message: its text (none with null), then the stored image. */
+  const withImage = (id, text) => message(id, 'user', [...(text === null ? [] : [{ type: 'text', text }]), { type: 'image', attachment: REF }], { kind: 'user' });
+  const reads = [];
+  let hostPath = 'C:/store/9f/img-1.png';
+  /** The host's attachment store, as `ctx.attachments` is: `readImage` verifies the bytes, `imageHostPath` locates the file. */
+  const attachments = {
+    // As the real store answers: a plain `Uint8Array`, not a Buffer (`StoredImageAttachment`).
+    async readImage(ref, signal) { reads.push([ref, signal]); return { ref, data: new Uint8Array(png) }; },
+    imageHostPath: (ref) => (typeof hostPath === 'function' ? hostPath(ref) : hostPath),
+  };
+  const make = (harness, extra = {}, options = {}) => makeEngine({
+    installed: ['codex', 'opencode', 'claude', 'cline', 'zcode', 'harbor'],
+    drivers: { [harness]: fakeDriver },
+    session: fakeSession(),
+    services: { attachments, ...extra },
+    ...options,
+  }).engine;
+  const call = (harness, messages, extra = {}) => ({ provider: `agent-hub:${harness}`, model: 'm', sessionId: 'sess-1', messages, ...extra });
+  const GONE = 'An image is no longer available. Attach it again.';
+  const failed = (chunks, expected) => {
+    assert.deepEqual(finishOf(chunks), { kind: 'error', failure: { message: expected, code: 'AGENT_HUB_ENGINE_IMAGE' } });
+  };
+  /** The private copies of stored images left in the system temp folder: none, once a turn is over. */
+  const leftovers = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('agent-hub-image-'));
+
+  // An ACP harness: the stored bytes, as an ACP image block, read from the store for the reference the message carries.
+  const acp = make('opencode', {}, { harnesses: ['opencode'] });
+  const first = await collect(acp.stream(call('opencode', [withImage('u1', 'What is in this picture?')])));
+  assert.deepEqual(finishOf(first), { kind: 'stop' });
+  assert.deepEqual(started[0].images, [{ type: 'image', mimeType: 'image/png', data: PNG }]);
+  assert.equal(started[0].prompt, 'What is in this picture?', 'the prompt is the text alone: the image is not named');
+  assert.deepEqual(reads[0], [REF, null]);
+  // The turn's signal is the store's: a cancelled turn stops reading.
+  const controller = new AbortController();
+  await collect(acp.stream(call('opencode', [withImage('u2', 'and here?')], { signal: controller.signal })));
+  assert.equal(reads.at(-1)[1], controller.signal);
+  // An image went with the message it belongs to: a later turn does not send it again.
+  await collect(acp.stream(call('opencode', [withImage('u2', 'and here?'), user('u3', 'thanks')])));
+  assert.deepEqual(started.at(-1).images, [], 'only the new messages are read');
+  assert.equal(reads.length, 2);
+  // A message of images alone is a message: nothing tells the CLI to continue a reply.
+  await collect(acp.stream(call('opencode', [withImage('u4', null)])));
+  assert.equal(started.at(-1).prompt, '');
+  assert.equal(started.at(-1).images.length, 1);
+
+  // Codex names an image by its file: the one the host keeps.
+  await collect(make('codex').stream(call('codex', [withImage('u1', 'look')])));
+  assert.deepEqual(started.at(-1).images, [{ type: 'localImage', path: 'C:/store/9f/img-1.png' }]);
+  // A host that keeps no file of it: a private copy, there while the turn runs and gone once it is over.
+  for (const none of [undefined, () => undefined, () => { throw new Error('not host-file-backed'); }]) {
+    hostPath = none;
+    await collect(make('codex').stream(call('codex', [withImage('u1', 'look')])));
+    const [block] = started.at(-1).images;
+    assert.equal(block.type, 'localImage');
+    assert.ok(block.path.startsWith(os.tmpdir()) && /agent-hub-image-[0-9a-f]{18}\.png$/.test(block.path), block.path);
+    assert.deepEqual(started.at(-1).seen, [true], 'the file is there while the turn runs');
+    assert.equal(fs.existsSync(block.path), false, 'and gone once the turn is over');
+  }
+  hostPath = 'C:/store/9f/img-1.png';
+  // Cline is given the reference's text reference instead (`cline.rs` `image_reference`).
+  await collect(make('cline', {}, { harnesses: ['cline'] }).stream(call('cline', [withImage('u1', 'look')])));
+  assert.deepEqual(started.at(-1).images, [{ type: 'text', text: 'Attached image: C:/store/9f/img-1.png (open it with read_files to see it).\n\n' }]);
+
+  // The Claude family takes them too: a conversation turn runs on Claude's stream input, where the
+  // opening user message carries the images ahead of its text (`claude-driver.js`), and names no note.
+  const claudeLines = [];
+  const streamRunner = {
+    runs: [],
+    async run(options) {
+      this.runs.push(options);
+      options.input.onOpen({
+        write: (line) => {
+          claudeLines.push(JSON.parse(line));
+          if (claudeLines.at(-1).type !== 'control_request') return;
+          // The handshake answered, then a finished turn.
+          for (const frame of [
+            { type: 'control_response', response: { subtype: 'success', request_id: 'agent-hub-init', response: {} } },
+            { type: 'result', subtype: 'success', is_error: false, result: 'Seen', num_turns: 1, session_id: 'ses_c' },
+          ]) options.onEvent?.({ type: 'stdout', text: `${JSON.stringify(frame)}\n` });
+        },
+        end: () => {},
+      });
+      return { id: options.id, ok: true, output: '', error: null, cancelled: false, timedOut: false };
+    },
+    cancel() { return true; },
+  };
+  // A conversation turn of Claude Code runs on the stream input (`claude-driver.js`): the opening
+  // user message carries the images. The stand-in detector says nothing of `--include-hook-events`,
+  // so the flag is not passed.
+  const claude = makeEngine({ runner: streamRunner, installed: ['claude'], session: fakeSession(), services: { attachments } }).engine;
+  assert.deepEqual(finishOf(await collect(claude.stream(call('claude', [withImage('u1', 'look')])))), { kind: 'stop' });
+  assert.deepEqual(streamRunner.runs[0].extraArgs.slice(0, -1), ['--input-format', 'stream-json', '--replay-user-messages', '--permission-prompt-tool', 'stdio', '--include-partial-messages', '--append-system-prompt'], 'the stream input flags precede the system policy');
+  assert.equal(streamRunner.runs[0].input !== undefined, true, 'the run keeps its input open');
+  assert.deepEqual(claudeLines[1], {
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }, { type: 'text', text: 'look' }] },
+    parent_tool_use_id: null,
+    session_id: '',
+  });
+  assert.equal(reads.length, 9, 'the image was read for the Claude family');
+
+  // Over the reference's bounds (`attachments.rs`): the turn fails with its words, the count before anything is read.
+  const before = started.length;
+  for (const harness of ['zcode', 'harbor']) {
+    failed(await collect(make(harness).stream(call(harness, [withImage('u1', 'look')]))), 'This provider does not support image attachments');
+    failed(await collect(make(harness).stream(call(harness, [withImage('u1', null)]))), 'This provider does not support image attachments');
+  }
+  assert.equal(reads.length, 9, 'unsupported images are not read');
+  assert.equal(started.length, before, 'unsupported images do not launch a CLI');
+  const five = message('u1', 'user', [{ type: 'text', text: 'five' }, ...new Array(5).fill({ type: 'image', attachment: REF })], { kind: 'user' });
+  failed(await collect(make('opencode').stream(call('opencode', [five]))), 'Attach up to 4 images per message');
+  assert.equal(reads.length, 9, 'the count is checked before anything is read');
+  // A stored image the host cannot hand over fails the turn too: it never quietly becomes text.
+  for (const [store, expected] of [
+    [undefined, GONE],
+    [{ imageHostPath: () => 'C:/store/9f/img-1.png' }, GONE],
+    [{ ...attachments, readImage: async () => ({ data: null }) }, GONE],
+    [{ ...attachments, readImage: async () => { throw new Error('storage lost'); } }, 'storage lost'],
+    [{ ...attachments, readImage: async (ref) => ({ data: Buffer.from('this is not an image') }) }, 'An attached image is not an image file. Attach it again.'],
+  ]) {
+    failed(await collect(make('opencode', { attachments: store }).stream(call('opencode', [withImage('u1', 'look')]))), expected);
+  }
+  // A block that names no stored image is one the host cannot hand over.
+  failed(await collect(make('opencode').stream(call('opencode', [message('u1', 'user', [{ type: 'image' }, { type: 'text', text: 'look' }], { kind: 'user' })]))), GONE);
+  assert.equal(started.length, before, 'no turn was started');
+  // A private copy made before the failure goes with it: Codex, a host without files, and a second image that is gone.
+  hostPath = undefined;
+  failed(await collect(make('codex').stream(call('codex', [
+    withImage('u1', 'look'), message('u2', 'user', [{ type: 'image' }, { type: 'text', text: 'and this' }], { kind: 'user' }),
+  ]))), GONE);
+  hostPath = 'C:/store/9f/img-1.png';
+  assert.deepEqual(leftovers(), [], 'no copy outlives its turn');
+
+  // The prompt on its own: images travel beside it.
+  const only = [withImage('u1', null)];
+  assert.equal(enginePrompt({ fresh: only, transcript: '', needsTranscript: false }), '', 'a message of images alone is not an empty turn');
+});
+
+test('a delivered steer opens the next host step after the final outstanding tool settles', async (t) => {
+  const session = fakeSession();
+  const opening = user('opening', 'Start the two reads.');
+  const steer = user('steer', 'Answer with the summary.');
+  const agent = { inbox: { nextStep: [] } };
+  const handedOver = [];
+  let starts = 0;
+  const { engine, dir } = makeEngine({
+    session, installed: ['opencode'], services: { agents: { get: () => agent } },
+    drivers: {
+      opencode() {
+        starts += 1;
+        const delivered = Promise.withResolvers();
+        return {
+          state: { decoded: 1, sessionId: 'shared-native-session' },
+          stdout: () => '', cancel() {},
+          steer(input) {
+            handedOver.push(input.id);
+            delivered.resolve();
+            return { ok: true, mode: 'live' };
+          },
+          events: (async function* () {
+            yield { type: 'text', text: 'Reading.' };
+            for (const callId of ['first', 'second']) yield { type: 'tool-start', callId, name: 'Read', input: '{}' };
+            agent.inbox.nextStep.push(steer);
+            await delivered.promise;
+            yield { type: 'steer', id: steer.id, status: 'delivered', mode: 'live', boundary: true };
+            yield { type: 'tool-end', callId: 'first', output: 'first result' };
+            yield { type: 'tool-end', callId: 'second', output: 'second result' };
+            yield { type: 'text', text: 'Summary.' };
+            return { result: { ok: true } };
+          })(),
+        };
+      },
+    },
+  });
+  t.after(() => {
+    engine.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const call = (messages) => ({ provider: 'agent-hub:opencode', model: 'm', sessionId: 'sess-1', messages });
+  const keepAlive = setInterval(() => {}, 1000);
+  let first;
+  try {
+    first = await collect(engine.stream(call([opening])));
+  } finally {
+    clearInterval(keepAlive);
+  }
+  assert.equal(joined(first, 'text-delta'), 'Reading.');
+  assert.deepEqual(finishOf(first), { kind: 'stop' });
+  assert.deepEqual(session.log.filter(({ type }) => type === 'tool/result').map(({ data }) => [data.step, data.message.toolCallId]),
+    [[1, 'first'], [1, 'second']]);
+
+  const [claimed] = agent.inbox.nextStep.splice(0);
+  session.append('step/end', { turn: 1, step: 1 });
+  session.append('user/message', { id: claimed.id, content: claimed.content });
+  session.append('step/start', { turn: 1, step: 2 });
+  const second = await collect(engine.stream(call([opening, assistant('initial', 'Reading.'), claimed])));
+  assert.equal(joined(second, 'text-delta'), 'Summary.');
+  assert.deepEqual(finishOf(second), { kind: 'stop' });
+  assert.equal(starts, 1);
+  assert.deepEqual(handedOver, [steer.id]);
+  assert.deepEqual(engine.bindingOf('sess-1').steered, [steer.id]);
+});
+
+test('a mixed steer batch keeps the image and later text together on the next normal request', async (t) => {
+  const session = fakeSession();
+  const first = user('opening', 'Start.');
+  const before = user('before', 'Text before image.');
+  const image = user('image', 'Look at this.');
+  const tail = user('after', 'Answer in Chinese.');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
+  const ref = { attachmentId: 'img', mediaType: 'image/png', bytes: png.length, width: 1, height: 1 };
+  image.content.push({ type: 'image', attachment: ref });
+  const pending = [before, image, tail];
+  const agent = { inbox: { nextStep: pending }, inject(notice) { pending.push(notice); } };
+  const reads = [];
+  const steers = [];
+  const launches = [];
+  const { engine, dir } = makeEngine({
+    session, installed: ['opencode'],
+    services: {
+      agents: { get: () => agent },
+      attachments: { async readImage(attachment) { reads.push(attachment); return { data: png }; } },
+    },
+    drivers: { opencode(options) {
+      launches.push(options);
+      const events = [{ type: 'text', text: launches.length === 1 ? 'Opening.' : 'Image received.' }];
+      return {
+        state: { sessionId: 'native', decoded: 1 }, cancel() {}, stdout: () => '',
+        events: { async next() { return events.length ? { value: events.shift() } : { done: true, value: { result: { ok: true } } }; } },
+        steer(input) {
+          steers.push(input);
+          events.push({ type: 'steer', id: input.id, status: 'delivered', boundary: true });
+          events.push({ type: 'text', text: 'Plain steer acknowledged.' });
+          return { ok: true };
+        },
+      };
+    } },
+  });
+  t.after(() => { engine.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const run = (messages) => collect(engine.stream({ provider: 'agent-hub:opencode', model: 'm', sessionId: 'sess-1', messages }));
+  assert.equal(joined(await run([first]), 'text-delta'), 'Opening.');
+  assert.deepEqual(steers, [{ id: before.id, text: before.content[0].text }]);
+  assert.deepEqual(reads, []);
+  const claimed = pending.splice(0);
+  assert.deepEqual(claimed, [before, image, tail]);
+  session.append('step/end', { turn: 1, step: 1 });
+  session.append('step/start', { turn: 1, step: 2 });
+  assert.equal(joined(await run([first, ...claimed]), 'text-delta'), 'Plain steer acknowledged.');
+  assert.equal(pending.length, 1, 'the claimed image needs an ordinary request after the native turn');
+  const [notice] = pending.splice(0);
+  session.append('step/end', { turn: 1, step: 2 });
+  session.append('step/start', { turn: 1, step: 3 });
+  assert.equal(joined(await run([first, ...claimed, notice]), 'text-delta'), 'Image received.');
+  assert.equal(launches.length, 2);
+  assert.equal(launches[1].resumeSessionId, 'native');
+  assert.equal(launches[1].prompt, 'Look at this.\n\nAnswer in Chinese.');
+  assert.deepEqual(launches[1].images, [{ type: 'image', mimeType: 'image/png', data: png.toString('base64') }]);
+  assert.deepEqual(reads, [ref]);
+  assert.deepEqual(steers, [{ id: before.id, text: before.content[0].text }]);
+});
+
+test('A message DSH queues as a steer reaches the CLI inside the running turn, and the step DSH opens for it asks nothing', async () => {
+  // engine.js `startSteerWatch`: what `agent.steer` put in the agent's `next-step` inbox goes to the driver while
+  // the CLI runs, as the reference's run loop hands a steer to its protocol (`steering.rs`). The inbox is only read:
+  // DSH takes the message at its next step boundary and opens a step for it, and that step finds nothing left to ask.
+  const started = [];
+  const steers = [];
+  /**
+   * A queue the test feeds, in the shape of `engine-driver.js`: an event is
+   * `{ done: false, value }`, and the turn lasts until it is given its result.
+   */
+  const gated = () => {
+    const queue = [];
+    let wake = null;
+    return {
+      push: (value) => { queue.push(value); wake?.(); wake = null; },
+      next: async () => {
+        while (queue.length === 0) await new Promise((resolve) => { wake = resolve; });
+        const item = queue.shift();
+        return item.done ? item : { done: false, value: item };
+      },
+    };
+  };
+  const STATE = { decoded: 0, textEvents: 0, toolCalls: 0, usage: null, sessionId: 'cli-1', error: null, readerErrors: 0 };
+  const OK = (options) => ({ done: true, value: { result: { id: options.id, ok: true, error: null, cancelled: false } } });
+  /**
+   * A driver with the ACP driver's `steer`: it reports each steer `pending`, then `report`, and the CLI's answer
+   * to it arrives in the same turn. `answer` is what `steer` answers the engine.
+   */
+  const fakeDriver = (answer, report = 'delivered') => (options) => {
+    const accept = answer ?? (() => ({ ok: true, mode: 'live' }));
+    const queue = gated();
+    const driver = {
+      queue,
+      state: { ...STATE },
+      events: { next: () => queue.next(), [Symbol.asyncIterator]() { return this; } },
+      stdout: () => '',
+      cancel() { return true; },
+      steer(steer) {
+        steers.push(steer);
+        const accepted = accept(steer);
+        if (accepted.ok) {
+          queue.push({ type: 'steer', id: steer.id, text: steer.text, status: 'pending', mode: accepted.mode });
+          queue.push({ type: 'steer', id: steer.id, text: steer.text, status: report, mode: accepted.mode });
+          queue.push({ type: 'text', text: ` [${steer.text}]` });
+        }
+        return accepted;
+      },
+    };
+    started.push({ options, driver });
+    return driver;
+  };
+  /** A driver that cannot steer at all. */
+  const plainRuns = [];
+  const plainDriver = (options) => {
+    plainRuns.push(options);
+    return { state: { ...STATE }, events: { next: async () => OK(options), [Symbol.asyncIterator]() { return this; } }, stdout: () => '', cancel() { return true; } };
+  };
+  const waitFor = async (predicate, message, limit = 4000) => {
+    const deadline = Date.now() + limit;
+    while (!predicate()) {
+      if (Date.now() > deadline) assert.fail(message);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const queued = (id, text, kind = 'user') => ({ id, role: 'user', content: [{ type: 'text', text }], source: { kind, rpcId: 7 } });
+  const steerMessage = (id, text) => message(id, 'user', [{ type: 'text', text }], { kind: 'user' });
+  const reply = (id, text) => message(id, 'assistant', [{ type: 'text', text }], { kind: 'model', provider: 'agent-hub:opencode', model: 'm' });
+  /** The agent as `scope.get('agents').get(sessionId)` gives it: its inbox is what DSH's loop owns. */
+  const agent = { inbox: { nextStep: [], nextTurn: [] } };
+  const services = { agents: { get: (id) => (id === 'sess-1' ? agent : undefined) } };
+  const make = (override = {}, options = {}) => makeEngine({
+    installed: ['codex', 'opencode'], drivers: { opencode: fakeDriver() }, session: fakeSession(), services: { ...services, ...override }, ...options,
+  });
+  const call = (messages) => ({ provider: 'agent-hub:opencode', model: 'm', sessionId: 'sess-1', messages });
+  const shape = (binding) => (binding ? { cliSessionId: binding.cliSessionId, lastMessageId: binding.lastMessageId, steered: binding.steered ?? [] } : null);
+  const first = user('u1', 'start');
+
+  // The turn runs, and a steer arrives in the inbox while it does.
+  const { engine, dir } = make();
+  const running = collect(engine.stream(call([first])));
+  await waitFor(() => started.length === 1, 'the turn did not start');
+  agent.inbox.nextStep = [queued('ctx-1', 'injected context', 'system'), queued('s1', '  use the parser  ')];
+  agent.inbox.nextTurn = [queued('f1', 'and then the tests')];
+  await waitFor(() => steers.length === 1, 'the steer was not handed to the CLI');
+  await pause(450);
+  // Only what DSH marked as a steer, only a person's message, trimmed, and once.
+  assert.deepEqual(steers, [{ id: 's1', text: 'use the parser' }]);
+  assert.deepEqual(agent.inbox.nextStep.map((entry) => entry.id), ['ctx-1', 's1'], "the inbox is DSH's: the engine only reads it");
+  assert.deepEqual(agent.inbox.nextTurn.map((entry) => entry.id), ['f1'], 'a message queued in follow-up mode is never steered');
+  started[0].driver.queue.push(OK(started[0].options));
+  const chunks = await running;
+  assert.equal(joined(chunks, 'text-delta'), ' [use the parser]', 'the CLI answered the steer inside the turn');
+  assert.deepEqual(finishOf(chunks), { kind: 'stop' });
+  // The binding remembers the message as taken, and keeps it across a restart.
+  assert.deepEqual(shape(engine.bindingOf('sess-1')), { cliSessionId: 'cli-1', lastMessageId: 'u1', steered: ['s1'] });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'engine-sessions.json'), 'utf8')).sessions['sess-1'].steered, ['s1']);
+
+  // DSH takes the message at its step boundary and opens a step for it: no CLI is started, and nothing is said.
+  const history = [first, reply('a1', 'start [use the parser]')];
+  const opened = await collect(engine.stream(call([...history, steerMessage('s1', 'use the parser')])));
+  assert.deepEqual(opened, [{ type: 'finish', reason: { kind: 'stop' } }], 'a step with nothing left to ask ends at once, without the no-content note');
+  assert.equal(started.length, 1, 'no second CLI turn for a message the first turn already answered');
+  assert.deepEqual(shape(engine.bindingOf('sess-1')), { cliSessionId: 'cli-1', lastMessageId: 's1', steered: ['s1'] }, 'the step moved past it');
+
+  // The next turn takes a steer too; its step finds a new message beside it and sends only that one. The first
+  // steer is still listed in the inbox (DSH claims at the step boundary; a host that claims late is no reason to say it twice).
+  const later = [...history, steerMessage('s1', 'use the parser'), steerMessage('u2', 'now the tests')];
+  agent.inbox.nextStep = [queued('ctx-1', 'injected context', 'system'), queued('s1', 'use the parser'), queued('s2', 'also the docs')];
+  const second = collect(engine.stream(call(later)));
+  await waitFor(() => started.length === 2, 'the second turn did not start');
+  await waitFor(() => steers.length === 2, 'the second steer was not handed over');
+  await pause(300);
+  assert.deepEqual(steers.map((steer) => steer.id), ['s1', 's2'], 'a message remembered as taken is not handed over again');
+  started[1].driver.queue.push(OK(started[1].options));
+  assert.equal(joined(await second, 'text-delta'), ' [also the docs]');
+  assert.deepEqual(shape(engine.bindingOf('sess-1')), { cliSessionId: 'cli-1', lastMessageId: 'u2', steered: ['s1', 's2'] });
+  const mixedRun = collect(engine.stream(call([...later, reply('a2', 'now the tests [also the docs]'), steerMessage('s2', 'also the docs'), steerMessage('u3', 'ship it')])));
+  await waitFor(() => started.length === 3, 'the third turn did not start');
+  assert.equal(started[2].options.prompt, 'ship it', 'the steered message beside it is not sent again');
+  await pause(300);
+  assert.deepEqual(steers.map((steer) => steer.id), ['s1', 's2'], 'nothing of it is steered into this turn');
+  started[2].driver.queue.push(OK(started[2].options));
+  const mixed = await mixedRun;
+  assert.doesNotMatch(joined(mixed, 'text-delta'), /\[/, 'nothing was steered into this turn');
+  assert.deepEqual(shape(engine.bindingOf('sess-1')), { cliSessionId: 'cli-1', lastMessageId: 'u3', steered: ['s1', 's2'] });
+
+  // A steer the driver does not take, or reports failed, is sent by its step as an ordinary turn.
+  // DSH has claimed the inbox by now, as it does at each step boundary.
+  agent.inbox.nextStep = [];
+  agent.inbox.nextTurn = [];
+  for (const [answer, report, why] of [
+    [() => ({ ok: false, error: 'Too many steering messages are waiting; the message stays queued.' }), 'delivered', 'not taken'],
+    [undefined, 'failed', 'reported failed'],
+  ]) {
+    const before = started.length;
+    const offers = steers.length;
+    const { engine: weak } = make({}, { drivers: { opencode: fakeDriver(answer, report) } });
+    const run = collect(weak.stream(call([first])));
+    await waitFor(() => started.length === before + 1, 'the turn did not start');
+    agent.inbox.nextStep = [queued('x1', 'try me')];
+    await waitFor(() => steers.length === offers + 1, `${why}: the steer was not offered`);
+    started.at(-1).driver.queue.push(OK(started.at(-1).options));
+    assert.deepEqual(finishOf(await run), { kind: 'stop' }, why);
+    assert.deepEqual(shape(weak.bindingOf('sess-1')).steered, [], `${why}: nothing is remembered`);
+    const again = collect(weak.stream(call([first, reply('a1', 'start [try me]'), steerMessage('x1', 'try me')])));
+    await waitFor(() => started.length === before + 2, `${why}: its step sent it as an ordinary turn`);
+    assert.equal(started.at(-1).options.prompt, 'try me', why);
+    started.at(-1).driver.queue.push(OK(started.at(-1).options));
+    await again;
+  }
+
+  // A turn that did not end well delivered nothing, whatever the driver had reported by then.
+  const before = started.length;
+  const offers = steers.length;
+  const { engine: cut } = make();
+  const failing = collect(cut.stream(call([first])));
+  await waitFor(() => started.length === before + 1, 'the turn did not start');
+  agent.inbox.nextStep = [queued('c1', 'cut short')];
+  await waitFor(() => steers.length === offers + 1, 'the steer was not handed over');
+  started.at(-1).driver.queue.push({ done: true, value: { result: { ok: false, error: 'Agent exited before completing its response' } } });
+  assert.equal(finishOf(await failing).kind, 'error');
+  assert.deepEqual(shape(cut.bindingOf('sess-1')).steered, [], 'a failed turn delivered nothing');
+  const retried = collect(cut.stream(call([first, steerMessage('c1', 'cut short')])));
+  await waitFor(() => started.length === before + 2, 'its step sent it as an ordinary turn');
+  // That engine's first turn failed, so the step also carries the conversation before it, as any retry does.
+  assert.ok(started.at(-1).options.prompt.endsWith('<user_message>\ncut short\n</user_message>'), started.at(-1).options.prompt);
+  started.at(-1).driver.queue.push(OK(started.at(-1).options));
+  assert.deepEqual(finishOf(await retried), { kind: 'stop' });
+  agent.inbox.nextStep = [];
+
+  // A driver that cannot steer leaves everything to DSH's step boundary, and an inbox that cannot be read steers nothing.
+  const plain = makeEngine({ installed: ['codex', 'opencode'], drivers: { opencode: plainDriver }, session: fakeSession(), services }).engine;
+  assert.deepEqual(finishOf(await collect(plain.stream(call([first])))), { kind: 'stop' });
+  assert.equal(plainRuns.at(-1).prompt, 'start');
+  const count = steers.length;
+  agent.inbox.nextStep = [queued('p1', 'plain')];
+  await collect(plain.stream(call([first, steerMessage('p1', 'plain')])));
+  assert.equal(plainRuns.at(-1).prompt, 'plain', 'sent by its step, as before');
+  const unreadable = make({ agents: { get: () => { throw new Error('agent gone'); } } });
+  const quiet = collect(unreadable.engine.stream(call([first])));
+  await waitFor(() => started.length === before + 3, 'the turn did not start');
+  await pause(300);
+  assert.equal(steers.length, count, 'an inbox that cannot be read hands nothing over');
+  started.at(-1).driver.queue.push(OK(started.at(-1).options));
+  assert.deepEqual(finishOf(await quiet), { kind: 'stop' });
+
+  const imageSteer = message('image-steer', 'user', [{ type: 'text', text: 'look' }, { type: 'image' }], { kind: 'user' });
+  agent.inbox.nextStep = [imageSteer];
+  const { engine: zcode } = make({}, { installed: ['zcode'], drivers: { zcode: fakeDriver() } });
+  const zcodeCall = (messages) => ({ ...call(messages), provider: 'agent-hub:zcode' });
+  const zcodeRun = collect(zcode.stream(zcodeCall([first])));
+  await waitFor(() => started.length === before + 4, 'the ZCode turn did not start');
+  assert.equal(steers.length, count, 'ZCode never receives only the text of an image steer');
+  started.at(-1).driver.queue.push(OK(started.at(-1).options));
+  assert.deepEqual(finishOf(await zcodeRun), { kind: 'stop' });
+  assert.deepEqual(finishOf(await collect(zcode.stream(zcodeCall([first, imageSteer])))), {
+    kind: 'error',
+    failure: { message: 'This provider does not support image attachments', code: 'AGENT_HUB_ENGINE_IMAGE' },
+  });
+  assert.equal(started.length, before + 4, 'the next step rejects the image without opening a native turn');
+});

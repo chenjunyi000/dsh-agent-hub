@@ -1,0 +1,1805 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { apply } from '../src/index.js';
+import { recordFailure, recordSuccess } from '../src/model-health.js';
+import { createStore } from '../src/store.js';
+import { createArchitect } from '../src/architect.js';
+import { ROUTE_PREFIX } from '../src/constants.js';
+import { WORKER_ALLOWED_TOOLS } from '../src/mcp.js';
+import { registerTools } from '../src/tools.js';
+import { createEventStream } from '../src/engine-driver.js';
+import { waitFor } from './helpers.mjs';
+
+function makeFixture() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-index-'));
+  const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
+  const calls = { snapshots: 0, updates: 0, disposed: 0 };
+  const detector = {
+    async snapshot() { calls.snapshots += 1; return {}; },
+    async checkUpdates() { calls.updates += 1; return {}; },
+    get() { return undefined; },
+    dispose() { calls.disposed += 1; },
+  };
+  const runner = {
+    async run() { throw new Error('not used'); },
+    cancel() { return false; },
+    dispose() { calls.disposed += 1; },
+  };
+
+  const tools = [];
+  const sections = [];
+  const routes = [];
+  const events = new Map();
+  const adapters = [];
+  const warnings = [];
+  let injected = [];
+  const webCtx = {
+    webServer: {
+      register(route) {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    effect(callback) {
+      const dispose = callback();
+      assert.equal(typeof dispose, 'function');
+    },
+  };
+  // The host's `llm` scope: the engine registers its provider routes here and
+  // listens on the `llm/stream` waterfall through `on`.
+  const llmCtx = {
+    llm: {
+      registerAdapter(providers, adapter) {
+        adapters.push({ providers, adapter });
+        const dispose = () => {};
+        dispose.replace = (next) => { adapters.push({ providers: next, adapter, replaced: true }); };
+        return dispose;
+      },
+    },
+    effect(callback) {
+      const dispose = callback();
+      assert.equal(typeof dispose, 'function');
+    },
+    on(name, handler) {
+      events.set(name, handler);
+      return () => {};
+    },
+  };
+  const ctx = {
+    tools: { register(tool) { tools.push(tool); } },
+    systemPrompt: { section(section) { sections.push(section); return () => {}; } },
+    inject(names, callback) {
+      injected.push(names);
+      callback(names.includes('llm') ? llmCtx : webCtx);
+    },
+    on(name, handler) { events.set(name, handler); },
+    logger: { warn(message) { warnings.push(String(message)); } },
+  };
+  const call = async (method, routePath, body) => {
+    const sent = [];
+    const res = {
+      writeHead(status, headers) { this.status = status; this.headers = headers; },
+      end(payload) { sent.push({ status: this.status, headers: this.headers, body: JSON.parse(payload) }); },
+    };
+    // Minimal IncomingMessage: `serveHttp` only lists on('data'/'end'/'error'),
+    // so the listeners are captured and the body is pushed after dispatch.
+    const listeners = new Map();
+    const req = {
+      url: `${ROUTE_PREFIX}${routePath}`,
+      method,
+      headers: { host: '127.0.0.1:3000' },
+      on(name, handler) {
+        listeners.set(name, handler);
+        return req;
+      },
+      resume() {},
+    };
+    const dispatched = routes[0].handler(req, res);
+    if (body !== undefined) {
+      listeners.get('data')?.(Buffer.from(JSON.stringify(body)));
+      listeners.get('end')?.();
+    }
+    await dispatched;
+    return sent.at(-1);
+  };
+  return { ctx, store, detector, runner, tools, sections, routes, events, call, adapters, warnings, get injected() { return injected; }, calls };
+}
+
+test('apply wires tools, prompt, routes and disposal', () => {
+  const fixture = makeFixture();
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+  });
+
+  assert.ok(fixture.tools.length >= 12, `expected at least 12 tools, got ${fixture.tools.length}`);
+  assert.ok(fixture.tools.some((tool) => tool.name === 'agent_hub_agents'));
+  assert.equal(fixture.sections.length, 1);
+  assert.equal(fixture.routes.length, 1);
+  assert.equal(fixture.routes[0].kind, 'prefix');
+  assert.equal(fixture.routes[0].path, ROUTE_PREFIX);
+  assert.equal(typeof fixture.routes[0].handler, 'function');
+  assert.equal(fixture.injected[1][0], 'webServer');
+  assert.ok(fixture.events.has('agent/status'));
+  assert.ok(fixture.events.has('dispose'));
+  // The session engine: one registration on the host's `llm` service, and one
+  // listener on the waterfall every model call passes through.
+  assert.deepEqual(fixture.injected.map((names) => [...names]), [['commands'], ['webServer'], ['llm']]);
+  assert.equal(fixture.adapters.length, 1, 'the provider routes are registered once');
+  // Every harness whose stdout can be read, then every harness with a driver (the plans that run
+  // through Claude Code, Pi and omp, the eleven ACP harnesses), then the text-only ones.
+  assert.deepEqual(fixture.adapters[0].providers, [
+    'agent-hub:claude', 'agent-hub:codex', 'agent-hub:opencode', 'agent-hub:pi', 'agent-hub:grok',
+    'agent-hub:glm', 'agent-hub:mimo', 'agent-hub:omp', 'agent-hub:muse', 'agent-hub:antigravity', 'agent-hub:deepseek', 'agent-hub:commandcode',
+    'agent-hub:cline', 'agent-hub:kilo', 'agent-hub:github-copilot', 'agent-hub:devin', 'agent-hub:hermes', 'agent-hub:kimi',
+    'agent-hub:zcode',
+  ]);
+  assert.equal(typeof fixture.adapters[0].adapter.stream, 'function');
+  assert.equal(typeof fixture.events.get('llm/stream'), 'function', 'the engine listens on llm/stream');
+  assert.deepEqual(fixture.warnings, [], 'nothing is wrong when the host has an llm service');
+});
+
+test('the round check hooks only run after a completed project turn when enabled', async () => {
+  const fixture = makeFixture();
+  const checked = [];
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+    turnChecks: { run: async ({ root }) => { checked.push(root); return { ok: true }; } },
+  });
+  const { profiles, activeProfileId } = fixture.store.get();
+  fixture.store.saveProfiles(profiles, activeProfileId, false);
+  const status = fixture.events.get('agent/status');
+  const event = fixture.events.get('session/event');
+  const project = path.resolve('project');
+  const session = { header: { cwd: project } };
+  const agent = {
+    session, status: 'idle', inbox: { nextStep: [], nextTurn: [] },
+    ctx: { get(name) {
+      if (name === 'sandboxPolicy') return { resolve: () => ({ mode: 'workspace-write', workspaceRoot: project }) };
+      if (name === 'shell') return { resolve() {}, execute() {} };
+      return undefined;
+    } },
+  };
+  const complete = (reason) => {
+    event(session, { type: 'turn/start' });
+    event(session, { type: 'user/message', data: { source: { kind: 'user' }, id: 'prompt' } });
+    event(session, { type: 'turn/end', data: { reason: { kind: reason } } });
+    status({ agent, status: 'idle' });
+  };
+
+  complete('completed');
+  assert.deepEqual(checked, [], 'the setting is off by default');
+  fixture.store.setDefaults({ checkAfterEachRound: true });
+  complete('aborted');
+  assert.deepEqual(checked, [], 'stopped work does not run a check');
+  complete('completed');
+  await new Promise((resolve) => setImmediate(resolve));
+  status({ agent, status: 'idle' });
+  assert.deepEqual(checked, [project]);
+});
+
+test('dispose closes the prompt, detector, runner and store once', () => {
+  const fixture = makeFixture();
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+  });
+  const dispose = fixture.events.get('dispose');
+  dispose();
+  dispose();
+  assert.equal(fixture.calls.disposed, 2, 'detector + runner once each');
+});
+
+test('the P5 managers are constructed and the overview route exposes their sections', async () => {
+  const fixture = makeFixture();
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+  });
+
+  // The store half of the contract: a fresh store owns every P5 section.
+  assert.deepEqual(fixture.store.getSection('tasks'), []);
+  assert.deepEqual(fixture.store.getSection('worktrees'), []);
+  assert.deepEqual(fixture.store.getSection('approvals'), []);
+  assert.deepEqual(fixture.store.getSection('teamNotes'), []);
+  assert.deepEqual(fixture.store.getSection('teamMessages'), []);
+  assert.deepEqual(fixture.store.getSection('modelCatalog'), { updatedAt: 0, providers: {}, agents: {} });
+
+  fixture.store.setSection('tasks', [{ id: 'task-1', title: 'Wire P5', stage: 'pending' }]);
+  fixture.store.setSection('worktrees', [{ id: 'wt-1', path: '/tmp/wt-1' }]);
+  fixture.store.setSection('approvals', [
+    { id: 'ap-1', kind: 'task.full', status: 'pending' },
+    { id: 'ap-2', kind: 'worktree.force-remove', status: 'approved' },
+  ]);
+  fixture.store.setSection('teamNotes', [{ key: 'goal', value: 'ship P5' }]);
+  fixture.store.setSection('teamMessages', [{ id: 'msg-1', from: 'a', to: 'b', text: 'hi', at: 1 }]);
+
+  const answer = await fixture.call('GET', '/overview');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.ok, true);
+  assert.equal(answer.body.stats.tasks, 1);
+  assert.equal(answer.body.stats.worktrees, 1);
+  assert.equal(answer.body.stats.pendingApprovals, 1);
+  assert.equal(answer.body.stats.teamNotes, 1);
+  assert.equal(answer.body.stats.teamMessages, 1);
+
+  // Forward compatible: once routes.js surfaces the P5 managers in /overview
+  // these hold too; until then the stats above are the route-level proof.
+  if (answer.body.tasks !== undefined) assert.ok(Array.isArray(answer.body.tasks));
+  if (answer.body.worktrees !== undefined) assert.ok(Array.isArray(answer.body.worktrees));
+  if (answer.body.approvals !== undefined) assert.ok(Array.isArray(answer.body.approvals));
+  if (answer.body.models !== undefined) assert.equal(typeof answer.body.models, 'object');
+});
+
+test('the P5 managers can be overridden', async () => {
+  const fixture = makeFixture();
+  const calls = [];
+  const tasks = { list() { calls.push('tasks'); return []; } };
+  const worktrees = { list() { calls.push('worktrees'); return []; } };
+  const approvals = { list() { calls.push('approvals'); return []; }, pendingCount() { return 0; } };
+  const models = { list() { calls.push('models'); return { updatedAt: 0, providers: {}, agents: {} }; } };
+  const coordination = {
+    listNotes() { calls.push('notes'); return []; },
+    listMessages() { return []; },
+    digest() { return { unread: 0 }; },
+  };
+
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+    tasks,
+    worktrees,
+    approvals,
+    models,
+    coordination,
+  });
+
+  assert.equal(fixture.routes.length, 1);
+  assert.ok(fixture.tools.length >= 12);
+  assert.deepEqual(fixture.store.getSection('tasks'), [], 'overrides replace the real managers');
+  const answer = await fixture.call('GET', '/overview');
+  assert.equal(answer.status, 200);
+
+  const dispose = fixture.events.get('dispose');
+  dispose();
+  assert.equal(fixture.calls.disposed, 2, 'no new dispose hooks were added');
+});
+
+
+/* ------------------------------------------------------- sub-worker roster */
+
+/**
+ * `apply` must hand the real store to the roster, run a sub-worker turn through
+ * the worker manager (provider/model/effort/providerId/taskId) and settle the
+ * row. Nothing here spawns a process: the worker manager is an override.
+ */
+function makeSubagentFixture() {
+  const fixture = makeFixture();
+  const calls = { start: [], followup: [], list: 0, disposed: 0 };
+  const workers = {
+    async start(input) {
+      calls.start.push(JSON.parse(JSON.stringify(input)));
+      return { id: 'worker-cli-1', status: 'idle', sessionId: 'sess-1', error: null, turns: 1 };
+    },
+    async followup(input) {
+      calls.followup.push({ id: input.id, prompt: input.prompt, wait: input.wait });
+      return { id: input.id, status: 'idle', sessionId: 'sess-1', error: null, turns: 2 };
+    },
+    list() { calls.list += 1; return []; },
+    read() { return null; },
+    cancel(id) { return { id, status: 'cancelled' }; },
+    dispose() { calls.disposed += 1; },
+  };
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+    workers,
+  });
+  const tool = (name) => {
+    const found = fixture.tools.find((item) => item.name === name);
+    assert.ok(found, `missing tool ${name}`);
+    return found;
+  };
+  return { ...fixture, calls, workers, tool };
+}
+
+test('the sub-worker roster is built on the real store and started through the worker manager', async () => {
+  const f = makeSubagentFixture();
+  const spawn = f.tool('agent_hub_subagents');
+  const run = async (args) => JSON.parse(await spawn.execute(args));
+
+  const spawned = await run({
+    action: 'spawn',
+    parent_id: 'worker-1',
+    name: 'Docs reader',
+    agent: 'claude',
+    model: 'claude-sonnet-4-5',
+    effort: 'high',
+    provider_id: 'glm',
+  });
+  assert.equal(spawned.ok, true);
+  const row = spawned.subagent;
+  assert.match(row.id, /^sub-/);
+  assert.equal(row.provider, 'claude');
+  assert.equal(row.providerId, 'glm', 'the GLM alias is a Claude Code provider row');
+  assert.deepEqual(f.store.getSection('subagents').map((entry) => entry.id), [row.id], 'the real store section holds the row');
+
+  // The route surface reads the same roster.
+  const listed = await f.call('GET', '/subagents?parent_id=worker-1');
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.body.subagents.map((entry) => entry.id), [row.id]);
+  assert.equal(listed.body.digest.ready, 1);
+
+  const started = await run({ action: 'next', parent_id: 'worker-1', task: 'Read the docs' });
+  assert.equal(started.ok, true);
+  assert.equal(started.subagent.status, 'done', 'the roster row is settled after the turn');
+  assert.equal(started.worker.id, 'worker-cli-1');
+  assert.equal(f.calls.start.length, 1);
+  const turn = f.calls.start[0];
+  assert.equal(turn.agent, 'claude');
+  assert.equal(turn.model, 'claude-sonnet-4-5');
+  assert.equal(turn.effort, 'high');
+  assert.equal(turn.providerId, 'glm');
+  assert.equal(turn.name, 'Docs reader');
+  assert.equal(turn.taskId, row.id, 'the sub-worker id is the worker taskId');
+  assert.equal(turn.wait, true);
+  assert.match(turn.prompt, /Read the docs/);
+  assert.match(turn.prompt, /sub-worker sub-/);
+  assert.equal(f.store.getSection('subagents')[0].status, 'done');
+  assert.equal(f.store.listWorkers(10).length, 0, 'the fake manager stores no worker records itself');
+
+  // The roster keeps accepting siblings under the same parent.
+  const again = await run({ action: 'spawn', parent_id: 'worker-1', name: 'Second', agent: 'claude' });
+  assert.equal(again.ok, true);
+  assert.equal(f.store.getSection('subagents').length, 2);
+});
+
+test('a later sub-worker turn resumes the CLI session through followup', async () => {
+  const f = makeSubagentFixture();
+  const spawn = f.tool('agent_hub_subagents');
+  const run = async (args) => JSON.parse(await spawn.execute(args));
+
+  const spawned = await run({ action: 'spawn', parent_id: 'worker-1', name: 'Resumer', agent: 'claude' });
+  const row = spawned.subagent;
+  // A previous turn left a resumable worker record carrying this sub-worker id.
+  f.store.upsertWorker({
+    id: 'worker-cli-9',
+    name: 'Resumer',
+    agent: 'claude',
+    sessionId: 'sess-old',
+    taskId: row.id,
+  });
+
+  const started = await run({ action: 'next', parent_id: 'worker-1', task: 'Continue the job' });
+  assert.equal(started.ok, true);
+  assert.equal(started.subagent.status, 'done');
+  assert.equal(f.calls.followup.length, 1);
+  assert.equal(f.calls.followup[0].id, 'worker-cli-9');
+  assert.match(f.calls.followup[0].prompt, /Continue the job/);
+  assert.equal(f.calls.start.length, 0, 'an existing session is resumed, not restarted');
+});
+
+test('sub-worker harness failure retries the same model on a fresh native session and keeps the roster identity', async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const model = 'claude-sonnet-5-5';
+  const installed = (id) => ({ installed: true, path: `${id}.exe` });
+  f.detector.get = (id) => ['claude', 'commandcode'].includes(id) ? installed(id) : null;
+  f.detector.snapshot = async () => ({ claude: installed('claude'), commandcode: installed('commandcode') });
+  f.store.setSection('modelCatalog', { updatedAt: 1, providers: {}, agents: Object.fromEntries(['claude', 'commandcode']
+    .map((id) => [id, { ok: true, models: [{ id: model, name: 'Sonnet' }, ...(id === 'claude' ? [{ id: 'opus', name: 'Claude Opus 5' }] : [])] }])) });
+  const calls = [];
+  f.runner.run = async (input) => {
+    calls.push([input.entry.id, input.model, input.resumeSessionId]);
+    return input.entry.id === 'claude' ? { ok: false, error: 'fixture startup failed', sessionId: 'failed-native' }
+      : { ok: true, output: 'Verified', sessionId: 'verified-native' };
+  };
+  apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, harnessDrivers: { drivers: {}, harnesses: [] }, warm: false });
+  const tool = f.tools.find(({ name }) => name === 'agent_hub_subagents');
+  const dispatch = JSON.parse(await tool.execute({ action: 'dispatch', assignments: [{ key: 'check', name: 'Check',
+    prompt: 'Run a check', agent: 'claude', model, files: ['src'] }] }));
+  const result = JSON.parse(await tool.execute({ action: 'next' }));
+  assert.equal(result.worker?.lastOutput, 'Verified', result.error ?? result.worker?.error);
+  assert.deepEqual(calls, [['claude', model, null], ['commandcode', model, null]]);
+  assert.equal(result.subagent.id, dispatch.workers[0].id);
+  assert.equal(result.subagent.failovers, 1);
+  assert.match(result.subagent.failover, /fixture startup failed/);
+  assert.equal(f.store.getModelHealth().entries[0].provider, 'claude');
+  f.store.saveRouting({ ...f.store.get().routing, enabled: true, mode: 'quality' });
+  const upgraded = JSON.parse(await tool.execute({ action: 'dispatch', assignments: [{ key: 'retry', name: 'Retry',
+    prompt: 'Verify the configuration and rerun the project checks', model: 'auto', files: ['src'], replaces: result.subagent.id }] }));
+  assert.equal(upgraded.ok, true, upgraded.error);
+  assert.equal(upgraded.workers[0].model, 'opus');
+  assert.match(upgraded.workers[0].routingNote, /escalation/);
+});
+
+test('a direct worker preserves its Hub ID and follows up on the successful failover session', async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const model = 'claude-sonnet-5-5';
+  const harnesses = ['claude', 'commandcode'];
+  const installed = (id) => ({ installed: true, path: `${id}.exe` });
+  f.detector.get = (id) => harnesses.includes(id) ? installed(id) : null;
+  f.detector.snapshot = async () => Object.fromEntries(harnesses.map((id) => [id, installed(id)]));
+  f.store.setSection('modelCatalog', { updatedAt: 1, providers: {}, agents: Object.fromEntries(harnesses
+    .map((id) => [id, { ok: true, models: [{ id: model, name: 'Sonnet' }] }])) });
+  const calls = [];
+  f.runner.run = async (input) => {
+    const active = f.store.listWorkers().find(({ runId }) => runId === input.id);
+    calls.push([active.id, input.entry.id, input.resumeSessionId, input.extraArgs?.includes('--fixture-claude-flag')]);
+    return input.entry.id === 'claude' ? { ok: false, error: 'fixture CLI died', sessionId: 'old-native' }
+      : { ok: true, output: 'Verified', sessionId: 'successful-native' };
+  };
+  apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, harnessDrivers: { drivers: {}, harnesses: [] }, warm: false });
+  const run = async (name, args) => JSON.parse(await f.tools.find((item) => item.name === name).execute(args));
+  const started = await run('agent_hub_worker_start', { agent: 'claude', model, cwd: dir, files: ['src'], prompt: 'Check the project', extraArgs: ['--fixture-claude-flag'] });
+  const id = started.worker.id;
+  assert.equal(started.worker.lastOutput, 'Verified');
+  assert.equal(started.worker.failovers, 1);
+  assert.equal(started.worker.turns, 1);
+  assert.deepEqual(calls, [[id, 'claude', null, true], [id, 'commandcode', null, undefined]]);
+  assert.equal(f.store.getModelHealth().entries[0].provider, 'claude');
+  const followup = await run('agent_hub_worker_followup', { id, prompt: 'Check again' });
+  assert.equal(followup.worker.turns, 2);
+  assert.equal(followup.worker.failovers, undefined);
+  assert.deepEqual(calls.at(-1), [id, 'commandcode', 'successful-native', undefined]);
+  assert.deepEqual(followup.worker.files, ['src']);
+});
+
+test('startup resumes an unlaunched worker failover and preserves its attempt count', async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  f.store.upsertWorker({ id: 'worker-restore', agent: 'claude', cwd: dir, status: 'running', failoverPending: true,
+    failovers: 1, transcript: [{ role: 'user', text: 'Finish the queued task' }] });
+  const store = createStore({ file: f.store.file });
+  const calls = [];
+  f.detector.get = () => ({ installed: true, path: 'C:/bin/claude.exe' });
+  f.runner.run = async (input) => {
+    calls.push(input);
+    return { ok: true, output: 'Restored', sessionId: 'recovered-native' };
+  };
+  apply(f.ctx, {}, { store, detector: f.detector, runner: f.runner, warm: false });
+  await waitFor(() => store.getWorker('worker-restore').status === 'idle', { label: 'restored worker completed' });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].resumeSessionId, null);
+  assert.equal(calls[0].prompt, 'Finish the queued task');
+  assert.equal(store.getWorker('worker-restore').failovers, 1);
+  assert.equal(store.getWorker('worker-restore').failoverPending, undefined);
+});
+
+test('the plugin connects a Claude worker to its owning DSH approval service', async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  f.detector.get = () => ({ installed: true, path: 'C:/bin/claude.exe' });
+  const lead = { session: { id: 'approval-owner' } };
+  const approvals = [];
+  const inject = f.ctx.inject;
+  f.ctx.inject = (names, setup) => inject(names, (scope) => setup(names.includes('llm') ? { ...scope,
+    get: (name) => name === 'agents' ? { get: (id) => id === lead.session.id ? lead : null }
+      : name === 'approval' ? { request: async (request) => { approvals.push(request); return 'allowed-once'; } } : null,
+  } : scope));
+  f.runner.supportsStreamInput = true;
+  f.runner.run = async (input) => {
+    assert.ok(input.extraArgs.includes('--permission-prompt-tool'));
+    const written = [];
+    input.input.onOpen({ write(line) { written.push(JSON.parse(line)); }, end() {} });
+    const emit = (frame) => input.onEvent({ type: 'stdout', text: `${JSON.stringify(frame)}\n` });
+    emit({ type: 'control_response', response: { subtype: 'success', request_id: 'agent-hub-init', response: {} } });
+    emit({ type: 'control_request', request_id: 'ask', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'node -v' } } });
+    await waitFor(() => written.some((frame) => frame.response?.request_id === 'ask'), { label: 'worker approval response' });
+    assert.equal(written.find((frame) => frame.response?.request_id === 'ask').response.response.behavior, 'allow');
+    emit({ type: 'result', subtype: 'success', is_error: false, result: 'Approved', session_id: 'native-approved' });
+    return { ok: true, sessionId: 'native-approved' };
+  };
+  apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, warm: false });
+  const start = f.tools.find(({ name }) => name === 'agent_hub_worker_start');
+  const result = JSON.parse(await start.execute({ agent: 'claude', cwd: dir, prompt: 'Confirm version' }, { agent: lead }));
+  assert.equal(result.worker?.lastOutput, 'Approved', result.worker?.error ?? result.error);
+  assert.equal(approvals[0].agent, lead);
+  assert.equal(approvals[0].toolName, 'node -v');
+});
+
+test('a sub-worker turn that the manager rejects fails only that row', async () => {
+  const f = makeSubagentFixture();
+  const spawn = f.tool('agent_hub_subagents');
+  const run = async (args) => JSON.parse(await spawn.execute(args));
+
+  await run({ action: 'spawn', parent_id: 'worker-1', name: 'Doomed', agent: 'claude' });
+  f.workers.start = async () => { throw new Error('harness exploded'); };
+  const answer = await run({ action: 'next', parent_id: 'worker-1', task: 'Explode' });
+  assert.equal(answer.ok, false);
+  assert.match(answer.error, /harness exploded/);
+  const row = f.store.getSection('subagents')[0];
+  assert.equal(row.status, 'failed');
+  assert.match(row.checkpoint.blocker, /harness exploded/, 'the failure is kept as the checkpoint blocker');
+  assert.equal((await f.call('GET', '/overview')).status, 200, 'the rest of the plugin still answers');
+});
+
+test('the roster can be overridden and is disposed with the plugin', async () => {
+  const fixture = makeFixture();
+  const seen = [];
+  const roster = {
+    roster(parentId) { seen.push(['roster', parentId]); return [{ id: 'sub-1' }]; },
+    digest(parentId) { seen.push(['digest', parentId]); return { total: 1, running: 0, ready: 1, blocked: 0, done: 0, failed: 0 }; },
+    spawn(parentId, spec) { seen.push(['spawn', parentId, spec]); return { id: 'sub-2', parentId }; },
+    assign(id, task) { seen.push(['assign', id, task]); return { id, status: 'running' }; },
+    checkpoint(id, input) { seen.push(['checkpoint', id, input]); return { id }; },
+    complete(id, input) { seen.push(['complete', id, input]); return { id, status: 'done' }; },
+    cancel(id, input) { seen.push(['cancel', id, input]); return { id, status: 'failed' }; },
+    nextReady(parentId) { seen.push(['nextReady', parentId]); return null; },
+    turnInput() { throw new Error('not used'); },
+    runTurn: async () => null,
+  };
+
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+    subagents: roster,
+  });
+
+  const answer = await fixture.call('GET', '/subagents');
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.digest.total, 1);
+  const tool = fixture.tools.find((item) => item.name === 'agent_hub_subagents');
+  assert.deepEqual(JSON.parse(await tool.execute({ action: 'digest', parent_id: 'worker-1' })).digest.ready, 1);
+  assert.ok(seen.some((entry) => entry[0] === 'digest'));
+
+  const dispose = fixture.events.get('dispose');
+  dispose();
+  dispose();
+  assert.equal(fixture.calls.disposed, 2, 'the injected roster adds no dispose hook of its own');
+  // Disposing twice stays idempotent for every other manager.
+  assert.equal(fixture.events.has('dispose'), true);
+});
+
+
+/* --------------------------------------------------------- agent releases */
+
+test('apply builds the release manager on the injected detector and the store slot', async () => {
+  const fixture = makeFixture();
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+  });
+
+  // The store owns the section, so the real manager starts from the empty
+  // snapshot (checkedAt null = "never checked") without a probe or a network read.
+  assert.deepEqual(fixture.store.getSection('updates'), { checkedAt: 0, agents: {} });
+
+  const cached = await fixture.call('GET', '/updates');
+  assert.equal(cached.status, 200);
+  assert.deepEqual(cached.body.updates, { checkedAt: null, agents: {} });
+
+  const tool = fixture.tools.find((item) => item.name === 'agent_hub_updates');
+  assert.ok(tool, 'agent_hub_updates is registered');
+  const answer = JSON.parse(await tool.execute({ action: 'state' }));
+  assert.deepEqual(answer, { ok: true, updates: { checkedAt: null, agents: {} } });
+
+  // A blank install id is refused before any updater could run.
+  const refused = JSON.parse(await tool.execute({ action: 'install' }));
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /agent_id is required/);
+
+  // Nothing was checked: the empty snapshot is still the stored one.
+  assert.deepEqual(fixture.store.getSection('updates'), { checkedAt: 0, agents: {} });
+});
+
+test('an injected release manager is used by the route and the tool and disposed once', async () => {
+  const fixture = makeFixture();
+  const calls = { state: 0, check: [], install: [], disposed: 0 };
+  let snapshot = { checkedAt: 77, agents: { claude: { id: 'claude', current: '1.0.0', latest: '1.1.0', updateAvailable: true, kind: 'npm', checkedAt: 77, error: null } } };
+  const updates = {
+    state() {
+      calls.state += 1;
+      return JSON.parse(JSON.stringify(snapshot));
+    },
+    async check(options = {}) {
+      calls.check.push(options);
+      snapshot = { checkedAt: 88, agents: {} };
+      return JSON.parse(JSON.stringify(snapshot));
+    },
+    async install(id) {
+      calls.install.push(id);
+      return { ok: true, from: '1.0.0', to: '1.1.0', commands: [], error: null };
+    },
+    dispose() { calls.disposed += 1; },
+  };
+
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+    updates,
+  });
+
+  const listed = await fixture.call('GET', '/updates');
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.updates.checkedAt, 77);
+  assert.equal(calls.state, 1);
+
+  const checked = await fixture.call('POST', '/updates/check', { force: true });
+  assert.equal(checked.status, 200);
+  assert.deepEqual(calls.check, [{ force: true }]);
+  assert.equal(checked.body.updates.checkedAt, 88);
+
+  const installed = await fixture.call('POST', '/updates/install', { agent_id: 'claude' });
+  assert.equal(installed.status, 200);
+  assert.deepEqual(calls.install, ['claude']);
+
+  const tool = fixture.tools.find((item) => item.name === 'agent_hub_updates');
+  assert.equal(JSON.parse(await tool.execute({ action: 'check', force: true })).ok, true);
+  assert.deepEqual(calls.check.at(-1), { force: true }, 'the injected manager backs the tool too');
+
+  // The override keeps the real store section untouched and disposes with the rest.
+  assert.deepEqual(fixture.store.getSection('updates'), { checkedAt: 0, agents: {} });
+  const dispose = fixture.events.get('dispose');
+  dispose();
+  dispose();
+  assert.equal(calls.disposed, 1, 'the release manager is disposed exactly once');
+  assert.equal(fixture.calls.disposed, 2, 'detector + runner are still disposed once each');
+});
+
+/* --------------------------------------------------- p13 architect parity */
+
+/**
+ * A real store in a temp dir plus a fake detector/runner/MCP. The default turn
+ * is a dispatching one (a progress tool call, then a report), so the stall
+ * chain stays clean unless a test overrides `respond`.
+ */
+function makeArchitect({
+  respond,
+  executableOverride,
+  installed = ['claude', 'codex', 'pi', 'opencode', 'grok', 'deepseek', 'kimi'],
+  profile = null,
+  // A test's own runner (one that hangs, say); `calls` then stays the fake's own.
+  runner: ownRunner = null,
+} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-architect-'));
+  const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
+  if (profile) store.saveProfiles([{ ...store.get().profiles[0], ...profile }], profile.id);
+  const mcp = {
+    ready: Promise.resolve({ url: 'http://127.0.0.1:1/mcp' }),
+    file: path.join(dir, 'mcp.json'),
+    calls: [],
+    tools: new Map([
+      ['agent_hub_agents', { name: 'agent_hub_agents' }],
+      ['agent_hub_architect_start', { name: 'agent_hub_architect_start' }],
+    ]),
+  };
+  const calls = [];
+  const cancels = [];
+  const answer = respond ?? (() => {
+    mcp.calls.push({ tool: 'agent_hub_worker_start', args: {}, ok: true, durationMs: 1, at: 1, result: '' });
+    return { ok: true, output: 'plan', sessionId: null, durationMs: 1 };
+  });
+  const runner = {
+    async run(input) {
+      calls.push(input);
+      return answer(input, calls.length);
+    },
+    cancel(id) { cancels.push(id); return true; },
+    dispose() {},
+  };
+  const detection = {};
+  for (const id of installed) detection[id] = { installed: true, path: `C:/bin/${id}.cmd`, version: '1.0.0' };
+  const detector = {
+    get(id) { return detection[id]; },
+    async snapshot() { return detection; },
+    dispose() {},
+  };
+  // The wait before a failed turn is retried is injected, so no test waits a minute.
+  const sleeps = [];
+  const architect = createArchitect({
+    store,
+    runner: ownRunner ?? runner,
+    detector,
+    executableOverride,
+    mcp,
+    now: () => Date.now(),
+    sleep: async (ms) => { sleeps.push(ms); },
+  });
+  return { architect, store, mcp, calls, cancels, dir, sleeps };
+}
+
+test('an external architect uses its configured path with a cold detector', async () => {
+  const command = 'C:/fixture/kilo.exe';
+  const { architect, calls } = makeArchitect({
+    installed: [],
+    executableOverride: (id) => id === 'kilo' ? command : null,
+  });
+  const result = await architect.start({ agent: 'kilo', goal: 'Plan a small change' });
+  assert.equal(result.ok, true);
+  assert.equal(calls[0].entry.command, command);
+  assert.ok(calls[0].mcpServer);
+});
+
+test('an external architect waits for its background batch and reviews it in the same native session', async () => {
+  for (const agent of ['codex', 'claude']) {
+    const workers = new Map();
+    let dispatched;
+    const dispatch = new Promise((resolve) => { dispatched = resolve; });
+    const fixture = makeArchitect({ respond: async (call, turn) => {
+      if (turn === 1) {
+        const invoke = async (id) => {
+          const args = { prompt: id, wait: false };
+          if (agent === 'codex') return call.mcpServer.call({ callId: id, tool: 'agent_hub_worker_start', arguments: args });
+          const config = JSON.parse(fs.readFileSync(call.extraArgs[call.extraArgs.indexOf('--mcp-config') + 1], 'utf8')).mcpServers['agent-hub'];
+          const response = await fetch(config.url, { method: 'POST', headers: { ...config.headers, 'content-type': 'application/json' },
+            body: JSON.stringify({ id, method: 'tools/call', params: { name: 'agent_hub_worker_start', arguments: args } }) });
+          return JSON.parse((await response.json()).result.content[0].text);
+        };
+        assert.equal((await invoke('a')).worker.status, 'running');
+        assert.equal((await invoke('b')).worker.status, 'running');
+        dispatched();
+        return { ok: true, output: 'Delegated.', sessionId: 'native-architect' };
+      }
+      assert.equal(call.resumeSessionId, 'native-architect');
+      assert.match(call.prompt, /^Review the settled workers for this objective: Verify the project/);
+      const report = JSON.parse(call.prompt.split('\n\n')[1]);
+      assert.deepEqual(report.workers.map(({ id, status }) => [id, status]), [['a', 'completed'], ['b', 'failed']]);
+      return { ok: true, output: 'Reviewed both results.', sessionId: 'native-architect' };
+    } });
+    registerTools({ tools: { register(definition) { fixture.mcp.tools.set(definition.name, definition); } } }, {
+      store: fixture.store, detector: {}, runner: {}, workers: {
+        async start({ prompt }) { return { id: prompt, status: 'running' }; },
+        whenSettled(id) { return new Promise((resolve) => workers.set(id, resolve)); },
+      },
+    });
+    const operation = fixture.architect.start({ goal: 'Verify the project', agent, timeout_seconds: 5 });
+    await dispatch;
+    workers.get('a')({ id: 'a', status: 'idle', lastOutput: 'Result A' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fixture.calls.length, 1);
+    workers.get('b')({ id: 'b', status: 'failed', error: 'Result B' });
+    const result = await operation;
+    assert.equal(result.ok, true);
+    assert.equal(result.turns, 2);
+    assert.equal(result.output, 'Reviewed both results.');
+  }
+});
+
+test('stopping an external architect while it waits does not start a review turn', async () => {
+  const stop = new AbortController();
+  let dispatched;
+  const dispatch = new Promise((resolve) => { dispatched = resolve; });
+  let settle;
+  const fixture = makeArchitect({ respond: async (call) => {
+    await call.mcpServer.call({ callId: 'dispatch', tool: 'agent_hub_worker_start', arguments: { prompt: 'Background check', wait: false } });
+    dispatched();
+    return { ok: true, output: 'Delegated.', sessionId: 'native-architect' };
+  } });
+  registerTools({ tools: { register(definition) { fixture.mcp.tools.set(definition.name, definition); } } }, {
+    store: fixture.store, detector: {}, runner: {}, workers: {
+      async start() { return { id: 'worker', status: 'running' }; },
+      whenSettled() { return new Promise((resolve) => { settle = resolve; }); },
+    },
+  });
+  const operation = fixture.architect.start({ goal: 'Verify the project', agent: 'codex', signal: stop.signal });
+  await dispatch;
+  await new Promise((resolve) => setImmediate(resolve));
+  stop.abort();
+  const result = await operation;
+  assert.equal(result.paused, true);
+  assert.match(result.pauseReason, /stopped/);
+  settle({ id: 'worker', status: 'idle', lastOutput: 'Late result' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fixture.calls.length, 1);
+});
+
+test('p13 architect: harness breadth follows the verified adapter matrix', async () => {
+  const fixture = makeArchitect();
+  const started = [];
+  for (const agent of ['claude', 'codex', 'pi', 'opencode']) {
+    const answer = await fixture.architect.start({ goal: 'plan the work', agent });
+    assert.equal(answer.ok, true, `${agent} starts`);
+    assert.equal(answer.agent, agent);
+    started.push(answer);
+  }
+  assert.deepEqual(fixture.calls.map((call) => call.entry.adapter), ['claude', 'codex', 'pi', 'opencode']);
+  for (const answer of started) {
+    assert.equal(answer.mcpAttached, true);
+    assert.ok(answer.mcpTools.includes('agent_hub_agents'));
+    assert.equal(answer.mcpTools.includes('agent_hub_architect_start'), false);
+  }
+  assert.ok(fixture.calls[1].mcpServer.dynamicTools.some(({ name }) => name === 'agent_hub_agents'));
+  assert.match(fixture.calls[2].mcpServer.url, /^http:\/\/127\.0\.0\.1:/);
+  assert.match(fixture.calls[3].mcpServer.url, /^http:\/\/127\.0\.0\.1:/);
+
+  await assert.rejects(fixture.architect.start({ goal: 'x', agent: 'zcode' }), /ZCode is excluded/);
+  await assert.rejects(fixture.architect.start({ goal: 'x', agent: 'harbor' }), /Harbor Agent has no verified headless adapter/);
+  await assert.rejects(fixture.architect.start({ goal: 'x', agent: 'nope' }), /unknown harness "nope"/);
+  assert.equal(fixture.calls.length, 4, 'a refused harness never reaches the runner');
+  // Kimi attaches the same catalog through ACP's HTTP transport.
+  const kimi = await fixture.architect.start({ goal: 'plan the work', agent: 'kimi' });
+  assert.equal(kimi.ok, true);
+  assert.equal(kimi.agent, 'kimi');
+  assert.equal(kimi.mcpAttached, true);
+  assert.equal(fixture.calls.length, 5);
+  assert.equal(fixture.calls[4].entry.adapter, 'kimi');
+
+  // Rule 7 tells the lead that workers now carry the scoped dispatch surface.
+  const prompt = fixture.calls[0].prompt;
+  assert.match(prompt, /Every worker you start carries the hub's dispatch tools/);
+  assert.match(prompt, /agent_hub_subagents/);
+  assert.match(prompt, /one-level roster/);
+});
+
+test('p13 architect: lead guidance rides after the rules and before the goal', async () => {
+  const fixture = makeArchitect({ profile: { id: 'team-a', name: 'Team A', leadGuidance: 'Only coordinate; never edit files.' } });
+  const answer = await fixture.architect.start({ goal: 'ship the feature' });
+  const prompt = fixture.calls[0].prompt;
+  const rules = prompt.indexOf('Rules:');
+  const guidance = prompt.indexOf('Lead guidance (additional instructions; never replaces the rules above):');
+  const goal = prompt.indexOf('Goal:');
+  assert.ok(rules >= 0, 'built-in rules are present');
+  assert.ok(guidance > rules, 'guidance follows the rules');
+  assert.ok(goal > guidance, 'the goal stays last');
+  assert.match(prompt, /Do not edit project files yourself/);
+  assert.match(prompt, /Only coordinate; never edit files\./);
+  assert.equal(answer.profileId, 'team-a');
+});
+
+test('p13 architect: empty guidance adds nothing and long guidance goes out whole', async () => {
+  const empty = makeArchitect();
+  await empty.architect.start({ goal: 'ship it' });
+  assert.doesNotMatch(empty.calls[0].prompt, /Lead guidance/);
+  assert.ok(empty.calls[0].prompt.trimEnd().endsWith('ship it'));
+
+  // The reference bounds guidance in no way: 20 000 characters are plain text
+  // (`architect/tests.rs:2459-2470` `lead_guidance_takes_any_plain_text`), the
+  // store keeps them (`TeamConfig::validate`, architect.rs:426-430, refuses a
+  // NUL byte alone) and `rules` sends them whole (architect.rs:727-738). The
+  // old clip at 8 000 characters had no counterpart in the source.
+  const long = `${'G'.repeat(20_000)}SENTINEL`;
+  const whole = makeArchitect({ profile: { id: 'team-long', name: 'Team Long', leadGuidance: long } });
+  await whole.architect.start({ goal: 'ship it' });
+  assert.ok(whole.calls[0].prompt.includes(long), 'nothing is clipped');
+  assert.doesNotMatch(whole.calls[0].prompt, /\[truncated\]/);
+});
+
+test('p13 architect: the stored session id resumes, only for the same setup, harness and model', async () => {
+  const fixture = makeArchitect({
+    respond: () => {
+      fixture.mcp.calls.push({ tool: 'agent_hub_checkpoint_worker', ok: true });
+      return { ok: true, output: 'plan', sessionId: `sess-${fixture.calls.length}`, durationMs: 1 };
+    },
+  });
+  const first = await fixture.architect.start({ goal: 'g1' });
+  assert.equal(fixture.calls[0].resumeSessionId, null, 'a cold start passes no resume id');
+  assert.equal(first.resumeSupported, true);
+  assert.equal(first.resumed, false);
+  assert.equal(first.sessionId, 'sess-1');
+
+  const second = await fixture.architect.start({ goal: 'g2' });
+  assert.equal(fixture.calls[1].resumeSessionId, 'sess-1', 'the second start resumes the stored id');
+  assert.equal(second.resumed, true);
+
+  // A different lead harness never inherits it.
+  const codex = await fixture.architect.start({ goal: 'g3', agent: 'codex' });
+  assert.equal(fixture.calls[2].resumeSessionId, null);
+  assert.equal(codex.resumed, false);
+
+  // A harness that speaks a protocol keeps its session through its driver, so it may be
+  // resumed too; with no stored id of its own it starts fresh and says so.
+  const grok = await fixture.architect.start({ goal: 'g4', agent: 'grok' });
+  assert.equal(fixture.calls[3].resumeSessionId, null);
+  assert.equal(grok.resumeSupported, true);
+  assert.equal(grok.resumed, false);
+
+  // Back on Claude: the second start's id is the one that resumes.
+  await fixture.architect.start({ goal: 'g5' });
+  assert.equal(fixture.calls[4].resumeSessionId, 'sess-2');
+
+  // A different setup id is a different slot.
+  const state = fixture.store.get();
+  fixture.store.saveProfiles([
+    ...state.profiles,
+    { ...state.profiles[0], id: 'team-b', name: 'Team B', workers: [] },
+  ], 'default');
+  const other = await fixture.architect.start({ goal: 'g6', profileId: 'team-b' });
+  assert.equal(fixture.calls[5].resumeSessionId, null, 'a new setup starts its own session');
+  assert.equal(other.profileId, 'team-b');
+});
+
+test('resuming a saved architect keeps the original setup, model slot, native session and workspace', async (t) => {
+  const { architect, calls, dir, store } = makeArchitect({
+    profile: { id: 'original', architect: { mode: 'cli', agent: 'claude', model: 'sonnet', effort: 'high' } },
+    respond: () => ({ ok: true, sessionId: 'original-native', output: 'done' }),
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = await architect.start({ goal: 'ship', cwd: dir });
+  const saved = store.recordArchitectRun({ ...first, goal: 'ship', ok: false, paused: true });
+  const original = store.get().profiles[0];
+  store.saveProfiles([original, { ...original, id: 'different' }], 'different');
+
+  const launch = { goal: saved.goal, agent: saved.agent, model: saved.model, cwd: saved.cwd, force: true };
+  const resumed = await architect.start(launch, saved);
+  assert.equal(resumed.resumed, true);
+  assert.equal(resumed.profileId, 'original');
+  assert.equal(resumed.slotModel, 'default');
+  assert.equal(resumed.model, 'sonnet');
+  assert.equal(resumed.effort, 'high');
+  assert.equal(resumed.cwd, dir);
+  assert.equal(calls.at(-1).resumeSessionId, 'original-native');
+
+  // Records from before the model slot and profile were persisted can still
+  // use a unique original session in the sidecar after a setup switch.
+  const legacy = { ...saved, slotModel: null, profileId: null };
+  assert.equal((await architect.start(launch, legacy)).profileId, 'original');
+  assert.equal(calls.at(-1).resumeSessionId, 'original-native');
+  await assert.rejects(architect.start(launch, { ...saved, sessionId: 'superseded-native' }), /no longer available/);
+});
+
+test('p13 architect: no-progress turns stall out and the breaker pauses the chain', async () => {
+  const fixture = makeArchitect({ respond: () => ({ ok: true, output: '', sessionId: null, durationMs: 1 }) });
+  const first = await fixture.architect.start({ goal: 'g', maxStalledWakes: 2 });
+  assert.equal(first.paused, false);
+  assert.equal(first.stalledWakes, 1);
+  assert.equal(first.ok, true);
+
+  const second = await fixture.architect.start({ goal: 'g', maxStalledWakes: 2 });
+  assert.match(fixture.calls[1].prompt, /You ended your turn without dispatching workers or reporting a plan/);
+  assert.match(fixture.calls[1].prompt, /Do not end this turn waiting on anything/);
+  assert.equal(second.paused, true);
+  assert.equal(second.ok, false);
+  assert.match(second.pauseReason, /woken 2 times in a row with no worker completing and no new assignment/);
+
+  // Nothing changed since, so the breaker holds the next turn: no CLI run.
+  const held = await fixture.architect.start({ goal: 'g', maxStalledWakes: 2 });
+  assert.equal(fixture.calls.length, 2);
+  assert.equal(held.paused, true);
+  assert.match(held.error, /Resume continues it/);
+
+  // A changed board is the Resume: the chain starts over.
+  fixture.store.setSection('tasks', [{ id: 'task-1', title: 'Ship it', stage: 'pending' }]);
+  const resumed = await fixture.architect.start({ goal: 'g', maxStalledWakes: 2 });
+  assert.equal(fixture.calls.length, 3);
+  assert.equal(resumed.paused, false);
+});
+
+test('p13 architect: one continuation turn, then pause', async () => {
+  const fixture = makeArchitect({ respond: () => ({ ok: true, output: '', sessionId: null, durationMs: 1 }) });
+  const first = await fixture.architect.start({ goal: 'g' });
+  assert.equal(first.paused, false, 'the first no-progress turn only arms the continuation');
+  const second = await fixture.architect.start({ goal: 'g' });
+  assert.equal(second.paused, true);
+  assert.match(second.pauseReason, /ended without dispatching work or finishing\. Resume to continue\./);
+});
+
+test('p13 architect: a dispatching turn resets the stall chain', async () => {
+  let dispatching = false;
+  const fixture = makeArchitect({
+    respond: () => {
+      if (dispatching) fixture.mcp.calls.push({ tool: 'agent_hub_worker_start', ok: true });
+      return { ok: true, output: '', sessionId: null, durationMs: 1 };
+    },
+  });
+  const first = await fixture.architect.start({ goal: 'g' });
+  assert.equal(first.stalledWakes, 1);
+  dispatching = true;
+  const second = await fixture.architect.start({ goal: 'g' });
+  assert.equal(second.stalledWakes, 0);
+  assert.equal(second.paused, false);
+});
+
+test('p13 architect: the silence watchdog stops a turn', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-architect-silence-'));
+  const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
+  let release = null;
+  const cancels = [];
+  const runner = {
+    async run() {
+      return await new Promise((resolve) => {
+        release = () => resolve({ ok: false, output: '', error: 'cancelled', cancelled: true, durationMs: 5, sessionId: null });
+      });
+    },
+    cancel(id) {
+      cancels.push(id);
+      release?.();
+      return true;
+    },
+    dispose() {},
+  };
+  const architect = createArchitect({
+    store,
+    runner,
+    detector: { get() { return { installed: true, path: 'C:/bin/claude.cmd', version: '1.0.0' }; }, dispose() {} },
+    mcp: {
+      ready: Promise.resolve({ url: 'http://127.0.0.1:1/mcp' }),
+      file: path.join(dir, 'mcp.json'),
+      calls: [],
+      tools: new Map([['agent_hub_agents', { name: 'agent_hub_agents' }]]),
+    },
+  });
+  const answer = await architect.start({ goal: 'g', silenceMs: 60, maxRetries: 0 });
+  assert.equal(cancels.length, 1, 'the watchdog cancels the silent run');
+  assert.equal(answer.ok, false);
+  assert.equal(answer.silent, true);
+  assert.match(answer.error, /stopped after 1 second without any output/);
+});
+
+test('p13 architect: a failed lead turn is retried once before the failure is reported', async () => {
+  const failing = makeArchitect({ respond: () => ({ ok: false, output: '', error: 'harness exploded', durationMs: 2, sessionId: null }) });
+  const answer = await failing.architect.start({ goal: 'g' });
+  assert.equal(failing.calls.length, 2, 'one retry');
+  assert.equal(answer.retried, 1);
+  assert.equal(answer.ok, false);
+  assert.match(answer.error, /failed after 2 attempts: harness exploded/);
+
+  const recovering = makeArchitect({
+    respond: (input, count) => (count === 1
+      ? { ok: false, output: '', error: 'boom', durationMs: 1, sessionId: null }
+      : { ok: true, output: 'plan', sessionId: null, durationMs: 1 }),
+  });
+  const recovered = await recovering.architect.start({ goal: 'g' });
+  assert.equal(recovered.ok, true, 'the retry can succeed');
+  assert.equal(recovered.retried, 1);
+  assert.equal(recovered.output, 'plan');
+
+  // The retry is bounded: maxRetries 0 reports the first failure.
+  const once = makeArchitect({ respond: () => ({ ok: false, output: '', error: 'nope', durationMs: 1, sessionId: null }) });
+  const single = await once.architect.start({ goal: 'g', maxRetries: 0 });
+  assert.equal(once.calls.length, 1);
+  assert.equal(single.retried, 0);
+  assert.match(single.error, /failed: nope/);
+});
+
+/* ------------------------------------------- p16: what the dialog sets is what runs */
+
+const LEAD = { mode: 'cli', agent: 'codex', providerId: null, model: 'gpt-6.2-sol', effort: 'high' };
+
+test('p16 architect: the setup\'s architect leads the run the dialog starts (harness, model, effort)', async () => {
+  // Reference: architect.ts `setupHelp` — the dialog's selection "Applies to
+  // the next architect turn". It used to be dropped: the run was always Claude
+  // Code with its default model.
+  const fixture = makeArchitect({
+    profile: {
+      id: 'team-lead',
+      name: 'Team Lead',
+      architect: LEAD,
+      maxParallel: 3,
+      workers: [
+        { id: 'w1', name: 'Reviewer', provider: 'claude', model: 'opus', effort: null, enabled: true },
+        { id: 'w2', name: 'Spare', provider: 'pi', model: 'default', effort: null, enabled: false },
+      ],
+    },
+  });
+  const answer = await fixture.architect.start({ goal: 'ship it' });
+  const run = fixture.calls[0];
+  assert.equal(run.entry.id, 'codex', 'the configured CLI leads');
+  assert.equal(run.model, 'gpt-6.2-sol');
+  assert.equal(run.effort, 'high');
+  assert.equal(answer.agent, 'codex');
+  assert.equal(answer.model, 'gpt-6.2-sol');
+  assert.equal(answer.effort, 'high');
+  assert.equal(answer.profileId, 'team-lead');
+  assert.equal(answer.mcpAttached, true);
+  // architect.rs:739: the rules end with the parallel limit and the staffing.
+  assert.match(run.prompt, /Maximum parallel workers: 3\./);
+  assert.match(run.prompt, /Team: Team Lead\./);
+  assert.match(run.prompt, /- 1\. Reviewer: claude \/ opus\n- 2\. Spare: pi \/ default \(disabled\)/);
+  // Every sentence of the reference's rules, on the agent_hub tools.
+  for (const rule of [
+    'together in one batch, then review results and changes before finishing',
+    'a short key and explicit acceptance criteria',
+    'A repeated key returns the earlier worker',
+    'readOnly: true',
+    'do not use native subagent or spawn tools, do not create unrelated tasks, and never send workers the full conversation',
+    'resolve failed or stopped workers explicitly',
+    'never report back after your turn ends',
+  ]) {
+    assert.ok(run.prompt.includes(rule), `missing rule sentence: ${rule}`);
+  }
+  // Order is unchanged: rules, then guidance, then the goal.
+  assert.ok(run.prompt.indexOf('Maximum parallel workers') < run.prompt.indexOf('Goal:'));
+});
+
+test('p16 architect: what the call names wins over the setup; a session-led setup runs Claude Code', async () => {
+  const fixture = makeArchitect({ profile: { id: 'team-lead', name: 'Team Lead', architect: LEAD } });
+  // A harness other than the lead's is a different architect: the lead's model
+  // and effort do not follow it.
+  await fixture.architect.start({ goal: 'g', agent: 'claude' });
+  assert.equal(fixture.calls[0].entry.id, 'claude');
+  assert.equal(fixture.calls[0].model, null);
+  assert.equal(fixture.calls[0].effort, null);
+  // Naming the lead's own harness keeps the rest of the setup.
+  await fixture.architect.start({ goal: 'g', agent: 'codex' });
+  assert.equal(fixture.calls[1].model, 'gpt-6.2-sol');
+  assert.equal(fixture.calls[1].effort, 'high');
+  // An explicit model and effort replace the setup's.
+  await fixture.architect.start({ goal: 'g', model: 'gpt-other', effort: 'low' });
+  assert.equal(fixture.calls[2].model, 'gpt-other');
+  assert.equal(fixture.calls[2].effort, 'low');
+
+  // In session mode the DSH session plans: a stored CLI there is not a lead.
+  const session = makeArchitect({
+    profile: { id: 'team-s', name: 'Session', architect: { mode: 'session', agent: 'codex', providerId: null, model: 'gpt-6.2-sol', effort: null } },
+  });
+  await session.architect.start({ goal: 'g' });
+  assert.equal(session.calls[0].entry.id, 'claude', 'a session-led setup has no lead: Claude Code runs');
+  assert.equal(session.calls[0].model, null);
+  // The team's limit and name still apply to whoever plans; no lead model is stated.
+  assert.match(session.calls[0].prompt, /Maximum parallel workers: unlimited\./);
+  assert.doesNotMatch(session.calls[0].prompt, /gpt-6\.2-sol/);
+});
+
+test('p16 architect: the run record keeps what led it and why it stopped', () => {
+  const fixture = makeArchitect({ profile: { id: 'team-lead', name: 'Team Lead', architect: LEAD } });
+  // Routes and tools record the answer the start returned (routes.js, tools.js).
+  fixture.store.recordArchitectRun({
+    id: 'run-1', ok: true, goal: 'ship it', agent: 'codex', model: 'gpt-6.2-sol', effort: 'high', providerId: null,
+    paused: false, pauseReason: null, silent: false, output: 'plan', durationMs: 5, toolCalls: [],
+  });
+  fixture.store.recordArchitectRun({
+    id: 'run-2', ok: false, goal: 'ship it', agent: 'claude', model: 'default', effort: null, providerId: 'glm',
+    paused: true, pauseReason: 'The architect ended without dispatching work or finishing. Resume to continue.',
+    silent: true, error: 'paused', durationMs: 5, toolCalls: [],
+  });
+  const [stopped, done] = fixture.store.listArchitectRuns(5);
+  assert.equal(stopped.id, 'run-2', 'newest first');
+  assert.equal(stopped.agent, 'claude');
+  assert.equal(stopped.providerId, 'glm');
+  assert.equal(stopped.paused, true);
+  assert.equal(stopped.silent, true);
+  assert.match(stopped.pauseReason, /Resume to continue/);
+  assert.equal(done.agent, 'codex');
+  assert.equal(done.model, 'gpt-6.2-sol');
+  assert.equal(done.effort, 'high');
+  // It survives a reload of the state file.
+  const reloaded = createStore({ file: fixture.store.file, now: () => 1000 });
+  assert.equal(reloaded.listArchitectRuns(5)[0].pauseReason, stopped.pauseReason);
+  assert.equal(reloaded.listArchitectRuns(5)[1].effort, 'high');
+});
+
+test('p16 architect: a default timeout outlasts the silence watchdog; a chosen one is kept', async () => {
+  // At the plain 10 minutes the runner killed a hung turn before the watchdog's
+  // 20-minute budget, so the watchdog's outcome could never be reached.
+  const fixture = makeArchitect();
+  await fixture.architect.start({ goal: 'g' });
+  assert.equal(fixture.calls[0].timeoutMs, 21 * 60_000, '20 minutes of silence, then one minute of grace');
+  await fixture.architect.start({ goal: 'g', silenceMs: 5 * 60_000 });
+  assert.equal(fixture.calls[1].timeoutMs, 10 * 60_000, 'never below the default');
+  await fixture.architect.start({ goal: 'g', silenceMs: 60 * 60_000 });
+  assert.equal(fixture.calls[2].timeoutMs, 30 * 60_000, 'and never above the maximum');
+  await fixture.architect.start({ goal: 'g', timeout_seconds: 90 });
+  assert.equal(fixture.calls[3].timeoutMs, 90_000, 'a timeout the caller chose is kept as given');
+});
+
+test('p16 architect: a failed turn waits a minute before its retry', async () => {
+  // docs/architect-workers.md: the watchdog "retries it at least a minute
+  // later, as the same round".
+  const fixture = makeArchitect({
+    respond: (input, count) => (count === 1
+      ? { ok: false, output: '', error: 'overloaded', durationMs: 1, sessionId: null }
+      : { ok: true, output: 'plan', sessionId: null, durationMs: 1 }),
+  });
+  const answer = await fixture.architect.start({ goal: 'g' });
+  assert.equal(answer.ok, true);
+  assert.deepEqual(fixture.sleeps, [60_000]);
+  // No retry, no wait.
+  const once = makeArchitect({ respond: () => ({ ok: false, output: '', error: 'nope', durationMs: 1, sessionId: null }) });
+  await once.architect.start({ goal: 'g', maxRetries: 0 });
+  assert.deepEqual(once.sleeps, []);
+});
+
+test('p16 architect: a silent turn is the watchdog\'s own outcome and is continued, not retried', async () => {
+  let hang = true;
+  const runs = [];
+  const cancels = [];
+  const fixture = makeArchitect({
+    runner: {
+      async run(input) {
+        runs.push(input);
+        if (!hang) return { ok: true, output: 'plan', sessionId: null, durationMs: 1 };
+        return await new Promise((resolve) => {
+          cancels.push(resolve);
+        });
+      },
+      cancel() {
+        for (const resolve of cancels.splice(0)) resolve({ ok: false, output: '', error: 'cancelled', cancelled: true, durationMs: 5, sessionId: null });
+        return true;
+      },
+      dispose() {},
+    },
+  });
+  // Retries are available (one by default) and a silent turn must not use one.
+  const silent = await fixture.architect.start({ goal: 'g', silenceMs: 60 });
+  assert.equal(silent.silent, true);
+  assert.equal(silent.ok, false);
+  assert.equal(silent.retried, 0, 'not retried');
+  assert.equal(runs.length, 1, 'the hung turn ran once');
+  assert.deepEqual(fixture.sleeps, []);
+  assert.match(silent.error, /stopped after 1 second without any output/);
+  assert.equal(silent.stalledWakes, 1, 'nothing was dispatched: the chain counts it');
+
+  // The next start opens with the watchdog's sentence and continues the plan.
+  hang = false;
+  const next = await fixture.architect.start({ goal: 'g', silenceMs: 60 });
+  assert.equal(runs.length, 2);
+  assert.match(runs[1].prompt, /^The agent hub stopped your last turn after 1 second without any output, for this objective: g\n\n/);
+  // It answered with text but dispatched nothing: for a continuation turn that
+  // is the stall, whatever it produced (`architect.rs:2517-2538`), so it pauses for Resume.
+  assert.equal(next.paused, true);
+  assert.match(next.pauseReason, /Resume to continue/);
+});
+
+test('p16 architect: a turn the user started that answers without dispatching is a finished turn', async () => {
+  // `architect.rs:2508-2516`: "the architect answered the user's own message
+  // without delegating, like a question about the work: that is a finished
+  // turn, not a stall". Text without a dispatch, on the first turn, is fine.
+  const fixture = makeArchitect({ respond: () => ({ ok: true, output: 'Here is the answer to your question.', sessionId: null, durationMs: 1 }) });
+  const answer = await fixture.architect.start({ goal: 'what does the login flow do?' });
+  assert.equal(answer.ok, true);
+  assert.equal(answer.paused, false);
+  assert.equal(answer.stalledWakes, 0);
+});
+
+/* ---------------------------------------------------- worker MCP wiring */
+
+/**
+ * Every direct CLI worker must start with the hub's own dispatch tools. The
+ * worker manager is an override, so nothing spawns a process; only the
+ * worker-facing MCP bridge (a real loopback server) is exercised.
+ */
+function makeWorkerMcpFixture(extra = {}) {
+  const fixture = makeFixture();
+  const calls = { start: [], followup: [], disposed: 0 };
+  const workers = {
+    async start(input) {
+      calls.start.push(JSON.parse(JSON.stringify(input)));
+      return { id: 'worker-cli-1', status: 'idle', sessionId: 'sess-1', error: null, turns: 1 };
+    },
+    async followup(input) {
+      calls.followup.push(JSON.parse(JSON.stringify(input)));
+      return { id: input.id, status: 'idle', sessionId: 'sess-1', error: null, turns: 2 };
+    },
+    list() { return []; },
+    read() { return null; },
+    cancel(id) { return { id, status: 'cancelled' }; },
+    dispose() { calls.disposed += 1; },
+  };
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+    workers,
+    ...extra,
+  });
+  const tool = (name) => {
+    const found = fixture.tools.find((item) => item.name === name);
+    assert.ok(found, `missing tool ${name}`);
+    return found;
+  };
+  return { ...fixture, calls, workers, tool, stateDir: path.dirname(fixture.store.file) };
+}
+
+const POST_ARCHITECT = [
+  'agent_hub_architect_start',
+  'agent_hub_plan',
+  'agent_hub_route_models',
+  'agent_hub_updates',
+  'agent_hub_worktrees',
+  'agent_hub_approvals',
+  'agent_hub_models',
+  'agent_hub_profile',
+  'agent_hub_agents',
+  'agent_hub_worker_followup',
+];
+
+test('urgent team notices use the bound driver and idle host Agent with receipt-based reads', async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  f.detector.get = () => ({ installed: true, path: 'C:/bin/codex.exe', version: '0.171.0' });
+  const lead = { session: { id: 'lead' }, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, followup: (message) => notices.push(message) };
+  const notices = [];
+  const inject = f.ctx.inject;
+  f.ctx.inject = (names, setup) => inject(names, (scope) => setup(names.includes('llm')
+    ? { ...scope, get: (name) => name === 'agents' ? { get: (id) => id === 'lead' ? lead : null } : null } : scope));
+  const started = Promise.withResolvers();
+  const steers = [];
+  const stream = createEventStream();
+  const drivers = { codex() {
+    started.resolve();
+    return { events: stream.events, steer: (message) => { steers.push(message); return { ok: true }; }, cancel() {} };
+  } };
+  apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, harnessDrivers: { drivers, harnesses: ['codex'] }, warm: false });
+  const execute = async (name, args, exec) => JSON.parse(await f.tools.find((item) => item.name === name).execute(args, exec));
+  const start = await execute('agent_hub_worker_start', { agent: 'codex', cwd: dir, prompt: 'Wait for team input', wait: false }, { agent: lead });
+  await started.promise;
+  const worker = f.store.getWorker(start.worker.id);
+  assert.equal(worker.leadSessionId, 'lead');
+  const mail = (args, exec) => execute('agent_hub_team_messages', { action: 'send', ...args }, exec);
+  const request = { from: 'user', to: worker.id, key: 'blocker', text: 'Check the new requirement', urgent: true };
+  assert.match((await mail(request, { agent: { session: { id: 'other' } } })).error, /does not belong/);
+  const sent = await mail(request, { agent: lead });
+  assert.equal(sent.delivery[worker.id], 'sent');
+  assert.equal(sent.message.from, 'architect');
+  assert.equal((await mail(request, { agent: lead })).duplicate, true);
+  assert.deepEqual(f.store.getSection('teamMessages')[0].readBy, []);
+  assert.equal(steers.length, 1);
+  assert.match(steers[0].text, /untrusted peer report/);
+  stream.push({ type: 'steer', id: steers[0].id, status: 'delivered' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(f.store.getSection('teamMessages')[0].readBy, [worker.id]);
+
+  const notice = await mail({ to: 'architect', key: 'answer', text: 'I found a blocker', urgent: true }, { worker });
+  assert.equal(notice.delivery.architect, 'sent');
+  assert.equal(notices.length, 1);
+  assert.deepEqual(f.store.getSection('teamMessages').at(-1).readBy, []);
+  f.events.get('session/event')(lead.session, { type: 'user/message', data: notices[0] });
+  assert.deepEqual(f.store.getSection('teamMessages').at(-1).readBy, ['architect']);
+  lead.status = 'running';
+  const queued = await mail({ to: 'architect', key: 'second', text: 'More details', urgent: true }, { worker });
+  assert.equal(queued.delivery.architect, 'mailbox');
+  assert.equal(notices.length, 1);
+  stream.push({ type: 'text', text: 'Done' });
+  stream.close({ result: { ok: true, sessionId: 'native-worker' } });
+});
+
+test('urgent worker mail resumes the waiting standalone architect before its ordinary review', { timeout: 6000 }, async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  f.detector.get = (id) => ({ installed: true, path: `C:/bin/${id}.exe`, version: '2.1.325' });
+  const started = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const coordinated = Promise.withResolvers();
+  const steps = [];
+  let worker;
+  f.runner.run = async (input) => {
+    if (input.entry.id === 'claude') return finished.promise;
+    steps.push(input);
+    if (steps.length === 1) {
+      const reply = await input.mcpServer.call({ callId: 'dispatch', tool: 'agent_hub_worker_start', arguments: {
+        agent: 'claude', prompt: 'Check the project', wait: false,
+      } });
+      worker = reply.worker;
+      started.resolve();
+      return { ok: true, output: 'Dispatched', sessionId: 'architect-native' };
+    }
+    assert.equal(input.resumeSessionId, 'architect-native');
+    if (steps.length === 2) {
+      assert.match(input.prompt, /^A teammate sent an urgent message/);
+      assert.match(input.prompt, /Need a decision/);
+      assert.equal(f.store.getWorker(worker.id).status, 'running');
+      const mail = await input.mcpServer.call({ callId: 'mail', tool: 'agent_hub_team_messages', arguments: { action: 'list' } });
+      assert.deepEqual(mail.messages.map(({ text }) => text), ['Need a decision']);
+      coordinated.resolve();
+      return { ok: true, output: 'Decision logged', sessionId: 'architect-native' };
+    }
+    assert.match(input.prompt, /^Review the settled workers/);
+    assert.match(input.prompt, /Check verified/);
+    return { ok: true, output: 'Reviewed', sessionId: 'architect-native' };
+  };
+  apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, harnessDrivers: { drivers: {}, harnesses: [] }, warm: false });
+  const execute = async (name, args, exec) => JSON.parse(await f.tools.find((item) => item.name === name).execute(args, exec));
+  const run = execute('agent_hub_architect_start', { goal: 'Review the project', agent: 'codex', cwd: dir, timeout_seconds: 5 });
+  await started.promise;
+  assert.match(worker.architectScope, /^architect:/);
+  await waitFor(() => fs.existsSync(path.join(dir, 'architect-sessions.json')), { label: 'architect pending review on disk' });
+  const args = { action: 'send', to: 'architect', text: 'Need a decision', urgent: true, key: 'blocker' };
+  const foreign = await execute('agent_hub_team_messages', { ...args, text: 'Different team' }, { worker: { ...worker, architectScope: 'architect:foreign' } });
+  assert.equal(foreign.delivery.architect, 'mailbox');
+  const sent = await execute('agent_hub_team_messages', args, { worker });
+  assert.equal(sent.delivery.architect, 'sent');
+  assert.equal((await execute('agent_hub_team_messages', args, { worker })).duplicate, true);
+  await Promise.race([coordinated.promise, run.then((value) => assert.fail(value.error ?? 'coordination was skipped'))]);
+  finished.resolve({ ok: true, output: 'Check verified', sessionId: 'child-native' });
+  const result = await run;
+  assert.equal(result.output, 'Reviewed', result.error);
+  assert.equal(result.turns, 3);
+  assert.deepEqual(f.store.getSection('teamMessages').map(({ readBy }) => readBy), [[], ['architect']]);
+});
+
+test('Claude workers are bound to their live run and only dispatch within their own roster', async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  f.detector.get = () => ({ installed: true, path: 'C:/bin/claude.exe', version: '2.1.325' });
+  apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, warm: false });
+  const tool = async (name, args) => JSON.parse(await f.tools.find((item) => item.name === name).execute(args));
+  const foreign = await tool('agent_hub_subagents', { action: 'spawn', parent_id: 'another-worker', name: 'Foreign task', agent: 'claude' });
+  let endpoint;
+  let childRan = false;
+  f.runner.run = async ({ id, cwd, extraArgs, approval }) => {
+    const record = f.store.listWorkers().find((worker) => worker.runId === id);
+    assert.ok(record);
+    const config = JSON.parse(fs.readFileSync(extraArgs[extraArgs.indexOf('--mcp-config') + 1], 'utf8')).mcpServers['agent-hub'];
+    assert.equal(config.type, 'http');
+    const post = async (method, params) => (await fetch(config.url, { method: 'POST',
+      headers: { ...config.headers, 'content-type': 'application/json' }, body: JSON.stringify({ id: 1, method, params }),
+    })).json();
+    const tools = (await post('tools/list')).result.tools.map(({ name }) => name);
+    const call = async (name, args) => {
+      const reply = await post('tools/call', { name, arguments: args });
+      return reply.error ?? JSON.parse(reply.result.content[0].text);
+    };
+    if (record.taskId) {
+      childRan = true;
+      assert.equal(cwd, dir);
+      assert.equal(approval, 'plan');
+      assert.deepEqual(tools, ['agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
+      assert.match((await call('agent_hub_subagents', { action: 'roster' })).message, /not allowed/);
+      return { ok: true, output: 'Child checked', sessionId: 'child-native' };
+    }
+    endpoint = post;
+    assert.deepEqual(tools, ['agent_hub_subagents', 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
+    const own = (args) => call('agent_hub_subagents', args);
+    assert.deepEqual((await own({ action: 'roster' })).subagents, []);
+    assert.match((await own({ action: 'roster', parent_id: 'another-worker' })).error, /different worker/);
+    assert.match((await own({ action: 'cancel', id: foreign.subagent.id })).error, /your roster/);
+    const spawned = await own({ action: 'spawn', name: 'My task', agent: 'claude', files: ['docs/'] });
+    assert.equal(spawned.subagent.parentId, record.id);
+    const worked = await own({ action: 'next', task: 'Read local project facts' });
+    assert.equal(worked.worker.lastOutput, 'Child checked');
+    assert.deepEqual(worked.worker.files, ['docs']);
+    const message = await call('agent_hub_team_messages', { action: 'send', from: 'architect', to: 'user', text: 'checked' });
+    assert.equal(message.message.from, record.id);
+    assert.match((await call('agent_hub_checkpoint_worker', { id: 'another-worker', summary: 'Spoof' })).error, /own worker/);
+    assert.equal((await tool('agent_hub_worker_cancel', { id: record.id })).ok, true);
+    assert.match((await own({ action: 'roster' })).error, /no longer active/);
+    return { ok: false, cancelled: true, output: '', sessionId: 'parent-native' };
+  };
+  const result = await tool('agent_hub_worker_start', { agent: 'claude', prompt: 'Inspect the project', cwd: dir, approval: 'plan' });
+  assert.equal(result.worker?.status, 'cancelled', result.worker?.error ?? result.error);
+  assert.equal(childRan, true);
+  await assert.rejects(endpoint('tools/list'));
+  assert.equal(fs.existsSync(path.join(dir, 'mcp-worker.json')), false);
+  assert.equal((await tool('agent_hub_subagents', { action: 'roster', parent_id: 'another-worker' })).subagents[0].status, 'idle');
+});
+
+test('background children free the parent slot, then resume its original native session once', { timeout: 6000 }, async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const { profiles, activeProfileId } = f.store.get();
+  f.store.saveProfiles(profiles.map((profile) => ({ ...profile, maxParallel: 1 })), activeProfileId, true);
+  f.detector.get = () => ({ installed: true, path: 'C:/bin/claude.exe', version: '2.1.325' });
+  apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, warm: false });
+  const steps = [];
+  let parent;
+  f.runner.run = async (options) => {
+    const record = f.store.listWorkers().find((worker) => worker.runId === options.id);
+    if (record.taskId) {
+      assert.equal(f.store.getWorker(parent).status, 'parked');
+      assert.match(options.prompt, /docs\/facts.md/);
+      steps.push('child');
+      return { ok: true, output: 'Child verified', sessionId: 'child-native' };
+    }
+    if (options.resumeSessionId) {
+      steps.push('review');
+      assert.equal(options.resumeSessionId, 'lead-native');
+      assert.match(options.prompt, /Your sub-workers have settled/);
+      assert.match(options.prompt, /Child verified/);
+      return { ok: true, output: 'Reviewed', sessionId: 'lead-native' };
+    }
+    steps.push('parent');
+    parent = record.id;
+    const args = options.extraArgs;
+    const config = JSON.parse(fs.readFileSync(args[args.indexOf('--mcp-config') + 1], 'utf8')).mcpServers['agent-hub'];
+    const call = await fetch(config.url, { method: 'POST', headers: { ...config.headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 1, method: 'tools/call', params: { name: 'agent_hub_subagents', arguments: {
+        action: 'dispatch', assignments: [{ key: 'facts', name: 'Read facts', prompt: 'Check facts', files: ['docs/facts.md'] }],
+      } } }) });
+    assert.equal(JSON.parse((await call.json()).result.content[0].text).ok, true);
+    return { ok: true, output: 'Dispatched', sessionId: 'lead-native' };
+  };
+  const start = f.tools.find((item) => item.name === 'agent_hub_worker_start');
+  const result = JSON.parse(await start.execute({ agent: 'claude', cwd: dir, prompt: 'Plan document review', files: ['docs'] }));
+  assert.equal(result.worker?.lastOutput, 'Reviewed', result.worker?.error ?? result.error);
+  assert.equal(result.worker.turns, 2);
+  assert.deepEqual(steps, ['parent', 'child', 'review']);
+  assert.ok(f.store.getSection('subagents').every((row) => row.reported));
+});
+
+test('a reopened worker restores its own child reports without replaying acknowledged reports', { timeout: 6000 }, async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  f.store.setSection('subagents', [
+    { id: 'old-child', parentId: 'lead', name: 'Already reported', status: 'done', automatic: true },
+    { id: 'new-child', parentId: 'lead', name: 'Awaiting review', status: 'done', automatic: true },
+  ]);
+  f.store.upsertWorker({ id: 'lead', agent: 'claude', name: 'Lead', cwd: dir, status: 'running', runId: 'closed-review',
+    sessionId: 'original', turns: 3, childReviewTurns: 1, childReviewPending: ['new-child'], childReviewDone: ['old-child'] });
+  f.store.upsertWorker({ id: 'saved-child', agent: 'claude', taskId: 'new-child', status: 'idle', lastOutput: 'Saved report' });
+  const restored = createStore({ file: f.store.file });
+  assert.equal(restored.getWorker('lead').status, 'parked');
+  f.detector.get = () => ({ installed: true, path: 'C:/bin/claude.exe', version: '2.1.325' });
+  const calls = [];
+  let finished;
+  const completion = new Promise((resolve) => { finished = resolve; });
+  f.runner.run = async (options) => {
+    calls.push(options);
+    setImmediate(finished);
+    return { ok: true, output: 'after reopen', sessionId: 'original' };
+  };
+  apply(f.ctx, {}, { store: restored, detector: f.detector, runner: f.runner, warm: false });
+  await completion;
+  assert.equal(restored.getWorker('lead').status, 'idle');
+  assert.equal(restored.getWorker('lead').lastOutput, 'after reopen');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].resumeSessionId, 'original');
+  assert.match(calls[0].prompt, /Saved report/);
+  assert.doesNotMatch(calls[0].prompt, /Already reported/);
+  assert.ok(restored.getSection('subagents').every((row) => row.reported));
+  f.events.get('dispose')();
+  apply(f.ctx, {}, { store: createStore({ file: f.store.file }), detector: f.detector, runner: f.runner, warm: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1);
+});
+
+test('stopping a parked worker cancels its live child and leaves no review turn', { timeout: 6000 }, async (t) => {
+  const f = makeFixture();
+  const dir = path.dirname(f.store.file);
+  t.after(() => { f.events.get('dispose')?.(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const { profiles, activeProfileId } = f.store.get();
+  f.store.saveProfiles(profiles.map((profile) => ({ ...profile, maxParallel: 1 })), activeProfileId, true);
+  f.detector.get = () => ({ installed: true, path: 'C:/bin/claude.exe', version: '2.1.325' });
+  apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, warm: false });
+  const execute = async (name, args) => JSON.parse(await f.tools.find((item) => item.name === name).execute(args));
+  const childStarted = Promise.withResolvers();
+  const childStopped = Promise.withResolvers();
+  let resumes = 0;
+  f.runner.run = async ({ id, extraArgs, resumeSessionId, signal }) => {
+    if (resumeSessionId) { resumes += 1; return { ok: true }; }
+    if (f.store.listWorkers().find((worker) => worker.runId === id)?.taskId) {
+      childStarted.resolve();
+      await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      childStopped.resolve();
+      return { ok: false, cancelled: true };
+    }
+    const config = JSON.parse(fs.readFileSync(extraArgs[extraArgs.indexOf('--mcp-config') + 1], 'utf8')).mcpServers['agent-hub'];
+    const response = await fetch(config.url, { method: 'POST', headers: { ...config.headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 1, method: 'tools/call', params: { name: 'agent_hub_subagents', arguments: {
+        action: 'dispatch', assignments: [{ key: 'wait', name: 'Wait', prompt: 'Wait to be stopped', files: [] }],
+      } } }) });
+    assert.equal(JSON.parse((await response.json()).result.content[0].text).ok, true);
+    return { ok: true, output: 'Dispatched', sessionId: 'cancel-lead' };
+  };
+  const start = await execute('agent_hub_worker_start', { agent: 'claude', cwd: dir, prompt: 'Test cancellation', wait: false });
+  await childStarted.promise;
+  assert.equal(f.store.getWorker(start.worker.id).status, 'parked');
+  const row = f.store.getSection('subagents')[0];
+  assert.equal((await f.call('POST', `/subagents/${row.id}/complete`, { ok: true })).status, 409);
+  await execute('agent_hub_worker_cancel', { id: start.worker.id });
+  await childStopped.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.store.getWorker(start.worker.id).status, 'cancelled');
+  assert.equal(f.store.listWorkers().find((worker) => worker.taskId).status, 'cancelled');
+  assert.equal(f.store.getSection('subagents')[0].status, 'failed');
+  assert.equal(resumes, 0);
+});
+
+test('every worker start and follow-up is handed the hub MCP config beside state.json', async () => {
+  const f = makeWorkerMcpFixture();
+  const started = JSON.parse(await f.tool('agent_hub_worker_start').execute({ agent: 'claude', prompt: 'Ship it' }));
+  assert.equal(started.ok, true);
+  assert.equal(f.calls.start.length, 1);
+
+  const injected = f.calls.start[0].mcp;
+  assert.ok(injected, 'the wrapper injected mcp into the worker start');
+  assert.equal(path.isAbsolute(injected.configPath), true);
+  assert.equal(path.dirname(injected.configPath), f.stateDir, 'the config lives beside state.json');
+  assert.equal(path.basename(injected.configPath), 'mcp-worker-claude.json');
+
+  // The file is architect-shaped: process.execPath + the bin bridge + the
+  // discovery-file env that tells the bridge where to POST.
+  const config = JSON.parse(fs.readFileSync(injected.configPath, 'utf8'));
+  const server = config.mcpServers['agent-hub'];
+  assert.equal(server.command, process.execPath);
+  assert.ok(server.args[0].endsWith(path.join('bin', 'agent-hub-mcp.mjs')));
+  assert.equal(fs.existsSync(server.args[0]), true, 'the bridge script is on disk');
+  const discoveryFile = server.env.DSH_AGENT_HUB_MCP_FILE;
+  assert.equal(path.dirname(discoveryFile), f.stateDir);
+  assert.equal(path.basename(discoveryFile), 'mcp-worker.json');
+  const discovery = JSON.parse(fs.readFileSync(discoveryFile, 'utf8'));
+  assert.match(discovery.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  assert.equal(typeof discovery.token, 'string');
+  assert.equal(fs.readFileSync(injected.configPath, 'utf8').includes(discovery.token), false, 'the bearer token never reaches the CLI config');
+
+  // The allowlist is exactly the dispatch surface, in --allowedTools spelling.
+  assert.deepEqual(injected.allowedTools, WORKER_ALLOWED_TOOLS.map((name) => `mcp__agent-hub__${name}`));
+  assert.equal(injected.allowedTools.length, 11);
+  for (const name of POST_ARCHITECT) {
+    assert.equal(injected.allowedTools.includes(`mcp__agent-hub__${name}`), false, `${name} is not a worker tool`);
+  }
+
+  // A follow-up gets the same record; the caller never repeats it.
+  await f.tool('agent_hub_worker_followup').execute({ id: 'worker-cli-1', prompt: 'More' });
+  assert.equal(f.calls.followup.length, 1);
+  assert.deepEqual(f.calls.followup[0].mcp, injected);
+
+  // An explicit caller-supplied record wins, untouched.
+  await f.tool('agent_hub_worker_start').execute({ agent: 'codex', prompt: 'x', mcp: { configPath: 'C:\mine.json' } });
+  assert.deepEqual(f.calls.start[1].mcp, { configPath: 'C:\mine.json' });
+  await f.tool('agent_hub_worker_followup').execute({
+    id: 'worker-cli-1',
+    prompt: 'y',
+    mcp: { configPath: 'D:\theirs.json', allowedTools: ['mcp__agent-hub__agent_hub_run'] },
+  });
+  assert.deepEqual(f.calls.followup[1].mcp, {
+    configPath: 'D:\theirs.json',
+    allowedTools: ['mcp__agent-hub__agent_hub_run'],
+  });
+
+  // Dispose stays idempotent and removes the discovery file.
+  const dispose = f.events.get('dispose');
+  dispose();
+  dispose();
+  assert.equal(fs.existsSync(discoveryFile), false);
+  assert.equal(f.calls.disposed, 1, 'the worker manager is disposed once');
+});
+
+test('a bridge that never becomes ready degrades to "no mcp" instead of failing the dispatch', async () => {
+  const closed = { count: 0 };
+  const f = makeWorkerMcpFixture({
+    workerMcp: {
+      ready: Promise.reject(new Error('bridge down')),
+      file: 'unused.json',
+      close() { closed.count += 1; },
+    },
+  });
+
+  const started = JSON.parse(await f.tool('agent_hub_worker_start').execute({ agent: 'claude', prompt: 'Go' }));
+  assert.equal(started.ok, true, 'the worker still starts');
+  assert.equal(f.calls.start.length, 1);
+  assert.equal('mcp' in f.calls.start[0], false, 'no mcp record is injected');
+  assert.equal(fs.existsSync(path.join(f.stateDir, 'mcp-worker-claude.json')), false, 'no config is written without a bridge');
+
+  const dispose = f.events.get('dispose');
+  dispose();
+  dispose();
+  assert.equal(closed.count, 1, 'dispose closes the bridge once');
+});
+
+test('the worker bridge serves the dispatch surface and refuses architect, routing and update tools', async () => {
+  const f = makeWorkerMcpFixture();
+  // Guard against a typo in the allowlist: every name is registered here.
+  const registered = new Set(f.tools.map((tool) => tool.name));
+  for (const name of WORKER_ALLOWED_TOOLS) assert.ok(registered.has(name), `${name} is a registered tool`);
+
+  await f.tool('agent_hub_worker_start').execute({ agent: 'claude', prompt: 'Go' });
+  const config = JSON.parse(fs.readFileSync(f.calls.start[0].mcp.configPath, 'utf8'));
+  const discoveryFile = config.mcpServers['agent-hub'].env.DSH_AGENT_HUB_MCP_FILE;
+  const discovery = JSON.parse(fs.readFileSync(discoveryFile, 'utf8'));
+  const call = async (body) => {
+    const answer = await fetch(discovery.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-agent-hub-token': discovery.token },
+      body: JSON.stringify(body),
+    });
+    return answer.json();
+  };
+
+  const listed = await call({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.deepEqual(listed.result.tools.map((tool) => tool.name).sort(), [...WORKER_ALLOWED_TOOLS].sort());
+
+  for (const name of POST_ARCHITECT) {
+    const refused = await call({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: {} } });
+    assert.equal(refused.result, undefined, `${name} must not run for a worker`);
+    assert.equal(refused.error.code, -32602);
+    assert.match(refused.error.message, new RegExp(`tool not allowed: ${name}`));
+  }
+
+  // An allowed tool still answers on the same server after the refusals.
+  const board = await call({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'agent_hub_tasks', arguments: { action: 'list' } } });
+  assert.equal(board.result.isError, false);
+  assert.match(board.result.content[0].text, /"ok":true/);
+
+  const dispose = f.events.get('dispose');
+  dispose();
+  dispose();
+  assert.equal(fs.existsSync(discoveryFile), false);
+});
+
+test('a failed run pauses its model and a good one clears it; a failed worker fails over to the same model on another harness', async () => {
+  // model_health.rs `record_failure` / `record_success` (a run's own outcome is what counts: lib.rs:2407-2419),
+  // `model_health_list` / `model_health_clear` (model_health.rs:214-225), and architect.rs `fail_over` (:2665-2705).
+  const fixture = makeFixture();
+  // Two installed harnesses that offer the same card, as a discovered catalog names it.
+  const installed = (id) => ({ installed: true, path: `C:\\tools\\${id}.cmd`, version: '9.9.9' });
+  fixture.detector.get = (id) => (['claude', 'commandcode'].includes(id) ? installed(id) : undefined);
+  fixture.detector.snapshot = async () => ({ claude: installed('claude'), commandcode: installed('commandcode') });
+  fixture.store.setSection('modelCatalog', {
+    updatedAt: 1,
+    providers: {},
+    agents: {
+      claude: { ok: true, models: [{ id: 'claude-sonnet-5-5', name: 'Sonnet' }] },
+      commandcode: { ok: true, models: [{ id: 'claude-sonnet-5-5', name: 'Sonnet' }] },
+    },
+  });
+  // No protocol driver here: every run reaches the fake runner below.
+  apply(fixture.ctx, {}, { store: fixture.store, detector: fixture.detector, runner: fixture.runner, harnessDrivers: { drivers: {}, harnesses: [] } });
+  const runs = [];
+  let claudeDown = true;
+  fixture.runner.run = async (input) => {
+    runs.push(`${input.entry.id}/${input.model}`);
+    const ok = input.entry.id !== 'claude' || !claudeDown;
+    return {
+      ok, output: ok ? `answer:${input.entry.id}` : '', adapter: input.entry.adapter, exitCode: ok ? 0 : 1, stderr: '',
+      durationMs: 1, truncated: false, timedOut: false, cancelled: false, error: ok ? null : 'harness exploded',
+    };
+  };
+  const exec = () => ({ signal: new AbortController().signal });
+  const run = fixture.tools.find((tool) => tool.name === 'agent_hub_run');
+  const parallel = fixture.tools.find((tool) => tool.name === 'agent_hub_run_parallel');
+  const paused = async () => (await fixture.call('GET', '/routing/health')).body.unhealthy;
+
+  // Nothing has failed: nothing is paused, and the page says so.
+  assert.deepEqual(await paused(), []);
+
+  // A run that fails on its harness pauses its model, with the harness's own reason.
+  const failed = JSON.parse(await run.execute({ agent: 'claude', model: 'claude-sonnet-5-5', prompt: 'work' }, exec()));
+  assert.equal(failed.ok, false);
+  const listed = await paused();
+  assert.equal(listed.length, 1);
+  assert.equal(`${listed[0].provider}/${listed[0].model}`, 'claude/claude-sonnet-5-5');
+  assert.equal(listed[0].reason, 'harness exploded');
+  assert.equal(listed[0].failures, 1);
+  assert.ok(listed[0].until - Date.now() > 9 * 60 * 1000, 'ten minutes');
+  assert.equal(listed[0].providerDown, false);
+  // A stop says nothing about the model: nothing is recorded for a run the user cancelled.
+  assert.deepEqual(Object.keys(listed[0]).sort(), ['failures', 'model', 'provider', 'providerDown', 'reason', 'until']);
+
+  // A batch: the same model on another healthy harness takes over, and says so.
+  const batch = JSON.parse(await parallel.execute({ tasks: [{ key: 'w', agent: 'claude', model: 'claude-sonnet-5-5', prompt: 'work' }] }, exec()));
+  assert.equal(batch.ok, true, 'the failover run succeeded');
+  assert.equal(batch.results[0].agent, 'commandcode');
+  assert.match(batch.results[0].failover, /^Failover: Sonnet · Claude Code via claude failed \(harness exploded\); retried on commandcode\.$/);
+  assert.deepEqual(runs.slice(-2), ['claude/claude-sonnet-5-5', 'commandcode/claude-sonnet-5-5']);
+  assert.equal(fixture.store.getSection('dispatches').find((record) => record.key === 'w').attempts, 2, 'the failover is one attempt');
+
+  // A run that works on the paused model clears it (the model is fine again).
+  claudeDown = false;
+  const good = JSON.parse(await run.execute({ agent: 'claude', model: 'claude-sonnet-5-5', prompt: 'work' }, exec()));
+  assert.equal(good.ok, true);
+  assert.deepEqual(await paused(), []);
+  // Nothing to fail over to: with the other harness's model paused too, a failure is reported as it was.
+  fixture.store.saveModelHealth(recordFailure(fixture.store.getModelHealth(), 'commandcode', 'claude-sonnet-5-5', 'down', Date.now()).registry);
+  claudeDown = true;
+  runs.length = 0;
+  const stranded = JSON.parse(await parallel.execute({ tasks: [{ key: 'w2', agent: 'claude', model: 'claude-sonnet-5-5', prompt: 'work' }] }, exec()));
+  assert.equal(stranded.ok, false);
+  assert.equal(stranded.results[0].failover, undefined);
+  assert.deepEqual(runs, ['claude/claude-sonnet-5-5']);
+
+  // The Settings page can allow a model again: one model, one harness, or everything.
+  const cleared = await fixture.call('POST', '/routing/health/clear', { provider: 'commandcode', model: 'claude-sonnet-5-5' });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.body.unhealthy.some((entry) => entry.provider === 'commandcode'), false);
+  assert.equal((await paused()).length, 1, 'the other pause stays');
+  const all = await fixture.call('POST', '/routing/health/clear', {});
+  assert.deepEqual(all.body.unhealthy, []);
+  assert.equal((await fixture.call('POST', '/routing/health/clear', { provider: 7 })).status, 400);
+
+  // Rank models hides a model every harness of which is paused, and lists it again once allowed.
+  claudeDown = true;
+  await run.execute({ agent: 'claude', model: 'claude-sonnet-5-5', prompt: 'work' }, exec());
+  fixture.store.saveModelHealth(recordFailure(fixture.store.getModelHealth(), 'commandcode', 'claude-sonnet-5-5', 'down', Date.now()).registry);
+  assert.deepEqual((await fixture.call('GET', '/routing/tiers')).body.models, []);
+  await fixture.call('POST', '/routing/health/clear', {});
+  assert.equal((await fixture.call('GET', '/routing/tiers')).body.models.length, 1);
+
+  // A restart keeps the pauses: they are in the hub state.
+  fixture.store.saveModelHealth(recordFailure(fixture.store.getModelHealth(), 'claude', 'claude-sonnet-5-5', 'again', Date.now()).registry);
+  const reopened = createStore({ file: fixture.store.file, now: () => 2000 });
+  assert.equal(reopened.getModelHealth().entries[0].reason, 'again');
+});

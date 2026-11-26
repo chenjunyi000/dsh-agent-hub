@@ -1,0 +1,648 @@
+/**
+ * dsh-agent-hub host plugin.
+ *
+ * Composition root: one JSON store, one detector, one runner, five tools, one
+ * prompt section, and the /plugin/dsh-agent-hub routes. The browser half lives
+ * in client/client.js and only consumes these routes.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { PLUGIN_ID, ROUTE_PREFIX, WORKER_MAX_ATTEMPTS } from './constants.js';
+import { getAgent } from './catalog.js';
+import { supportsResume } from './adapters.js';
+import { createStore, defaultStateFile, namedTeamOf, staffNamedTeam } from './store.js';
+import { createDetector } from './detect.js';
+import { createRunner } from './runner.js';
+import { createSecrets } from './secrets.js';
+import { createAccounts } from './accounts.js';
+import { createWorkers } from './workers.js';
+import { createPooledRunner } from './pooled-runner.js';
+import { createTasks } from './tasks.js';
+import { createWorktrees } from './worktrees.js';
+import { createApprovals, permissionSupported } from './approvals.js';
+import { createModelDiscovery } from './model-discovery.js';
+import { createUsage } from './usage.js';
+import { createUpdates } from './updates.js';
+import { coordinationOwner, createCoordination } from './coordination.js';
+import { createMcp, WORKER_ALLOWED_TOOLS, workerMcpConfig } from './mcp.js';
+import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
+import { createConnections } from './connections.js';
+import { createConnectionPool } from './connection-pool.js';
+import { createArchitect } from './architect.js';
+import { createSubagents } from './subagents.js';
+import { createSubagentScheduler } from './subagent-scheduler.js';
+import { createEngine } from './engine.js';
+import { createHarnessDrivers } from './harness-drivers.js';
+import { sandboxOfApproval, withDrivers } from './runner-drivers.js';
+import { registerTools, routedChoice } from './tools.js';
+import { createPrompt } from './prompt.js';
+import { detectionOf, repoLanguages, routeTask, routingByDefault, routingPool } from './router.js';
+import { resolveCard } from './keyword-router.js';
+import { recordFailure, recordSuccess, sameModelAlternatives } from './model-health.js';
+import { createRouteHandler, serveHttp } from './routes.js';
+import { createHarnessSettings } from './harness-settings.js';
+import { TELEMETRY_OPT_OUT_ENV, telemetryArguments } from './harness-privacy.js';
+import { createTaskLimits } from './task-limits.js';
+import { createTurnChecks } from './turn-checks.js';
+import { createBtw } from './btw.js';
+import { createPromptRewind } from './rewind.js';
+import { createWorkerReviews } from './worker-reviews.js';
+
+export const name = PLUGIN_ID;
+export const inject = ['tools', 'systemPrompt'];
+
+/**
+ * The stdio bridge a CLI (architect or worker) spawns to reach this process's
+ * MCP server. architect.js resolves the same file the same way; the plugin may
+ * not import architect.js for it (workers -> architect -> workers cycle).
+ */
+const MCP_BRIDGE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'agent-hub-mcp.mjs');
+
+function warn(ctx, message) {
+  try { ctx.logger?.warn?.(`[agent-hub] ${message}`); } catch { /* logging is best effort */ }
+}
+
+export function apply(ctx, _config = {}, overrides = {}) {
+  const stateFile = typeof process.env.DSH_AGENT_HUB_STATE === 'string' && process.env.DSH_AGENT_HUB_STATE.trim().length > 0
+    ? process.env.DSH_AGENT_HUB_STATE.trim()
+    : defaultStateFile();
+
+  const store = overrides.store ?? createStore({ file: stateFile });
+  // The per-harness settings: where a program is taken from when the user chose
+  // one, and the environment every process of that harness starts with. The
+  // detector is told when a program moves; an injected detector is left alone.
+  let detector = overrides.detector ?? null;
+  const harnessSettings = overrides.harnessSettings ?? createHarnessSettings({
+    store,
+    detector: { invalidate: (ids) => detector?.invalidate?.(ids) },
+  });
+  const executableOverride = (id) => harnessSettings.executableOverride(id);
+  const telemetryOff = () => harnessSettings.telemetryOff?.() === true;
+  const harnessEnvironment = (harness) => ({
+    ...harnessSettings.environment(harness),
+    ...(telemetryOff() ? TELEMETRY_OPT_OUT_ENV : {}),
+  });
+  const argumentsFor = (harness, args) => telemetryArguments(harness, args, telemetryOff());
+  detector ??= createDetector({
+    executableOverride,
+    environmentFor: harnessEnvironment,
+    argumentsFor,
+  });
+  const secrets = overrides.secrets ?? createSecrets({ file: path.join(path.dirname(stateFile), 'secrets.json') });
+  const connections = createConnections({ store, secrets });
+  const connectionPool = createConnectionPool({ connections, environmentFor: harnessEnvironment });
+  const pooled = createPooledRunner({ connections, pool: connectionPool });
+  // One runner for every path. A harness with a driver (the plans that run
+  // through Claude Code, and any protocol driver) runs through it; every other
+  // harness runs through its argv. Workers, the architect and the session
+  // engine all start from here, so they all reach the same harnesses.
+  const harnessDrivers = overrides.harnessDrivers ?? createHarnessDrivers({
+    store, secrets, extra: overrides.drivers ?? null, environmentFor: harnessEnvironment, telemetryOff,
+  });
+  const runner = withDrivers(overrides.runner ?? createRunner({
+    environmentFor: (entry) => harnessEnvironment(entry.id), argumentsFor,
+  }), {
+    drivers: harnessDrivers.drivers, pooled,
+  });
+  const accounts = overrides.accounts ?? createAccounts({ store, environmentFor: harnessEnvironment, argumentsFor });
+  // ---- worker-side MCP -----------------------------------------------------
+  // Beside state.json, like architects/workers.js do (an injected store may sit
+  // in another directory than DSH_AGENT_HUB_STATE names).
+  const stateDir = path.dirname(typeof store.file === 'string' && store.file.length > 0 ? store.file : stateFile);
+  const workerBridgeFile = path.join(stateDir, 'mcp-worker.json');
+  const workerConfigFile = path.join(stateDir, 'mcp-worker-claude.json');
+  const workerMcpHolder = { current: null };
+  let subagentScheduler;
+  const workers = overrides.workers ?? createWorkers({
+    store, detector, runner, secrets, accounts, pooled, connections,
+    executableOverride,
+    failoverWorker,
+    mailboxBrief: (worker) => coordination.unreadBrief?.(worker.id, coordinationOwner({ worker }).scope),
+    approveWorker: (sessionId, signal) => engine.workerApproval?.(sessionId, signal),
+    children: {
+      hasPending: (id, except) => subagentScheduler?.hasPending(id, except),
+      report: (id, rows) => subagentScheduler?.report(id, rows),
+      review: (id, signal) => subagentScheduler.review(id, signal),
+      stop: (id) => subagentScheduler?.stop(id),
+      notify: () => subagentScheduler?.notify(),
+      starting: (id) => subagentScheduler?.starting(id),
+      existingBrief: (id) => subagentScheduler?.existingBrief(id),
+    },
+    openHostTools: (entry, worker, record, runId) => {
+      if (record?.configPath !== workerConfigFile) return undefined;
+      if (entry.adapter !== 'claude' && entry.aliasOf !== 'claude' && !supportsTurnMcp(entry.id)) return null;
+      const shared = workerMcpHolder.current;
+      const catalog = ['agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker'];
+      const subWorker = worker.taskId && store.getSection?.('subagents')?.some((row) => row.id === worker.taskId);
+      if (!subWorker) catalog.unshift('agent_hub_subagents');
+      const tools = new Map();
+      for (const name of catalog) {
+        const definition = shared?.tools?.get(name);
+        if (!definition) continue;
+        tools.set(name, { ...definition, execute(args, exec) {
+          const current = store.getWorker(worker.id);
+          if (current?.status !== 'running' || current.runId !== runId) {
+            return { ok: false, error: 'This worker run is no longer active.' };
+          }
+          return definition.execute(args, { ...exec, worker: current });
+        } });
+      }
+      return openTurnMcp({ mcp: { tools, calls: shared?.calls }, cwd: worker.cwd,
+        sandbox: sandboxOfApproval(worker.approval), readTools: catalog, dynamic: entry.id === 'codex' });
+    },
+  });
+  let workerMcpPromise = null;
+
+  /**
+   * The `mcp` record injected into worker starts, built once.
+   *
+   * `null` means "no MCP" and never throws: a bridge that failed to become
+   * ready degrades to a plain worker instead of breaking dispatch. The config
+   * is written to a 0600 file first, because workers.js sanitizes a `{ config }`
+   * record before storing it and drops `env` — the one field that tells the
+   * bridge where its discovery file is.
+   */
+  function workerMcpRecord() {
+    // Real workers recognize this persisted path as a request for the host's
+    // per-run bridge. Only legacy worker-manager overrides consume the file.
+    if (!overrides.workers) return { configPath: workerConfigFile };
+    if (!workerMcpPromise) {
+      workerMcpPromise = (async () => {
+        try {
+          const bridge = workerMcpHolder.current;
+          if (!bridge) return null;
+          await bridge.ready;
+          const config = workerMcpConfig({ file: bridge.file, bridgePath: MCP_BRIDGE });
+          try {
+            fs.mkdirSync(stateDir, { recursive: true });
+            fs.writeFileSync(workerConfigFile, JSON.stringify(config, null, 2), { mode: 0o600 });
+            try { fs.chmodSync(workerConfigFile, 0o600); } catch { /* Windows */ }
+            return { configPath: workerConfigFile, allowedTools: config.allowedTools };
+          } catch (failure) {
+            warn(ctx, `could not write the worker MCP config: ${failure?.message ?? failure}`);
+            return { config, allowedTools: config.allowedTools };
+          }
+        } catch (failure) {
+          warn(ctx, `worker MCP unavailable: ${failure?.message ?? failure}`);
+          return null;
+        }
+      })();
+    }
+    return workerMcpPromise;
+  }
+
+  /**
+   * The seam: registerTools/tasks/routes get this manager, so a worker start or
+   * follow-up carries the hub MCP config unless the caller passed its own. Only
+   * `start`/`followup` are overridden; every other method is the same function,
+   * and the underlying manager is always called through the live property (so a
+   * caller that swaps a method still wins).
+   */
+  function withWorkerMcp(manager) {
+    if (!manager || typeof manager !== 'object') return manager;
+    const inject = async (options) => {
+      const input = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+      // An explicit caller-supplied record (path or config) is never replaced.
+      if (input.mcp !== undefined && input.mcp !== null) return input;
+      let record = null;
+      try { record = await workerMcpRecord(); } catch { record = null; }
+      return record ? { ...input, mcp: record } : input;
+    };
+    const wrapped = { ...manager };
+    if (typeof manager.start === 'function') {
+      wrapped.start = async (options) => manager.start(await inject(options));
+    }
+    if (typeof manager.followup === 'function') {
+      wrapped.followup = async (options) => manager.followup(await inject(options));
+    }
+    return wrapped;
+  }
+  const toolWorkers = withWorkerMcp(workers);
+
+  const worktrees = overrides.worktrees ?? createWorktrees({ store });
+  const tasks = overrides.tasks ?? createTasks({ store, workers: toolWorkers, worktrees });
+  const approvals = overrides.approvals ?? createApprovals({ store });
+  const models = overrides.models ?? createModelDiscovery({
+    store, detector, secrets, environmentFor: harnessEnvironment, argumentsFor,
+    executableFor: (harness) => harnessSettings.executableOverride(harness) ?? detector.get(harness)?.path ?? null,
+  });
+  const usage = overrides.usage ?? createUsage({ store, secrets });
+  // Release checks read the injected detector (never a private probe) and keep
+  // their snapshot in the store's `updates` section.
+  const updates = overrides.updates ?? createUpdates({ store, detect: detector });
+  const coordination = overrides.coordination ?? createCoordination({ store });
+  const urgentMessagePrefix = 'agent-hub-urgent-full-';
+
+  function sendTeamMessage(input, exec) {
+    if (input.urgent !== undefined && typeof input.urgent !== 'boolean') throw new Error('urgent must be a boolean.');
+    const { worker, sessionId, architectScope, scope } = coordinationOwner(exec);
+    const teammates = store.listWorkers(60).filter((row) => architectScope ? row.architectScope === architectScope
+      : sessionId ? row.leadSessionId === sessionId : worker?.cwd && !row.leadSessionId && !row.architectScope && row.cwd === worker.cwd);
+    const to = typeof input.to === 'string' ? input.to.trim() : input.to;
+    const from = worker?.id ?? ((sessionId || architectScope) && !exec?.userAction ? 'architect' : input.from);
+    const permitted = (recipient) => teammates.some((row) => row.id === recipient);
+    if (scope && !['all', 'user', 'architect'].includes(to) && !permitted(to)) throw new Error('Recipient does not belong to this team.');
+    if (input.key === undefined && input.urgent !== true) return { message: coordination.send({ ...input, from, to }, { scope }) };
+    const recipients = scope ? teammates.filter((row) => ['running', 'parked'].includes(row.status)).map(({ id }) => id) : null;
+    if (recipients && worker && (sessionId || architectScope)) recipients.push('architect');
+    return coordination.sendTracked({ ...input, from, to }, { scope, recipients,
+      deliver(message, text, onDelivered) {
+        if (message.to === 'architect' && architectScope) return architect.notifyMailbox?.(architectScope) === true;
+        if (message.to === 'architect' && sessionId) {
+          return engine.wakeTeamLead?.(sessionId, { id: `${onDelivered ? urgentMessagePrefix : 'agent-hub-urgent-preview-'}${message.id}`,
+            role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }) === true;
+        }
+        return permitted(message.to) && workers.steer?.(message.to, { id: message.id, text, onDelivered }) === true;
+      },
+    });
+  }
+  const prompt = createPrompt({ store });
+
+  // The sub-worker roster is constructed with its injected `runTurn`, so it
+  // needs a handle to itself: `runTurn` settles the row via `complete`.
+  const roster = { current: null };
+  const rosterTurns = new Set();
+
+  /** The CLI worker record that already ran a sub-worker turn, if any. */
+  function subagentWorker(worker, parent) {
+    let rows = [];
+    try { rows = store.listWorkers(60); } catch { rows = []; }
+    return rows.find((row) => row?.taskId === worker.id && row.agent === worker.provider && row.model === worker.model
+      && (!parent || (row.cwd === parent.cwd
+      && (parent.approval !== 'plan' || row.approval === 'plan')))) ?? null;
+  }
+
+  function staffingContext() { return { state: store.get(), detection: detectionOf(detector), secrets }; }
+
+  function chooseSubagentModel(assignment) {
+    const context = staffingContext();
+    const requested = assignment.model === 'auto';
+    if (!requested && (assignment.agent || assignment.model || assignment.providerId || !routingByDefault(context))) return null;
+    const route = routeTask({ ...context, text: assignment.task, files: assignment.files.length,
+      languages: assignment.languages, failed: assignment.failed });
+    if (!route.ok && !route.off) throw new Error(route.error);
+    return route.pick ? routedChoice(route) : requested ? { model: undefined } : null;
+  }
+
+  function sameModelWorkerTarget(agent, model, approval) {
+    const pool = routingPool(staffingContext());
+    const failed = pool.find((entry) => entry.provider === agent && entry.model === model) ?? { provider: agent, model, name: model };
+    return sameModelAlternatives(store.getModelHealth(), failed, pool, { resolveCard }).find((entry) => {
+      const harness = getAgent(entry.provider);
+      if (!harness || !supportsResume(harness)) return false;
+      const executable = harness.aliasOf ?? harness.id;
+      return Boolean(executableOverride(executable) || detector.get(executable)?.installed)
+        && (approval === 'ask' || permissionSupported(harness.adapter));
+    });
+  }
+
+  function failoverWorker(worker, { status, error }) {
+    if (worker.taskId && store.getSection?.('subagents')?.some((row) => row.id === worker.taskId)) return null;
+    const failed = status === 'failed';
+    const health = failed ? recordFailure(store.getModelHealth(), worker.agent, worker.model, error || 'the run failed')
+      : recordSuccess(store.getModelHealth(), worker.agent, worker.model);
+    if (health.ok && health.json) store.saveModelHealth(health.registry);
+    if (!failed || (worker.failovers ?? 0) + 1 >= WORKER_MAX_ATTEMPTS) return null;
+    const next = sameModelWorkerTarget(worker.agent, worker.model, worker.approval);
+    if (!next) return null;
+    const named = namedTeamOf(store.get());
+    const pick = named ? staffNamedTeam(named, { agent: next.provider, model: next.model, effort: worker.effort }) : null;
+    return { agent: next.provider, model: next.model, providerId: pick?.providerId ?? null, effort: pick?.effort ?? worker.effort };
+  }
+
+  function subagentFailover(worker, result, parent) {
+    const next = sameModelWorkerTarget(result.agent, result.model, worker.readOnly || parent?.approval === 'plan' ? 'plan' : 'ask');
+    return next ? roster.current.restaff(worker.id, next, result.error ?? 'the run failed') : null;
+  }
+
+  /** A sub-worker turn is a self-contained CLI prompt (it cannot see this chat). */
+  function subagentPrompt(worker, args = {}) {
+    const deps = Array.isArray(args.dependsOn) && args.dependsOn.length > 0
+      ? `Your dependencies have settled: ${args.dependsOn.join(', ')}.\n`
+      : '';
+    return [
+      `You are sub-worker ${worker.id} (${worker.name}) of ${args.parentId}.`,
+      'You cannot see the parent conversation, so treat this prompt as the whole brief.',
+      deps,
+      'Report back with the files you changed and the checks you ran. Do not start sub-workers of your own.',
+      '',
+      'Task:',
+      String(args.task ?? ''),
+    ].filter((line) => line !== '').join('\n');
+  }
+
+  /**
+   * runTurn(worker, { task, dependsOn, parentId }) — the roster's one side
+   * effect. It runs a real worker turn through the worker manager (same
+   * provider/model/effort/providerId/task plumbing as agent_hub_worker_start,
+   * plus a follow-up when the CLI session already exists) and then settles the
+   * roster row with `complete(id, { ok })`.
+   *
+   * It uses the unwrapped manager so only our per-run coordination catalog is
+   * attached. Sub-workers have no dispatch tools of their own.
+   */
+  async function runSubagentTurn(worker, args = {}) {
+    const settle = (ok, error) => {
+      if (disposed) return;
+      try {
+        if (!ok && error) {
+          roster.current?.checkpoint?.(worker.id, {
+            summary: `sub-worker turn failed: ${error}`.slice(0, 4_000),
+            nextSteps: 'Retry with another turn, or cancel this sub-worker.',
+            blocker: error.slice(0, 1_000),
+          });
+        }
+        roster.current?.complete?.(worker.id, { ok, reason: error?.slice(0, 500) });
+      } catch (failure) {
+        warn(ctx, `could not settle sub-worker ${worker.id}: ${failure?.message ?? failure}`);
+      }
+    };
+    const prompt = subagentPrompt(worker, args);
+    let settled;
+    try {
+      const parent = store.getWorker?.(args.parentId);
+      let previous = subagentWorker(worker, parent);
+      for (;;) {
+        settled = previous && previous.sessionId
+          ? await workers.followup({ id: previous.id, prompt, wait: true })
+          : await workers.start({
+            agent: worker.provider,
+            prompt,
+            model: worker.model,
+            effort: worker.effort,
+            providerId: worker.providerId,
+            name: worker.name,
+            taskId: worker.id,
+            leadSessionId: parent?.leadSessionId,
+            architectScope: parent?.architectScope,
+            files: worker.files,
+            readOnly: worker.readOnly,
+            ...(parent ? { cwd: parent.cwd, approval: parent.approval === 'plan' ? 'plan' : 'ask' } : {}),
+            ...(!overrides.workers ? { mcp: { configPath: workerConfigFile } } : {}),
+            wait: true,
+          });
+        if (disposed || !settled || settled.status === 'cancelled' || overrides.workers || overrides.subagents) break;
+        const failed = settled.status === 'failed';
+        const health = failed ? recordFailure(store.getModelHealth(), settled.agent, settled.model, settled.error || 'the run failed')
+          : recordSuccess(store.getModelHealth(), settled.agent, settled.model);
+        if (health.ok && health.json) store.saveModelHealth(health.registry);
+        if (!failed) break;
+        const next = subagentFailover(worker, settled, parent);
+        if (!next) break;
+        worker = next;
+        previous = null;
+      }
+    } catch (error) {
+      settle(false, String(error?.message ?? error));
+      throw error;
+    }
+    if (!settled) return null;
+    if (settled.status === 'cancelled') {
+      if (!disposed && roster.current.roster(args.parentId).some((row) => row.id === worker.id && ['running', 'idle', 'blocked'].includes(row.status))) {
+        roster.current.cancel(worker.id, { reason: 'worker stopped' });
+      }
+    } else {
+      const ok = settled.status !== 'failed';
+      settle(ok, ok ? null : String(settled.error ?? 'worker turn failed'));
+    }
+    return settled ?? null;
+  }
+
+  /** Start one turn, tracked so dispose can drop the in-flight references. */
+  function dispatchSubagentTurn(worker, args) {
+    const promise = runSubagentTurn(worker, args);
+    rosterTurns.add(promise);
+    // `finally` both settles the bookkeeping and keeps the rejection handled by
+    // the chain; route/tool callers still see it and report the failure.
+    return promise.finally(() => rosterTurns.delete(promise));
+  }
+
+  const subagents = overrides.subagents ?? createSubagents({
+    store,
+    routeAssignment: chooseSubagentModel,
+    runTurn: (worker, args = {}) => dispatchSubagentTurn(worker, {
+      task: args.task,
+      dependsOn: args.dependsOn,
+      parentId: args.parentId,
+    }),
+  });
+  roster.current = subagents;
+  if (!overrides.workers && !overrides.subagents) {
+    subagentScheduler = createSubagentScheduler({ store, roster: subagents, workers,
+      onError: (error) => warn(ctx, `sub-worker scheduler: ${error?.message ?? error}`) });
+  }
+
+  const mcpHolder = { current: null };
+  const mcpProxy = {
+    get ready() { return mcpHolder.current.ready; },
+    get file() { return mcpHolder.current.file; },
+    get tools() { return mcpHolder.current.tools; },
+    get calls() { return mcpHolder.current.calls; },
+    get info() { return mcpHolder.current.info; },
+  };
+  const architect = overrides.architect ?? createArchitect({ store, runner, detector, executableOverride, mcp: mcpProxy, connections, workers: toolWorkers, coordination });
+  // The session engine: every harness whose output can be read becomes a DSH
+  // provider route, so the conversation itself can run on that CLI.
+  const taskLimits = createTaskLimits({ ctx, store, connections, isActive: (id) => engine.isActive?.(id),
+    onError: (error) => warn(ctx, `task limit recovery: ${error?.message ?? error}`) });
+  const engine = overrides.engine ?? createEngine({
+    taskLimits,
+    store,
+    detector,
+    runner,
+    models,
+    mcp: mcpProxy,
+    connections,
+    connectionPool,
+    harnesses: harnessDrivers.harnesses,
+    drivers: harnessDrivers.drivers,
+    environmentFor: harnessEnvironment,
+  });
+  const workerReviews = createWorkerReviews({ store, workers: toolWorkers,
+    onError: (error) => warn(ctx, `worker review could not start: ${error?.message ?? error}`) });
+  const toolRegistry = registerTools(ctx, {
+    store,
+    detector,
+    runner,
+    executableOverride,
+    secrets,
+    accounts,
+    pooled,
+    workers: toolWorkers,
+    workerReviews,
+    architect,
+    tasks,
+    worktrees,
+    approvals,
+    models,
+    coordination,
+    sendTeamMessage,
+    subagents,
+    subagentScheduler,
+    updates,
+    mcp: mcpProxy,
+    // What a routed run reads of its checkout (`model_routing.rs::repo_languages`).
+    repoLanguages,
+    // Model health (`model_health.rs`): a run's own outcome pauses or clears its
+    // model, kept in the hub state so a restart keeps the pauses.
+    health: {
+      recordFailure(provider, model, reason) {
+        const next = recordFailure(store.getModelHealth(), provider, model, reason);
+        if (next.ok) store.saveModelHealth(next.registry);
+      },
+      recordSuccess(provider, model) {
+        const next = recordSuccess(store.getModelHealth(), provider, model);
+        // Most runs succeed: the reference skips the write when nothing changes.
+        if (next.ok && next.json !== null) store.saveModelHealth(next.registry);
+      },
+    },
+  });
+  const mcp = overrides.mcp ?? createMcp({
+    tools: toolRegistry,
+    file: path.join(path.dirname(stateFile), 'mcp.json'),
+  });
+  mcpHolder.current = mcp;
+  // The worker-facing server shares the registry but serves only the dispatch
+  // subset; its discovery file is what the worker config's env points at.
+  const workerBridge = overrides.workerMcp ?? createMcp({
+    tools: toolRegistry,
+    ...(overrides.workers ? { file: workerBridgeFile } : {}),
+    allowedTools: WORKER_ALLOWED_TOOLS,
+  });
+  workerMcpHolder.current = workerBridge;
+  prompt.register(ctx);
+  const btw = createBtw({ store, ctx });
+  const rewind = createPromptRewind({ ctx, connections, store });
+  ctx.on('agent/assistant-stream', btw.stream);
+  ctx.inject(['commands'], (commandCtx) => {
+    if (typeof commandCtx.commands?.register === 'function') {
+      commandCtx.effect(() => commandCtx.commands.register(btw.command), 'agent-hub: /btw');
+    }
+  });
+
+  // Warm the cache without delaying plugin activation. A missing CLI is normal.
+  // A harness the user never opened the settings for still has to show its
+  // models in DSH's catalog, or it could not be picked as the conversation's
+  // agent. `overrides.warm === false` keeps the preview from listing models,
+  // which would start the installed programs.
+  detector.snapshot()
+    .then(() => (overrides.warm === false ? undefined : engine.warm()))
+    .catch((error) => warn(ctx, `initial probe failed: ${error?.message ?? error}`));
+
+  ctx.inject(['webServer'], (webCtx) => {
+    const handler = createRouteHandler({
+      store,
+      detector,
+      runner,
+      secrets,
+      accounts,
+      workers: toolWorkers,
+      architect,
+      tasks,
+      worktrees,
+      approvals,
+      models,
+      coordination,
+      sendTeamMessage,
+      subagents,
+      subagentScheduler,
+      usage,
+      updates,
+      engine,
+      harnessSettings,
+      connections,
+      connectionPool,
+      btw,
+      rewind,
+      taskLimits,
+      isConnectionActive: (id) => engine.isActive?.(id) || pooled.isActive(id) || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
+    });
+    const wrapped = async (request) => {
+      const answer = await handler(request);
+      if (answer?.status === 200 && request.method === 'PUT' && request.pathname === '/profiles') {
+        workerReviews.teamChanged();
+        prompt.refresh(ctx);
+      }
+      return answer;
+    };
+    try {
+      webCtx.effect(
+        () => webCtx.webServer.register({
+          kind: 'prefix',
+          path: ROUTE_PREFIX,
+          handler: (req, res) => serveHttp(req, res, wrapped),
+        }),
+        'agent-hub: HTTP routes',
+      );
+    } catch (error) {
+      warn(ctx, `routes unavailable: ${error?.message ?? error}`);
+    }
+  });
+
+  const turnChecks = createTurnChecks({
+    ctx, store, ...overrides.turnChecks,
+    onError: (error) => warn(ctx, `project check failed to run: ${error?.message ?? error}`),
+  });
+  ctx.on('session/event', (session, event) => {
+    taskLimits.event(session, event);
+    turnChecks.event(session, event);
+    workerReviews.event(session, event);
+    const id = event?.data?.id;
+    if (event?.type === 'user/message' && typeof id === 'string' && id.startsWith(urgentMessagePrefix)) {
+      coordination.markRead?.(id.slice(urgentMessagePrefix.length), 'architect', `session:${session.id}`);
+    }
+  });
+  ctx.on('agent/created', workerReviews.created);
+  ctx.on('agent/status', (event) => { turnChecks.status(event); workerReviews.status(event); });
+  ctx.on('agent/inbox/inserted', turnChecks.inserted);
+  ctx.on('agent/disposed', (event) => { turnChecks.remove(event); workerReviews.remove(event); });
+
+  // The session engine rides on the host's `llm` service: its provider routes
+  // are registered there, and its `llm/stream` listener takes a request over
+  // only when that request names one of them. Without `llm` nothing registers.
+  ctx.inject(['llm'], (llmCtx) => {
+    engine.attach(llmCtx);
+    if (!engine.register(llmCtx.llm)) {
+      warn(ctx, 'session engine unavailable: its provider routes could not be registered');
+      return;
+    }
+    try {
+      llmCtx.effect(
+        () => llmCtx.on('llm/stream', engine.stream),
+        'agent-hub: session engine',
+      );
+    } catch (error) {
+      warn(ctx, `session engine stream hook unavailable: ${error?.message ?? error}`);
+    }
+  });
+
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    taskLimits.dispose();
+    turnChecks.dispose();
+    workerReviews.dispose();
+    subagentScheduler?.dispose();
+    try { prompt.dispose(); } catch { /* ignore */ }
+    try { engine.dispose(); } catch { /* ignore */ }
+    try { mcp.close(); } catch { /* ignore */ }
+    try { workerBridge.close(); } catch { /* ignore */ }
+    try { architect.dispose?.(); } catch { /* ignore */ }
+    try { runner.dispose(); } catch { /* ignore */ }
+    try { detector.dispose(); } catch { /* ignore */ }
+    try { workers.dispose(); } catch { /* ignore */ }
+    try { rosterTurns.clear(); } catch { /* ignore */ }
+    try { accounts.dispose(); } catch { /* ignore */ }
+    try { usage.dispose(); } catch { /* ignore */ }
+    try { updates.dispose?.(); } catch { /* ignore */ }
+    try { secrets.dispose(); } catch { /* ignore */ }
+    try { store.dispose(); } catch { /* ignore */ }
+  };
+  ctx.on('dispose', dispose);
+  if (subagentScheduler) {
+    subagentScheduler.restore();
+  }
+  workers.resumePending?.();
+}

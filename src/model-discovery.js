@@ -1,0 +1,2186 @@
+/**
+ * Model discovery — the live model catalog of every installed CLI plus the
+ * configured OpenAI-compatible providers.
+ *
+ * This mirrors PandaCode's `src-tauri/src/providers.rs` exactly:
+ *   - claude: `claude -p --input-format stream-json …`, then one control
+ *     request (`initialize`); the response carries `models[]` with `value`,
+ *     `resolvedModel`, `displayName`, `supportsEffort`,
+ *     `supportedEffortLevels` and `contextWindow`.
+ *   - codex: `codex app-server`, JSON-RPC `initialize` → `initialized` →
+ *     `model/list`; each row has `model`, `displayName`, `hidden`,
+ *     `supportedReasoningEfforts` and `defaultReasoningEffort`.
+ *   - opencode: `opencode models` (one `provider/model` per line).
+ *   - kimi: `kimi provider list --json` (the CLI's own configured catalog).
+ *   - pi / omp: `--mode rpc` JSON-lines `get_available_models`.
+ *   - muse: `muse serve --no-session-log` JSON-RPC `initialize` → `model/list`.
+ *   - zcode: `zcode app-server` JSON-RPC `session/create` (session metadata).
+ *   - ACP harnesses (deepseek, commandcode, cline, kilo, github-copilot,
+ *     devin, hermes, antigravity, grok): an `initialize` → `session/new`
+ *     exchange whose result advertises the catalog; grok answers from
+ *     `initialize` alone.
+ *   - glm / mimo: the documented Coding Plan / Token Plan ids
+ *     (providers/glm.rs, providers/mimo.rs — a documented plan lineup, not a
+ *     guess) exactly like PandaCode's static dispatch arms.
+ *   - providers: an OpenAI-compatible `/models` endpoint.
+ *
+ * Nothing is guessed: when a CLI cannot answer, the entry is `ok:false` with a
+ * short error and the UI must say so. Every result is bounded (model count,
+ * bytes, time) and cached, so a broken CLI is not hammered by the UI. API keys
+ * are used for one request and never appear in a result, an error or the store;
+ * no probe echoes argv or stderr back.
+ *
+ * Only `createModelDiscovery` is exported; the spawn/exec defaults stay internal.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { CATALOG, getAgent } from './catalog.js';
+import { mapLimit, launchEnv, launchFailure, resolveCommandPath, toSpawnTarget } from './detect.js';
+import { widenPath } from './launch.js';
+import { acpDiscoveryEnvironment } from './acp-harnesses.js';
+import { MUSE_CLIENT_INFO } from './muse-driver.js';
+import { codexFastTier, readGoalState } from './codex-appserver-driver.js';
+
+const SECTION = 'modelCatalog';
+const SUCCESS_TTL_MS = 10 * 60_000;
+const FAILURE_TTL_MS = 60_000;
+const FETCH_TIMEOUT_MS = 8_000;
+const RUN_TIMEOUT_MS = 15_000;
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_LIVE_BYTES = 2 * 1024 * 1024;
+const MAX_LIVE_FRAME = 256 * 1024;
+const MAX_PROVIDER_MODELS = 200;
+const MAX_AGENT_MODELS = 200;
+const MAX_LIVE_MODELS = 100;
+const MAX_ID_CHARS = 200;
+const MAX_MODEL_NAME_CHARS = 200;
+const MAX_DESCRIPTION_CHARS = 1000;
+
+const CLAUDE_TIMEOUT_MS = 15_000;
+const CODEX_TIMEOUT_MS = 8_000;
+const KIMI_TIMEOUT_MS = 8_000;
+const PI_TIMEOUT_MS = 15_000;
+const MUSE_TIMEOUT_MS = 20_000;
+const ZCODE_TIMEOUT_MS = 20_000;
+/** ACP servers boot slowly (PandaCode waits 60 s); stay bounded below that. */
+const ACP_TIMEOUT_MS = 60_000; // `acp.rs::DISCOVERY_STARTUP`
+/** Pi/omp and ZCode catalogs are large; their own limit is 16 MiB. */
+const LARGE_CATALOG_BYTES = 16 * 1024 * 1024;
+/** omp reassembles protocol-v2 responses up to this size. */
+const MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
+/** Choices one ACP `select` option may advertise (PandaCode: 10 000). */
+const MAX_ACP_OPTIONS = 64;
+/** CLI probes `discoverAll` may run at once. */
+const DISCOVERY_CONCURRENCY = 3;
+
+const PROVIDER_SOURCE = 'api';
+const OPENCODE_SOURCE = 'opencode';
+const CLAUDE_SOURCE = 'claude';
+const CODEX_SOURCE = 'codex';
+const KIMI_SOURCE = 'kimi';
+const MUSE_SOURCE = 'muse';
+const ZCODE_SOURCE = 'zcode';
+const GLM_SOURCE = 'glm';
+const MIMO_SOURCE = 'mimo';
+const PI_SOURCE = 'pi';
+const OMP_SOURCE = 'omp';
+const CATALOG_SOURCE = 'catalog';
+
+const OPENCODE_LINE = /^[\w.-]+\/[\w.:-]+$/;
+
+/** The effort levels our adapters can really pass to a CLI. */
+const EFFORT_IDS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+const EFFORT_RANK = new Map(EFFORT_IDS.map((id, index) => [id, index]));
+
+const CLAUDE_MODEL_ARGS = Object.freeze([
+  '-p',
+  '--input-format', 'stream-json',
+  '--output-format', 'stream-json',
+  '--verbose',
+  '--permission-prompt-tool', 'stdio',
+  '--no-session-persistence',
+  '--strict-mcp-config',
+  '--mcp-config', '{"mcpServers":{}}',
+  '--settings', '{"disableAllHooks":true}',
+]);
+
+const CLAUDE_REQUEST_ID = 'agent-hub-models';
+const CLAUDE_REQUEST = `${JSON.stringify({
+  type: 'control_request',
+  request_id: CLAUDE_REQUEST_ID,
+  request: { subtype: 'initialize', hooks: null },
+})}\n`;
+
+/**
+ * Default command runner. On Windows `opencode` is an npm `.cmd` shim, which
+ * `execFile` cannot start directly; the shim is resolved and started as the
+ * runner starts a CLI (`toSpawnTarget`, `launch.js`). The command and args
+ * here are fixed (`opencode models`), so no prompt or user text ever reaches a
+ * program's arguments.
+ */
+async function defaultRunCommand(command, args = [], { timeoutMs = RUN_TIMEOUT_MS, env } = {}) {
+  let target = { command, args };
+  try {
+    const resolved = await resolveCommandPath(command, { env: process.env });
+    target = toSpawnTarget(resolved ?? command, args);
+  } catch {
+    target = toSpawnTarget(command, args);
+  }
+  // A launch `toSpawnTarget` refuses is a probe that could not start.
+  const refused = launchFailure(target);
+  if (refused) return { ok: false, code: null, stdout: '', stderr: refused, timedOut: false };
+  return new Promise((resolve) => {
+    const child = execFile(
+      target.command,
+      target.args,
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: MAX_BODY_BYTES,
+        encoding: 'utf8',
+        shell: false,
+        windowsVerbatimArguments: Boolean(target.windowsVerbatimArguments),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        // The harness's saved variables, and only what the launch itself implies (`ELECTRON_RUN_AS_NODE`).
+        ...(env ? { env: launchEnv(target, { ...process.env, ...env }) } : target.env ? { env: launchEnv(target, process.env) } : {}),
+      },
+      (error, stdout, stderr) => {
+        const code = error && typeof error.code === 'number' ? error.code : error ? null : 0;
+        resolve({
+          ok: !error,
+          code,
+          stdout: typeof stdout === 'string' ? stdout : '',
+          stderr: typeof stderr === 'string' ? stderr : '',
+          timedOut: Boolean(error?.killed),
+        });
+      },
+    );
+    child?.on?.('error', () => {});
+  });
+}
+
+function normalizeId(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.length > 0 && trimmed.length <= 100 ? trimmed : '';
+}
+
+function cleanText(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.includes('\0')) return '';
+  return trimmed.slice(0, MAX_ID_CHARS);
+}
+
+/** A model id the CLI can be invoked with: non-empty, bounded, no control chars. */
+function validModelId(value) {
+  if (typeof value !== 'string') return '';
+  const id = value.trim();
+  if (id.length === 0 || id.length > MAX_ID_CHARS) return '';
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(id)) return '';
+  return id;
+}
+
+function modelText(value, fallback, limit = MAX_MODEL_NAME_CHARS) {
+  const text = typeof value === 'string'
+    ? value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, limit)
+    : '';
+  return text.length > 0 ? text : fallback;
+}
+
+function emptySection() {
+  return { updatedAt: 0, providers: {}, agents: {} };
+}
+
+/** One reasoning-effort row, limited to levels our adapters really support. */
+function effortRow(id, description) {
+  const effortId = typeof id === 'string' ? id.trim().toLowerCase() : '';
+  if (!EFFORT_RANK.has(effortId)) return null;
+  return {
+    id: effortId,
+    name: effortId,
+    description: modelText(description, '', 200) || null,
+  };
+}
+
+function effortRows(values, describe) {
+  const out = [];
+  for (const value of Array.isArray(values) ? values : []) {
+    const row = effortRow(value, typeof describe === 'function' ? describe(value) : undefined);
+    if (!row || out.some((item) => item.id === row.id)) continue;
+    out.push(row);
+  }
+  out.sort((a, b) => EFFORT_RANK.get(a.id) - EFFORT_RANK.get(b.id));
+  return out;
+}
+
+/** The row every catalog starts with, identical to PandaCode's default_choice. */
+function defaultChoice(source) {
+  return {
+    id: 'default',
+    name: 'Default',
+    description: 'Use the model configured in the CLI',
+    source,
+    reasoningEfforts: [],
+    defaultReasoningEffort: null,
+    contextWindow: null,
+  };
+}
+
+function normalizeModelRow(model, source) {
+  const id = validModelId(model?.id);
+  if (id.length === 0) return null;
+  const efforts = effortRows(model?.reasoningEfforts?.map?.((item) => item?.id ?? item) ?? model?.reasoningEfforts,
+    (value) => model?.reasoningEfforts?.find?.((item) => item?.id === value)?.description);
+  const effortIds = new Set(efforts.map((item) => item.id));
+  const defaultEffort = typeof model?.defaultReasoningEffort === 'string'
+    && effortIds.has(model.defaultReasoningEffort)
+    ? model.defaultReasoningEffort
+    : null;
+  const window = Number(model?.contextWindow);
+  return {
+    id,
+    name: modelText(model?.name, id),
+    description: modelText(model?.description, ''),
+    source: typeof model?.source === 'string' && model.source.length > 0 ? model.source : source,
+    reasoningEfforts: efforts,
+    defaultReasoningEffort: defaultEffort,
+    contextWindow: Number.isFinite(window) && window > 0 && window <= 1_000_000_000 ? Math.floor(window) : null,
+  };
+}
+
+function cloneEntry(entry) {
+  const models = Array.isArray(entry?.models)
+    ? entry.models
+      .map((model) => normalizeModelRow(model, entry?.source))
+      .filter(Boolean)
+    : [];
+  return {
+    ok: Boolean(entry?.ok),
+    models,
+    fetchedAt: Number.isFinite(entry?.fetchedAt) ? entry.fetchedAt : 0,
+    error: typeof entry?.error === 'string' && entry.error.length > 0 ? entry.error : null,
+    // Only a failure that kept an earlier list carries this (see retainLastGood).
+    ...(Number.isFinite(entry?.lastOkAt) ? { lastOkAt: entry.lastOkAt } : {}),
+  };
+}
+
+/**
+ * A failed read keeps the last successful list.
+ *
+ * A probe that times out or fails says nothing about which models exist, so it
+ * must not erase the list an earlier read did report (PandaCode's picker keeps
+ * the stored catalog too and only marks that harness unavailable, with the
+ * reason). The entry stays a failure (`ok: false`, its `error`, the new
+ * `fetchedAt`, so the short failure TTL re-asks soon); it only carries the
+ * earlier `models` and `lastOkAt`, the time that list was read. With nothing
+ * to keep, the failure is the plain empty one.
+ */
+function retainLastGood(previous, entry) {
+  if (!entry || entry.ok !== false) return entry;
+  if ((previous?.launchPath ?? null) !== (entry.launchPath ?? null)) return entry;
+  const models = Array.isArray(previous?.models) ? previous.models : [];
+  // An earlier success, or the list such a success left on an earlier failure
+  // (so a second failure keeps it too, under the first success's time).
+  const keeps = previous?.ok === true || Number.isFinite(previous?.lastOkAt);
+  if (!keeps || models.length === 0) return entry;
+  return {
+    ...entry,
+    models,
+    lastOkAt: Number.isFinite(previous.lastOkAt) ? previous.lastOkAt : previous.fetchedAt,
+  };
+}
+
+class ProbeLaunchRefused extends Error {}
+
+/**
+ * Default streaming spawn. On Windows every CLI here is an npm `.cmd` shim,
+ * which `spawn` cannot start directly: the shim is resolved and started as the
+ * runner starts a CLI (`toSpawnTarget`, `launch.js`). Only fixed argv built by
+ * this module is ever passed — never user text.
+ */
+async function defaultSpawnProcess(command, args, spawnOptions = {}) {
+  let target = { command, args };
+  try {
+    const resolved = await resolveCommandPath(command, { env: process.env });
+    target = toSpawnTarget(resolved ?? command, args);
+  } catch {
+    target = toSpawnTarget(command, args);
+  }
+  const extraEnv = spawnOptions && typeof spawnOptions.env === 'object' && spawnOptions.env !== null
+    ? spawnOptions.env
+    : null;
+  const removedEnv = spawnOptions && Array.isArray(spawnOptions.envRemove) ? spawnOptions.envRemove : null;
+  let childEnv;
+  if (extraEnv || (removedEnv && removedEnv.length > 0)) {
+    childEnv = { ...process.env, ...(extraEnv ?? {}) };
+    // Only fixed probe variables; a removed host variable must not leak in.
+    for (const name of removedEnv ?? []) delete childEnv[name];
+  }
+  // The child inherits this process's environment unless something is added or
+  // taken out, as before; what the launch implies is applied on top.
+  const base = childEnv ?? { ...process.env };
+  const launchChildEnv = launchEnv(target, widenPath(base));
+  // Reject before returning a child, so listeners cannot miss the refusal.
+  const refused = launchFailure(target);
+  if (refused) throw new ProbeLaunchRefused(refused);
+  const child = spawn(target.command, target.args, {
+    // A probe names its own folder when it needs an empty one (Devin rescans its workspace).
+    cwd: spawnOptions?.cwd ?? os.tmpdir(),
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'ignore'],
+    shell: false,
+    windowsVerbatimArguments: Boolean(target.windowsVerbatimArguments),
+    ...(childEnv || launchChildEnv !== base ? { env: launchChildEnv } : {}),
+  });
+  child.on?.('error', () => {});
+  return child;
+}
+
+/**
+ * Run a JSON-lines CLI exchange: write `start(handle)` once, then feed every
+ * stdout frame to `onFrame`. The first non-undefined return wins; the child is
+ * always killed. Errors stay short (no argv, no paths, no stderr dump).
+ *
+ * `onFrame` may answer `{ result, linger }` instead: the exchange is over, and
+ * the process gets `linger` ms to take what was written to it and go (a frame
+ * that arrives meanwhile may still end it sooner).
+ */
+async function runCliExchange(spawnProcess, command, args, {
+  label,
+  timeoutMs,
+  start,
+  onFrame,
+  maxBytes = MAX_LIVE_BYTES,
+  spawnOptions,
+}) {
+  let child;
+  try {
+    child = await spawnProcess(command, args, spawnOptions);
+  } catch (error) {
+    return { error: error instanceof ProbeLaunchRefused ? error.message : `${label} could not start` };
+  }
+  if (!child || typeof child !== 'object') return { error: `${label} could not start` };
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let total = 0;
+    let buffer = '';
+    /** Set when the exchange is over and only the process is given a moment to leave. */
+    let lingering = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(lingerTimer);
+      try { child.kill?.(); } catch { /* already gone */ }
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ error: `${label} timed out` }), timeoutMs);
+    timer.unref?.();
+    let lingerTimer = null;
+
+    child.on?.('error', () => finish({ error: `${label} could not start` }));
+    // A process that leaves on its own ended the exchange, unless it had already ended well.
+    child.on?.('exit', () => finish(lingering === null
+      ? { error: `${label} exited before returning a catalog` }
+      : lingering.result));
+
+    const handle = {
+      write(line) {
+        try {
+          child.stdin?.write?.(line);
+          return true;
+        } catch {
+          finish({ error: `${label} stopped reading its input` });
+          return false;
+        }
+      },
+    };
+
+    child.stdout?.on?.('data', (chunk) => {
+      if (settled) return;
+      const bytes = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      total += bytes;
+      if (total > maxBytes) {
+        finish({ error: `${label} returned too much data` });
+        return;
+      }
+      buffer += String(chunk);
+      for (;;) {
+        const index = buffer.indexOf('\n');
+        if (index < 0) break;
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (line.trim().length === 0) continue;
+        if (line.length > MAX_LIVE_FRAME) {
+          finish({ error: `${label} returned an oversized frame` });
+          return;
+        }
+        let frame;
+        try {
+          frame = JSON.parse(line);
+        } catch {
+          finish({ error: `${label} returned invalid JSON` });
+          return;
+        }
+        const result = onFrame(frame, handle);
+        if (result !== undefined) {
+          if (result !== null && typeof result === 'object' && Number.isFinite(result.linger) && result.linger > 0) {
+            // Over, with the result in hand: the process has a moment to take what it was sent.
+            lingering = { result: result.result };
+            lingerTimer = setTimeout(() => finish(lingering.result), result.linger);
+            lingerTimer.unref?.();
+            return;
+          }
+          finish(result);
+          return;
+        }
+      }
+      if (buffer.length > MAX_LIVE_FRAME) finish({ error: `${label} returned an oversized frame` });
+    });
+
+    try {
+      start(handle);
+    } catch {
+      finish({ error: `${label} could not be queried` });
+    }
+  });
+}
+
+/* ------------------------------------------------------- model projections */
+
+/** Read a camelCase field with its snake_case alias (`displayName`/`display_name`). */
+function aliased(value, key, alias) {
+  if (!value || typeof value !== 'object') return undefined;
+  if (value[key] !== undefined && value[key] !== null) return value[key];
+  return value[alias];
+}
+
+/** A model context window: a positive, sane integer, else null. */
+function contextWindow(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 && number <= 1_000_000_000 ? Math.floor(number) : null;
+}
+
+function jsonLine(frame) {
+  return `${JSON.stringify(frame)}\n`;
+}
+
+/**
+ * The documented GLM Coding Plan lineup (PandaCode `providers/glm.rs::models`).
+ * These are Z.AI's documented plan ids, not inferred versions; legacy ids are
+ * auto-routed server-side and therefore not listed. `[1m]` is Claude Code's
+ * 1M-context suffix.
+ */
+const GLM_MODELS = Object.freeze([
+  ['glm-5.3', 'GLM-5.3', 'Current flagship.'],
+  ['glm-5.3-flash', 'GLM-5.3-Flash', 'Fast, low-cost tier.'],
+  ['glm-5.3[1m]', 'GLM-5.3 · 1M context', 'Flagship with the extended 1M-token context window.'],
+  ['glm-5.3-flash[1m]', 'GLM-5.3-Flash · 1M context', 'Fast tier with the extended 1M-token context window.'],
+  ['glm-5-turbo', 'GLM-5-Turbo', 'Fast general-purpose model.'],
+]);
+
+/** The documented MiMo Token Plan lineup (PandaCode `providers/mimo.rs::models`). */
+const MIMO_MODELS = Object.freeze([
+  ['mimo-v2.6-pro', 'MiMo-V2.6-Pro', 'Flagship. Token Plan and pay-as-you-go.'],
+  ['mimo-v2.6-pro[1m]', 'MiMo-V2.6-Pro · 1M context', 'Flagship with the extended 1M-token context window.'],
+  ['mimo-v2.6-flash', 'MiMo-V2.6-Flash', "Fast and a third of Pro's credit cost."],
+  ['mimo-v2.5-pro', 'MiMo-V2.5-Pro', 'Previous flagship. Retires on October 21, 2026.'],
+  ['mimo-v2.5', 'MiMo-V2.5', 'Previous omni model. Retires on October 21, 2026.'],
+]);
+
+/** Plan availability is not published per account; say so instead of guessing. */
+const PLAN_AVAILABILITY = ' Availability depends on your plan.';
+
+/** A static, documented plan lineup with the plan-availability note appended. */
+function planModels(source, rows) {
+  return [defaultChoice(source)].concat(rows.map(([id, name, description]) => ({
+    id,
+    name,
+    description: `${description}${PLAN_AVAILABILITY}`,
+    source,
+    reasoningEfforts: [],
+    defaultReasoningEffort: null,
+    contextWindow: null,
+  })));
+}
+
+export function claudePlanModels(harness) {
+  if (harness === 'glm') return planModels(GLM_SOURCE, GLM_MODELS);
+  if (harness === 'mimo') return planModels(MIMO_SOURCE, MIMO_MODELS);
+  return [];
+}
+
+/**
+ * `kimi provider list --json` (PandaCode `kimi_models.rs::parse`).
+ *
+ * The CLI's JSON also carries provider credentials, so only the whitelisted
+ * model fields are read and nothing raw is ever returned. The alias is the
+ * invocation id (ACP `set_model` rejects the wire id), `model` is the wire id
+ * and the default description.
+ */
+function parseKimiModels(raw) {
+  let body;
+  try {
+    body = JSON.parse(String(raw ?? ''));
+  } catch {
+    return { error: 'Kimi returned an invalid model catalog' };
+  }
+  const entries = body?.models;
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+    return { error: 'Kimi returned an invalid model catalog' };
+  }
+  const aliases = Object.keys(entries).sort();
+  if (aliases.length > MAX_AGENT_MODELS) return { error: 'Kimi model catalog contains too many models' };
+  const models = [defaultChoice(KIMI_SOURCE)];
+  for (const alias of aliases) {
+    const entry = entries[alias];
+    if (!entry || typeof entry !== 'object') continue;
+    const wire = typeof entry.model === 'string' ? entry.model.trim() : '';
+    const aliasId = typeof alias === 'string' ? alias.trim() : '';
+    if (alias === 'default') continue;
+    // The alias is the invocation id; a raw control character never is one.
+    // eslint-disable-next-line no-control-regex
+    if (aliasId.length === 0 || aliasId.length > MAX_ID_CHARS || /[\u0000-\u001f\u007f]/.test(alias)) continue;
+    if (validModelId(wire).length === 0) continue;
+    const overrides = entry.overrides && typeof entry.overrides === 'object' ? entry.overrides : null;
+    const capabilities = Array.isArray(overrides?.capabilities)
+      ? overrides.capabilities
+      : (Array.isArray(entry.capabilities) ? entry.capabilities : null);
+    const hasCapability = (name) => Array.isArray(capabilities) && capabilities.includes(name);
+    const alwaysThinking = hasCapability('always_thinking');
+    const declaredLevels = aliased(overrides, 'supportEfforts', 'support_efforts')
+      ?? aliased(entry, 'supportEfforts', 'support_efforts');
+    const levels = (Array.isArray(declaredLevels) ? declaredLevels : [])
+      .map((id) => (typeof id === 'string' ? id.trim().toLowerCase() : ''))
+      .filter((id) => EFFORT_RANK.has(id))
+      .slice(0, 8);
+    const declaredDefault = aliased(overrides, 'defaultEffort', 'default_effort')
+      ?? aliased(entry, 'defaultEffort', 'default_effort');
+    // A thinking model with declared levels offers exactly those levels; the
+    // on/off toggle PandaCode also offers is not a level our adapters pass, so
+    // it is not advertised here. An always-thinking model has nothing to choose.
+    const efforts = (levels.length > 0 && (hasCapability('thinking') || alwaysThinking))
+      ? effortRows(levels)
+      : [];
+    const effortIds = new Set(efforts.map((row) => row.id));
+    const preferred = typeof declaredDefault === 'string'
+      && effortIds.has(declaredDefault.trim().toLowerCase())
+      ? declaredDefault.trim().toLowerCase()
+      : null;
+    const name = modelText(
+      aliased(overrides, 'displayName', 'display_name') ?? aliased(entry, 'displayName', 'display_name'),
+      wire,
+    );
+    models.push({
+      id: aliasId,
+      name,
+      description: wire,
+      source: KIMI_SOURCE,
+      reasoningEfforts: efforts,
+      defaultReasoningEffort: preferred,
+      contextWindow: contextWindow(
+        aliased(overrides, 'maxContextSize', 'max_context_size')
+          ?? aliased(entry, 'maxContextSize', 'max_context_size'),
+      ),
+    });
+  }
+  return { models };
+}
+
+/**
+ * Pi / omp `get_available_models` (PandaCode `pi.rs::parse_models`). The id is
+ * `provider/model`; `reasoning: true` advertises Pi's own levels, of which we
+ * keep the ones our adapters can pass.
+ */
+function parsePiModels(data, source, label) {
+  const entries = Array.isArray(data?.models) ? data.models : null;
+  if (!entries) return { error: `Invalid ${label} model catalog` };
+  if (entries.length > MAX_AGENT_MODELS) return { error: `${label} model catalog contains too many models` };
+  const models = [defaultChoice(source)];
+  const seen = new Set(['default']);
+  for (const entry of entries) {
+    const provider = typeof entry?.provider === 'string' ? entry.provider.trim() : '';
+    const model = typeof entry?.id === 'string' ? entry.id.trim() : '';
+    if (validModelId(provider).length === 0 || validModelId(model).length === 0) {
+      return { error: `Invalid ${label} model ID` };
+    }
+    const id = `${provider}/${model}`;
+    if (validModelId(id).length === 0) return { error: `Invalid ${label} model ID` };
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      name: modelText(entry?.name, model, 160),
+      description: modelText(provider, '', 200),
+      source,
+      reasoningEfforts: entry?.reasoning === true
+        ? effortRows(['off', 'minimal', 'low', 'medium', 'high', 'xhigh'])
+        : [],
+      defaultReasoningEffort: null,
+      contextWindow: contextWindow(entry?.contextWindow),
+    });
+  }
+  return { models };
+}
+
+/** Muse Code `model/list` (PandaCode `muse.rs::parse_models`). */
+function parseMuseModels(result) {
+  const entries = Array.isArray(result?.models) ? result.models : null;
+  if (!entries) return { error: 'Invalid Muse model catalog' };
+  if (entries.length > MAX_AGENT_MODELS) return { error: 'Muse model catalog contains too many models' };
+  const models = [defaultChoice(MUSE_SOURCE)];
+  const seen = new Set(['default']);
+  for (const entry of entries) {
+    const id = validModelId(entry?.modelId);
+    if (id.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    const efforts = effortRows(Array.isArray(entry?.variants) ? entry.variants : []);
+    const effortIds = new Set(efforts.map((row) => row.id));
+    const preferred = typeof entry?.defaultReasoningEffort === 'string'
+      && effortIds.has(entry.defaultReasoningEffort)
+      ? entry.defaultReasoningEffort
+      : null;
+    models.push({
+      id,
+      name: modelText(entry?.displayLabel, id, 160),
+      description: modelText(entry?.description, '', 200),
+      source: MUSE_SOURCE,
+      reasoningEfforts: efforts,
+      defaultReasoningEffort: preferred,
+      contextWindow: contextWindow(entry?.contextLimit),
+    });
+  }
+  return { models };
+}
+
+/** ZCode `session/create` settings snapshot (PandaCode `zcode.rs::parse_models`). */
+function parseZcodeModels(result) {
+  const entries = Array.isArray(result?.settings?.model?.available)
+    ? result.settings.model.available
+    : null;
+  if (!entries) return { error: 'Invalid ZCode model catalog' };
+  if (entries.length > MAX_AGENT_MODELS) return { error: 'ZCode model catalog contains too many models' };
+  const models = [defaultChoice(ZCODE_SOURCE)];
+  const seen = new Set(['default']);
+  for (const entry of entries) {
+    const label = typeof entry?.label === 'string' ? entry.label.trim() : '';
+    if (validModelId(label).length === 0 || seen.has(label)) continue;
+    seen.add(label);
+    const levels = Array.isArray(entry?.reasoning?.levels) ? entry.reasoning.levels : [];
+    const efforts = effortRows(
+      levels.map((level) => level?.value),
+      (value) => levels.find((level) => level?.value === value)?.description,
+    );
+    const effortIds = new Set(efforts.map((row) => row.id));
+    const preferred = typeof entry?.reasoning?.defaultLevel === 'string'
+      && effortIds.has(entry.reasoning.defaultLevel)
+      ? entry.reasoning.defaultLevel
+      : null;
+    models.push({
+      id: label,
+      name: modelText(entry?.label, label, 160),
+      description: modelText(entry?.providerLabel, '', 200),
+      source: ZCODE_SOURCE,
+      reasoningEfforts: efforts,
+      defaultReasoningEffort: preferred,
+      contextWindow: contextWindow(entry?.contextWindow),
+    });
+  }
+  return { models };
+}
+
+/**
+ * Grok Build lists models, context sizes and reasoning efforts in the
+ * `initialize` result `_meta.modelState` (PandaCode `acp::parse_grok_models`),
+ * so discovery normally never opens a session.
+ */
+function parseGrokModels(state) {
+  const models = [defaultChoice('grok')];
+  const entries = Array.isArray(state?.availableModels) ? state.availableModels : [];
+  for (const entry of entries) {
+    if (models.length > MAX_AGENT_MODELS) break;
+    const id = validModelId(entry?.modelId);
+    if (id.length === 0) continue;
+    const meta = entry?._meta && typeof entry._meta === 'object' ? entry._meta : {};
+    const declared = Array.isArray(meta.reasoningEfforts) ? meta.reasoningEfforts.slice(0, 16) : [];
+    const efforts = effortRows(
+      declared.map((choice) => (typeof choice?.id === 'string' ? choice.id : choice?.value)),
+      (value) => declared.find((choice) => choice?.id === value || choice?.value === value)?.description,
+    );
+    const effortIds = new Set(efforts.map((row) => row.id));
+    const chosen = declared.find((choice) => choice?.default === true);
+    const preferred = [chosen?.id, chosen?.value, meta.reasoningEffort]
+      .find((value) => typeof value === 'string' && effortIds.has(value)) ?? null;
+    models.push({
+      id,
+      name: modelText(entry?.name, id, 160),
+      description: modelText(entry?.description, '', 500),
+      source: 'grok',
+      reasoningEfforts: efforts,
+      defaultReasoningEffort: preferred,
+      contextWindow: contextWindow(meta.totalContextTokens),
+    });
+  }
+  return models;
+}
+
+/* ---------------------------------------------------------- ACP catalogs */
+
+/**
+ * ACP session metadata: `initialize` → `session/new`, whose result advertises
+ * the catalog as `configOptions` (PandaCode `acp.rs::parse_models`).
+ *
+ * `argv` is the exact discovery argv of each harness, `candidates` the
+ * executable names its launcher accepts (hermes/hermes-acp, agy_acp_server/agy).
+ */
+const ACP_AGENTS = Object.freeze({
+  deepseek: { label: 'DeepSeek', command: 'dsh', args: ['--profile', 'acp'] },
+  commandcode: { label: 'Command Code', command: 'command-code', args: ['acp'] },
+  cline: { label: 'Cline', command: 'cline', args: ['--acp'] },
+  kilo: {
+    label: 'Kilo',
+    command: 'kilo',
+    args: ['acp'],
+    env: { KILO_DISABLE_AUTOUPDATE: 'true' },
+  },
+  'github-copilot': {
+    label: 'GitHub Copilot CLI',
+    command: 'copilot',
+    args: ['--no-auto-update', '--acp', '--stdio'],
+  },
+  devin: { label: 'Devin', command: 'devin', args: ['acp'], envRemove: ['ACP_BACKEND'] },
+  hermes: { label: 'Hermes Agent', command: 'hermes', args: ['acp'], candidates: ['hermes', 'hermes-acp'] },
+  antigravity: {
+    label: 'Antigravity',
+    // `providers.rs` `executable_name` / `executable`: the standalone ACP server
+    // (`agy_acp_server` on Windows, `agy_acp_server.par` elsewhere), else the
+    // `agy` CLI, which serves ACP from `acp` (`acp.rs` `antigravity_args`).
+    command: process.platform === 'win32' ? 'agy_acp_server' : 'agy_acp_server.par',
+    args: [],
+    candidates: process.platform === 'win32' ? ['agy_acp_server', 'agy'] : ['agy_acp_server.par', 'agy'],
+  },
+});
+
+/** Cline's own effort palette (`cline --thinking`); PandaCode adds it to every row. */
+const CLINE_EFFORTS = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh']);
+
+/** One ACP `select` option by id, else by category (`acp.rs::options`). */
+function acpOption(config, category) {
+  const options = Array.isArray(config?.configOptions)
+    ? config.configOptions.slice(0, MAX_ACP_OPTIONS)
+    : [];
+  const selects = options.filter((option) => option?.type === 'select');
+  return selects.find((option) => option?.id === category)
+    ?? selects.find((option) => option?.category === category)
+    ?? null;
+}
+
+/** The selectable choices of an ACP option, flattening grouped options. */
+function acpChoices(option) {
+  const rows = Array.isArray(option?.options) ? option.options : [];
+  const flat = [];
+  for (const entry of rows) {
+    if (Array.isArray(entry?.options)) {
+      for (const inner of entry.options) {
+        flat.push(inner);
+        if (flat.length >= MAX_AGENT_MODELS) return flat;
+      }
+    } else {
+      flat.push(entry);
+    }
+    if (flat.length >= MAX_AGENT_MODELS) return flat;
+  }
+  return flat;
+}
+
+/**
+ * The picker catalog of an ACP `session/new` result. The `model` option (or a
+ * legacy `models.availableModels`) supplies the ids; the `thought_level`/
+ * `effort` option supplies the levels of the *current* model only, because
+ * other harnesses report them per model (dsh shares one option).
+ */
+function acpModelRows(metadata, source, provider, { defaultDescription, describe } = {}) {
+  const models = [defaultChoice(source)];
+  if (typeof defaultDescription === 'string' && defaultDescription.length > 0) {
+    models[0].description = defaultDescription;
+  }
+  const push = (id, name, description) => {
+    const modelId = validModelId(id);
+    if (modelId.length === 0) return;
+    models.push({
+      id: modelId,
+      name: modelText(name, modelId, 160),
+      description: modelText(description, '', 500),
+      source,
+      reasoningEfforts: [],
+      defaultReasoningEffort: null,
+      contextWindow: null,
+    });
+  };
+  const modelOption = acpOption(metadata, 'model');
+  if (modelOption) {
+    for (const choice of acpChoices(modelOption)) {
+      push(choice?.value, choice?.name, typeof describe === 'function' ? describe(choice) : choice?.description);
+    }
+  } else if (Array.isArray(metadata?.models?.availableModels)) {
+    for (const entry of metadata.models.availableModels.slice(0, MAX_AGENT_MODELS)) {
+      push(entry?.modelId, entry?.name, entry?.description);
+    }
+  }
+  const current = modelOption
+    ? modelOption.currentValue
+    : metadata?.models?.currentModelId;
+  const effortOption = acpOption(metadata, 'thought_level') ?? acpOption(metadata, 'effort');
+  if (effortOption) {
+    const choices = acpChoices(effortOption);
+    const efforts = effortRows(
+      choices.map((choice) => choice?.value),
+      (value) => choices.find((choice) => choice?.value === value)?.description,
+    );
+    const effortIds = new Set(efforts.map((row) => row.id));
+    const preferred = typeof effortOption.currentValue === 'string'
+      && effortIds.has(effortOption.currentValue)
+      ? effortOption.currentValue
+      : null;
+    for (const model of models) {
+      if (model.id !== current && !(provider === 'deepseek' && model.id !== 'default')) continue;
+      model.reasoningEfforts = efforts.map((row) => ({ ...row }));
+      model.defaultReasoningEffort = preferred;
+    }
+  }
+  return models;
+}
+
+/** `initialize` advertises a cached sign-in method when its server supports it. */
+function cachedAuthMethod(result) {
+  const methods = Array.isArray(result?.authMethods) ? result.authMethods : null;
+  if (!methods) return '';
+  const advertised = (id) => methods.some((method) => method?.id === id);
+  const preferred = result?._meta?.defaultAuthMethodId;
+  if (typeof preferred === 'string' && advertised(preferred)) return preferred;
+  return advertised('cached_token') ? 'cached_token' : '';
+}
+
+/**
+ * createModelDiscovery({ store, detector, secrets, runCommand, spawnProcess,
+ * fetchImpl, now, env, resolveExecutable })
+ *
+ * `detector` is accepted for the integration layer but not needed. `spawnProcess`,
+ * `runCommand`, `resolveExecutable` and `env` are test seams so no unit test
+ * starts a real CLI or reads the real process environment.
+ */
+export function createModelDiscovery(options = {}) {
+  const store = options.store;
+  const secrets = options.secrets;
+  // The environment saved for a harness (`harness-settings.js`) is what each
+  // process started to ask for its models runs with too; what the probe adds
+  // for itself comes after it and wins.
+  const environmentFor = typeof options.environmentFor === 'function' ? options.environmentFor : null;
+  const executableFor = typeof options.executableFor === 'function' ? options.executableFor : null;
+  const argumentsFor = typeof options.argumentsFor === 'function' ? options.argumentsFor : null;
+  const agentRevisions = new Map();
+  /** The harness whose models are being asked for in the current probe. */
+  const probing = new AsyncLocalStorage();
+  const withHarnessSettings = (start) => {
+    if (environmentFor === null && executableFor === null && argumentsFor === null) return start;
+    return async (command, args, spawnOptions) => {
+      const probe = probing.getStore();
+      const vars = probe ? environmentFor?.(probe.harness) : null;
+      const given = spawnOptions && typeof spawnOptions === 'object' ? spawnOptions : undefined;
+      const argv = probe ? argumentsFor?.(probe.harness, args) ?? args : args;
+      return start(probe?.executable || command, argv, vars && Object.keys(vars).length > 0
+        ? { ...given, env: { ...vars, ...(given?.env ?? {}) } }
+        : given);
+    };
+  };
+  const runCommand = withHarnessSettings(typeof options.runCommand === 'function' ? options.runCommand : defaultRunCommand);
+  const spawnProcess = withHarnessSettings(typeof options.spawnProcess === 'function' ? options.spawnProcess : defaultSpawnProcess);
+  const fetchImpl = options.fetchImpl === undefined
+    ? (typeof globalThis.fetch === 'function' ? globalThis.fetch : null)
+    : options.fetchImpl;
+  const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const env = options.env ?? process.env;
+  // Used only to pick the catalog argv of hermes/hermes-acp and agy; discovery
+  // still spawns the catalog command so the Windows shim handling stays in one
+  // place. A test seam, like `runCommand`.
+  const resolveExecutable = typeof options.resolveExecutable === 'function'
+    ? options.resolveExecutable
+    : (command) => resolveCommandPath(command, { env });
+
+  function readSection() {
+    let raw;
+    try {
+      raw = store?.getSection?.(SECTION);
+    } catch {
+      raw = undefined;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptySection();
+    return {
+      updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+      providers: raw.providers && typeof raw.providers === 'object' && !Array.isArray(raw.providers)
+        ? { ...raw.providers }
+        : {},
+      agents: raw.agents && typeof raw.agents === 'object' && !Array.isArray(raw.agents)
+        ? { ...raw.agents }
+        : {},
+    };
+  }
+
+  function persist(section) {
+    const next = {
+      updatedAt: Number.isFinite(section.updatedAt) ? section.updatedAt : now(),
+      providers: { ...section.providers },
+      agents: { ...section.agents },
+    };
+    try {
+      store?.setSection?.(SECTION, next);
+    } catch {
+      /* The caller still gets the freshly discovered entry. */
+    }
+  }
+
+  function saveEntry(kind, id, entry) {
+    const section = readSection();
+    section[kind][id] = retainLastGood(section[kind][id], entry);
+    section.updatedAt = now();
+    persist(section);
+    return cloneEntry(section[kind][id]);
+  }
+
+  function cacheFresh(entry, at = now()) {
+    if (!entry || typeof entry !== 'object' || !Number.isFinite(entry.fetchedAt)) return false;
+    const ttl = entry.ok ? SUCCESS_TTL_MS : FAILURE_TTL_MS;
+    const age = at - entry.fetchedAt;
+    return age >= 0 && age < ttl;
+  }
+
+  const pathOfProbe = (harness) => executableFor?.(harness) || null;
+  const agentCacheFresh = (entry, harness) => cacheFresh(entry) && (entry.launchPath ?? null) === pathOfProbe(harness);
+
+  function providerRows() {
+    let state;
+    try {
+      state = store?.get?.();
+    } catch {
+      state = undefined;
+    }
+    return Array.isArray(state?.providers) ? state.providers : [];
+  }
+
+  function findProviderRow(id) {
+    for (const row of providerRows()) {
+      if (normalizeId(row?.id) === id) return row;
+    }
+    return undefined;
+  }
+
+  function readKey(row) {
+    const name = typeof row?.keyEnv === 'string' ? row.keyEnv.trim() : '';
+    if (name.length === 0) return '';
+    let saved = '';
+    try {
+      saved = secrets?.get?.(name) ?? '';
+    } catch {
+      saved = '';
+    }
+    if (typeof saved === 'string' && saved.trim().length > 0) return saved.trim();
+    const fromEnv = env?.[name];
+    return typeof fromEnv === 'string' ? fromEnv.trim() : '';
+  }
+
+  function okEntry(models) {
+    return { ok: true, models, fetchedAt: now(), error: null };
+  }
+
+  function failEntry(error) {
+    return { ok: false, models: [], fetchedAt: now(), error };
+  }
+
+  /* ------------------------------------------------------------- provider */
+
+  async function readCappedBody(response) {
+    const stream = response?.body;
+    if (stream && typeof stream.getReader === 'function') {
+      const reader = stream.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value === undefined || value === null) continue;
+          const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+          total += chunk.length;
+          if (total > MAX_BODY_BYTES) {
+            try { await reader.cancel(); } catch { /* ignore */ }
+            return { tooLarge: true };
+          }
+          chunks.push(chunk);
+        }
+      } finally {
+        try { reader.releaseLock?.(); } catch { /* ignore */ }
+      }
+      return { text: Buffer.concat(chunks).toString('utf8') };
+    }
+    if (typeof response?.text === 'function') {
+      const text = await response.text();
+      if (typeof text !== 'string') return { text: '' };
+      if (Buffer.byteLength(text, 'utf8') > MAX_BODY_BYTES) return { tooLarge: true };
+      return { text };
+    }
+    if (typeof response?.json === 'function') {
+      return { value: await response.json() };
+    }
+    if (response && typeof response === 'object') return { value: response };
+    return { text: '' };
+  }
+
+  function modelsFromBody(body) {
+    const rows = Array.isArray(body?.data)
+      ? body.data
+      : Array.isArray(body?.models)
+        ? body.models
+        : [];
+    const byId = new Map();
+    for (const row of rows) {
+      if (byId.size >= MAX_PROVIDER_MODELS) break;
+      const id = typeof row === 'string'
+        ? cleanText(row)
+        : (cleanText(row?.id) || cleanText(row?.name));
+      if (id.length === 0 || byId.has(id)) continue;
+      const label = row && typeof row === 'object' ? cleanText(row.name) : '';
+      byId.set(id, { id, name: label.length > 0 ? label : id, source: PROVIDER_SOURCE });
+    }
+    return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+
+  /**
+   * A CLI provider (OpenCode, Codex) has no Base URL of its own: its models
+   * come from the installed CLI, not an OpenAI-compatible endpoint. Fall back
+   * to that agent's verified source when the provider row has no endpoint or
+   * no key. Returns null when the agent has no verified source.
+   */
+  async function agentSource(row) {
+    const id = typeof row?.agent === 'string' ? row.agent.trim() : '';
+    if (id.length === 0) return null;
+    const known = getAgent(id);
+    if (!known) return null;
+    const { entry, revision } = await probeAgent(known.id);
+    return entry.ok && revision === agentRevisions.get(known.id) ? entry : null;
+  }
+
+  function providerSourceAgent(row) {
+    const direct = typeof row?.baseUrl === 'string' && row.baseUrl.trim() && readKey(row);
+    return direct ? undefined : getAgent(row?.agent)?.id;
+  }
+
+  async function probeProvider(row) {
+    if (!row || row.enabled === false) return failEntry('provider is disabled');
+    const base = typeof row.baseUrl === 'string' ? row.baseUrl.trim() : '';
+    if (base.length === 0) {
+      const fallback = await agentSource(row);
+      return fallback ?? failEntry('invalid base URL');
+    }
+    let parsed;
+    try {
+      parsed = new URL(base);
+    } catch {
+      return failEntry('invalid base URL');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return failEntry('invalid base URL');
+    const key = readKey(row);
+    if (key.length === 0) {
+      const fallback = await agentSource(row);
+      return fallback ?? failEntry('no API key');
+    }
+    if (typeof fetchImpl !== 'function') return failEntry('fetch is unavailable');
+
+    const endpoint = `${base.replace(/\/+$/, '')}/models`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+    timer.unref?.();
+    let response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+        signal: controller.signal,
+      });
+    } catch {
+      return failEntry(controller.signal.aborted ? 'request timed out' : 'network error');
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (response?.ok === false || (Number.isFinite(response?.status) && response.status >= 400)) {
+      return failEntry(Number.isFinite(response?.status) ? `HTTP ${response.status}` : 'HTTP error');
+    }
+
+    let read;
+    try {
+      read = await readCappedBody(response);
+    } catch {
+      return failEntry('could not read response');
+    }
+    if (read.tooLarge) return failEntry('response too large');
+
+    let body = read.value;
+    if (!Object.prototype.hasOwnProperty.call(read, 'value')) {
+      const text = typeof read.text === 'string' ? read.text.trim() : '';
+      body = null;
+      if (text.length > 0) {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return failEntry('invalid JSON response');
+        }
+      }
+    }
+    return okEntry(modelsFromBody(body));
+  }
+
+  /* ---------------------------------------------------------------- agent */
+
+  function parseOpencodeModels(stdout) {
+    const seen = new Set();
+    const models = [];
+    for (const raw of String(stdout ?? '').split(/\r?\n/)) {
+      const line = raw.trim();
+      if (line.length === 0 || !OPENCODE_LINE.test(line)) continue;
+      const id = cleanText(line);
+      if (id.length === 0 || seen.has(id)) continue;
+      seen.add(id);
+      models.push({ id, name: id, source: OPENCODE_SOURCE });
+      if (models.length >= MAX_AGENT_MODELS) break;
+    }
+    return models;
+  }
+
+  async function probeOpencode() {
+    let result;
+    try {
+      result = await runCommand('opencode', ['models'], { timeoutMs: RUN_TIMEOUT_MS });
+    } catch {
+      return failEntry('opencode models failed');
+    }
+    if (!result) return failEntry('opencode models failed');
+    if (result.timedOut) return failEntry('opencode models timed out');
+    const ok = typeof result.ok === 'boolean' ? result.ok : result.code === 0;
+    if (!ok) {
+      return failEntry(typeof result.code === 'number'
+        ? `opencode models exited with code ${result.code}`
+        : 'opencode models failed');
+    }
+    return okEntry(parseOpencodeModels(result.stdout));
+  }
+
+  /* ------------------------------------------------------- live CLI probes */
+
+  /**
+   * Claude Code advertises its models in the `initialize` control response
+   * (PandaCode `parse_claude_models`). Every row is
+   * `{value, resolvedModel, displayName, description, supportsEffort,
+   * supportedEffortLevels, contextWindow}`; `value` is what `--model` accepts.
+   */
+  function parseClaudeModels(result) {
+    const entries = Array.isArray(result?.models) ? result.models : null;
+    if (!entries) return { error: 'Claude did not return a model catalog' };
+    const models = [defaultChoice(CLAUDE_SOURCE)];
+    const seen = new Set(['default']);
+    for (const entry of entries.slice(0, MAX_LIVE_MODELS)) {
+      const id = validModelId(entry?.value);
+      if (id.length === 0 || seen.has(id)) continue;
+      seen.add(id);
+      const efforts = entry?.supportsEffort === false
+        ? []
+        : effortRows(entry?.supportedEffortLevels);
+      const window = Number(entry?.contextWindow);
+      models.push({
+        id,
+        name: claudeModelName(entry, id),
+        description: modelText(entry?.description, '', MAX_DESCRIPTION_CHARS),
+        source: CLAUDE_SOURCE,
+        reasoningEfforts: efforts,
+        defaultReasoningEffort: null,
+        contextWindow: Number.isFinite(window) && window > 0 && window <= 1_000_000_000
+          ? Math.floor(window)
+          : null,
+      });
+    }
+    return { models };
+  }
+
+  /**
+   * The SDK `displayName` can be a reseller label ("Sonnet"), so format the
+   * resolved wire id instead. A release version is never invented: an
+   * unresolved alias keeps its exact id. PandaCode `claude_model_name`.
+   */
+  function claudeModelName(entry, id) {
+    const resolved = validModelId(entry?.resolvedModel);
+    if (resolved.length > 0) {
+      const suffixed = resolved.endsWith('[1m]');
+      const base = suffixed ? resolved.slice(0, -4) : resolved;
+      const suffix = suffixed ? ' (1M context)' : '';
+      if (base.startsWith('claude-')) {
+        const parts = base.slice('claude-'.length).split('-');
+        if (parts.length > 0 && /^\d{8}$/.test(parts[parts.length - 1])) parts.pop();
+        const families = ['sonnet', 'opus', 'haiku', 'fable'];
+        if (parts.length >= 2
+          && families.includes(parts[0])
+          && parts.slice(1).every((part) => /^\d+$/.test(part))) {
+          const family = `${parts[0][0].toUpperCase()}${parts[0].slice(1)}`;
+          const version = parts.slice(1).join('.');
+          return `${id === 'default' ? 'Default · ' : ''}Claude ${family} ${version}${suffix}`;
+        }
+      }
+      return `${resolved}${suffix}`;
+    }
+    const name = modelText(entry?.displayName, id);
+    return ['Sonnet', 'Opus', 'Haiku', 'Fable'].includes(name) ? `Claude ${name}` : name;
+  }
+
+  async function probeClaude() {
+    const exchange = await runCliExchange(spawnProcess, 'claude', CLAUDE_MODEL_ARGS, {
+      label: 'Claude model discovery',
+      timeoutMs: CLAUDE_TIMEOUT_MS,
+      start: (handle) => { handle.write(CLAUDE_REQUEST); },
+      onFrame: (frame) => {
+        if (frame?.type !== 'control_response') return undefined;
+        if (frame?.response?.request_id !== CLAUDE_REQUEST_ID) return undefined;
+        if (frame.response.subtype !== 'success') {
+          return { error: 'Claude could not load its model catalog' };
+        }
+        return parseClaudeModels(frame.response.response);
+      },
+    });
+    if (exchange.error) return failEntry(exchange.error);
+    if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
+      return failEntry('Claude did not return a model catalog');
+    }
+    return okEntry(exchange.models);
+  }
+
+  /**
+   * Codex's app-server reports its catalog over JSON-RPC: `initialize` (id 1),
+   * `initialized`, then `model/list` (id 2). PandaCode `parse_codex_models`.
+   */
+  function parseCodexModels(result) {
+    const entries = Array.isArray(result?.data) ? result.data : null;
+    if (!entries) return { error: 'Codex returned an invalid model catalog' };
+    const models = [defaultChoice(CODEX_SOURCE)];
+    const seen = new Set(['default']);
+    for (const entry of entries.slice(0, MAX_LIVE_MODELS)) {
+      if (entry?.hidden === true) continue;
+      const id = validModelId(entry?.model) || validModelId(entry?.id);
+      if (id.length === 0 || seen.has(id)) continue;
+      seen.add(id);
+      const efforts = effortRows(
+        (Array.isArray(entry?.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : [])
+          .map((option) => (typeof option === 'string' ? option : option?.reasoningEffort)),
+        (value) => (Array.isArray(entry?.supportedReasoningEfforts) ? entry.supportedReasoningEfforts : [])
+          .find((option) => option?.reasoningEffort === value)?.description,
+      );
+      const effortIds = new Set(efforts.map((item) => item.id));
+      const preferred = typeof entry?.defaultReasoningEffort === 'string'
+        && effortIds.has(entry.defaultReasoningEffort)
+        ? entry.defaultReasoningEffort
+        : null;
+      models.push({
+        id,
+        name: modelText(entry?.displayName ?? entry?.name, id),
+        description: modelText(entry?.description, '', MAX_DESCRIPTION_CHARS),
+        source: CODEX_SOURCE,
+        reasoningEfforts: efforts,
+        defaultReasoningEffort: preferred,
+        contextWindow: null,
+      });
+    }
+    return { models };
+  }
+
+  function exchangeCodex(request, onReply, { command = 'codex', args = [], cwd, env } = {}) {
+    const readGoal = request.method === 'thread/goal/get';
+    const label = readGoal ? 'Codex goal refresh' : 'Codex model discovery';
+    return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(readGoal ? ['--enable', 'goals'] : [])], {
+      label,
+      timeoutMs: CODEX_TIMEOUT_MS,
+      ...(cwd || env ? { spawnOptions: { cwd, env } } : {}),
+      start: (handle) => {
+        handle.write(`${JSON.stringify({
+          id: 1,
+          method: 'initialize',
+          params: { clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.1.0' } },
+        })}
+`);
+      },
+      onFrame: (frame, handle) => {
+        if (!frame || typeof frame !== 'object') return undefined;
+        if (frame.id === 1 && frame.method === undefined) {
+          if (frame.error) return { error: readGoal ? 'Codex refused the goal refresh' : 'Codex refused model discovery' };
+          handle.write(`${JSON.stringify({ method: 'initialized', params: {} })}
+`);
+          handle.write(`${JSON.stringify({ id: 2, ...request })}
+`);
+          return undefined;
+        }
+        if (frame.id === 2 && frame.method === undefined) {
+          if (frame.error) return { error: readGoal ? 'Codex could not read the saved goal' : 'Codex could not list its models' };
+          return onReply(frame.result, handle);
+        }
+        return undefined;
+      },
+    });
+  }
+
+  function exchangeCodexModels(onPage, { includeHidden = false, ...launch } = {}) {
+    return exchangeCodex({ method: 'model/list', params: { limit: 100, includeHidden } }, onPage, launch);
+  }
+
+  async function probeCodex() {
+    const exchange = await exchangeCodexModels(parseCodexModels);
+    if (exchange.error) return failEntry(exchange.error);
+    if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
+      return failEntry('Codex did not return a model catalog');
+    }
+    return okEntry(exchange.models);
+  }
+
+  /** `command_operations.rs::model_metadata`: look up the task's model using its actual Codex configuration. */
+  async function checkCodexPreference(action, model = '', { cwd, connection } = {}) {
+    if (typeof model !== 'string' || Buffer.byteLength(model) > 200 || /\p{Cc}/u.test(model)) {
+      return { ok: false, error: 'Invalid Codex model.' };
+    }
+    const executable = connection?.executable ?? pathOfProbe('codex') ?? 'codex';
+    const cursors = new Set();
+    const exchange = await probing.run({ harness: 'codex', executable }, () => exchangeCodexModels((page, handle) => {
+      if (!Array.isArray(page?.data) || page.data.length > 100) return { error: 'Codex returned an invalid model catalog.' };
+      const entry = page.data.find((row) => !model || model === 'default'
+        ? row?.isDefault === true : row?.model === model || row?.id === model);
+      if (entry) return { entry };
+      const cursor = page.nextCursor;
+      if (typeof cursor === 'string' && cursor.length > 0 && Buffer.byteLength(cursor) <= 4096 && cursors.size < 3 && !cursors.has(cursor)) {
+        cursors.add(cursor);
+        handle.write(`${JSON.stringify({ id: 2, method: 'model/list', params: { limit: 100, includeHidden: true, cursor } })}\n`);
+        return undefined;
+      }
+      return { error: 'The selected model was not found in the current Codex catalog. Refresh models.' };
+    }, { command: executable, args: connection?.args, cwd, env: connection?.env, includeHidden: true }));
+    if (exchange.error) return { ok: false, error: exchange.error };
+    if (action === 'plan') {
+      const resolved = validModelId(exchange.entry?.model);
+      return resolved ? { ok: true, model: resolved } : { ok: false, error: 'Codex did not return the model identifier.' };
+    }
+    return codexFastTier(exchange.entry) ? { ok: true } : {
+      ok: false, error: 'Fast mode is not available for this model in the installed Codex catalog.',
+    };
+  }
+
+  /** `command_operations.rs::read_goal`: this app-server only inspects an existing thread. */
+  async function readSavedCodexGoal(threadId, { cwd, connection } = {}) {
+    if (typeof threadId !== 'string' || !threadId || Buffer.byteLength(threadId) > 200 || /\p{Cc}/u.test(threadId)) {
+      return { ok: false, error: 'Invalid Codex thread identifier.' };
+    }
+    const executable = connection?.executable ?? pathOfProbe('codex') ?? 'codex';
+    const exchange = await probing.run({ harness: 'codex', executable }, () => exchangeCodex(
+      { method: 'thread/goal/get', params: { threadId } },
+      (result) => {
+        try {
+          return { goal: result?.goal === null ? null : readGoalState(result?.goal, threadId) };
+        } catch {
+          return { error: 'Codex returned an invalid goal snapshot.' };
+        }
+      },
+      { command: executable, args: connection?.args, cwd, env: connection?.env },
+    ));
+    return exchange.error ? { ok: false, error: exchange.error } : { ok: true, goal: exchange.goal };
+  }
+
+  /* ------------------------------------------- plain-stdout / JSON probes */
+
+  /**
+   * Run a CLI that prints its catalog on stdout (Kimi, OpenCode). Bounded by
+   * the runner's timeout and byte cap; the error never carries stderr or argv.
+   */
+  async function runCommandStdout(command, args, { label, timeoutMs }) {
+    let result;
+    try {
+      result = await runCommand(command, args, { timeoutMs });
+    } catch {
+      return { error: `${label} failed` };
+    }
+    if (!result || typeof result !== 'object') return { error: `${label} failed` };
+    if (result.timedOut) return { error: `${label} timed out` };
+    const ok = typeof result.ok === 'boolean' ? result.ok : result.code === 0;
+    if (!ok) {
+      return {
+        error: typeof result.code === 'number'
+          ? `${label} exited with code ${result.code}`
+          : `${label} failed`,
+      };
+    }
+    const stdout = typeof result.stdout === 'string' ? result.stdout : '';
+    if (Buffer.byteLength(stdout, 'utf8') > MAX_BODY_BYTES) {
+      return { error: `${label} returned too much data` };
+    }
+    return { stdout };
+  }
+
+  async function probeKimi() {
+    const result = await runCommandStdout('kimi', ['provider', 'list', '--json'], {
+      label: 'Kimi model discovery',
+      timeoutMs: KIMI_TIMEOUT_MS,
+    });
+    if (result.error) return failEntry(result.error);
+    const parsed = parseKimiModels(result.stdout);
+    if (parsed.error) return failEntry(parsed.error);
+    return okEntry(parsed.models);
+  }
+
+  /* ------------------------------------------------------ Pi / omp probes */
+
+  /**
+   * Pi and omp speak JSON lines: Pi answers `get_available_models` straight
+   * away, omp first sends `ready` (optionally negotiating protocol v2, whose
+   * catalog then arrives as base64 `rpc_chunk` frames). Ported from
+   * `providers/pi.rs::models` and `Discovery::receive/reassemble`.
+   */
+  async function probePi(id) {
+    if (id !== 'omp') return probePiCatalog(id);
+
+    // omp can inspect its working directory before the RPC ready frame.
+    // Give it an empty child of the temp directory instead of scanning temp itself.
+    let cwd;
+    try {
+      cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-omp-discovery-'));
+    } catch {
+      return failEntry('Could not create a temporary folder for Oh My Pi model discovery.');
+    }
+    try {
+      return await probePiCatalog(id, { cwd });
+    } finally {
+      await fs.promises.rm(cwd, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+    }
+  }
+
+  async function probePiCatalog(id, spawnOptions) {
+    const omp = id === 'omp';
+    const label = omp ? 'Oh My Pi' : 'Pi';
+    const request = { type: 'get_available_models', id: 'pandacode-models' };
+    const args = omp
+      ? ['--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-rules', '--no-lsp', '--no-title']
+      : ['--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-mcp', '--no-context-files', '--offline'];
+    let asked = !omp;
+    let chunks = null;
+    const invalidChunk = () => ({ error: `${label} sent an invalid response chunk` });
+
+    const reassemble = (frame) => {
+      if (frame?.type !== 'rpc_chunk') {
+        if (chunks) return { error: `${label} interrupted a chunked response` };
+        return { frame };
+      }
+      const chunkId = typeof frame.chunkId === 'string' ? frame.chunkId : '';
+      const index = Number(frame.index);
+      const count = Number(frame.count);
+      const length = Number(frame.byteLength);
+      if (chunkId.length === 0
+        || !Number.isInteger(index) || !Number.isInteger(count) || !Number.isInteger(length)
+        || index < 0 || count <= 0 || index >= count || length < 0 || length > MAX_REASSEMBLED_BYTES) {
+        return invalidChunk();
+      }
+      if (!chunks) {
+        if (index !== 0) return invalidChunk();
+        chunks = { id: chunkId, count, length, next: 0, bytes: Buffer.alloc(0) };
+      } else if (chunks.id !== chunkId || chunks.count !== count || chunks.length !== length || chunks.next !== index) {
+        return invalidChunk();
+      }
+      const data = typeof frame.data === 'string' ? Buffer.from(frame.data, 'base64') : null;
+      if (!data) return invalidChunk();
+      chunks.bytes = Buffer.concat([chunks.bytes, data]);
+      chunks.next += 1;
+      if (chunks.bytes.length > length) return invalidChunk();
+      if (chunks.next < chunks.count) return { frame: null };
+      const bytes = chunks.bytes;
+      chunks = null;
+      if (bytes.length !== length) return invalidChunk();
+      let parsed;
+      try {
+        parsed = JSON.parse(bytes.toString('utf8'));
+      } catch {
+        return invalidChunk();
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return invalidChunk();
+      return { frame: parsed };
+    };
+
+    const exchange = await runCliExchange(spawnProcess, omp ? 'omp' : 'pi', args, {
+      label: `${label} model discovery`,
+      timeoutMs: PI_TIMEOUT_MS,
+      maxBytes: LARGE_CATALOG_BYTES,
+      spawnOptions,
+      start: (handle) => {
+        if (asked) handle.write(jsonLine(request));
+      },
+      onFrame: (raw, handle) => {
+        const outcome = reassemble(raw);
+        if (outcome.error) return { error: outcome.error };
+        const frame = outcome.frame;
+        if (!frame || typeof frame !== 'object') return undefined;
+        const type = typeof frame.type === 'string' ? frame.type : '';
+        if (type === 'ready' && !asked) {
+          const versions = Array.isArray(frame.supportedProtocolVersions) ? frame.supportedProtocolVersions : [];
+          if (versions.includes(2)) {
+            handle.write(jsonLine({ type: 'negotiate_protocol', id: 'pandacode-protocol', protocolVersion: 2 }));
+            return undefined;
+          }
+          asked = true;
+          handle.write(jsonLine(request));
+          return undefined;
+        }
+        // A refused negotiation stays on v1; the catalog may still fit.
+        if (type === 'response' && frame.id === 'pandacode-protocol' && !asked) {
+          asked = true;
+          handle.write(jsonLine(request));
+          return undefined;
+        }
+        if (type === 'response' && frame.id === 'pandacode-models') {
+          if (frame.success !== true) {
+            return {
+              error: typeof frame.error === 'string' && frame.error.trim().length > 0
+                ? `${label} could not load models`
+                : `${label} could not load models. Check its login and configuration.`,
+            };
+          }
+          return parsePiModels(frame.data, omp ? OMP_SOURCE : PI_SOURCE, label);
+        }
+        return undefined;
+      },
+    });
+    if (exchange.error) return failEntry(exchange.error);
+    if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
+      return failEntry(`${label} did not return a model catalog`);
+    }
+    return okEntry(exchange.models);
+  }
+
+  /* ----------------------------------------------------------- Muse Code */
+
+  async function probeMuse() {
+    const exchange = await runCliExchange(spawnProcess, 'muse', ['serve', '--no-session-log'], {
+      label: 'Muse model discovery',
+      timeoutMs: MUSE_TIMEOUT_MS,
+      maxBytes: 4 * 1024 * 1024,
+      // A memory-only host: no session log and no sign-in prompt.
+      spawnOptions: { env: { MUSE_LOGIN: '0' } },
+      start: (handle) => {
+        handle.write(jsonLine({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            clientInfo: MUSE_CLIENT_INFO,
+            capabilities: { requestedCapabilities: ['sessionMcp'] },
+          },
+        }));
+      },
+      onFrame: (frame, handle) => {
+        if (!frame || typeof frame !== 'object') return undefined;
+        if (frame.method !== undefined && frame.id !== undefined) {
+          handle.write(jsonLine({
+            jsonrpc: '2.0',
+            id: frame.id,
+            error: { code: -32601, message: 'Model discovery does not execute requests' },
+          }));
+          return undefined;
+        }
+        if (frame.id === 1) {
+          if (frame.error) return { error: 'Muse refused model discovery' };
+          handle.write(jsonLine({ jsonrpc: '2.0', method: 'initialized' }));
+          handle.write(jsonLine({ jsonrpc: '2.0', id: 2, method: 'model/list', params: {} }));
+          return undefined;
+        }
+        if (frame.id === 2) {
+          if (frame.error) return { error: 'Muse could not list its models' };
+          return parseMuseModels(frame.result);
+        }
+        return undefined;
+      },
+    });
+    if (exchange.error) return failEntry(exchange.error);
+    if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
+      return failEntry('Muse did not return a model catalog');
+    }
+    return okEntry(exchange.models);
+  }
+
+  /* --------------------------------------------------------------- ZCode */
+
+  async function probeZcode() {
+    const workspace = os.tmpdir();
+    const exchange = await runCliExchange(spawnProcess, 'zcode', ['app-server'], {
+      label: 'ZCode model discovery',
+      timeoutMs: ZCODE_TIMEOUT_MS,
+      maxBytes: LARGE_CATALOG_BYTES,
+      start: (handle) => {
+        // Session metadata only: plan mode, no title generation, no prompt.
+        handle.write(jsonLine({
+          id: 1,
+          method: 'session/create',
+          params: {
+            workspace: { workspacePath: workspace, workspaceKey: workspace },
+            persistence: 'deferred',
+            mode: 'plan',
+            titleGenerationEnabled: false,
+          },
+        }));
+      },
+      onFrame: (frame, handle) => {
+        if (!frame || typeof frame !== 'object') return undefined;
+        if (frame.method !== undefined && frame.id !== undefined) {
+          // The server blocks on client requests; declining them unblocks it.
+          handle.write(jsonLine({ id: frame.id, error: { code: -32601, message: 'Method not found' } }));
+          return undefined;
+        }
+        if (frame.id !== 1) return undefined;
+        if (frame.error) return { error: 'ZCode could not open a discovery session' };
+        const sessionId = frame.result?.session?.sessionId;
+        if (typeof sessionId === 'string' && sessionId.length > 0 && sessionId.length <= 256) {
+          handle.write(jsonLine({ id: 2, method: 'session/close', params: { sessionId } }));
+        }
+        return parseZcodeModels(frame.result);
+      },
+    });
+    if (exchange.error) return failEntry(exchange.error);
+    if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
+      return failEntry('ZCode did not return a model catalog');
+    }
+    return okEntry(exchange.models);
+  }
+
+  /* ------------------------------------------------------------ ACP probes */
+
+  /** The installed executable's stem (`agy_acp_server.exe` → `agy_acp_server`). */
+  async function commandStem(name) {
+    let resolved;
+    try {
+      resolved = probing.getStore()?.executable || await resolveExecutable(name);
+    } catch {
+      return '';
+    }
+    if (typeof resolved !== 'string' || resolved.length === 0) return '';
+    const base = resolved.split(/[\\/]/).pop() ?? '';
+    return base.replace(/\.(exe|cmd|bat|ps1|com)$/i, '').toLowerCase();
+  }
+
+  /**
+   * The catalog argv of an ACP harness. Hermes serves ACP from `hermes acp` but
+   * `hermes-acp` takes no subcommand; Antigravity's standalone server takes no
+   * subcommand while its `agy` CLI serves ACP from `agy acp`.
+   */
+  async function acpArgv(spec) {
+    if (Array.isArray(spec.candidates)) {
+      for (const candidate of spec.candidates) {
+        const stem = await commandStem(candidate);
+        if (stem.length === 0) continue;
+        const argv = candidate === 'hermes-acp' || stem === 'hermes-acp'
+          ? []
+          : (stem === 'agy' ? ['acp'] : spec.args.slice());
+        return { command: candidate, args: argv };
+      }
+    }
+    return { command: spec.command, args: spec.args.slice() };
+  }
+
+  /** What a server said when it refused a request: its message, else its code (`acp.rs::rpc_error` keeps both). */
+  function refusal(error) {
+    const message = typeof error?.message === 'string' ? error.message.trim() : '';
+    return message.length > 0 ? `${message} (code: ${error?.code ?? '?'})` : `code: ${error?.code ?? '?'}`;
+  }
+
+  /**
+   * `initialize` → `session/new` on an ACP stdio server (PandaCode
+   * `acp.rs::inspect_with`). Only metadata is read: a server→client request is
+   * declined, and the session is never prompted. `session:false` stops after
+   * `initialize`, `authenticate:true` inserts a cached-sign-in `authenticate`.
+   */
+  async function acpExchange(command, args, {
+    label,
+    timeoutMs = ACP_TIMEOUT_MS,
+    session = true,
+    authenticate = false,
+    spawnOptions,
+  }) {
+    const sessionRequest = jsonLine({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'session/new',
+      params: { cwd: os.tmpdir(), mcpServers: [] },
+    });
+    let initialize = null;
+    return runCliExchange(spawnProcess, command, args, {
+      label,
+      timeoutMs,
+      spawnOptions,
+      start: (handle) => {
+        handle.write(jsonLine({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' },
+          },
+        }));
+      },
+      onFrame: (frame, handle) => {
+        if (!frame || typeof frame !== 'object') return undefined;
+        if (frame.method !== undefined && frame.id !== undefined) {
+          handle.write(jsonLine({
+            jsonrpc: '2.0',
+            id: frame.id,
+            error: { code: -32601, message: 'Model discovery does not execute requests' },
+          }));
+          return undefined;
+        }
+        if (frame.id === 1) {
+          // The server's own words ride along (`refusedBy`) for the caller that knows what they mean; they are never shown.
+          if (frame.error) return { error: `${label} refused the ACP handshake`, refusedBy: refusal(frame.error) };
+          if (frame.result?.protocolVersion !== 1) {
+            return { error: `${label} does not support ACP protocol v1` };
+          }
+          initialize = frame.result;
+          const method = authenticate ? cachedAuthMethod(frame.result) : '';
+          if (method.length > 0) {
+            handle.write(jsonLine({
+              jsonrpc: '2.0', id: 7, method: 'authenticate', params: { methodId: method },
+            }));
+            return undefined;
+          }
+          if (!session) return { initialize };
+          handle.write(sessionRequest);
+          return undefined;
+        }
+        if (frame.id === 7) {
+          if (frame.error) return { error: `${label} could not authenticate`, refusedBy: refusal(frame.error) };
+          if (!session) return { initialize };
+          handle.write(sessionRequest);
+          return undefined;
+        }
+        if (frame.id === 2) {
+          if (frame.error) {
+            return {
+              error: frame.error?.code === -32000
+                ? `${label} requires sign-in`
+                : `${label} could not open a session`,
+              refusedBy: refusal(frame.error),
+            };
+          }
+          const sessionId = frame.result?.sessionId;
+          if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 256) {
+            return { error: `${label} did not return a session ID` };
+          }
+          return { initialize, session: frame.result };
+        }
+        return undefined;
+      },
+    });
+  }
+
+  /** The picker catalog of one ACP agent, from its `session/new` metadata. */
+  function acpModelsFor(id, metadata) {
+    const models = acpModelRows(metadata, id, id);
+    if (id === 'cline') {
+      // `cline --thinking` accepts its own palette for every model.
+      for (const model of models) model.reasoningEfforts = effortRows(CLINE_EFFORTS);
+    }
+    return models;
+  }
+
+  /**
+   * The fixed probe environment of one ACP harness: kilo disables its
+   * auto-update, and Devin's `ACP_BACKEND` (set by Devin Desktop's own
+   * terminals) would make `devin acp` wait for a host that is not there.
+   * `given` is what the reference's `models()` adds for this one.
+   */
+  function spawnOptionsFor(spec, given = {}, extra = {}) {
+    const env = { ...(spec.env ?? {}), ...(given.env ?? {}) };
+    const options = {
+      ...(Object.keys(env).length > 0 ? { env } : {}),
+      ...(Array.isArray(spec.envRemove) ? { envRemove: [...spec.envRemove] } : {}),
+      ...extra,
+    };
+    return Object.keys(options).length > 0 ? options : undefined;
+  }
+
+  /** The keys saved in the hub that a launch may hand its process, as `harness-drivers.js` hands them to a run. */
+  function savedKeys() {
+    const saved = (name) => (typeof secrets?.source === 'function' && secrets.source(name) === 'saved' ? String(secrets.get?.(name) ?? '') : undefined);
+    return { deepseek: saved('DEEPSEEK_API_KEY'), commandcode: saved('COMMAND_CODE_API_KEY') };
+  }
+
+  /** `cline.rs::SIGN_IN` is the answer when the server refused because nobody is signed in (`cline.rs:375-386`). */
+  const CLINE_SIGN_IN = 'Cline is not signed in. Run `cline auth` in a terminal, then send again.';
+
+  /** An error with every value the launch marked as secret replaced (`commandcode.rs:75-83` `redact`). */
+  function redacted(error, values) {
+    let shown = String(error);
+    for (const value of values) {
+      if (typeof value === 'string' && value.length > 0) shown = shown.split(value).join('[redacted]');
+    }
+    return shown;
+  }
+
+  /* ------------------------------------------------------------------ Devin */
+
+  /** `devin.rs` `SIGN_IN`: what the picker says when discovery could not open a session for want of a sign-in. */
+  const DEVIN_SIGN_IN = 'Devin is not signed in. Run `devin auth login` in a terminal, then send again.';
+  /** `devin.rs`: discovery opens a few short sessions in parallel, two processes of four. */
+  const DEVIN_PROCESSES = 2;
+  const DEVIN_SESSIONS = 4;
+  /** `CLEANUP`: the moment the process is given to take the session deletions. */
+  const DEVIN_CLEANUP_MS = 2_000;
+
+  /**
+   * One discovery process (`devin.rs` `probe`): four empty sessions in a scratch
+   * folder (Devin rescans its workspace on each model switch, and the system
+   * temp folder can hold thousands of entries), each switching through its share
+   * of the models — the answer to a switch carries that model's own
+   * `thought_level` choices — and deleted afterwards so they never appear in
+   * `devin list`. `{ session, efforts }`, or `{ error, refusedBy }`.
+   */
+  async function devinProbe(command, args, { slice, slices, spawnOptions, cwd }) {
+    const NEW = 10;
+    const SET = 100;
+    const DELETE = 9000;
+    const sessions = [];
+    const efforts = new Map();
+    const pending = new Map();
+    let first = null;
+    let queues = [];
+    let next = SET;
+    let deleting = 0;
+    /** The next model of a lane's share (`devin.rs` `switch`). */
+    const switchModel = (handle, lane) => {
+      const model = queues[lane]?.shift();
+      if (model === undefined) return;
+      next += 1;
+      handle.write(jsonLine({
+        jsonrpc: '2.0', id: next, method: 'session/set_config_option',
+        params: { sessionId: sessions[lane], configId: 'model', value: model },
+      }));
+      pending.set(next, [lane, model]);
+    };
+    /** Every model asked for: the sessions go, and the catalog is ready while they are deleted. */
+    const release = (handle) => {
+      if (sessions.length < DEVIN_SESSIONS || pending.size > 0 || deleting > 0) return undefined;
+      for (let index = 0; index < sessions.length; index += 1) {
+        handle.write(jsonLine({ jsonrpc: '2.0', id: DELETE + index, method: 'session/delete', params: { sessionId: sessions[index] } }));
+      }
+      deleting = sessions.length;
+      return { linger: DEVIN_CLEANUP_MS, result: { session: first, efforts } };
+    };
+    return runCliExchange(spawnProcess, command, args, {
+      label: 'Devin model discovery',
+      timeoutMs: ACP_TIMEOUT_MS,
+      maxBytes: LARGE_CATALOG_BYTES,
+      spawnOptions,
+      start: (handle) => {
+        handle.write(jsonLine({
+          jsonrpc: '2.0', id: 1, method: 'initialize',
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' } },
+        }));
+      },
+      onFrame: (frame, handle) => {
+        if (!frame || typeof frame !== 'object') return undefined;
+        // Metadata discovery executes nothing: a request is declined, a notification ignored.
+        if (frame.method !== undefined) {
+          if (frame.id !== undefined) {
+            handle.write(jsonLine({ jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: 'Metadata discovery does not execute requests' } }));
+          }
+          return undefined;
+        }
+        const id = frame.id;
+        if (id === 1) {
+          if (frame.error) return { error: 'Devin model discovery refused the ACP handshake', refusedBy: refusal(frame.error) };
+          if (frame.result?.protocolVersion !== 1) return { error: 'This Devin version does not support ACP protocol v1. Update Devin.' };
+          for (let index = 0; index < DEVIN_SESSIONS; index += 1) {
+            handle.write(jsonLine({ jsonrpc: '2.0', id: NEW + index, method: 'session/new', params: { cwd, mcpServers: [] } }));
+          }
+          return undefined;
+        }
+        if (id >= NEW && id < NEW + DEVIN_SESSIONS) {
+          if (frame.error) return { error: 'Devin model discovery could not open a session', refusedBy: refusal(frame.error) };
+          const sessionId = frame.result?.sessionId;
+          if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 256) return { error: 'Devin did not return a session ID' };
+          sessions.push(sessionId);
+          if (first === null) first = frame.result;
+          if (sessions.length === DEVIN_SESSIONS) {
+            // This process's share of the models. Fusion pairs two models and takes
+            // about a second to switch to, while its efforts do not always match
+            // either's: it is listed without efforts, and a run keeps the effort
+            // Devin has saved for it.
+            const ids = acpChoices(acpOption(first, 'model') ?? {})
+              .map((choice) => validModelId(choice?.value))
+              .filter((model) => model.length > 0 && !model.startsWith('fusion-'))
+              .filter((_, index) => index % slices === slice);
+            queues = Array.from({ length: DEVIN_SESSIONS }, (_, lane) => ids.filter((_, index) => index % DEVIN_SESSIONS === lane));
+            for (let lane = 0; lane < DEVIN_SESSIONS; lane += 1) switchModel(handle, lane);
+          }
+          return release(handle);
+        }
+        if (id >= DELETE) {
+          deleting -= 1;
+          return deleting === 0 ? { session: first, efforts } : undefined;
+        }
+        const waited = pending.get(id);
+        if (waited === undefined) return undefined;
+        pending.delete(id);
+        const [lane, model] = waited;
+        // A model the account cannot switch to keeps its name without efforts.
+        if (frame.result !== undefined) efforts.set(model, acpOption(frame.result, 'thought_level') ?? null);
+        switchModel(handle, lane);
+        return release(handle);
+      },
+    });
+  }
+
+  /** `devin.rs` `models`: a few processes in parallel, and what each learned brought together. */
+  async function devinModels(command, args, { spec, given }) {
+    // An empty folder of discovery's own: Devin rescans its workspace on each model switch.
+    const scratch = path.join(os.tmpdir(), 'agent-hub-devin-discovery');
+    try {
+      fs.mkdirSync(scratch, { recursive: true });
+    } catch {
+      // A folder that is already there serves as well.
+    }
+    const spawnOptions = spawnOptionsFor(spec, given, { cwd: scratch });
+    const probes = await Promise.all(Array.from({ length: DEVIN_PROCESSES }, (_, slice) => devinProbe(command, args, {
+      slice, slices: DEVIN_PROCESSES, spawnOptions, cwd: scratch,
+    })));
+    const learned = probes.find((probe) => probe.session);
+    if (!learned) {
+      const failed = probes.find((probe) => probe.error) ?? {};
+      return { error: failed.error ?? 'Devin did not list its models.', refusedBy: failed.refusedBy };
+    }
+    const efforts = new Map();
+    for (const probe of probes) for (const [model, option] of probe.efforts ?? []) efforts.set(model, option);
+    return { session: learned.session, efforts };
+  }
+
+  /**
+   * `devin.rs` `catalog`: the picker from a `session/new` result and each model's
+   * own `thought_level` option, `null` when the model has none. The model Devin
+   * is set to supplies the levels it reported at creation, for want of a switch
+   * of its own.
+   */
+  function devinCatalog(session, efforts) {
+    const models = [defaultChoice('devin')];
+    models[0].description = "Use the model set in Devin (agent.model, or your plan's default)";
+    const option = acpOption(session, 'model');
+    if (!option) return models;
+    const createdAt = acpOption(session, 'thought_level') ?? null;
+    for (const choice of acpChoices(option)) {
+      const id = validModelId(choice?.value);
+      if (id.length === 0) continue;
+      const effort = efforts.get(id) ?? (id === option.currentValue ? createdAt : null);
+      const levels = effort === null ? [] : acpChoices(effort).slice(0, 16);
+      const reasoningEfforts = effort === null
+        ? []
+        : effortRows(levels.map((level) => level?.value), (value) => levels.find((level) => level?.value === value)?.description);
+      const defaultReasoningEffort = typeof effort?.currentValue === 'string' && reasoningEfforts.some((row) => row.id === effort.currentValue)
+        ? effort.currentValue
+        : null;
+      models.push({
+        id,
+        name: modelText(choice?.name, id, 160),
+        description: choice?._meta?.['cognition.ai/supportsImages'] === false ? 'Text only' : '',
+        source: 'devin',
+        reasoningEfforts,
+        defaultReasoningEffort,
+        contextWindow: null,
+      });
+    }
+    return models;
+  }
+
+  async function probeAcp(id) {
+    const spec = ACP_AGENTS[id];
+    if (!spec) return failEntry('no verified model source');
+    // What the reference gives the server before it asks for its models: Cline's
+    // stored sign-in (`cline.rs:372-374`), a key saved in the hub for DeepSeek or
+    // Command Code (`deepseek.rs:63-66`, `commandcode.rs:55-62`).
+    const baseEnv = id === 'cline' ? { ...env, ...environmentFor?.(id) } : env;
+    const given = acpDiscoveryEnvironment(id, { baseEnv, keys: savedKeys() });
+    if (given.error !== undefined) return failEntry(given.error);
+    const target = await acpArgv(spec);
+    const label = `${spec.label} model discovery`;
+    // Devin reports a model's reasoning levels only once that model is selected (`devin.rs` `models`).
+    const exchange = id === 'devin'
+      ? await devinModels(target.command, target.args, { spec, given })
+      : await acpExchange(target.command, target.args, {
+        label,
+        spawnOptions: spawnOptionsFor(spec, given),
+      });
+    if (exchange.error) {
+      // What the server said is read to name the cause, and never shown: it may
+      // carry a secret (`cline.rs:375-386` names Cline's sign-in that way).
+      let error = redacted(exchange.error, given.redact);
+      if (id === 'cline' && ['Authentication is required', 'Call authenticate', 'code: -32000'].some((part) => String(exchange.refusedBy ?? '').includes(part))) {
+        error = CLINE_SIGN_IN;
+      }
+      // `devin.rs` `session_error`: nobody is signed in.
+      if (id === 'devin' && String(exchange.refusedBy ?? '').includes('-32000')) error = DEVIN_SIGN_IN;
+      return failEntry(error);
+    }
+    if (!exchange.session) return failEntry(`${spec.label} did not open a session`);
+    return okEntry(id === 'devin' ? devinCatalog(exchange.session, exchange.efforts ?? new Map()) : acpModelsFor(id, exchange.session));
+  }
+
+  /* ------------------------------------------------------------- Grok Build */
+
+  async function probeGrok() {
+    const args = ['--no-auto-update', 'agent', 'stdio'];
+    const label = 'Grok model discovery';
+    const handshake = await acpExchange('grok', args, { label, session: false });
+    if (handshake.error) return failEntry(handshake.error);
+    const models = parseGrokModels(handshake.initialize?._meta?.modelState);
+    if (models.length > 1) return okEntry(models);
+    // No model state in `initialize`: open one authenticated metadata session.
+    const metadata = await acpExchange('grok', args, { label, authenticate: true });
+    if (metadata.error) return failEntry(metadata.error);
+    if (!metadata.session) return failEntry('Grok did not open a session');
+    return okEntry(acpModelsFor('grok', metadata.session));
+  }
+
+  async function probeAgent(id) {
+    const known = getAgent(id);
+    const key = known ? known.id : normalizeId(id);
+    const revision = agentRevisions.get(key);
+    // Each probe runs in its own context, so its processes know whose they are.
+    const executable = pathOfProbe(key);
+    const entry = await probing.run({ harness: key, executable }, () => probeHarness(key));
+    return { entry: executable ? { ...entry, launchPath: executable } : entry, revision };
+  }
+
+  async function probeHarness(key) {
+    if (key.length === 0) return failEntry('unknown agent');
+    if (key === 'opencode') return probeOpencode();
+    if (key === 'claude') return probeClaude();
+    if (key === 'codex') return probeCodex();
+    if (key === 'glm' || key === 'mimo') return okEntry(claudePlanModels(key));
+    if (key === 'kimi') return probeKimi();
+    if (key === 'pi' || key === 'omp') return probePi(key);
+    if (key === 'muse') return probeMuse();
+    if (key === 'zcode') return probeZcode();
+    if (key === 'grok') return probeGrok();
+    if (ACP_AGENTS[key]) return probeAcp(key);
+    return failEntry('no verified model source');
+  }
+
+  /* ------------------------------------------------------------------ api */
+
+  function invalidateAgents(ids) {
+    const section = readSection();
+    for (const id of ids) {
+      agentRevisions.set(id, (agentRevisions.get(id) ?? 0) + 1);
+      delete section.agents[id];
+    }
+    for (const row of providerRows()) {
+      if (ids.includes(providerSourceAgent(row))) delete section.providers[normalizeId(row.id)];
+    }
+    section.updatedAt = now();
+    persist(section);
+  }
+
+  function list() {
+    const section = readSection();
+    const providers = {};
+    for (const [id, entry] of Object.entries(section.providers)) providers[id] = cloneEntry(entry);
+    const agents = {};
+    for (const [id, entry] of Object.entries(section.agents)) agents[id] = cloneEntry(entry);
+    return { updatedAt: section.updatedAt, providers, agents };
+  }
+
+  async function discoverProvider(id, discoverOptions = {}) {
+    const force = Boolean(discoverOptions?.force);
+    const key = normalizeId(id);
+    if (key.length === 0) return failEntry('unknown provider');
+    const section = readSection();
+    const cached = section.providers[key];
+    if (!force && cacheFresh(cached)) return cloneEntry(cached);
+    const row = findProviderRow(key);
+    if (!row) return failEntry('unknown provider');
+    const agent = providerSourceAgent(row);
+    const revision = agentRevisions.get(agent);
+    const entry = await probeProvider(row);
+    if (revision !== agentRevisions.get(agent)) {
+      const current = readSection().providers[key];
+      return current ? cloneEntry(current) : failEntry('The CLI launch settings changed while its models were loading. Refresh to try again.');
+    }
+    return saveEntry('providers', key, entry);
+  }
+
+  async function discoverAgent(id, discoverOptions = {}) {
+    const force = Boolean(discoverOptions?.force);
+    const known = getAgent(id);
+    const key = known ? known.id : normalizeId(id);
+    if (key.length === 0) return failEntry('unknown agent');
+    const section = readSection();
+    const cached = section.agents[key];
+    if (!force && agentCacheFresh(cached, key)) return cloneEntry(cached);
+    const { entry, revision } = await probeAgent(key);
+    if (revision !== agentRevisions.get(key)) {
+      const current = readSection().agents[key];
+      return current ? cloneEntry(current) : failEntry('The CLI launch settings changed while its models were loading. Refresh to try again.');
+    }
+    return saveEntry('agents', key, entry);
+  }
+
+  async function discoverAll(discoverOptions = {}) {
+    const force = Boolean(discoverOptions?.force);
+    const section = readSection();
+    const jobs = [];
+    const seen = new Set();
+
+    for (const row of providerRows()) {
+      const key = normalizeId(row?.id);
+      if (key.length === 0 || seen.has(`p:${key}`)) continue;
+      seen.add(`p:${key}`);
+      if (!force && cacheFresh(section.providers[key])) continue;
+      jobs.push(async () => {
+        const agent = providerSourceAgent(row);
+        const revision = agentRevisions.get(agent);
+        const entry = await probeProvider(row);
+        return { kind: 'providers', key, entry, agent, revision };
+      });
+    }
+    for (const row of CATALOG) {
+      const key = row.id;
+      if (seen.has(`a:${key}`)) continue;
+      seen.add(`a:${key}`);
+      if (!force && agentCacheFresh(section.agents[key], key)) continue;
+      jobs.push(() => probeAgent(key).then((probe) => ({ kind: 'agents', key, ...probe })));
+    }
+
+    if (jobs.length === 0) return list();
+    // Most agents now need their own process; keep the whole pass to a small,
+    // fixed number of concurrent CLI probes.
+    const results = await mapLimit(jobs, DISCOVERY_CONCURRENCY, (job) => job());
+    const next = readSection();
+    for (const { kind, key, entry, agent, revision } of results) {
+      if (revision !== agentRevisions.get(kind === 'agents' ? key : agent)) continue;
+      next[kind][key] = retainLastGood(next[kind][key], entry);
+    }
+    next.updatedAt = now();
+    persist(next);
+    return list();
+  }
+
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal };
+}

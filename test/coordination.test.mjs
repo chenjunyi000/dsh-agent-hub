@@ -1,0 +1,377 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createCoordination } from '../src/coordination.js';
+
+/** Map-backed fake store: deep clones in and out, no disk. */
+function makeStore(initial = {}, { workers = ['worker-aaaaaaaa'] } = {}) {
+  const sections = new Map(Object.entries(structuredClone(initial)));
+  const updateCalls = [];
+  const known = new Map(workers.map((id) => [id, { id, status: 'idle' }]));
+  return {
+    sections,
+    updateCalls,
+    getSection(name) {
+      return sections.has(name) ? structuredClone(sections.get(name)) : undefined;
+    },
+    setSection(name, value) {
+      sections.set(name, structuredClone(value));
+      return structuredClone(value);
+    },
+    updateWorker(id, patch) {
+      updateCalls.push({ id, patch: structuredClone(patch) });
+      if (!known.has(id)) return null;
+      const next = { ...known.get(id), ...structuredClone(patch) };
+      known.set(id, next);
+      return structuredClone(next);
+    },
+  };
+}
+
+/** A store without the generic section methods (old store.js shape). */
+function makeBareStore() {
+  return { updateWorker: () => ({ id: 'worker-aaaaaaaa' }) };
+}
+
+function makeClock(start = 1_700_000_000_000) {
+  let value = start;
+  return {
+    now: () => value,
+    set(next) {
+      value = next;
+      return value;
+    },
+    advance(ms = 1_000) {
+      value += ms;
+      return value;
+    },
+  };
+}
+
+test('urgent keyed notices persist before delivery, deduplicate across reloads, and rate limit per recipient', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+  const worker = 'worker-aaaaaaaa';
+  const other = 'worker-bbbbbbbb';
+  const scope = 'session:lead';
+  const receipts = [];
+  const deliver = (message, preview, acknowledge) => {
+    assert.ok(store.getSection('teamMessages').some(({ id }) => id === message.id));
+    receipts.push({ preview, acknowledge });
+    return message.to === worker;
+  };
+  const request = { from: 'architect', to: 'all', key: 'review', text: 'Stop edits until the check completes', urgent: true };
+  const first = coord.sendTracked(request, { scope, recipients: [worker, other], deliver });
+  assert.deepEqual(first.delivery, { [worker]: 'sent', [other]: 'mailbox' });
+  assert.equal(coord.digest(worker).unread, 1);
+  receipts[0].acknowledge();
+  assert.equal(coord.digest(worker).unread, 0);
+  assert.equal(coord.digest(other).unread, 1);
+  const throttled = coord.sendTracked({ ...request, key: 'again', to: worker }, { scope, deliver });
+  assert.deepEqual(throttled.delivery, { [worker]: 'mailbox' });
+  assert.equal(receipts.length, 2);
+  assert.match(coord.unreadBrief(worker, scope), /1 unread/);
+  assert.equal(coord.unreadBrief(worker, 'session:foreign'), '');
+  const reopened = createCoordination({ store, now: clock.now });
+  assert.deepEqual(reopened.sendTracked(request, { scope, recipients: [], deliver }).messageIds, first.messageIds);
+  assert.equal(receipts.length, 2);
+  assert.throws(() => reopened.sendTracked({ ...request, text: 'changed' }, { scope, deliver }), /different arguments/);
+  clock.advance(60_000);
+  const cut = coord.sendTracked({ ...request, to: worker, text: '中'.repeat(2000), key: 'large' }, { scope, deliver });
+  assert.equal(cut.delivery[worker], 'sent');
+  assert.equal(receipts.at(-1).acknowledge, undefined);
+  assert.doesNotMatch(receipts.at(-1).preview, /�/);
+  assert.match(receipts.at(-1).preview, /mailbox for the rest/);
+});
+
+test('notes: set, get, list and delete round-trip through the store', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+
+  const note = coord.setNote('build', 'Windows first');
+  assert.deepEqual(note, { key: 'build', value: 'Windows first', updatedAt: clock.now() });
+  assert.deepEqual(coord.getNote('build'), note);
+  assert.deepEqual(store.getSection('teamNotes'), [note]);
+
+  clock.advance();
+  const second = coord.setNote('tests', 'node --test only');
+  assert.equal(coord.listNotes().length, 2);
+  assert.deepEqual(coord.listNotes().map((entry) => entry.key), ['tests', 'build']);
+  assert.equal(second.updatedAt, clock.now());
+
+  assert.equal(coord.deleteNote('build'), true);
+  assert.equal(coord.deleteNote('build'), false);
+  assert.equal(coord.getNote('build'), null);
+  assert.deepEqual(coord.listNotes().map((entry) => entry.key), ['tests']);
+});
+
+test('notes: an empty or whitespace value deletes and returns null', () => {
+  const store = makeStore();
+  const coord = createCoordination({ store, now: makeClock().now });
+
+  coord.setNote('deploy', 'ask first');
+  assert.equal(coord.setNote('deploy', '   '), null);
+  assert.equal(coord.getNote('deploy'), null);
+  assert.equal(coord.setNote('deploy', ''), null);
+  assert.deepEqual(store.getSection('teamNotes'), []);
+});
+
+test('notes: key and value limits are enforced', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  assert.throws(() => coord.setNote('', 'x'), /note key/);
+  assert.throws(() => coord.setNote('   ', 'x'), /note key/);
+  assert.throws(() => coord.setNote('k'.repeat(81), 'x'), /at most 80/);
+  assert.throws(() => coord.setNote('ok', 'v'.repeat(8_001)), /at most 8000/);
+  assert.equal(coord.setNote('k'.repeat(80), 'v'.repeat(8_000)).key.length, 80);
+  assert.equal(coord.getNote('k'.repeat(80)).value.length, 8_000);
+});
+
+test('notes: the section is capped at 100 entries, oldest update evicted', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+
+  for (let index = 0; index < 105; index += 1) {
+    coord.setNote(`key-${index}`, `value ${index}`);
+    clock.advance(10);
+  }
+
+  const notes = store.getSection('teamNotes');
+  assert.equal(notes.length, 100);
+  assert.equal(notes.some((note) => note.key === 'key-0'), false);
+  assert.equal(coord.getNote('key-4'), null);
+  assert.equal(coord.getNote('key-5').value, 'value 5');
+  assert.equal(coord.listNotes().length, 100);
+  assert.equal(coord.listNotes()[0].key, 'key-104');
+});
+
+test('a store without section methods is tolerated: empty lists, writes rejected', () => {
+  const coord = createCoordination({ store: makeBareStore(), now: makeClock().now });
+
+  assert.deepEqual(coord.listNotes(), []);
+  assert.deepEqual(coord.listMessages(), []);
+  assert.deepEqual(coord.readMailbox({ agent: 'worker-aaaaaaaa' }), { messages: [], cursor: 0, unread: 0 });
+  assert.throws(() => coord.setNote('note', 'value'), /setSection/);
+});
+
+test('messages: send stores a normalized record addressed to a worker', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+
+  const message = coord.send({ from: 'architect', to: 'worker-aaaaaaaa', text: 'start with tests' });
+  assert.match(message.id, /^msg-[0-9a-f]{8}$/);
+  assert.equal(message.from, 'architect');
+  assert.equal(message.to, 'worker-aaaaaaaa');
+  assert.equal(message.text, 'start with tests');
+  assert.equal(message.at, clock.now());
+  assert.deepEqual(message.readBy, []);
+  assert.equal(message.replyTo, null);
+
+  // Returned values are clones and the store holds exactly one record.
+  message.readBy.push('tampered');
+  assert.deepEqual(store.getSection('teamMessages')[0].readBy, []);
+  assert.equal(store.getSection('teamMessages').length, 1);
+
+  const reply = coord.send({ from: 'worker-aaaaaaaa', to: 'architect', text: 'done', replyTo: message.id });
+  assert.equal(reply.replyTo, message.id);
+  assert.equal(coord.listMessages()[0].id, reply.id);
+});
+
+test('messages: every documented address is accepted', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  for (const to of ['architect', 'user', 'all', 'worker-abc', 'worker-b23312c0-9b2f-4982-992d', 'b23312c0-9b2f-4982-992d-bf3ad694c152']) {
+    assert.equal(coord.send({ from: 'architect', to, text: 'hi' }).to, to);
+  }
+});
+
+test('messages: validation rejects bad from/to/text/replyTo', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  assert.throws(() => coord.send({ from: '', to: 'user', text: 'x' }), /from/);
+  assert.throws(() => coord.send({ from: 'a'.repeat(81), to: 'user', text: 'x' }), /at most 80/);
+  assert.throws(() => coord.send({ from: 'architect', to: '', text: 'x' }), /to/);
+  assert.throws(() => coord.send({ from: 'architect', to: 'nobody', text: 'x' }), /to must be/);
+  assert.throws(() => coord.send({ from: 'architect', to: 'worker-', text: 'x' }), /to/);
+  assert.throws(() => coord.send({ from: 'architect', to: 'user', text: '   ' }), /message text/);
+  assert.throws(() => coord.send({ from: 'architect', to: 'user', text: 'x'.repeat(4_001) }), /at most 4000/);
+  assert.throws(() => coord.send({ from: 'architect', to: 'user', text: 'x', replyTo: 'r'.repeat(81) }), /replyTo/);
+  assert.equal(coord.listMessages().length, 0);
+});
+
+test('messages: listMessages filters by recipient, newest first, honours limit', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+
+  coord.send({ from: 'architect', to: 'worker-aaaaaaaa', text: 'one' });
+  clock.advance();
+  coord.send({ from: 'architect', to: 'user', text: 'two' });
+  clock.advance();
+  coord.send({ from: 'architect', to: 'worker-aaaaaaaa', text: 'three' });
+
+  assert.deepEqual(coord.listMessages().map((message) => message.text), ['three', 'two', 'one']);
+  assert.deepEqual(coord.listMessages({ to: 'worker-aaaaaaaa' }).map((message) => message.text), ['three', 'one']);
+  assert.deepEqual(coord.listMessages({ to: 'all' }), []);
+  assert.deepEqual(coord.listMessages({ to: 'worker-aaaaaaaa', limit: 1 }).map((message) => message.text), ['three']);
+  assert.equal(coord.listMessages({ limit: 'oops' }).length, 3);
+});
+
+test('mailbox: delivers direct and broadcast messages, marks readBy, reports unread', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+  const worker = 'worker-aaaaaaaa';
+
+  const direct = coord.send({ from: 'architect', to: worker, text: 'task a' });
+  clock.advance();
+  const broadcast = coord.send({ from: 'architect', to: 'all', text: 'standup' });
+  clock.advance();
+  coord.send({ from: 'architect', to: 'user', text: 'not for you' });
+
+  assert.deepEqual(coord.digest(worker).latest.id, broadcast.id);
+  assert.equal(coord.digest(worker).unread, 1);
+
+  const first = coord.readMailbox({ agent: worker });
+  assert.deepEqual(first.messages.map((message) => message.id), [broadcast.id, direct.id]);
+  assert.equal(first.cursor, broadcast.at);
+  assert.equal(first.unread, 0);
+  assert.deepEqual(first.messages.find((message) => message.id === broadcast.id).readBy, [worker]);
+
+  const stored = store.getSection('teamMessages');
+  assert.deepEqual(stored.find((message) => message.id === direct.id).readBy, [worker]);
+  assert.deepEqual(stored.find((message) => message.id === broadcast.id).readBy, [worker]);
+  assert.deepEqual(stored.find((message) => message.to === 'user').readBy, []);
+
+  // Nothing new after the cursor.
+  assert.deepEqual(coord.readMailbox({ agent: worker, cursor: first.cursor }), {
+    messages: [],
+    cursor: first.cursor,
+    unread: 0,
+  });
+
+  // readBy is idempotent.
+  coord.readMailbox({ agent: worker });
+  const again = store.getSection('teamMessages').find((message) => message.id === direct.id);
+  assert.deepEqual(again.readBy, [worker]);
+});
+
+test('mailbox: cursor paging never skips older messages and keeps unread honest', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+  const worker = 'worker-aaaaaaaa';
+
+  const sent = [];
+  for (const text of ['m1', 'm2', 'm3']) {
+    sent.push(coord.send({ from: 'architect', to: worker, text }));
+    clock.advance();
+  }
+
+  const page1 = coord.readMailbox({ agent: worker, limit: 2 });
+  assert.deepEqual(page1.messages.map((message) => message.text), ['m2', 'm1']);
+  assert.equal(page1.cursor, sent[1].at);
+  assert.equal(page1.unread, 1);
+
+  const page2 = coord.readMailbox({ agent: worker, cursor: page1.cursor, limit: 2 });
+  assert.deepEqual(page2.messages.map((message) => message.text), ['m3']);
+  assert.equal(page2.cursor, sent[2].at);
+  assert.equal(page2.unread, 0);
+
+  const rested = coord.readMailbox({ agent: worker, cursor: page2.cursor });
+  assert.deepEqual(rested.messages, []);
+  assert.equal(rested.cursor, sent[2].at);
+});
+
+test('mailbox: broadcasts reach every agent but do not inflate unread', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  coord.send({ from: 'architect', to: 'all', text: 'hello team' });
+  const box = coord.readMailbox({ agent: 'user' });
+  assert.equal(box.messages.length, 1);
+  assert.deepEqual(box.messages[0].readBy, ['user']);
+  assert.equal(box.unread, 0);
+  assert.equal(coord.digest('user').latest.text, 'hello team');
+  assert.equal(coord.digest('user').unread, 0);
+  assert.equal(coord.digest('worker-aaaaaaaa').unread, 0);
+});
+
+test('mailbox: a cursor beyond every message returns nothing', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  coord.send({ from: 'architect', to: 'user', text: 'old' });
+  const box = coord.readMailbox({ agent: 'user', cursor: 9_999_999_999_999 });
+  assert.deepEqual(box.messages, []);
+  assert.equal(box.cursor, 9_999_999_999_999);
+});
+
+test('mailbox and digest require an agent', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  assert.throws(() => coord.readMailbox({}), /agent/);
+  assert.throws(() => coord.readMailbox({ agent: '  ' }), /agent/);
+  assert.throws(() => coord.digest(''), /agent/);
+});
+
+test('digest: empty mailbox has no latest', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  assert.deepEqual(coord.digest('worker-aaaaaaaa'), { unread: 0, latest: null });
+});
+
+test('messages: the section is capped at 200 entries, oldest dropped', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+
+  for (let index = 0; index < 205; index += 1) {
+    coord.send({ from: 'architect', to: 'user', text: `m${index}` });
+    clock.advance(10);
+  }
+
+  const stored = store.getSection('teamMessages');
+  assert.equal(stored.length, 200);
+  assert.equal(stored[0].text, 'm5');
+  assert.equal(stored[stored.length - 1].text, 'm204');
+  assert.equal(coord.listMessages({ to: 'user', limit: 200 })[0].text, 'm204');
+});
+
+test('checkpoint: stores summary/next/blocker on the worker with a timestamp', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+
+  const record = coord.checkpoint('worker-aaaaaaaa', {
+    summary: 'module done',
+    next: 'run tests',
+    blocker: 'none',
+  });
+  assert.deepEqual(record, { summary: 'module done', next: 'run tests', blocker: 'none', at: clock.now() });
+  assert.equal(store.updateCalls.length, 1);
+  assert.equal(store.updateCalls[0].id, 'worker-aaaaaaaa');
+  assert.deepEqual(store.updateCalls[0].patch, { checkpoint: record });
+
+  const bare = coord.checkpoint('worker-aaaaaaaa', { summary: 'only summary' });
+  assert.deepEqual(bare, { summary: 'only summary', next: '', blocker: null, at: clock.now() });
+});
+
+test('checkpoint: unknown worker and bad input throw', () => {
+  const store = makeStore();
+  const coord = createCoordination({ store, now: makeClock().now });
+
+  assert.throws(() => coord.checkpoint('worker-missing', { summary: 'x' }), /unknown worker/);
+  assert.throws(() => coord.checkpoint('', { summary: 'x' }), /workerId/);
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', {}), /summary/);
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', { summary: 'x'.repeat(4_001) }), /at most 4000/);
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', { summary: 'x', next: 'y'.repeat(2_001) }), /at most 2000/);
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', { summary: 'x', blocker: 'z'.repeat(1_001) }), /at most 1000/);
+  assert.equal(coord.checkpoint('worker-aaaaaaaa', { summary: 'x', next: 'y'.repeat(2_000), blocker: 'b'.repeat(1_000) }).next.length, 2_000);
+});
+
+test('createCoordination requires a store', () => {
+  assert.throws(() => createCoordination(), /requires a store/);
+  assert.throws(() => createCoordination({}), /requires a store/);
+});

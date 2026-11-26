@@ -1,0 +1,307 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStore, defaultProfile, defaultState, normalizeProfile } from '../src/store.js';
+
+function tempFile() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-store-'));
+  return path.join(dir, 'state.json');
+}
+
+function sampleProfile(id = 'default') {
+  return {
+    ...defaultProfile(1000),
+    id,
+    name: 'Test setup',
+    workers: [
+      { id: 'worker-1', name: 'Builder', provider: 'claude', model: 'default', enabled: true },
+      { id: 'worker-2', name: 'Reviewer', provider: 'codex', model: 'gpt-5.4', enabled: true },
+    ],
+    leadGuidance: 'Only review, do not edit.',
+    maxParallel: 2,
+  };
+}
+
+test('a missing state file starts from defaults', () => {
+  const store = createStore({ file: tempFile(), now: () => 100 });
+  const state = store.get();
+  assert.equal(state.version, 1);
+  assert.equal(state.defaults.agent, 'claude');
+  assert.equal(state.profiles.length, 1);
+  assert.equal(state.activeProfileId, 'default');
+  assert.equal(state.runs.length, 0);
+  assert.equal(store.activeProfile().id, 'default');
+});
+
+test('setDefaults validates and persists', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 100 });
+  const defaults = store.setDefaults({ agent: 'codex', model: 'gpt-5.4', checkAfterEachRound: true });
+  assert.equal(defaults.agent, 'codex');
+  assert.equal(defaults.model, 'gpt-5.4');
+  assert.equal(defaults.checkAfterEachRound, true);
+  assert.equal(defaults.classicTeamSetup, false, 'classic team setup defaults to off');
+
+  const reloaded = createStore({ file, now: () => 200 });
+  assert.equal(reloaded.get().defaults.agent, 'codex');
+  assert.equal(reloaded.get().defaults.model, 'gpt-5.4');
+  assert.throws(() => store.setDefaults({ agent: 'not-real' }), /default agent is not runnable/);
+});
+
+test('classicTeamSetup is a boolean default and survives a reload', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 100 });
+  assert.equal(store.get().defaults.classicTeamSetup, false);
+  assert.equal(defaultState(5).defaults.classicTeamSetup, false);
+
+  const turnedOn = store.setDefaults({ classicTeamSetup: true });
+  assert.equal(turnedOn.classicTeamSetup, true);
+  assert.equal(turnedOn.agent, 'claude', 'one patch field leaves the rest alone');
+
+  const reloaded = createStore({ file, now: () => 200 });
+  assert.equal(reloaded.get().defaults.classicTeamSetup, true);
+
+  const coerced = store.setDefaults({ classicTeamSetup: 'yes' });
+  assert.equal(typeof coerced.classicTeamSetup, 'boolean');
+  assert.equal(coerced.classicTeamSetup, false, 'non-boolean input is normalized to a boolean, not stored as-is');
+  assert.equal(store.setDefaults({ classicTeamSetup: null }).classicTeamSetup, false);
+});
+
+test('defaults.effort is null, normalized and persisted', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 100 });
+  assert.equal(store.get().defaults.effort, null, 'no effort means let the CLI decide');
+  assert.equal(defaultState(5).defaults.effort, null);
+
+  assert.equal(store.setDefaults({ effort: ' high ' }).effort, 'high');
+  assert.equal(store.setDefaults({}).effort, 'high', 'a patch without effort keeps the stored one');
+
+  const reloaded = createStore({ file, now: () => 200 });
+  assert.equal(reloaded.get().defaults.effort, 'high');
+
+  for (const value of ['turbo', 'highest', '', '   ', 3, {}, ['low'], true]) {
+    assert.equal(store.setDefaults({ effort: value }).effort, null, JSON.stringify(value));
+  }
+  assert.equal(store.setDefaults({ effort: null }).effort, null);
+
+  for (const level of ['low', 'medium', 'high', 'xhigh', 'max']) {
+    assert.equal(store.setDefaults({ effort: level }).effort, level);
+  }
+  assert.equal(createStore({ file, now: () => 300 }).get().defaults.effort, 'max');
+});
+
+test('worker records carry an optional normalized effort', () => {
+  const store = createStore({ file: tempFile(), now: () => 100 });
+  const base = {
+    id: 'worker-a',
+    name: 'Builder',
+    agent: 'claude',
+    model: 'default',
+    status: 'idle',
+  };
+  assert.equal(store.upsertWorker(base).effort, null);
+  assert.equal(store.upsertWorker({ ...base, id: 'worker-b', effort: '  XHIGH ' }).effort, 'xhigh');
+  assert.equal(store.upsertWorker({ ...base, id: 'worker-c', effort: 'turbo' }).effort, null);
+  assert.equal(store.getWorker('worker-b').effort, 'xhigh', 'persisted, not just returned');
+  assert.equal(store.updateWorker('worker-b', { effort: 'medium' }).effort, 'medium');
+  assert.equal(store.updateWorker('worker-b', { effort: 'nope' }).effort, null);
+  assert.equal(store.getWorker('worker-b').effort, null);
+  assert.equal(store.listWorkers(10).find((row) => row.id === 'worker-c').effort, null);
+});
+
+test('session architect keeps optional agent, model and effort metadata', () => {
+  const base = sampleProfile();
+  const kept = normalizeProfile({
+    ...base,
+    architect: { mode: 'session', agent: 'codex', model: 'gpt-5.4', effort: ' high ' },
+  });
+  assert.deepEqual(kept.architect, { mode: 'session', agent: 'codex', providerId: null, model: 'gpt-5.4', effort: 'high' });
+
+  const blank = normalizeProfile({ ...base, architect: { mode: 'session' } });
+  assert.deepEqual(blank.architect, { mode: 'session', agent: null, providerId: null, model: null, effort: null });
+  assert.deepEqual(normalizeProfile({ ...base, architect: { mode: 'session', model: '   ' } }).architect.model, null);
+
+  const unknown = normalizeProfile({
+    ...base,
+    architect: { mode: 'session', agent: 'not-real', model: 'gpt-5.4' },
+  });
+  assert.equal(unknown.architect.agent, null, 'an unknown agent becomes null instead of throwing');
+  assert.equal(unknown.architect.model, 'gpt-5.4', 'metadata survives an unusable agent');
+
+  const detectOnly = normalizeProfile({ ...base, architect: { mode: 'session', agent: 'kimi' } });
+  assert.equal(detectOnly.architect.agent, 'kimi', 'session mode needs no runnable adapter');
+
+  const cli = normalizeProfile({ ...base, architect: { mode: 'cli', agent: 'claude', model: 'default', effort: 'low' } });
+  assert.deepEqual(cli.architect, { mode: 'cli', agent: 'claude', providerId: null, model: 'default', effort: 'low' });
+  assert.throws(() => normalizeProfile({ ...base, architect: { mode: 'cli', agent: 'harbor' } }), /not runnable/);
+  // A harness whose turn runs through a protocol driver may lead (the reference's `HARNESSES`).
+  assert.equal(normalizeProfile({ ...base, architect: { mode: 'cli', agent: 'kimi' } }).architect.agent, 'kimi');
+  assert.throws(() => normalizeProfile({ ...base, architect: { mode: 'cli' } }), /not runnable/);
+});
+
+test('saveProfiles normalizes, activates and survives a reload', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 100 });
+  const state = store.saveProfiles([
+    sampleProfile('default'),
+    { ...sampleProfile('review'), name: 'Review team', workers: [{ name: 'Reviewer', provider: 'codex', model: 'default' }] },
+  ], 'review');
+  assert.equal(state.profiles.length, 2);
+  assert.equal(state.activeProfileId, 'review');
+  assert.equal(state.profiles[0].workers[0].provider, 'claude');
+  assert.equal(state.profiles[1].workers[0].name, 'Reviewer');
+
+  const reloaded = createStore({ file, now: () => 200 });
+  assert.equal(reloaded.get().profiles.length, 2);
+  assert.equal(reloaded.activeProfile().name, 'Review team');
+  assert.throws(() => store.saveProfiles([], 'x'), /at least one/);
+});
+
+test('normalizeProfile rejects unknown or detect-only workers and caps fields', () => {
+  const base = sampleProfile();
+  assert.throws(() => normalizeProfile({ ...base, workers: [{ provider: 'not-real' }] }), /unknown agent/);
+  assert.throws(() => normalizeProfile({ ...base, workers: [{ provider: 'harbor' }] }), /cannot run as a worker/);
+  assert.deepEqual(normalizeProfile({ ...base, workers: [{ provider: 'kimi' }] }).workers.map((worker) => worker.provider), ['kimi']);
+  assert.throws(() => normalizeProfile({ ...base, workers: Array.from({ length: 25 }, () => ({ provider: 'claude' })) }), /at most 24/);
+  const normalized = normalizeProfile({
+    ...base,
+    id: undefined,
+    workers: [],
+    leadGuidance: '   ',
+  }, 500);
+  assert.equal(normalized.leadGuidance, '');
+  assert.equal(normalized.updatedAt, 1000);
+  assert.ok(normalized.id.startsWith('profile-'));
+});
+
+test('profile workers carry an optional normalized effort', () => {
+  const base = sampleProfile();
+  const normalized = normalizeProfile({
+    ...base,
+    workers: [
+      { provider: 'claude', model: 'default', effort: '  XHIGH ' },
+      { provider: 'codex', model: 'gpt-5.4', effort: 'turbo' },
+    ],
+  }, 500);
+  assert.equal(normalized.workers[0].effort, 'xhigh');
+  assert.equal(normalized.workers[1].effort, null);
+  const reloaded = normalizeProfile(JSON.parse(JSON.stringify(normalized)), 500);
+  assert.equal(reloaded.workers[0].effort, 'xhigh', 'effort survives a profile round trip');
+});
+
+test('profiles can be upserted, activated and deleted', () => {
+  const store = createStore({ file: tempFile(), now: () => 100 });
+  store.saveProfiles([sampleProfile()], 'default');
+  const next = store.upsertProfile({ ...sampleProfile('extra'), name: 'Extra' });
+  assert.equal(next.id, 'extra');
+  assert.equal(store.get().activeProfileId, 'extra');
+  store.activateProfile('default');
+  assert.equal(store.activeProfile().id, 'default');
+  const afterDelete = store.deleteProfile('extra');
+  assert.equal(afterDelete.profiles.length, 1);
+  assert.throws(() => store.deleteProfile('default'), /last team profile/);
+});
+
+test('runs are recorded, updated, listed and persist', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 100 });
+  const run = store.recordRun({ id: 'run-1', agent: 'claude', promptPreview: 'hello', status: 'running' });
+  assert.equal(run.id, 'run-1');
+  assert.equal(store.listRuns(10)[0].status, 'running');
+  store.updateRun('run-1', { status: 'done', outputPreview: 'ok' });
+  assert.equal(store.listRuns(10)[0].status, 'done');
+  assert.equal(store.updateRun('missing', { status: 'done' }), null);
+
+  const reloaded = createStore({ file, now: () => 200 });
+  assert.equal(reloaded.listRuns(10)[0].outputPreview, 'ok');
+});
+
+test('a corrupt file is backed up and replaced by defaults', () => {
+  const file = tempFile();
+  fs.writeFileSync(file, '{not json', 'utf8');
+  const store = createStore({ file, now: () => 100 });
+  assert.equal(store.get().defaults.agent, 'claude');
+  const backups = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith('state.json.bad-'));
+  assert.equal(backups.length, 1);
+});
+
+test('defaultState and stats expose the expected shape', () => {
+  const store = createStore({ file: tempFile(), now: () => 100 });
+  const stats = store.stats();
+  assert.equal(stats.profiles, 1);
+  assert.equal(stats.workers, 2);
+  assert.equal(stats.catalog, 20);
+  assert.ok(stats.runnable >= 7);
+  assert.equal(defaultState(5).runs.length, 0);
+});
+
+test('defaults.providerId is null for legacy states, validated and persisted', () => {
+  const file = tempFile();
+  fs.writeFileSync(file, JSON.stringify({ version: 1, defaults: { agent: 'claude', model: 'claude-sonnet-4-5' } }), 'utf8');
+  const legacy = createStore({ file, now: () => 100 });
+  assert.equal(legacy.get().defaults.providerId, null, 'a legacy state file loads without the provider dimension');
+  assert.equal(defaultState(1).defaults.providerId, null);
+
+  const chosen = legacy.setDefaults({ providerId: ' glm ' });
+  assert.equal(chosen.providerId, 'glm', 'a row owned by the default harness is kept');
+  assert.equal(chosen.agent, 'claude', 'one patch field leaves the rest alone');
+  assert.equal(createStore({ file, now: () => 200 }).get().defaults.providerId, 'glm', 'persisted');
+
+  // A row owned by another harness, or an unknown id, is cleared instead of throwing.
+  assert.equal(legacy.setDefaults({ agent: 'codex' }).providerId, null, 'switching the agent clears it');
+  assert.equal(legacy.setDefaults({ providerId: 'glm' }).providerId, null, 'glm belongs to claude, not codex');
+  assert.equal(legacy.setDefaults({ providerId: 'not-a-provider' }).providerId, null);
+  assert.equal(legacy.setDefaults({ providerId: 7 }).providerId, null);
+  assert.equal(legacy.setDefaults({ agent: 'claude', providerId: 'mimo' }).providerId, 'mimo');
+  assert.equal(legacy.setDefaults({ providerId: null }).providerId, null);
+  assert.equal(legacy.setDefaults({}).providerId, null, 'a patch without providerId keeps the stored null');
+
+  // Disabling the row keeps the saved choice; env selection is what skips it.
+  legacy.saveProviders(legacy.getProviders().map((row) => (row.id === 'mimo' ? { ...row, enabled: false } : row)));
+  assert.equal(legacy.setDefaults({ providerId: 'mimo' }).providerId, 'mimo');
+});
+
+test('profile architect and workers carry a validated providerId', () => {
+  const base = defaultProfile(1000);
+  const cli = normalizeProfile({ ...base, architect: { mode: 'cli', agent: 'claude', providerId: 'glm' } });
+  assert.equal(cli.architect.providerId, 'glm');
+  assert.equal(cli.architect.agent, 'claude');
+  assert.equal(
+    normalizeProfile({ ...base, architect: { mode: 'cli', agent: 'codex', providerId: 'glm' } }).architect.providerId,
+    null,
+    'codex does not own the GLM row',
+  );
+  assert.equal(
+    normalizeProfile({ ...base, architect: { mode: 'cli', agent: 'claude', providerId: 'not-a-provider' } }).architect.providerId,
+    null,
+  );
+
+  const workers = normalizeProfile({
+    ...base,
+    workers: [
+      { provider: 'claude', model: 'default', providerId: 'glm' },
+      { provider: 'codex', model: 'default', providerId: 'glm' },
+      { provider: 'claude', model: 'default' },
+    ],
+  }).workers;
+  assert.equal(workers[0].providerId, 'glm', '`provider` stays the agent, `providerId` is the row');
+  assert.equal(workers[0].provider, 'claude');
+  assert.equal(workers[1].providerId, null);
+  assert.equal(workers[2].providerId, null);
+
+  const file = tempFile();
+  const store = createStore({ file, now: () => 100 });
+  const saved = store.saveProfiles([{
+    ...base,
+    architect: { mode: 'cli', agent: 'claude', providerId: 'glm' },
+    workers: [{ provider: 'claude', providerId: 'mimo' }],
+  }], 'default');
+  assert.equal(saved.profiles[0].architect.providerId, 'glm');
+  assert.equal(saved.profiles[0].workers[0].providerId, 'mimo');
+
+  const reloaded = createStore({ file, now: () => 200 });
+  assert.equal(reloaded.activeProfile().architect.providerId, 'glm');
+  assert.equal(reloaded.activeProfile().workers[0].providerId, 'mimo', 'survives a reload');
+});

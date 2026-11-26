@@ -1,0 +1,213 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { sandboxOfApproval, withDrivers } from '../src/runner-drivers.js';
+import { getAgent } from '../src/catalog.js';
+
+/** A driver with the shape of `engine-driver.js`, fed by a script of engine events. */
+function fakeDriver(started, script, hooks = {}) {
+  return (options) => {
+    started.push(options);
+    const queue = script();
+    let cancelled = false;
+    const driver = {
+      state: {},
+      events: {
+        next: async () => {
+          if (hooks.wait) await hooks.wait(options);
+          return queue.length > 0
+            ? { done: false, value: queue.shift() }
+            : { done: true, value: { result: { id: options.id, ok: true, error: null, cancelled: false, sessionId: 'drv-sess' } } };
+        },
+        [Symbol.asyncIterator]() { return this; },
+      },
+      stdout: () => '',
+      cancel() { cancelled = true; return true; },
+      get cancelled() { return cancelled; },
+    };
+    (hooks.drivers ??= []).push(driver);
+    return driver;
+  };
+}
+
+test('A worker permission mode is the sandbox it stands for', () => {
+  assert.equal(sandboxOfApproval('plan'), 'read-only');
+  assert.equal(sandboxOfApproval('auto'), 'workspace-write');
+  assert.equal(sandboxOfApproval('full'), 'danger-full-access');
+  assert.equal(sandboxOfApproval('something-else'), null);
+  assert.equal(sandboxOfApproval(null), null);
+  assert.equal(sandboxOfApproval(undefined), null);
+});
+
+test('A harness with a driver runs through it and reports a RunResult', async () => {
+  const started = [];
+  const plain = { runs: [], async run(options) { this.runs.push(options); return { id: options.id, ok: true, output: 'plain' }; }, cancel() { return false; }, dispose() {} };
+  const runner = withDrivers(plain, {
+    now: () => 7,
+    drivers: { kimi: fakeDriver(started, () => [
+      { type: 'reasoning', text: 'thinking' },
+      { type: 'tool-start', callId: 't', name: 'Bash', input: '{}' },
+      { type: 'session', id: 'kimi-session-1' },
+      { type: 'text', text: 'Hello ' },
+      { type: 'text', text: 'there.' },
+      { type: 'usage', usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 2 } },
+    ]) },
+    launchFor: (harness) => ({ command: harness, args: ['acp'], env: { A: '1' } }),
+  });
+  const events = [];
+  const result = await runner.run({
+    id: 'run-1',
+    entry: { ...getAgent('kimi'), command: 'kimi' },
+    prompt: 'do it',
+    model: 'kimi-k2',
+    effort: 'high',
+    cwd: 'D:/w',
+    resumeSessionId: 'old-session',
+    approval: 'auto',
+    signal: new AbortController().signal,
+    timeoutMs: 5000,
+    onEvent: (event) => events.push(event),
+  });
+  assert.deepEqual(result, {
+    id: 'run-1',
+    ok: true,
+    output: 'Hello there.',
+    sessionId: 'drv-sess',
+    usage: { inputTokens: 10, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 0, totalTokens: 14, costUsd: 0 },
+    adapter: 'kimi',
+    exitCode: null,
+    stderr: '',
+    durationMs: 0,
+    truncated: false,
+    timedOut: false,
+    cancelled: false,
+    error: null,
+  });
+  assert.equal(started.length, 1, 'the driver ran the turn');
+  assert.equal(plain.runs.length, 0, 'the wrapped runner did not');
+  assert.deepEqual(started[0], {
+    runner: plain,
+    harness: 'kimi',
+    entry: { ...getAgent('kimi'), command: 'kimi' },
+    id: 'run-1',
+    prompt: 'do it',
+    model: 'kimi-k2',
+    effort: 'high',
+    cwd: 'D:/w',
+    resumeSessionId: 'old-session',
+    approval: 'auto',
+    sandbox: 'workspace-write',
+    signal: started[0].signal,
+    timeoutMs: 5000,
+    launch: { command: 'kimi', args: ['acp'], env: { A: '1' } },
+    env: null,
+    envRemove: null,
+    extraArgs: [],
+  });
+  // The live output the worker shows: the reply, and a sign of life for the rest.
+  assert.deepEqual(events.map((event) => event.type), ['stdout', 'stdout', 'stdout', 'stdout']);
+  assert.deepEqual(events.filter((event) => event.text).map((event) => event.text), ['Hello ', 'there.']);
+
+  // A harness without a driver, or an unknown entry, goes to the wrapped runner untouched.
+  assert.equal((await runner.run({ id: 'run-2', entry: { ...getAgent('claude'), command: 'claude' }, prompt: 'x' })).output, 'plain');
+  assert.equal((await runner.run({ id: 'run-3', entry: 'nope', prompt: 'x' })).output, 'plain');
+  assert.equal(plain.runs.length, 2);
+});
+
+test('A failed, empty, cancelled or timed-out driver turn is a failed RunResult that says why', async () => {
+  const run = async (script, extra = {}, hooks = { drivers: [] }) => {
+    const started = [];
+    const runner = withDrivers({ async run() { throw new Error('must not reach the wrapped runner'); } }, { drivers: { kimi: fakeDriver(started, script, hooks) } });
+    const result = await runner.run({ id: 'r', entry: getAgent('kimi'), prompt: 'go', ...extra });
+    return { result, hooks };
+  };
+  const failed = await run(() => [{ type: 'text', text: 'partial' }, { type: 'error', message: 'not logged in' }]);
+  assert.equal(failed.result.ok, false);
+  assert.equal(failed.result.error, 'not logged in');
+  assert.equal(failed.result.output, 'partial', 'what arrived before the failure is kept');
+
+  const empty = await run(() => []);
+  assert.equal(empty.result.ok, false);
+  assert.equal(empty.result.error, 'the agent returned no text');
+
+  // Cancelling stops waiting at once, even for a driver that never settles on its own.
+  const gate = new Promise(() => {});
+  const controller = new AbortController();
+  const slow = { drivers: [], wait: () => gate };
+  const pending = run(() => [], { signal: controller.signal }, slow);
+  await new Promise((resolve) => { setTimeout(resolve, 10); });
+  controller.abort();
+  const { result: cancelled } = await pending;
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.error, 'cancelled');
+  assert.equal(cancelled.ok, false);
+  assert.equal(slow.drivers[0].cancelled, true, 'the driver is told to stop');
+
+  // A driver reports a timeout in its result.
+  const timed = await withDrivers({ async run() { throw new Error('wrapped'); } }, {
+    drivers: { kimi: () => ({ events: { next: async () => ({ done: true, value: { result: { ok: false, timedOut: true, error: null } } }) }, cancel() { return true; } }) },
+  }).run({ id: 't', entry: getAgent('kimi'), prompt: 'go' });
+  assert.equal(timed.timedOut, true);
+  assert.equal(timed.ok, false);
+});
+
+test('A worker\'s extra argv reaches the driver as it was given', async () => {
+  // A driver that has a place for it puts it where its CLI takes it (`harness-drivers.js`, codex).
+  const started = [];
+  const runner = withDrivers({ async run() { throw new Error('must not reach the wrapped runner'); } }, {
+    drivers: { kimi: fakeDriver(started, () => []) },
+  });
+  await runner.run({ id: 'with', entry: getAgent('kimi'), prompt: 'go', extraArgs: ['-c', 'a=1', 7] });
+  await runner.run({ id: 'without', entry: getAgent('kimi'), prompt: 'go' });
+  assert.deepEqual(started.map((options) => options.extraArgs), [['-c', 'a=1', '7'], []]);
+});
+
+test('cancel, activeRuns and dispose cover the driver-backed runs too', async () => {
+  const hooks = { drivers: [] };
+  const started = [];
+  const gate = new Promise(() => {});
+  const wrapped = {
+    async run() { return { ok: true }; },
+    cancel() { return 'wrapped'; },
+    activeRuns() { return ['wrapped-1']; },
+    disposed: 0,
+    dispose() { this.disposed += 1; },
+  };
+  hooks.wait = () => gate;
+  const runner = withDrivers(wrapped, { drivers: { kimi: fakeDriver(started, () => [], hooks) } });
+  assert.deepEqual(runner.activeRuns(), ['wrapped-1']);
+  const run = runner.run({ id: 'live', entry: getAgent('kimi'), prompt: 'go' });
+  await new Promise((resolve) => { setTimeout(resolve, 10); });
+  assert.deepEqual(runner.activeRuns(), ['live', 'wrapped-1']);
+  assert.equal(runner.cancel('live'), true, 'the driver-backed run is cancelled through its driver');
+  assert.equal(hooks.drivers[0].cancelled, true);
+  assert.equal(runner.cancel('other'), 'wrapped', 'anything else goes to the wrapped runner');
+  // Cancelling ends the run at once, even for a driver that ignores the cancel.
+  const stopped = await run;
+  assert.equal(stopped.cancelled, true);
+  assert.deepEqual(runner.activeRuns(), ['wrapped-1']);
+
+  const again = runner.run({ id: 'live-2', entry: getAgent('kimi'), prompt: 'go' });
+  await new Promise((resolve) => { setTimeout(resolve, 10); });
+  runner.dispose();
+  assert.equal(wrapped.disposed, 1);
+  assert.equal((await again).cancelled, true, 'dispose ends the runs it started');
+  assert.deepEqual(runner.activeRuns(), ['wrapped-1']);
+});
+
+test('A run a driver starts through the runner goes to the CLI, not back to a driver', async () => {
+  // `engine-driver.js` and `claude-driver.js` start the CLI with `runner.run` on the runner
+  // the engine was given, which is this driver-wrapped one (`index.js`). Marked `fromDriver`,
+  // that run reaches the wrapped runner even for a harness that has a driver: handed back,
+  // the driver would start the turn a second time inside the first.
+  const started = [];
+  const runs = [];
+  const plain = { async run(options) { runs.push(options); return { id: options.id, ok: true, output: 'frames' }; }, cancel() { return false; } };
+  const runner = withDrivers(plain, { drivers: { kimi: fakeDriver(started, () => [{ type: 'text', text: 'twice' }]) } });
+  const input = { id: 'turn-1', entry: { ...getAgent('kimi'), adapter: 'claude' }, prompt: 'hello', extraArgs: ['--verbose'] };
+  assert.deepEqual(await runner.run({ ...input, fromDriver: true }), { id: 'turn-1', ok: true, output: 'frames' });
+  assert.deepEqual(runs, [{ ...input, fromDriver: true }], 'the wrapped runner got the run as it was, flags and all');
+  assert.equal(started.length, 0, 'no driver was started');
+  // Without the mark the same run is the driver's, as for a worker.
+  assert.equal((await runner.run(input)).output, 'twice');
+  assert.equal(started.length, 1);
+});

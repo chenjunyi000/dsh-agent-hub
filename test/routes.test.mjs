@@ -1,0 +1,533 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStore } from '../src/store.js';
+import { createRouteHandler, isCrossSite, serveHttp, ROUTE_PREFIX } from '../src/routes.js';
+
+function fixture() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-routes-'));
+  const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
+  const calls = { snapshot: 0, force: 0, updates: 0, cancel: [] };
+  const detector = {
+    async snapshot(options = {}) {
+      calls.snapshot += 1;
+      if (options.force) calls.force += 1;
+      return {
+        claude: { installed: true, version: '2.1.0', path: 'C:\\tools\\claude.cmd', latestVersion: null, updateAvailable: false, checkedAt: 1, error: null },
+        codex: { installed: false, version: null, path: null, latestVersion: '9.9.9', updateAvailable: false, checkedAt: 1, error: null },
+      };
+    },
+    async checkUpdates() {
+      calls.updates += 1;
+      return {
+        claude: { installed: true, version: '2.1.0', path: 'C:\\tools\\claude.cmd', latestVersion: '2.1.1', updateAvailable: true, checkedAt: 2, error: null },
+      };
+    },
+    get(id) {
+      return id === 'claude'
+        ? { installed: true, version: '2.1.0', path: 'C:\\tools\\claude.cmd' }
+        : undefined;
+    },
+  };
+  const runner = {
+    cancel(id) {
+      calls.cancel.push(id);
+      return id === 'run-1';
+    },
+  };
+  const saved = new Map();
+  const secrets = {
+    source(name) { return saved.has(name) ? 'saved' : (process.env[name] ? 'env' : 'none'); },
+    get(name) { return saved.get(name) ?? process.env[name] ?? ''; },
+    set(name, value) { saved.set(name, value); },
+    remove(name) { return saved.delete(name); },
+  };
+  const accountState = { accounts: [], active: { codex: null, claude: null }, pools: { codex: false, claude: false }, runs: [] };
+  const accounts = {
+    state() { return accountState; },
+    importNative(provider) {
+      accountState.accounts.push({ id: `imported-${provider}`, provider, home: 'C:\\home', signedIn: true, source: 'imported' });
+      accountState.active[provider] = `imported-${provider}`;
+      return accountState;
+    },
+    importFolder() { return accountState; },
+    async startLogin(provider) {
+      const run = { id: `login-${provider}`, provider, state: 'waiting', url: null, message: null, startedAt: 1 };
+      accountState.runs.push(run);
+      return run;
+    },
+    submitCode() { return accountState.runs[0]; },
+    cancel() { accountState.runs.length = 0; return accountState; },
+    select(provider, id) { accountState.active[provider] = id; return accountState; },
+    pool(provider, enabled) { accountState.pools[provider] = enabled; return accountState; },
+    remove(id) { accountState.accounts = accountState.accounts.filter((item) => item.id !== id); return accountState; },
+  };
+  const architect = {
+    async start({ goal, cwd }) {
+      return { ok: true, output: `planned: ${goal}`, goal, cwd, toolCalls: [], durationMs: 5 };
+    },
+  };
+  const handler = createRouteHandler({ store, detector, runner, secrets, accounts, architect, now: () => 1234 });
+  return { store, detector, runner, handler, calls, dir, secrets, saved, accounts, accountState, architect };
+}
+
+const request = (method, pathname, body = {}, query = new URLSearchParams()) => ({
+  method,
+  pathname,
+  body,
+  query,
+  headers: {},
+});
+
+test('task limit routes bind every action to the addressed session and current notice', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const limits = new Map([['one', { id: 'limit-a' }], ['two', { id: 'limit-b' }]]);
+  const calls = [];
+  const handler = createRouteHandler({ store, detector, runner, taskLimits: {
+    async get(sessionId) { return limits.get(sessionId) ?? null; },
+    async act(sessionId, command) {
+      calls.push([sessionId, command]);
+      if (command.id !== limits.get(sessionId)?.id) {
+        throw Object.assign(new Error('The limit has changed.'), { code: 'AGENT_HUB_CONFLICT' });
+      }
+      if (command.action === 'switch' && command.connectionId === 'unavailable') {
+        throw Object.assign(new Error('Connection unavailable.'), { code: 'AGENT_HUB_INVALID' });
+      }
+      if (command.action === 'dismiss') limits.delete(sessionId);
+      return limits.get(sessionId) ?? null;
+    },
+  } });
+  const call = (method, sessionId, body = {}) => handler(request(method, '/task-limit', body, new URLSearchParams({ sessionId })));
+  assert.deepEqual((await call('GET', 'one')).body, { ok: true, limit: { id: 'limit-a' } });
+  assert.deepEqual((await call('GET', 'other')).body, { ok: true, limit: null });
+  for (const command of [{ action: 'schedule', enabled: false }, { action: 'switch', connectionId: 'alternative' }, { action: 'continue' }]) {
+    const body = { id: 'limit-a', ...command };
+    assert.deepEqual((await call('POST', 'one', body)).body, { ok: true, limit: { id: 'limit-a' } });
+    assert.deepEqual(calls.at(-1), ['one', body]);
+  }
+  const wrong = await call('POST', 'two', { id: 'limit-a', action: 'dismiss' });
+  assert.deepEqual([wrong.status, wrong.body.error.code], [409, 'CONFLICT']);
+  const invalid = await call('POST', 'one', { id: 'limit-a', action: 'switch', connectionId: 'unavailable' });
+  assert.deepEqual([invalid.status, invalid.body.error.code, invalid.body.error.message], [400, 'INVALID_BODY', 'Connection unavailable.']);
+  assert.deepEqual((await call('POST', 'one', { id: 'limit-a', action: 'dismiss' })).body, { ok: true, limit: null });
+  assert.equal((await call('POST', 'one', { id: 'limit-a', action: 'continue' })).status, 409);
+  assert.deepEqual((await call('GET', 'two')).body.limit, { id: 'limit-b' });
+});
+
+test('task limit routes refuse malformed requests and unsupported methods before performing work', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const unexpected = () => assert.fail('service reached');
+  const handler = createRouteHandler({ store, detector, runner, taskLimits: { get: unexpected, act: unexpected } });
+  const query = new URLSearchParams({ sessionId: 'one' });
+  const invalidBodies = [
+    null, [], {}, { id: 1, action: 'continue' }, { id: ' ', action: 'continue' }, { id: 'a', action: 'unknown' },
+    { id: 'a', action: 'switch' }, { id: 'a', action: 'switch', connectionId: null }, { id: 'a', action: 'switch', connectionId: ' ' },
+    { id: 'a', action: 'schedule' }, { id: 'a', action: 'schedule', enabled: 1 }, { id: 'a', action: 'dismiss', sessionId: 'two' },
+  ];
+  for (const body of invalidBodies) {
+    assert.equal((await handler(request('POST', '/task-limit', body, query))).status, 400);
+  }
+  for (const id of ['', ' ', 'a'.repeat(129)]) {
+    assert.equal((await handler(request('GET', '/task-limit', {}, new URLSearchParams({ sessionId: id })))).status, 400);
+  }
+  assert.equal((await handler(request('POST', '/task-limit', { id: 'a', action: 'continue' }))).status, 400);
+  assert.equal((await handler(request('PUT', '/task-limit', {}, query))).status, 405);
+  const unavailable = createRouteHandler({ store, detector, runner });
+  const response = await unavailable(request('GET', '/task-limit', {}, query));
+  assert.deepEqual([response.status, response.body.error.code], [500, 'INTERNAL']);
+});
+
+test('overview returns the catalog, defaults, profiles and runs', async () => {
+  const { handler, store } = fixture();
+  store.recordRun({ id: 'run-1', agent: 'claude', status: 'done', outputPreview: 'ok' });
+  const answer = await handler(request('GET', '/overview'));
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.ok, true);
+  assert.equal(answer.body.plugin.id, 'dsh-agent-hub');
+  assert.equal(answer.body.host.cwd, process.cwd(), 'the board defaults a task cwd from the host');
+  assert.equal(answer.body.host.platform, process.platform);
+  assert.equal(answer.body.host.node, process.version);
+  assert.equal(answer.body.host.now, 1234);
+  assert.equal(answer.body.agents.length, 20);
+  const claude = answer.body.agents.find((agent) => agent.id === 'claude');
+  assert.equal(claude.installed, true);
+  assert.equal(claude.version, '2.1.0');
+  assert.equal(answer.body.defaults.agent, 'claude');
+  assert.equal(answer.body.activeProfileId, 'default');
+  assert.equal(answer.body.runs[0].id, 'run-1');
+  assert.equal(answer.body.stats.profiles, 1);
+});
+
+test('refresh and check-updates force the corresponding detector paths', async () => {
+  const { handler, calls } = fixture();
+  const refreshed = await handler(request('POST', '/refresh'));
+  assert.equal(refreshed.status, 200);
+  assert.equal(calls.force, 1);
+  assert.equal(refreshed.body.agents.find((agent) => agent.id === 'claude').installed, true);
+
+  const checked = await handler(request('POST', '/check-updates', {}));
+  assert.equal(checked.status, 200);
+  assert.equal(calls.updates, 1);
+  const claude = checked.body.agents.find((agent) => agent.id === 'claude');
+  assert.equal(claude.latestVersion, '2.1.1');
+  assert.equal(claude.updateAvailable, true);
+});
+
+test('Codex task settings serialize acknowledgements per session and reject stale saves after context changes', async () => {
+  const { store, detector, runner } = fixture();
+  const epochs = new Map();
+  const models = new Map();
+  const calls = [];
+  let acknowledge;
+  const handler = createRouteHandler({
+    store, detector, runner,
+    connections: { contextEpoch: (id) => epochs.get(id) },
+    engine: {
+      isActive: () => true,
+      codexPreferenceModel: (id) => models.get(id),
+      codexChangeSettings(id, action) {
+        calls.push([id, action]);
+        if (action === 'plan' && id !== 'other') return new Promise((resolve) => { acknowledge = resolve; });
+        return { ok: true };
+      },
+    },
+  });
+  const put = (sessionId, action) => handler(request('PUT', '/codex-settings', { sessionId, action, enabled: true }));
+  const first = put('main', 'plan');
+  const second = put('main', 'fast');
+  assert.equal((await put('other', 'fast')).status, 200);
+  const beforeAcknowledgement = calls.slice();
+  acknowledge({ ok: true });
+  assert.deepEqual((await first).body.settings, { plan: true });
+  assert.deepEqual((await second).body.settings, { plan: true, fast: true });
+  assert.deepEqual(beforeAcknowledgement, [['main', 'plan'], ['other', 'fast']]);
+
+  epochs.set('changed', 'old');
+  const stale = put('changed', 'plan');
+  epochs.set('changed', 'new');
+  const current = put('changed', 'fast');
+  acknowledge({ ok: true });
+  assert.equal((await stale).status, 409);
+  assert.deepEqual((await current).body.settings, { fast: true });
+  assert.deepEqual(store.getSection('codexSettings').changed, { connectionEpoch: 'new', fast: true });
+
+  models.set('different-model', 'old-model');
+  const beforeModelChange = put('different-model', 'plan');
+  models.set('different-model', 'new-model');
+  acknowledge({ ok: true });
+  const staleModel = await beforeModelChange;
+  assert.equal(staleModel.status, 409);
+  assert.match(staleModel.body.error.message, /model changed/);
+  assert.equal(store.getSection('codexSettings')['different-model'], undefined);
+});
+
+test('Idle Codex task preferences validate the model before saving', async () => {
+  const { store, detector, runner } = fixture();
+  let checks = 0;
+  let active = false;
+  let updates = 0;
+  let answer = { ok: false, error: 'Fast mode is not available for this model.' };
+  const handler = createRouteHandler({ store, detector, runner, engine: {
+    isActive: () => active,
+    codexChangeSettings() { updates += 1; return { ok: true }; },
+    async codexCheckPreference(_sessionId, action) { checks += 1; return action === 'fast' ? answer : planAnswer; },
+  } });
+  let planAnswer = { ok: false, error: 'The selected model was not found in the current Codex catalog.' };
+  const change = (enabled, action = 'fast') => handler(request('PUT', '/codex-settings', { sessionId: 'task', action, enabled }));
+  assert.equal((await change(true)).status, 400);
+  assert.equal(store.getSection('codexSettings')?.task, undefined);
+  answer = { ok: true };
+  assert.deepEqual((await change(true)).body.settings, { fast: true });
+  assert.deepEqual((await change(false)).body.settings, { fast: false });
+  assert.equal(checks, 2);
+  active = true;
+  assert.deepEqual((await change(true)).body.settings, { fast: true });
+  assert.equal(checks, 2);
+  assert.equal(updates, 1);
+  active = false;
+  assert.equal((await change(true, 'plan')).status, 400);
+  assert.deepEqual(store.getSection('codexSettings').task, { fast: true });
+  planAnswer = { ok: true, model: 'actual' };
+  assert.deepEqual((await change(true, 'plan')).body.settings, { fast: true, plan: true });
+  assert.deepEqual((await change(false, 'plan')).body.settings, { fast: true, plan: false });
+  assert.equal(checks, 5);
+});
+
+test('defaults and profiles persist through the store', async () => {
+  const { handler, store } = fixture();
+  const defaults = await handler(request('POST', '/defaults', { agent: 'codex', model: 'gpt-5.4' }));
+  assert.equal(defaults.status, 200);
+  assert.equal(defaults.body.defaults.agent, 'codex');
+  assert.equal(store.get().defaults.model, 'gpt-5.4');
+
+  const state = store.get();
+  const next = state.profiles.map((profile) => ({
+    ...profile,
+    name: 'Edited setup',
+    workers: [{ id: 'worker-1', name: 'Builder', provider: 'claude', model: 'default', enabled: true }],
+    maxParallel: 2,
+  }));
+  const saved = await handler(request('PUT', '/profiles', { profiles: next, activeProfileId: 'default' }));
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.profiles[0].name, 'Edited setup');
+  assert.equal(store.activeProfile().maxParallel, 2);
+
+  const profiles = await handler(request('GET', '/profiles'));
+  assert.equal(profiles.body.profiles[0].name, 'Edited setup');
+});
+
+test('runs, cancel, health and unknown routes', async () => {
+  const { handler, store, calls } = fixture();
+  store.recordRun({ id: 'run-1', agent: 'claude', status: 'running' });
+  const runs = await handler(request('GET', '/runs', {}, new URLSearchParams('limit=5')));
+  assert.equal(runs.body.runs.length, 1);
+
+  const cancel = await handler(request('POST', '/runs/cancel', { id: 'run-1' }));
+  assert.equal(cancel.status, 200);
+  assert.equal(cancel.body.cancelled, true);
+  assert.deepEqual(calls.cancel, ['run-1']);
+
+  const health = await handler(request('GET', '/health'));
+  assert.equal(health.body.ok, true);
+  // GLM and MiMo have runnable identifiers that share the Claude Code program.
+  assert.equal(health.body.runnable, 19);
+
+  const missing = await handler(request('GET', '/nope'));
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error.code, 'NOT_FOUND');
+
+  const bad = await handler(request('POST', '/defaults', 'not-an-object'));
+  assert.equal(bad.status, 400);
+});
+
+test('invalid profiles and bodies return 400 instead of 500', async () => {
+  const { handler } = fixture();
+  const invalid = await handler(request('PUT', '/profiles', { profiles: [{ name: 'x', workers: [{ provider: 'nope' }] }] }));
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.ok, false);
+
+  const missingProfiles = await handler(request('PUT', '/profiles', { activeProfileId: 'x' }));
+  assert.equal(missingProfiles.status, 400);
+
+  const badCancel = await handler(request('POST', '/runs/cancel', {}));
+  assert.equal(badCancel.status, 400);
+});
+
+test('providers, routing and route preview are exposed over the same handler', async () => {
+  const { handler, store } = fixture();
+  const overview = await handler(request('GET', '/overview'));
+  assert.equal(overview.body.providers.length, 10);
+  assert.equal(overview.body.routing.mode, 'balanced');
+
+  const providers = await handler(request('GET', '/providers'));
+  assert.equal(providers.status, 200);
+  assert.equal(providers.body.providers.find((provider) => provider.id === 'claude').keyState, 'none');
+
+  const key = await handler(request('POST', '/providers/key', { id: 'claude', key: 'sk-test-secret' }));
+  assert.equal(key.status, 200);
+  assert.equal(key.body.providers.find((provider) => provider.id === 'claude').keyState, 'saved');
+
+  const removed = await handler(request('DELETE', '/providers/key', { id: 'claude' }));
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.providers.find((provider) => provider.id === 'claude').keyState, 'none');
+
+  // `model_routing_configure` (`model_routing.rs:798-817`): the reference's modes and `minP`; the hub's old
+  // `cheap` / `minSuccess` still read. The status says which profiler runs.
+  const routing = await handler(request('PUT', '/routing', { routing: { enabled: true, mode: 'cheapest', minP: 0.7 } }));
+  assert.equal(routing.status, 200);
+  assert.deepEqual(store.get().routing, { enabled: true, mode: 'cheapest', minP: 0.7, version: 2 });
+  assert.equal(routing.body.status.profiler, 'unavailable');
+  assert.match(routing.body.status.error, /no ONNX profiler; routing uses the keyword heuristic/);
+  const old = await handler(request('PUT', '/routing', { mode: 'cheap', minSuccess: 0.6 }));
+  assert.deepEqual(old.body.routing, { enabled: true, mode: 'cheapest', minP: 0.6, version: 2 });
+  assert.equal((await handler(request('GET', '/routing'))).body.routing.minP, 0.6);
+  for (const body of [{ mode: 'fastest' }, { minP: 'high' }, { enabled: 'yes' }]) {
+    const refused = await handler(request('PUT', '/routing', { routing: body }));
+    assert.equal(refused.status, 400, JSON.stringify(body));
+    assert.equal(refused.body.error.code, 'INVALID_BODY');
+  }
+  assert.deepEqual(store.get().routing, { enabled: true, mode: 'cheapest', minP: 0.6, version: 2 }, 'a refused patch changes nothing');
+
+  // The route preview (`model_routing_route`): a discovered catalog gives the router something to rate.
+  store.setSection('modelCatalog', {
+    updatedAt: 1,
+    providers: {},
+    agents: { claude: { ok: true, models: [{ id: 'default', name: 'Default' }, { id: 'opus', name: 'Claude Opus 5' }, { id: 'haiku', name: 'Claude Haiku 5.5' }] } },
+  });
+  const route = await handler(request('POST', '/route', { text: 'refactor the architecture and security layer', mode: 'quality' }));
+  assert.equal(route.status, 200);
+  assert.equal(route.body.ok, true);
+  assert.equal(route.body.mode, 'quality');
+  assert.equal(route.body.profiler, 'heuristic');
+  assert.equal(route.body.pick.agent, 'claude');
+  assert.equal(route.body.pick.model, 'opus');
+  assert.equal(route.body.decidedBy, 'policy:max_quality');
+  assert.ok(Array.isArray(route.body.ladder) && Array.isArray(route.body.ranking) && Array.isArray(route.body.unrated));
+
+  // With nothing rated the preview still answers: the lead chooses (`routing.rs::staff`).
+  store.setSection('modelCatalog', { updatedAt: 2, providers: {}, agents: {} });
+  const unrated = await handler(request('POST', '/route', { text: 'refactor the architecture and security layer' }));
+  assert.equal(unrated.status, 200);
+  assert.equal(unrated.body.pick, null);
+  assert.equal(unrated.body.decidedBy, 'none:all_filtered');
+
+  const bad = await handler(request('POST', '/route', { text: '   ' }));
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.error.message, 'Describe the task in 1-64 KB.');
+  const wrongFailed = await handler(request('POST', '/route', { text: 'x', failed: 'opus' }));
+  assert.equal(wrongFailed.status, 400);
+
+  // Routing off: the reference's own error (`model_routing_route`).
+  await handler(request('PUT', '/routing', { routing: { enabled: false } }));
+  const off = await handler(request('POST', '/route', { text: 'refactor the architecture' }));
+  assert.equal(off.status, 400);
+  assert.equal(off.body.off, true);
+  assert.match(off.body.error, /Model routing is off/);
+  await handler(request('PUT', '/routing', { routing: { enabled: true } }));
+
+  // `model_routing_set_exclusions` / `model_routing_exclusions`.
+  const empty = await handler(request('GET', '/routing/exclusions'));
+  assert.deepEqual(empty.body, { ok: true, providers: [], models: [] });
+  const excluded = await handler(request('PUT', '/routing/exclusions', { providers: ['codex'], models: [{ provider: 'claude', model: 'haiku' }] }));
+  assert.equal(excluded.status, 200);
+  assert.deepEqual(excluded.body, { ok: true, providers: ['codex'], models: [{ provider: 'claude', model: 'haiku' }] });
+  assert.deepEqual((await handler(request('GET', '/routing/exclusions'))).body, excluded.body);
+  const unknown = await handler(request('PUT', '/routing/exclusions', { providers: ['nope'], models: [] }));
+  assert.equal(unknown.status, 400);
+  assert.match(unknown.body.error.message, /Unknown harness "nope"\./);
+
+  // `model_routing_tier_models` / `model_routing_set_tiers`: the rankable models, and the ranks.
+  store.setSection('modelCatalog', {
+    updatedAt: 3,
+    providers: {},
+    agents: { claude: { ok: true, models: [{ id: 'opus', name: 'Claude Opus 5' }] } },
+  });
+  const tiers = await handler(request('GET', '/routing/tiers'));
+  assert.equal(tiers.status, 200);
+  assert.deepEqual(tiers.body.tiers, {});
+  assert.equal(tiers.body.models.length, 1);
+  assert.equal(tiers.body.models[0].key, 'claude-opus-5.5');
+  assert.equal(tiers.body.models[0].rated, true);
+  const ranked = await handler(request('PUT', '/routing/tiers', { tiers: { 'claude-opus-5.5': 'S' } }));
+  assert.equal(ranked.status, 200);
+  assert.deepEqual(ranked.body, { ok: true, tiers: { 'claude-opus-5.5': 'S' } });
+  assert.equal((await handler(request('GET', '/routing/tiers'))).body.tiers['claude-opus-5.5'], 'S');
+  const badTier = await handler(request('PUT', '/routing/tiers', { tiers: { 'claude-opus-5.5': 'X' } }));
+  assert.equal(badTier.status, 400);
+  const notAnObject = await handler(request('PUT', '/routing/tiers', { tiers: ['S'] }));
+  assert.equal(notAnObject.status, 400, 'tiers must be an object');
+});
+
+test('provider key endpoints reject unknown providers and empty keys', async () => {
+  const { handler } = fixture();
+  const unknown = await handler(request('POST', '/providers/key', { id: 'nope', key: 'x' }));
+  assert.equal(unknown.status, 404);
+  const empty = await handler(request('POST', '/providers/key', { id: 'claude', key: ' ' }));
+  assert.equal(empty.status, 400);
+});
+
+test('account routes import, select, pool and start login', async () => {
+  const { handler } = fixture();
+  const imported = await handler(request('POST', '/accounts/import', { provider: 'codex' }));
+  assert.equal(imported.status, 200);
+  assert.equal(imported.body.active.codex, 'imported-codex');
+  assert.equal(imported.body.accounts.length, 1);
+
+  const selected = await handler(request('POST', '/accounts/active', { provider: 'codex', id: 'imported-codex' }));
+  assert.equal(selected.status, 200);
+  const pooled = await handler(request('POST', '/accounts/pool', { provider: 'codex', enabled: true }));
+  assert.equal(pooled.body.pools.codex, true);
+
+  const login = await handler(request('POST', '/accounts/login', { provider: 'claude' }));
+  assert.equal(login.status, 200);
+  assert.equal(login.body.run.state, 'waiting');
+  const code = await handler(request('POST', '/accounts/login/code', { id: 'login-claude', code: 'ABCD' }));
+  assert.equal(code.status, 200);
+  const cancel = await handler(request('POST', '/accounts/login/cancel', { id: 'login-claude' }));
+  assert.equal(cancel.body.runs.length, 0);
+
+  const removed = await handler(request('DELETE', '/accounts', { id: 'imported-codex' }));
+  assert.equal(removed.status, 200);
+  assert.equal(removed.body.accounts.length, 0);
+});
+
+test('architect route records a run and returns 200', async () => {
+  const { handler, store } = fixture();
+  const response = await handler(request('POST', '/architect/start', { goal: 'ship it' }));
+  assert.equal(response.status, 200);
+  assert.equal(response.body.ok, true);
+  assert.equal(response.body.architect.output, 'planned: ship it');
+  assert.equal(store.listArchitectRuns(5).length, 1);
+  assert.equal(store.listArchitectRuns(5)[0].goal, 'ship it');
+});
+
+test('architect resume loads the selected run after restart and rejects a stale or duplicate click', async () => {
+  const { dir, store, detector, runner, secrets } = fixture();
+  const cwd = path.join(dir, 'project');
+  const goal = 'g'.repeat(19_999) + '!';
+  const saved = store.recordArchitectRun({ goal, paused: true, cwd, profileId: 'team', slotModel: 'default', agent: 'codex', model: 'gpt' });
+  const reloaded = createStore({ file: path.join(dir, 'state.json') });
+  const entered = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const architect = { async start(options, previous) {
+    entered.resolve({ options, previous });
+    await finish.promise;
+    return { ...options, ok: true };
+  } };
+  const handler = createRouteHandler({ store: reloaded, detector, runner, secrets, architect });
+  const resume = () => handler(request('POST', '/architect/resume', { id: saved.id }));
+  const inFlight = resume();
+  const { options, previous } = await entered.promise;
+  try {
+    assert.equal(options.goal, goal);
+    assert.equal(options.cwd, cwd);
+    assert.equal(options.force, true);
+    assert.equal(options.agent, 'codex');
+    assert.equal(options.model, 'gpt');
+    assert.equal(previous.profileId, 'team');
+    assert.equal(previous.slotModel, 'default');
+    assert.equal((await resume()).status, 409);
+  } finally {
+    finish.resolve();
+  }
+  assert.equal((await inFlight).status, 200);
+  reloaded.recordArchitectRun({ goal, paused: true, cwd: dir });
+  assert.equal((await resume()).status, 409, 'equal goal text cannot select a different run');
+  const forced = await handler(request('POST', '/architect/start', { goal, force: true }));
+  assert.equal(forced.body.architect.cwd, undefined, 'ordinary force retains caller-supplied launch settings');
+});
+
+test('cross-site checks only deny a different http(s) host', () => {
+  assert.equal(isCrossSite({ origin: 'http://127.0.0.1:3000', host: '127.0.0.1:3000' }), false);
+  assert.equal(isCrossSite({ origin: 'http://evil.example', host: '127.0.0.1:3000' }), true);
+  assert.equal(isCrossSite({ origin: 'null', host: '127.0.0.1:3000' }), false);
+  assert.equal(isCrossSite({ origin: 'file://', host: '127.0.0.1:3000' }), false);
+  assert.equal(isCrossSite({ host: '127.0.0.1:3000' }), false);
+});
+
+test('serveHttp strips the route prefix, sends JSON and enforces write origin', async () => {
+  const { handler } = fixture();
+  const sent = [];
+  const makeRes = () => ({
+    writeHead(status, headers) { this.status = status; this.headers = headers; },
+    end(body) { sent.push({ status: this.status, body, headers: this.headers }); },
+  });
+  await serveHttp({ url: `${ROUTE_PREFIX}/health`, method: 'GET', headers: { host: '127.0.0.1:3000' } }, makeRes(), handler);
+  assert.equal(sent.at(-1).status, 200);
+  assert.match(sent.at(-1).headers['content-type'], /application\/json/);
+
+  await serveHttp({ url: '/api/other', method: 'GET', headers: { host: '127.0.0.1:3000' } }, makeRes(), handler);
+  assert.equal(sent.at(-1).status, 404);
+
+  await serveHttp({
+    url: `${ROUTE_PREFIX}/defaults`,
+    method: 'POST',
+    headers: { host: '127.0.0.1:3000', origin: 'http://evil.example' },
+    on() {},
+  }, makeRes(), handler);
+  assert.equal(sent.at(-1).status, 403);
+});

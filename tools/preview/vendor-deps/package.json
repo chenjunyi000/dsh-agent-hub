@@ -1,0 +1,9 @@
+{
+  "name": "dsh-agent-hub-preview-deps",
+  "private": true,
+  "description": "Browser React for the local preview harness only. Never a dependency of the plugin: run npm install from inside THIS directory.",
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

@@ -1,0 +1,1933 @@
+/**
+ * Model-facing tools.
+ *
+ * These are intentionally thin: resolve an agent, hand a self-contained prompt
+ * to the runner, record the run for the status card, and return one JSON
+ * string. The native Agent Teams tools remain the right surface for DSH-native
+ * teammates; these tools are for external CLI harnesses.
+ */
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { CATALOG, getAgent, publicAgent } from './catalog.js';
+import { providerEnv, providerRows, resolveProviderId } from './providers.js';
+import { repoLanguages, routeTask, routingByDefault, routingPool } from './router.js';
+import { sameModelAlternatives } from './model-health.js';
+import { resolveCard } from './keyword-router.js';
+import { activeProfileOf, namedTeamOf, ownModelOf, staffNamedTeam, teamEnabledOf, teamOf } from './store.js';
+import { TASK_APPROVALS, TASK_EFFORTS, TASK_STAGES } from './tasks.js';
+import { coordinationOwner } from './coordination.js';
+import {
+  DEFAULT_TIMEOUT_MS,
+  MAX_PARALLEL,
+  MAX_PROMPT_CHARS,
+  MAX_TIMEOUT_MS,
+} from './constants.js';
+
+const textOutput = {
+  schema: { type: 'string' },
+  render: (_args, value) => [{ type: 'text', text: value }],
+};
+
+function messageOf(error) {
+  if (!error) return 'unknown error';
+  if (typeof error === 'string') return error;
+  return typeof error.message === 'string' && error.message.length > 0
+    ? error.message
+    : String(error);
+}
+
+function clamp(value, min, max) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return min;
+  return Math.min(Math.max(Math.trunc(number), min), max);
+}
+
+function promptOf(value) {
+  if (typeof value !== 'string') throw new Error('prompt must be a string');
+  const prompt = value.trim();
+  if (prompt.length === 0) throw new Error('prompt must not be empty');
+  if (prompt.length > MAX_PROMPT_CHARS) throw new Error(`prompt must be at most ${MAX_PROMPT_CHARS} characters`);
+  return prompt;
+}
+
+function timeoutOf(seconds) {
+  if (seconds === undefined || seconds === null) return DEFAULT_TIMEOUT_MS;
+  const value = Number(seconds);
+  if (!Number.isFinite(value) || value < 1) throw new Error('timeout_seconds must be at least 1');
+  return Math.min(Math.trunc(value * 1000), MAX_TIMEOUT_MS);
+}
+
+function cwdOf(value, exec) {
+  if (value !== undefined && value !== null && typeof value !== 'string') throw new Error('cwd must be a string');
+  const inherited = exec?.agent?.session?.header?.cwd;
+  const chosen = typeof value === 'string' && value.trim().length > 0
+    ? value.trim()
+    : (typeof inherited === 'string' && inherited.length > 0 ? inherited : process.cwd());
+  return path.isAbsolute(chosen) ? chosen : path.resolve(process.cwd(), chosen);
+}
+
+function resolveAgent(state, requested, explicit) {
+  const explicitAgent = requested !== undefined && requested !== null;
+  const id = explicitAgent ? requested : state.defaults.agent;
+  const entry = getAgent(id);
+  if (!entry) throw new Error(`unknown agent ${JSON.stringify(id)}`);
+  if (!entry.adapter) throw new Error(`${entry.name} has no verified headless adapter yet`);
+  const sameAsDefault = entry.id === state.defaults.agent;
+  const fallbackModel = sameAsDefault
+    ? (state.defaults.model || 'default')
+    : (entry.models?.[0] ?? 'default');
+  return {
+    entry,
+    model: explicit
+      ? (typeof explicit === 'string' && explicit.trim().length > 0 ? explicit.trim() : 'default')
+      : fallbackModel,
+  };
+}
+
+function publicProfile(state) {
+  return state.profiles.find((profile) => profile.id === state.activeProfileId) ?? state.profiles[0];
+}
+
+function preview(text) {
+  return typeof text === 'string' ? text.replace(/\s+/g, ' ').trim().slice(0, 240) : '';
+}
+
+function detectionMap(detector) {
+  const map = {};
+  for (const entry of CATALOG) {
+    const value = detector.get(entry.id);
+    if (value) map[entry.id] = value;
+  }
+  return map;
+}
+
+/** Task fields a tool may write; everything else on a task is internal. */
+const TASK_TOOL_FIELDS = ['title', 'description', 'agent', 'model', 'providerId', 'approval', 'cwd', 'files', 'worktreeId', 'effort'];
+
+/** Reasoning-effort parameter shared by the run/worker/task tools. */
+const EFFORT_PROPERTY = {
+  type: 'string',
+  enum: [...TASK_EFFORTS],
+  description: 'Reasoning effort; omit (or null) to use the configured default, then the CLI default.',
+};
+
+/** Copy only the named fields that the caller actually sent. */
+function pickFields(source, keys) {
+  const picked = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) picked[key] = source[key];
+  }
+  return picked;
+}
+
+/** Task fields for create/update, mapping the snake_case `provider_id` alias. */
+function taskFields(args) {
+  const picked = pickFields(args, TASK_TOOL_FIELDS);
+  const providerId = providerIdOf(args);
+  if (providerId !== undefined) picked.providerId = providerId;
+  return picked;
+}
+
+/** Resolve `args.action` against an allowlist; `list` is the default action. */
+function actionOf(args, allowed) {
+  const raw = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : '';
+  const action = raw.length > 0 ? raw : (allowed.includes('list') ? 'list' : allowed[0]);
+  if (!allowed.includes(action)) throw new Error(`action must be one of ${allowed.join(', ')}`);
+  return action;
+}
+
+function requiredId(args) {
+  const id = typeof args?.id === 'string' ? args.id.trim() : '';
+  if (id.length === 0) throw new Error('id is required');
+  return id;
+}
+
+function isLimitSignal(result) {
+  const text = [result?.error, result?.stderr, result?.output].filter((value) => typeof value === 'string').join('\n');
+  return /usage limit|rate limit|quota|too many requests|429|limit reached|credit|额度|限额|额度不足/i.test(text);
+}
+
+function accountProvider(entry) {
+  if (!entry) return null;
+  return entry.id === 'codex' || entry.id === 'claude' ? entry.id : null;
+}
+
+function accountFor(accounts, entry) {
+  if (!accounts || !entry) return null;
+  const provider = accountProvider(entry);
+  return provider ? accounts.pick(provider) : null;
+}
+
+/** Normalize a caller-supplied effort; `null`/omitted means "not set". */
+function effortOf(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new Error('effort must be a string or null');
+  const effort = value.trim().toLowerCase();
+  if (effort.length === 0) return null;
+  if (!TASK_EFFORTS.includes(effort)) throw new Error(`effort must be one of ${TASK_EFFORTS.join(', ')}`);
+  return effort;
+}
+
+/** Explicit effort wins, then the saved default, then the CLI default. */
+function resolveEffort(task, state) {
+  return effortOf(task?.effort) ?? effortOf(state?.defaults?.effort) ?? null;
+}
+
+/** Tool args use `provider_id`; in-process callers may pass `providerId`. */
+function providerIdOf(source) {
+  if (typeof source?.provider_id === 'string') return source.provider_id;
+  if (typeof source?.providerId === 'string') return source.providerId;
+  return undefined;
+}
+
+/** The lead's own effort: the setup's architect names it, else the task default (`routing::staff`, the lead's `reasoning_effort`). */
+function leadEffortOf(state) {
+  const lead = activeProfileOf(state)?.architect;
+  return typeof lead?.agent === 'string' && lead.agent.trim().length > 0 ? effortOf(lead.effort) : null;
+}
+
+/** `routing.rs:242-248`: the rung a fresh assignment opens on. Cheap opens on the first rung that clears the minimum lower bound, Balanced on the first; Best and an escalation take the policy's pick. */
+function openerOf(route) {
+  if (route.failed.length > 0 || route.mode === 'quality') return null;
+  if (route.mode === 'cheapest') return route.ladder.find((rung) => rung.pSuccessLower >= route.minP) ?? null;
+  return route.ladder[0] ?? null;
+}
+
+const money = (usd) => (usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`);
+
+/** `architect.rs::PAGE_BYTES`: a tool page fits in this many bytes. */
+const PAGE_BYTES = 24 * 1024;
+
+/**
+ * `routing.rs::route_summary` (`:361-407`): per task the pick and why, up to 3
+ * alternatives, the first 4 rungs of the ladder, the difficulty and the unrated
+ * count. Past a page every task drops its alternatives and ladder (`trimmed`),
+ * and tasks that still do not fit are left out, last first (`omittedTasks`).
+ */
+function routeSummary(profile, routes) {
+  const model = (routed) => {
+    const entry = {
+      provider: routed.agent,
+      model: routed.model,
+      name: routed.name,
+      pSuccess: Math.round(routed.pSuccess * 100) / 100,
+      estCostUsd: Math.round(routed.estCostUsd * 10000) / 10000,
+    };
+    const roster = (Array.isArray(profile?.workers) ? profile.workers : [])
+      .find((worker) => worker.provider === routed.agent && worker.model === routed.model);
+    if (roster) entry.profileId = roster.id;
+    if (routed.tier) entry.tier = routed.tier;
+    if (routed.tierP !== null && routed.tierP !== undefined) entry.tierP = Math.round(routed.tierP * 100) / 100;
+    return entry;
+  };
+  let tasks = routes.map((route) => {
+    const picked = route.pick ? route.pick.cardId : null;
+    return {
+      pick: route.pick ? model(route.pick) : null,
+      decidedBy: route.decidedBy,
+      alternatives: route.ranking.filter((routed) => routed.cardId !== picked).slice(0, 3).map(model),
+      ladder: route.ladder.slice(0, 4).map(model),
+      difficulty: route.difficulty,
+      category: route.category,
+      unrated: route.unrated.length,
+    };
+  });
+  const profiler = routes[0].profiler;
+  // A string's bytes in serialized JSON, where quotes and newlines take two.
+  const size = (task) => Buffer.byteLength(JSON.stringify(task), 'utf8') + 1;
+  // Room for the fields around the tasks.
+  const budget = PAGE_BYTES - 256;
+  if (tasks.reduce((sum, task) => sum + size(task), 0) <= budget) return { tasks, profiler };
+  tasks = tasks.map((task) => ({ pick: task.pick, decidedBy: task.decidedBy, difficulty: task.difficulty, category: task.category, unrated: task.unrated }));
+  let bytes = 0;
+  // At least one, so a call always makes progress.
+  let kept = 0;
+  while (kept < tasks.length) {
+    bytes += size(tasks[kept]);
+    if (bytes > budget) break;
+    kept += 1;
+  }
+  kept = Math.max(1, kept);
+  const out = { tasks: tasks.slice(0, kept), profiler, trimmed: true };
+  if (tasks.length - kept > 0) out.omittedTasks = tasks.length - kept;
+  return out;
+}
+
+/** `routing.rs:256-269`: the model a routed assignment runs on, and the one line that says which and why. */
+export function routedChoice(route) {
+  const policy = route.pick;
+  const opener = openerOf(route);
+  const pick = opener ?? policy;
+  const label = pick.name.includes('·') ? pick.name : `${pick.name} · ${pick.agent}`;
+  // The keyword heuristic stands in while the profiler cannot run; say so.
+  const rough = route.profiler === 'heuristic' ? ', heuristic' : '';
+  // The rung the opener sits on (Cheap may skip rungs below the minimum).
+  const rung = opener ? route.ladder.findIndex((model) => model.cardId === opener.cardId) + 1 : 1;
+  const step = opener
+    ? (opener.cardId !== policy.cardId
+      ? `ladder ${rung}/${route.ladder.length}, opener; policy pick ${policy.name}; `
+      : `ladder ${rung}/${route.ladder.length}, opener; `)
+    : '';
+  const tier = pick.tier ? `tier ${pick.tier}, ` : '';
+  let note = `routed: ${label} (${step}${tier}P ${pick.pSuccess.toFixed(2)}, ~${money(pick.estCostUsd)}, difficulty ${route.difficulty} ${route.category}${rough})`;
+  if (route.decidedBy.startsWith('escalation')) {
+    note += `, ${route.decidedBy} past ${route.failed.map((model) => `${model.name} · ${model.provider}`).join(', ')}`;
+  }
+  return { agent: pick.agent, model: pick.model, providerId: pick.providerId, note };
+}
+
+/**
+ * `staff` is false for the lead's own run (`agent_hub_plan`): the roster rules
+ * are for workers, never for the architect. `failed` names the models that
+ * already failed this assignment, oldest first (`routing.rs::failed_chain`); an
+ * `auto` run steps past them.
+ */
+async function executeTask(task, deps, { staff = true, failed = [] } = {}) {
+  const { store, detector, runner, executableOverride, secrets, accounts, pooled, now, exec } = deps;
+  const state = store.get();
+  const prompt = promptOf(task.prompt);
+  let requestedAgent = task.agent;
+  let requestedModel = task.model;
+  let providerId = providerIdOf(task);
+  const detection = detectionMap(detector);
+  const named = staff ? namedTeamOf(state) : null;
+  // `routing.rs::routes`: an unchosen worker assignment uses the router when
+  // enabled and a rated, healthy model is available. Explicit choices still win.
+  const autoAsked = task.model === 'auto' || task.route === true
+    || (staff && task.agent == null && task.model == null && providerId == null
+      && routingByDefault({ state, detection, secrets }));
+  const cwd = cwdOf(task.cwd, exec);
+  let route = null;
+  if (autoAsked) {
+    // The checkout's languages, as a team dispatch reads them (`team_context`).
+    const languages = typeof deps.repoLanguages === 'function'
+      ? await deps.repoLanguages(cwd)
+      : await repoLanguages(cwd).catch(() => []);
+    route = routeTask({
+      state,
+      text: prompt,
+      files: Array.isArray(task.files) ? task.files.length : task.files,
+      failed,
+      languages,
+      detection,
+      secrets,
+      mode: task.route_mode,
+    });
+    // `routing.rs::staff`: routing that is off is a reason to fall back, never an error.
+    if (route.off) route = null;
+    else if (!route.ok) throw new Error(route.error);
+  }
+  const routed = route !== null && route.pick !== null;
+  const own = ownModelOf(state, named ?? activeProfileOf(state));
+  // What routing decided: the model and effort of a routed run, or the fallback of an unrouted one.
+  let choice = null;
+  let note = null;
+  if (routed) {
+    choice = { ...routedChoice(route), effort: effortOf(task.effort) };
+    providerId = providerId ?? choice.providerId;
+    note = choice.note;
+  } else if (autoAsked) {
+    // `routing.rs:279-304`: "no rated model fits" or "routing is off" staffs the lead's own model, in a named team its own entry or the first usable one.
+    const reason = route === null ? 'routing is off' : 'no rated model fits';
+    choice = { ...own, effort: effortOf(task.effort) ?? leadEffortOf(state) };
+    note = `not routed (${reason}), using ${own.model} · ${own.agent}`;
+  }
+
+  /**
+   * A named agent team orchestrates only its listed models (`architect.rs:1590-1591`
+   * `staff` -> `staff_from_roster`, 1628-1642). A routed pick is one of its entries:
+   * the entry's effort and provider row apply unless the assignment names an effort.
+   */
+  const pick = named
+    ? staffNamedTeam(named, routed
+      ? { agent: choice.agent, model: choice.model, effort: choice.effort, own, outside: 'Panda Router picked a model outside this team.' }
+      : { agent: requestedAgent, model: requestedModel, effort: task.effort, own, anyUsable: autoAsked })
+    : null;
+  if (pick && autoAsked && !routed) {
+    note = `not routed (${route === null ? 'routing is off' : 'no rated model fits'}), using ${pick.name} · ${pick.provider}`;
+  }
+  const { entry, model } = resolveAgent(state, pick?.provider ?? choice?.agent ?? requestedAgent, pick?.model ?? choice?.model ?? requestedModel);
+  const effort = pick ? pick.effort : choice ? choice.effort : resolveEffort(task, state);
+  const timeoutMs = timeoutOf(task.timeout_seconds);
+  const executableAgent = entry.aliasOf ?? entry.id;
+  const entryDetection = detector.get(executableAgent);
+  const command = executableOverride?.(executableAgent) ?? (entryDetection?.installed ? entryDetection.path : null);
+  const target = command ? { ...entry, command } : entry;
+  // Explicit provider row, else the saved default; only while it belongs to the
+  // resolved agent (a mismatched or unknown id becomes null, never an error).
+  const chosenProviderId = resolveProviderId(state, entry.id, pick ? pick.providerId : (providerId ?? state.defaults.providerId));
+  const provider = providerEnv(state, secrets, entry.id, chosenProviderId);
+  const id = `run-${randomUUID().slice(0, 12)}`;
+  const managed = pooled?.manages(entry.id, id);
+  let account = managed ? null : accountFor(accounts, entry);
+  const accountOwner = accountProvider(entry);
+
+  const startedAt = now();
+  store.recordRun({
+    id,
+    agent: entry.id,
+    model,
+    promptPreview: preview(prompt),
+    status: 'running',
+    startedAt,
+    workerId: typeof task.workerId === 'string' ? task.workerId : null,
+    accountId: account?.id ?? null,
+  });
+
+  let result;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const runEnv = account ? { ...provider.env, ...accounts.envFor(account) } : provider.env;
+    if (account) accounts.touch(account);
+    try {
+      result = await runner.run({
+        id,
+        entry: target,
+        prompt,
+        model,
+        cwd,
+        effort,
+        timeoutMs,
+        env: runEnv,
+        signal: exec?.signal,
+        ...(managed ? { connectionTaskId: id, ephemeralConnection: true } : {}),
+      });
+    } catch (error) {
+      result = {
+        ok: false,
+        output: '',
+        adapter: entry.adapter,
+        exitCode: null,
+        stderr: '',
+        durationMs: now() - startedAt,
+        truncated: false,
+        timedOut: false,
+        cancelled: false,
+        error: messageOf(error),
+      };
+    }
+    if (result.ok || !account || !isLimitSignal(result)) break;
+    accounts?.markLimited?.(account, [result.error, result.stderr, result.output].filter(Boolean).join('\n').slice(0, 300), 60);
+    if (!store.get().accountPools?.[accountOwner]) break;
+    const next = accounts?.pick?.(accountOwner);
+    if (!next || next.id === account.id) break;
+    account = next;
+    store.updateRun(id, { accountId: account.id });
+  }
+
+  if (account) accounts?.recordUsage?.(account, result.usage);
+  const status = result.cancelled ? 'cancelled' : result.ok ? 'done' : 'failed';
+  store.updateRun(id, {
+    status,
+    endedAt: now(),
+    durationMs: result.durationMs,
+    exitCode: result.exitCode,
+    outputPreview: typeof result.output === 'string' ? result.output.slice(0, 2_000) : '',
+    accountId: account?.id ?? null,
+    error: result.error ?? null,
+    usage: result.usage ?? null,
+  });
+  // `lib.rs:2407-2419`: only the harness's own outcome counts for model health
+  // (Settings → 模型路由); a stop says nothing. A watchdog stop is a failure
+  // of the model's (`architect.rs:2989`).
+  if (deps.health && status !== 'cancelled') {
+    if (status === 'done') deps.health.recordSuccess(entry.id, model);
+    else deps.health.recordFailure(entry.id, model, result.timedOut ? 'The run went silent and the watchdog stopped it.' : (result.error ?? 'the run failed'));
+  }
+
+  return {
+    id,
+    ok: Boolean(result.ok),
+    agent: entry.id,
+    model,
+    effort,
+    // The choice that was applied (null = the agent's own provider row);
+    // `provider` reports the row whose environment actually reached the CLI.
+    providerId: chosenProviderId,
+    provider: provider.provider?.id ?? null,
+    account: account ? { id: account.id, label: account.label, email: account.email, home: account.home } : null,
+    // What the router decided for an `auto` run, with the line that says which model ran and why.
+    routing: autoAsked
+      ? {
+        mode: route?.mode ?? null,
+        minP: route?.minP ?? null,
+        difficulty: route?.difficulty ?? null,
+        category: route?.category ?? null,
+        decidedBy: route?.decidedBy ?? null,
+        pick: route?.pick ?? null,
+        ladder: route?.ladder ?? [],
+        // The models this run stepped past, oldest first.
+        failed: route?.failed ?? [],
+        note,
+      }
+      : null,
+    output: result.output ?? '',
+    exitCode: result.exitCode ?? null,
+    durationMs: result.durationMs ?? 0,
+    truncated: Boolean(result.truncated),
+    timedOut: Boolean(result.timedOut),
+    cancelled: Boolean(result.cancelled),
+    usage: result.usage ?? null,
+    error: result.error ?? null,
+  };
+}
+
+function concurrentLimit(args, state) {
+  if (args.max_concurrency !== undefined && args.max_concurrency !== null) {
+    return clamp(args.max_concurrency, 1, MAX_PARALLEL);
+  }
+  // The setup's limit is a team setting: with the team off there is no "at once".
+  const profileLimit = Number(teamOf(state)?.maxParallel ?? 0);
+  return profileLimit > 0 ? Math.min(profileLimit, MAX_PARALLEL) : MAX_PARALLEL;
+}
+
+/* -------------------------------------------------- parallel dispatch */
+
+/**
+ * Assignment keys are idempotent, exactly like PandaCode's `dispatch_workers`
+ * (`architect.rs::request_duplicate` / `record_request`, 2068-2094): a repeated
+ * key returns the earlier worker instead of running the work twice. The ledger
+ * lives in the store's `dispatches` section when the store has one and stays in
+ * this process otherwise (`src/store.js` does not own that section yet).
+ */
+const DISPATCH_SECTION = 'dispatches';
+const DISPATCH_KEY_MAX = 80;
+const DISPATCH_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
+/** The first try plus at most two retries per assignment (`routing::MAX_ATTEMPTS`). */
+const DISPATCH_MAX_ATTEMPTS = 3;
+const DISPATCH_MAX_RECORDS = 200;
+const DISPATCH_NAME_MAX = 80;
+const DISPATCH_RESULT_CHARS = 4_000;
+
+/** Fields `executeTask` reads; dispatch-only fields never reach the runner. */
+const RUN_FIELDS = [
+  'agent', 'prompt', 'model', 'effort', 'provider_id', 'providerId',
+  'route_mode', 'route', 'files', 'cwd', 'timeout_seconds', 'workerId',
+];
+
+/** A stable assignment key: ≤80 alphanumerics, `-` or `_` (null = not sent). */
+function dispatchKeyOf(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new Error('key must be a string');
+  const key = value.trim();
+  if (key.length === 0) throw new Error('key must not be empty');
+  if (key.length > DISPATCH_KEY_MAX) throw new Error(`key must be at most ${DISPATCH_KEY_MAX} characters`);
+  if (!DISPATCH_KEY_PATTERN.test(key)) {
+    throw new Error(`key ${JSON.stringify(key)} must be letters, digits, - or _ only`);
+  }
+  return key;
+}
+
+/** `auto-1`, `auto-2` … for assignments that name no key (never deduped). */
+function autoKeyOf(index, taken) {
+  let n = index + 1;
+  while (taken.has(`auto-${n}`)) n += 1;
+  return `auto-${n}`;
+}
+
+function dispatchNameOf(value, prompt) {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  const label = raw.length > 0 ? raw : preview(prompt);
+  return label.slice(0, DISPATCH_NAME_MAX);
+}
+
+/**
+ * Declared write scope. `null` = the caller sent no `files` (a legacy call with
+ * no scope bookkeeping), `[]` = the whole checkout (PandaCode `files: []`).
+ */
+function writeScopeOf(files) {
+  if (files === undefined || files === null) return null;
+  if (!Array.isArray(files)) throw new Error('files must be an array of paths');
+  return files.map((file) => {
+    if (typeof file !== 'string' || file.trim().length === 0) {
+      throw new Error('files must be an array of paths');
+    }
+    return file.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  });
+}
+
+/** Component-wise, case-insensitive overlap; an empty scope holds everything. */
+function scopesOverlap(a, b) {
+  if (a.length === 0 || b.length === 0) return true;
+  return a.some((left) => b.some((right) => {
+    const one = left.toLowerCase();
+    const two = right.toLowerCase();
+    return one === two || one.startsWith(`${two}/`) || two.startsWith(`${one}/`);
+  }));
+}
+
+/** `replaces` needs a target that exists, failed, was not replaced and has retries left. */
+function checkReplacement(task, records) {
+  const reason = task.replaceReason;
+  const requested = typeof task.replaces === 'string' ? task.replaces.trim() : '';
+  if (reason !== undefined && reason !== null && requested.length === 0) {
+    throw new Error('replaceReason needs replaces');
+  }
+  if (task.replaces !== undefined && task.replaces !== null && typeof task.replaces !== 'string') {
+    throw new Error('replaces must be a string');
+  }
+  if (requested.length === 0) return null;
+  if (reason !== undefined && reason !== null && typeof reason !== 'string') {
+    throw new Error('replaceReason must be a string');
+  }
+  const target = records.get(requested);
+  if (!target) {
+    throw new Error(`replaces must name a previously returned key; ${JSON.stringify(requested)} is unknown`);
+  }
+  if (target.replacedBy) {
+    throw new Error(`key ${JSON.stringify(requested)} was already replaced by ${JSON.stringify(target.replacedBy)}; replace that one instead`);
+  }
+  // `routing.rs::replaceable` (`:83-85`): a worker can be replaced when it failed, or when it
+  // completed and the lead found the result wrong (tests, typecheck, review).
+  if (target.ok !== false && target.ok !== true) {
+    throw new Error(`replaces takes a key whose turn failed, or that completed with a result that failed your check; ${JSON.stringify(requested)} has not settled, use a new key for new work`);
+  }
+  const attempts = Number(target.attempts) || 1;
+  if (attempts >= DISPATCH_MAX_ATTEMPTS) {
+    throw new Error(`this assignment already failed ${attempts} times (the first try and 2 retries); report the failure instead`);
+  }
+  return { target: requested, root: target.root ?? requested, attempts: attempts + 1, failed: failedChain(records, requested) };
+}
+
+/**
+ * `routing.rs::failed_chain` (`:99-126`): the models whose completed results failed the
+ * lead's check, oldest first, along the replacements of one assignment. A failed run is
+ * the harness's, not the model's (health pauses that entry), so only completed results
+ * count: the router steps past them when the replacement is routed.
+ */
+function failedChain(records, id) {
+  const chain = [];
+  let next = records.get(id);
+  // Bounded by the ledger, so a malformed record cannot loop.
+  for (let links = 0; next && links < records.size; links += 1) {
+    const { agent, model } = next.result ?? {};
+    if (next.ok === true && typeof agent === 'string' && typeof model === 'string') chain.push({ provider: agent, model });
+    next = typeof next.replaces === 'string' ? records.get(next.replaces) : undefined;
+  }
+  return chain.reverse();
+}
+
+/**
+ * Validate one batch and group it into units (one per distinct key) plus one
+ * slot per input item, so duplicates can answer with the earlier result.
+ * Nothing runs here; every refusal is a thrown short error.
+ */
+function planDispatch(tasks, ledger) {
+  const records = new Map();
+  for (const record of ledger) {
+    if (record && typeof record.key === 'string' && !records.has(record.key)) records.set(record.key, record);
+  }
+  const explicit = new Set();
+  for (const task of tasks) {
+    const key = dispatchKeyOf(task?.key);
+    if (key) explicit.add(key);
+  }
+  const units = [];
+  const byKey = new Map();
+  const slots = [];
+  const duplicates = [];
+  tasks.forEach((task, index) => {
+    if (!task || typeof task !== 'object' || Array.isArray(task)) throw new Error('each task must be an object');
+    const key = dispatchKeyOf(task.key) ?? autoKeyOf(index, explicit);
+    const prompt = promptOf(task.prompt);
+    if (task.dependsOn !== undefined && task.dependsOn !== null && !Array.isArray(task.dependsOn)) {
+      throw new Error('dependsOn must be an array of keys');
+    }
+    if (task.readOnly !== undefined && typeof task.readOnly !== 'boolean') {
+      throw new Error('readOnly must be a boolean');
+    }
+    const earlier = byKey.get(key) ?? null;
+    if (earlier) {
+      slots.push({ index, unit: earlier });
+      duplicates.push({ index, key, unit: earlier });
+      return;
+    }
+    const name = dispatchNameOf(task.name, prompt);
+    const readOnly = task.readOnly === true;
+    const dependsOn = (task.dependsOn ?? []).map((dep) => {
+      if (typeof dep !== 'string' || dep.trim().length === 0) throw new Error('dependsOn must be an array of keys');
+      return dep.trim();
+    });
+    // A generated key is a per-call label, never an idempotency key.
+    const autoKey = dispatchKeyOf(task.key) === null;
+    const known = autoKey ? undefined : records.get(key);
+    if (known) {
+      // A key from an earlier call returns that worker: nothing new runs for it.
+      const unit = {
+        key,
+        order: units.length,
+        name,
+        readOnly,
+        dependsOn,
+        scope: writeScopeOf(task.files),
+        runTask: null,
+        kind: 'reuse',
+        status: known.ok ? 'done' : 'failed',
+        // The earlier worker answers as it settled; a failed one keeps its error.
+        result: {
+          ...(known.result ?? { id: known.id ?? null, ok: false, error: known.error ?? 'worker failed' }),
+          key,
+          name,
+          readOnly,
+          dependsOn,
+          reused: true,
+        },
+        recordId: known.id ?? null,
+        autoKey,
+        attempts: Number(known.attempts) || 1,
+        root: known.root ?? key,
+        replaces: null,
+      };
+      units.push(unit);
+      byKey.set(key, unit);
+      slots.push({ index, unit });
+      duplicates.push({ index, key, unit });
+      return;
+    }
+    const replacement = checkReplacement(task, records);
+    const unit = {
+      key,
+      order: units.length,
+      name,
+      readOnly,
+      dependsOn,
+      scope: writeScopeOf(task.files),
+      runTask: pickFields(task, RUN_FIELDS),
+      kind: 'run',
+      status: 'waiting',
+      result: null,
+      recordId: null,
+      autoKey,
+      attempts: replacement ? replacement.attempts : 1,
+      root: replacement ? replacement.root : key,
+      replaces: replacement ? replacement.target : null,
+      // The models this replacement steps past when it is routed.
+      failed: replacement ? replacement.failed : [],
+    };
+    units.push(unit);
+    byKey.set(key, unit);
+    slots.push({ index, unit });
+  });
+  for (const unit of units) {
+    for (const dep of unit.dependsOn) {
+      if (dep === unit.key) throw new Error(`dependsOn cannot name the assignment itself: ${JSON.stringify(dep)}`);
+      const other = byKey.get(dep);
+      if (other && other.order >= unit.order) {
+        throw new Error(`dependsOn ${JSON.stringify(dep)} must name an earlier key in this batch; forward references are refused`);
+      }
+      if (!other && !records.has(dep)) throw new Error(`unknown dependsOn key ${JSON.stringify(dep)}`);
+    }
+  }
+  return { units, slots, duplicates };
+}
+
+/** Writable assignments must not share a write scope; readOnly ones may overlap. */
+function scopeConflict(units) {
+  const writable = units.filter((unit) => unit.kind === 'run' && !unit.readOnly && unit.scope !== null);
+  for (let i = 0; i < writable.length; i += 1) {
+    for (let j = i + 1; j < writable.length; j += 1) {
+      if (scopesOverlap(writable[i].scope, writable[j].scope)) {
+        return { a: writable[i].key, b: writable[j].key };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Run units as bounded waves: an item starts once every dependency settled
+ * `done`, and a dependency that failed or never ran leaves the dependent
+ * `pending` instead of starting it. `limit` is the batch concurrency.
+ */
+async function runDispatchWaves(units, records, limit, runOne) {
+  const settled = (dep) => {
+    const unit = units.find((item) => item.key === dep);
+    if (unit) return unit.status;
+    const record = records.get(dep);
+    return record ? (record.ok ? 'done' : 'failed') : 'missing';
+  };
+  const active = new Map();
+  for (;;) {
+    for (const unit of units) {
+      if (unit.status !== 'waiting') continue;
+      const blocked = unit.dependsOn.find((dep) => ['failed', 'pending'].includes(settled(dep)));
+      if (blocked !== undefined) {
+        unit.status = 'pending';
+        unit.reason = `dependency ${JSON.stringify(blocked)} did not complete`;
+      }
+    }
+    for (const unit of units) {
+      if (active.size >= limit) break;
+      if (unit.status !== 'waiting') continue;
+      if (unit.dependsOn.some((dep) => settled(dep) !== 'done')) continue;
+      unit.status = 'running';
+      const promise = (async () => {
+        try {
+          unit.result = await runOne(unit);
+          unit.status = unit.result.ok ? 'done' : 'failed';
+        } catch (error) {
+          unit.error = error;
+          unit.status = 'failed';
+        }
+      })();
+      // Never an unhandled rejection: the wave loop reads `unit.status`.
+      promise.catch(() => {});
+      active.set(unit.key, promise);
+    }
+    if (active.size === 0) break;
+    await Promise.race(active.values());
+    for (const [key, promise] of [...active]) {
+      void promise;
+      const unit = units.find((item) => item.key === key);
+      if (!unit || unit.status !== 'running') active.delete(key);
+    }
+  }
+  return units;
+}
+
+/**
+ * Register the five model-facing tools. The caller owns the ctx fiber and its
+ * disposal; this function only registers.
+ */
+export function registerTools(ctx, {
+  store, detector, runner, secrets, accounts, pooled, workers, architect, mcp,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, updates,
+  executableOverride, workerReviews,
+  health = null, repoLanguages = null,
+  now = Date.now,
+} = {}) {
+  if (!ctx?.tools?.register) throw new Error('registerTools requires ctx.tools');
+  if (!store || !detector || !runner) throw new Error('registerTools requires store, detector and runner');
+
+  const registry = new Map();
+  const register = (definition) => {
+    registry.set(definition.name, definition);
+    ctx.tools.register(definition);
+  };
+  /** What a run reads of its host: `health` records model health (`lib.rs:2417`), `repoLanguages` a checkout's languages. */
+  const runDeps = (exec) => ({ store, detector, runner, executableOverride, secrets, accounts, pooled, now, exec, health, repoLanguages });
+
+  async function runWorkerTool(run, args, exec) {
+    const settled = args.wait === false && typeof workers?.whenSettled === 'function'
+      ? exec?.beginWorkerReview?.() ?? workerReviews?.begin(exec?.reviewAgent ?? exec?.agent) : null;
+    try {
+      const worker = await run();
+      if (settled && worker?.id) {
+        settled.started?.(worker);
+        void Promise.resolve(workers.whenSettled(worker.id)).then(settled, () => settled(null));
+      } else settled?.(null);
+      return JSON.stringify({ ok: worker?.status !== 'failed', worker });
+    } catch (error) {
+      settled?.(null);
+      return JSON.stringify({ ok: false, error: messageOf(error) });
+    }
+  }
+
+  /** A missing P5 manager only fails the tools that need it. */
+  const need = (value, label) => {
+    if (!value) throw new Error(`${label} are unavailable`);
+    return value;
+  };
+
+  /** Live, unused approval for one dedupe key (list is newest first). */
+  const approvedFor = (queue, dedupeKey) => {
+    const records = queue.list();
+    if (!Array.isArray(records)) return null;
+    return records.find((record) => record
+      && record.status === 'approved'
+      && record.usedAt === null
+      && record.dedupeKey === dedupeKey) ?? null;
+  };
+
+  /**
+   * Dispatch ledger for `agent_hub_run_parallel` idempotency: `key → outcome`.
+   * The store's optional `dispatches` section owns it when the store accepts the
+   * section; otherwise it stays in this process for the life of the registration
+   * (the same degrade-to-memory rule `src/subagents.js` uses).
+   */
+  let dispatchMemory = [];
+  const readDispatches = () => {
+    if (store && typeof store.getSection === 'function') {
+      try {
+        const raw = store.getSection(DISPATCH_SECTION);
+        if (Array.isArray(raw)) {
+          dispatchMemory = raw.filter((record) => record && typeof record.key === 'string');
+        }
+      } catch {
+        // No `dispatches` slot: keep the in-process ledger.
+      }
+    }
+    return dispatchMemory;
+  };
+  /** Keep the earlier records, add this batch's outcomes, drop the oldest. */
+  const recordDispatches = (ledger, units) => {
+    const merged = new Map();
+    for (const record of ledger) {
+      if (record && typeof record.key === 'string') merged.set(record.key, { ...record });
+    }
+    for (const unit of units) {
+      // Only work that actually ran is a reusable (or replaceable) outcome.
+      if (unit.kind !== 'run' || unit.autoKey || unit.status === 'pending') continue;
+      merged.set(unit.key, {
+        key: unit.key,
+        id: unit.result?.id ?? null,
+        name: unit.name,
+        readOnly: unit.readOnly,
+        dependsOn: [...unit.dependsOn],
+        status: unit.result ? (unit.result.ok ? 'done' : 'failed') : 'failed',
+        ok: unit.result ? Boolean(unit.result.ok) : false,
+        error: unit.result ? unit.result.error ?? null : messageOf(unit.error),
+        attempts: unit.attempts,
+        root: unit.root,
+        replaces: unit.replaces,
+        replacedBy: null,
+        at: now(),
+        result: unit.result
+          ? {
+            ...unit.result,
+            output: typeof unit.result.output === 'string'
+              ? unit.result.output.slice(0, DISPATCH_RESULT_CHARS)
+              : '',
+          }
+          : null,
+      });
+      if (unit.replaces) {
+        const target = merged.get(unit.replaces);
+        if (target) merged.set(unit.replaces, { ...target, replacedBy: unit.key });
+      }
+    }
+    const kept = [...merged.values()].slice(-DISPATCH_MAX_RECORDS);
+    dispatchMemory = kept;
+    if (store && typeof store.setSection === 'function') {
+      try {
+        store.setSection(DISPATCH_SECTION, JSON.parse(JSON.stringify(kept)));
+      } catch {
+        // A store without the section keeps the ledger in memory, as documented.
+      }
+    }
+    return kept;
+  };
+
+  register({
+    name: 'agent_hub_agents',
+    description: 'List external CLI agents known to Agent Hub: install state, version, adapters, the default agent/model, and the active architect/worker setup.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        refresh: { type: 'boolean', description: 'Probe PATH and --version again instead of using the 6h cache.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}) {
+      const snapshot = await detector.snapshot({ force: Boolean(args.refresh) });
+      const state = store.get();
+      return JSON.stringify({
+        ok: true,
+        defaults: state.defaults,
+        activeProfileId: state.activeProfileId,
+        teamEnabled: teamEnabledOf(state),
+        activeProfile: publicProfile(state),
+        profiles: state.profiles.map((profile) => ({ id: profile.id, name: profile.name })),
+        agents: CATALOG.map((entry) => publicAgent(entry, snapshot[entry.id])),
+        providers: providerRows(state, secrets, snapshot),
+        routing: state.routing,
+        accounts: accounts?.state?.() ?? { accounts: [], active: {}, pools: {}, runs: [] },
+        workers: workers?.list?.(30) ?? [],
+      });
+    },
+  });
+
+  register({
+    name: 'agent_hub_run',
+    description: 'Send one self-contained task to an external CLI agent (Claude Code, Codex, OpenCode, Pi, ZCode, Grok or DeepSeek) and return its final answer. The worker cannot see this conversation, so include paths, requirements and acceptance checks in the prompt.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['prompt'],
+      properties: {
+        agent: { type: 'string', description: 'Catalog id. Omit agent, model and provider_id to use Panda Router when available.' },
+        prompt: { type: 'string', description: 'Complete task for the worker, including files and checks.' },
+        model: { type: 'string', description: 'Model id, "auto" to route the task, or "default" to use the chosen CLI model.' },
+        effort: EFFORT_PROPERTY,
+        provider_id: { type: 'string', description: 'Provider row from Settings → Providers (e.g. glm or mimo for Claude Code); it must belong to the chosen agent, otherwise it is ignored.' },
+        route_mode: { type: 'string', enum: ['balanced', 'cheapest', 'quality'], description: 'Routing mode for this assignment when routed. Omit to use Settings.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Optional write scope, used to estimate difficulty.' },
+        cwd: { type: 'string', description: 'Working directory; defaults to the current session cwd.' },
+        timeout_seconds: { type: 'number', description: 'Hard timeout, 1..1800 seconds; default 600.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        return JSON.stringify(await executeTask(args, runDeps(exec)));
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_run_parallel',
+    description: 'Dispatch independent external CLI assignments as one parallel batch (bounded waves, then it returns every result). Items with dependsOn start only after their dependency settled; writable items need disjoint file scopes while readOnly ones may overlap. A repeated key returns the earlier worker instead of running again, and replaces re-runs one that failed (at most 2 retries). One failed worker does not reject the batch.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['tasks'],
+      properties: {
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 24,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['prompt'],
+            properties: {
+              key: { type: 'string', description: 'Stable id for this assignment (≤80 of a-z A-Z 0-9 - _). A repeated key returns the earlier worker; omit it for a one-off item.' },
+              name: { type: 'string', description: 'Short label for this assignment, at most 80 characters; defaults to the prompt preview.' },
+              agent: { type: 'string' },
+              prompt: { type: 'string' },
+              model: { type: 'string' },
+              effort: EFFORT_PROPERTY,
+              provider_id: { type: 'string', description: 'Provider row from Settings → Providers (e.g. glm or mimo for Claude Code); it must belong to the chosen agent, otherwise it is ignored.' },
+              route_mode: { type: 'string', enum: ['balanced', 'cheapest', 'quality'] },
+              files: { type: 'array', items: { type: 'string' }, description: 'Write scope. Two writable items may not overlap; [] reserves the whole checkout; readOnly items may overlap.' },
+              readOnly: { type: 'boolean', description: 'Inspect anywhere and write nothing: its scope never conflicts and it is never given one.' },
+              dependsOn: { type: 'array', items: { type: 'string' }, description: 'Keys of earlier items in this batch (a key from an earlier call also works); this item starts once they finished.' },
+              replaces: { type: 'string', description: 'Key of an earlier assignment whose turn failed, to re-run as a replacement; at most 2 retries per assignment, then it is reported failed.' },
+              replaceReason: { type: 'string', description: 'The check the replaced worker failed.' },
+              cwd: { type: 'string' },
+              timeout_seconds: { type: 'number' },
+            },
+          },
+        },
+        max_concurrency: { type: 'number', description: '1..8; defaults to the active profile (unlimited means 8).' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      const startedAt = now();
+      try {
+        if (!Array.isArray(args.tasks) || args.tasks.length === 0) throw new Error('tasks must be a non-empty array');
+        if (args.tasks.length > 24) throw new Error('at most 24 tasks per batch');
+        const state = store.get();
+        const limit = concurrentLimit(args, state);
+        const ledger = readDispatches();
+        const plan = planDispatch(args.tasks, ledger);
+        const { units, slots } = plan;
+        const conflict = scopeConflict(units);
+        if (conflict) {
+          throw new Error(`write scopes of keys ${JSON.stringify(conflict.a)} and ${JSON.stringify(conflict.b)} overlap; use disjoint files or mark one readOnly`);
+        }
+        // The old blocking call keeps its exact error path: a rejection escaped
+        // the batch before, and it still does for a batch that uses no new field.
+        const legacy = !args.tasks.some((task) => task && (
+          (typeof task.key === 'string' && task.key.trim().length > 0)
+          || Array.isArray(task.dependsOn) || task.replaces !== undefined
+        ));
+        const records = new Map();
+        for (const record of ledger) {
+          if (record && typeof record.key === 'string' && !records.has(record.key)) records.set(record.key, record);
+        }
+        /**
+         * Where a failed run of `unit` is restaffed (`fail_over`): the failed model and the
+         * first healthy model of the pool on another harness that is the same one's
+         * (`same_model_alternatives`), while the assignment has attempts left. Null when there
+         * is none: a stop says nothing about the model, and without model health nothing is
+         * known about the other harnesses.
+         */
+        const failOverTarget = (unit, result) => {
+          if (!health || result.ok !== false || result.cancelled === true || unit.attempts >= DISPATCH_MAX_ATTEMPTS) return null;
+          if (typeof result.agent !== 'string' || typeof result.model !== 'string') return null;
+          const context = { state: store.get(), detection: detectionMap(detector), secrets };
+          const pool = routingPool(context);
+          const failed = pool.find((entry) => entry.provider === result.agent && entry.model === result.model)
+            ?? { provider: result.agent, model: result.model, name: result.model };
+          const next = sameModelAlternatives(store.getModelHealth(), failed, pool, { resolveCard })[0];
+          return next ? { failed, next } : null;
+        };
+        await runDispatchWaves(units, records, limit, async (unit) => {
+          let result = await executeTask(unit.runTask, runDeps(exec), { failed: unit.failed });
+          // `architect.rs::fail_over` (`:2665-2705`): a run that failed on its harness is restaffed
+          // on another healthy harness of the pool that offers the same model, while attempts remain.
+          const restaff = failOverTarget(unit, result);
+          if (restaff) {
+            unit.attempts += 1;
+            const again = await executeTask(
+              { ...unit.runTask, agent: restaff.next.provider, model: restaff.next.model },
+              runDeps(exec),
+              {},
+            );
+            // The reference's note (`:2690`): what failed where and why, and where it was retried.
+            const first = String(result.error ?? 'the run failed').slice(0, 200);
+            result = {
+              ...again,
+              failover: `Failover: ${restaff.failed.name} via ${restaff.failed.provider} failed (${first}); retried on ${restaff.next.provider}.`.slice(0, 1024),
+            };
+          }
+          return { ...result, key: unit.key, name: unit.name, readOnly: unit.readOnly, dependsOn: [...unit.dependsOn] };
+        });
+        const thrown = units.find((unit) => unit.error);
+        if (legacy && thrown) throw thrown.error;
+        const results = [];
+        for (const slot of slots) {
+          if (slot.unit.result) results.push(slot.unit.result);
+        }
+        const failed = units
+          .filter((unit) => unit.kind === 'run' && unit.status === 'failed')
+          .map((unit) => ({
+            key: unit.key,
+            id: unit.result?.id ?? null,
+            error: unit.result ? unit.result.error ?? 'worker failed' : messageOf(unit.error),
+          }));
+        const pending = units
+          .filter((unit) => unit.status === 'pending')
+          .map((unit) => ({ key: unit.key, reason: unit.reason }));
+        // A repeated key is reported either as a duplicate of this batch or as the
+        // worker an earlier call already returned (`architect.rs` 1883-1895).
+        const duplicates = plan.duplicates
+          .slice()
+          .sort((a, b) => a.index - b.index)
+          .map((entry) => ({
+            key: entry.key,
+            id: entry.unit.result?.id ?? entry.unit.recordId ?? null,
+            status: entry.unit.kind === 'reuse' ? entry.unit.status : 'duplicate',
+          }));
+        recordDispatches(ledger, units);
+        return JSON.stringify({
+          ok: units.every((unit) => (unit.kind === 'reuse' ? unit.status === 'done' : unit.result?.ok === true))
+            && pending.length === 0,
+          maxConcurrency: limit,
+          elapsedMs: now() - startedAt,
+          results,
+          duplicates,
+          failed,
+          pending,
+        });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_route_models',
+    description: 'Preview Panda Router for tasks: pick, alternatives (P = success, cost), ladder, difficulty. failed: models that already failed a task, oldest first; the router steps past them, never down to them. Use model "auto" in agent_hub_run or agent_hub_run_parallel to apply a pick.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['tasks'],
+      properties: {
+        tasks: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 10,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['text'],
+            properties: {
+              text: { type: 'string' },
+              files: { type: 'integer' },
+              failed: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['provider', 'model'],
+                  properties: { provider: { type: 'string' }, model: { type: 'string' } },
+                },
+              },
+            },
+          },
+        },
+        mode: { type: 'string', enum: ['balanced', 'cheapest', 'quality'] },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        // `routing.rs::route_request` (`:332-355`): the pool, the jobs and the mode of the call.
+        if (!Array.isArray(args.tasks) || args.tasks.length === 0) throw new Error('Route at least one task.');
+        if (args.tasks.length > 10) throw new Error('at most 10 tasks per preview');
+        const state = store.get();
+        await detector.snapshot();
+        const detection = detectionMap(detector);
+        // Same context as a team dispatch, so the preview shows the pick a worker would get.
+        const languages = typeof repoLanguages === 'function'
+          ? await repoLanguages(cwdOf(undefined, exec)).catch(() => [])
+          : [];
+        const routes = args.tasks.map((task) => {
+          if (!task || typeof task !== 'object') throw new Error('each task must be an object');
+          const text = String(task.text ?? '');
+          if (text.trim().length === 0 || text.includes('\0')) throw new Error('Task text must be nonempty text.');
+          return routeTask({ state, text, files: task.files, failed: task.failed, languages, detection, secrets, mode: args.mode });
+        });
+        // `routing.rs::route_models` (`:409-415`): routing off is an error that says what to do.
+        const off = routes.find((route) => route.off);
+        if (off) return JSON.stringify({ ok: false, off: true, error: `${off.error} Choose models yourself.` });
+        const refused = routes.find((route) => !route.ok);
+        if (refused) return JSON.stringify({ ok: false, error: refused.error });
+        return JSON.stringify({ ok: true, mode: routes[0].mode, ...routeSummary(teamOf(state), routes), routes });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_worker_start',
+    description: 'Start a persistent CLI worker for Claude Code, Codex, OpenCode, Pi or ZCode. The worker keeps its native session id; agent_hub_worker_followup continues the same conversation. With wait:false, a team conversation can receive a review turn after the workers settle. Use agent_hub_worker_read to inspect a specific worker.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['prompt'],
+      properties: {
+        agent: { type: 'string', description: 'CLI agent id; defaults to the configured default agent.' },
+        prompt: { type: 'string', description: 'First self-contained assignment.' },
+        model: { type: 'string' },
+        effort: EFFORT_PROPERTY,
+        provider_id: { type: 'string', description: 'Provider row from Settings → Providers (e.g. glm or mimo for Claude Code); it must belong to the chosen agent, otherwise it is ignored.' },
+        name: { type: 'string', description: 'Worker display name.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Advisory relative file or directory scope. Empty means the whole checkout.' },
+        read_only: { type: 'boolean', description: 'Use the CLI read-only mode for this worker.' },
+        cwd: { type: 'string' },
+        timeout_seconds: { type: 'number' },
+        wait: { type: 'boolean', description: 'Wait for this turn (default true) or return as soon as it starts.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      return runWorkerTool(() => {
+        const effort = effortOf(args.effort);
+        return workers.start({
+          ...args,
+          providerId: providerIdOf(args),
+          effort,
+          timeoutSeconds: args.timeout_seconds,
+          readOnly: args.read_only,
+          leadSessionId: undefined,
+          architectScope: undefined,
+          exec,
+        });
+      }, args, exec);
+    },
+  });
+
+  register({
+    name: 'agent_hub_worker_followup',
+    description: 'Send another turn to an existing persistent CLI worker, resuming its native conversation (claude --resume / codex exec resume / opencode --session / pi --session-id / zcode --resume).',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id', 'prompt'],
+      properties: {
+        id: { type: 'string' },
+        prompt: { type: 'string' },
+        timeout_seconds: { type: 'number' },
+        wait: { type: 'boolean' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      return runWorkerTool(() => workers.followup({ ...args, timeoutSeconds: args.timeout_seconds }), args, exec);
+    },
+  });
+
+  register({
+    name: 'agent_hub_worker_read',
+    description: 'Read one persistent CLI worker: status, native session id, turns, transcript and current live output.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: { id: { type: 'string' } },
+    },
+    output: textOutput,
+    async execute(args = {}) {
+      try {
+        return JSON.stringify({ ok: true, worker: workers.read(args.id) });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_worker_list',
+    description: 'List persistent CLI workers with status, agent/model, turns and the latest output.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: textOutput,
+    async execute() {
+      return JSON.stringify({ ok: true, workers: workers.list(30) });
+    },
+  });
+
+  register({
+    name: 'agent_hub_worker_cancel',
+    description: 'Cancel a persistent CLI worker run. The native session id is kept so a later follow-up can resume.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: { id: { type: 'string' } },
+    },
+    output: textOutput,
+    async execute(args = {}) {
+      try {
+        return JSON.stringify({ ok: true, worker: workers.cancel(args.id) });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_architect_start',
+    description: 'Run the external architect with the agent-hub MCP server attached: the CLI chosen as Architect in the team setup (Claude Code when the session leads), with its model and effort. The architect can dispatch workers and resume its native session to review their settled results. Its worker sessions remain available for later follow-up.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['goal'],
+      properties: {
+        goal: { type: 'string', description: 'The outcome and constraints for the external architect.' },
+        agent: { type: 'string', description: 'Catalog id of the CLI that leads (claude, codex, …). Omit to use the team setup\'s architect; a session-led setup uses Claude Code.' },
+        model: { type: 'string', description: 'Model id for that CLI; omit to use the one saved in the team setup.' },
+        effort: EFFORT_PROPERTY,
+        provider_id: { type: 'string', description: 'Provider id from Settings → Providers (GLM/MiMo …); optional.' },
+        profile_id: { type: 'string', description: 'Team setup whose architect, parallel limit and guidance to use; defaults to the active one.' },
+        force: { type: 'boolean', description: 'Resume a paused architect: continue its plan even when nothing on the board changed.' },
+        cwd: { type: 'string' },
+        timeout_seconds: { type: 'number' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      if (!architect?.start) return JSON.stringify({ ok: false, error: 'external architect is unavailable' });
+      try {
+        const result = await architect.start({
+          ...args,
+          profileId: args.profile_id,
+          force: args.force === true,
+          providerId: providerIdOf(args),
+          effort: effortOf(args.effort),
+          signal: exec?.signal,
+        });
+        try { store.recordArchitectRun({ ...result, goal: args.goal }); } catch { /* record is best effort */ }
+        return JSON.stringify(result);
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_plan',
+    description: 'Ask the configured architect CLI (or the default CLI when the architect is the current session) for a numbered plan and a JSON task list before dispatching workers.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['goal'],
+      properties: {
+        goal: { type: 'string', description: 'The user objective to plan for.' },
+        context: { type: 'string', description: 'Optional constraints, files or acceptance checks.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        const state = store.get();
+        const profile = publicProfile(state);
+        const architect = profile?.architect?.mode === 'cli' && profile.architect.agent
+          ? {
+            agent: profile.architect.agent,
+            providerId: profile.architect.providerId ?? null,
+            model: profile.architect.model,
+            effort: profile.architect.effort ?? null,
+          }
+          : {
+            agent: state.defaults.agent,
+            providerId: state.defaults.providerId ?? null,
+            model: state.defaults.model,
+            effort: state.defaults.effort ?? null,
+          };
+        const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
+        if (goal.length === 0) throw new Error('goal must not be empty');
+        if (goal.length > 8_000) throw new Error('goal must be at most 8000 characters');
+        const context = typeof args.context === 'string' ? args.context.trim().slice(0, 8_000) : '';
+        const prompt = [
+          'You are the architect for a coding objective. Produce a concise plan, then one JSON task list.',
+          '',
+          `Objective:\n${goal}`,
+          context ? `\nContext and constraints:\n${context}` : '',
+          '',
+          'Return:',
+          '1. A numbered plan with the checks that prove completion.',
+          '2. A fenced JSON block shaped like {"tasks":[{"name":"...","prompt":"...","agent":"claude","model":"default","dependsOn":[]}]}.',
+          'Each task must be self-contained: name exact files, scope, expected result and verification.',
+          'Prefer independent tasks that can run in parallel; use dependsOn for real ordering only.',
+        ].join('\n');
+        const result = await executeTask({
+          agent: architect.agent,
+          providerId: architect.providerId,
+          model: architect.model,
+          effort: architect.effort,
+          prompt,
+          cwd: cwdOf(undefined, exec),
+          timeout_seconds: 900,
+        }, runDeps(exec), { staff: false });
+        return JSON.stringify({ ...result, architect: architect.agent });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_profile',
+    description: 'Read the active architect/worker team setup, lead guidance, and the saved team profiles.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: textOutput,
+    async execute() {
+      const state = store.get();
+      const profile = publicProfile(state);
+      return JSON.stringify({
+        ok: true,
+        defaults: state.defaults,
+        activeProfileId: state.activeProfileId,
+        teamEnabled: teamEnabledOf(state),
+        profile,
+        profiles: state.profiles.map((item) => ({ id: item.id, name: item.name })),
+        routing: state.routing,
+        providers: state.providers.map((provider) => ({ id: provider.id, name: provider.name, agent: provider.agent, enabled: provider.enabled })),
+        workers: workers?.list?.(10) ?? [],
+        hint: 'External CLI workers run through agent_hub_run / agent_hub_run_parallel; persistent workers use agent_hub_worker_*; DSH-native teammates use the Agent Teams tools.',
+      });
+    },
+  });
+
+  register({
+    name: 'agent_hub_tasks',
+    description: 'The shared team task board (PandaCode stages pending → in_progress → review → completed). create/update one task, then start it: start sends the description to a CLI worker in the task worktree (or session cwd). A task with approval "full" needs a queued approval first, so start returns pendingApproval instead of running; nothing is auto-approved.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'get', 'create', 'update', 'start', 'sync', 'settle', 'reopen', 'stop'],
+          description: 'Defaults to list.',
+        },
+        id: { type: 'string', description: 'Task id for get/update/start/sync/settle/reopen/stop.' },
+        stage: { type: 'string', enum: [...TASK_STAGES], description: 'Filter for list.' },
+        limit: { type: 'number', description: 'list size, 1..200; default 100.' },
+        title: { type: 'string', description: 'Heading for create/update.' },
+        description: { type: 'string', description: 'The worker prompt; required to start.' },
+        agent: { type: 'string' },
+        model: { type: 'string' },
+        provider_id: { type: 'string', description: 'Provider id from Settings → Providers (GLM/MiMo …); optional.' },
+        approval: { type: 'string', enum: [...TASK_APPROVALS], description: 'Native CLI permission mode; default ask.' },
+        effort: EFFORT_PROPERTY,
+        cwd: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Write scope, at most 32 paths.' },
+        worktreeId: { type: 'string', description: 'Run the worker inside this worktree when set.' },
+        wait: { type: 'boolean', description: 'Wait for the turn (default true).' },
+        timeout_seconds: { type: 'number' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        const action = actionOf(args, ['list', 'get', 'create', 'update', 'start', 'sync', 'settle', 'reopen', 'stop']);
+        const board = need(tasks, 'tasks');
+        if (action === 'list') {
+          const options = {};
+          if (typeof args.stage === 'string' && args.stage.trim().length > 0) options.stage = args.stage.trim();
+          if (args.limit !== undefined && args.limit !== null) options.limit = args.limit;
+          return JSON.stringify({ ok: true, tasks: board.list(options) });
+        }
+        if (action === 'create') {
+          return JSON.stringify({ ok: true, task: board.create(taskFields(args)) });
+        }
+        if (action === 'update') {
+          const task = board.update(requiredId(args), taskFields(args));
+          if (!task) throw new Error('unknown task');
+          return JSON.stringify({ ok: true, task });
+        }
+        if (action === 'start') {
+          const id = requiredId(args);
+          const task = board.get(id);
+          if (!task) throw new Error('unknown task');
+          if (task.approval === 'full') {
+            const queue = need(approvals, 'approvals');
+            const dedupeKey = `task:${task.id}:full`;
+            const approved = approvedFor(queue, dedupeKey);
+            if (!approved) {
+              const pendingApproval = queue.request({
+                kind: 'task.full',
+                summary: `Full-access task: ${task.title ?? task.id}`.slice(0, 200),
+                dedupeKey,
+                meta: { taskId: task.id },
+              });
+              return JSON.stringify({ ok: true, task, pendingApproval });
+            }
+            queue.consume(approved.id);
+          }
+          const options = { exec };
+          if (typeof args.wait === 'boolean') options.wait = args.wait;
+          if (args.timeout_seconds !== undefined) options.timeoutSeconds = args.timeout_seconds;
+          return JSON.stringify({ ok: true, task: await board.start(id, options) });
+        }
+        const id = requiredId(args);
+        if (!board.get(id)) throw new Error('unknown task');
+        const task = action === 'sync' ? board.sync(id) : board[action](id);
+        if (!task) throw new Error('unknown task');
+        return JSON.stringify({ ok: true, task });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_worktrees',
+    description: 'Git worktree isolation beside the repository: list, create a checkout for a task, read its status (dirty/ahead/merged), remove it, or prune stale records. Removing a dirty worktree needs force, and force needs a queued approval first, so it returns pendingApproval instead of removing.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'create', 'status', 'remove', 'prune'],
+          description: 'Defaults to list.',
+        },
+        id: { type: 'string', description: 'Worktree id for status/remove.' },
+        repo: { type: 'string', description: 'Repository path for list/create/prune.' },
+        name: { type: 'string', description: 'Branch name or slug for create.' },
+        start_point: { type: 'string', description: 'Commit/branch to start from; default HEAD.' },
+        task_id: { type: 'string', description: 'Optional task to attach the worktree to.' },
+        force: { type: 'boolean', description: 'Remove even with uncommitted changes (needs approval).' },
+        delete_branch: { type: 'boolean', description: 'Delete the branch when it is merged.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}) {
+      try {
+        const action = actionOf(args, ['list', 'create', 'status', 'remove', 'prune']);
+        const git = need(worktrees, 'worktrees');
+        if (action === 'list') {
+          const options = {};
+          if (typeof args.repo === 'string' && args.repo.trim().length > 0) options.repo = args.repo.trim();
+          return JSON.stringify({ ok: true, worktrees: git.list(options) });
+        }
+        if (action === 'create') {
+          const worktree = await git.create({
+            repo: args.repo,
+            name: args.name,
+            startPoint: args.start_point,
+            taskId: args.task_id,
+          });
+          return JSON.stringify({ ok: true, worktree });
+        }
+        if (action === 'prune') {
+          return JSON.stringify({ ok: true, result: await git.prune(args.repo) });
+        }
+        const id = requiredId(args);
+        if (!git.get(id)) throw new Error('unknown worktree');
+        if (action === 'status') return JSON.stringify({ ok: true, status: await git.status(id) });
+        const force = args.force === true;
+        if (force) {
+          const queue = need(approvals, 'approvals');
+          const record = git.get(id);
+          const dedupeKey = `worktree:${id}:force`;
+          const approved = approvedFor(queue, dedupeKey);
+          if (!approved) {
+            const pendingApproval = queue.request({
+              kind: 'worktree.force-remove',
+              summary: `Force remove worktree: ${record.branch ?? id}`.slice(0, 200),
+              dedupeKey,
+              meta: { worktreeId: id },
+            });
+            return JSON.stringify({ ok: true, result: null, pendingApproval });
+          }
+          queue.consume(approved.id);
+        }
+        const result = await git.remove({ id, force, deleteBranch: args.delete_branch === true });
+        return JSON.stringify({ ok: true, result });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_approvals',
+    description: 'The persisted approval queue for actions the hub performs itself (full-access task starts, forced worktree removal). list pending/decided requests, request one, or decide one. Requests you created for your own plan may be approved with by:"architect"; anything user-facing is decided in the UI.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['list', 'request', 'decide'], description: 'Defaults to list.' },
+        id: { type: 'string', description: 'Approval id for decide.' },
+        status: { type: 'string', enum: ['pending', 'approved', 'denied', 'expired'], description: 'Filter for list.' },
+        kind: { type: 'string', description: 'Short slug such as task.full or worktree.force-remove.' },
+        summary: { type: 'string' },
+        detail: { type: 'string' },
+        meta: { type: 'object' },
+        dedupe_key: { type: 'string', description: 'Reuse one pending request per key.' },
+        ttl_ms: { type: 'number', description: 'Expiry, 1 min .. 24 h.' },
+        decision: { type: 'string', enum: ['approved', 'denied'] },
+        by: { type: 'string', description: 'Who decided; defaults to architect for tools.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}) {
+      try {
+        const action = actionOf(args, ['list', 'request', 'decide']);
+        const queue = need(approvals, 'approvals');
+        if (action === 'list') {
+          const options = {};
+          if (typeof args.status === 'string' && args.status.trim().length > 0) options.status = args.status.trim();
+          return JSON.stringify({ ok: true, approvals: queue.list(options), pending: queue.pendingCount() });
+        }
+        if (action === 'request') {
+          const approval = queue.request({
+            kind: args.kind,
+            summary: args.summary,
+            detail: args.detail,
+            meta: args.meta,
+            dedupeKey: args.dedupe_key,
+            ttlMs: args.ttl_ms,
+          });
+          return JSON.stringify({ ok: true, approval });
+        }
+        const by = typeof args.by === 'string' && args.by.trim().length > 0 ? args.by.trim() : 'architect';
+        return JSON.stringify({ ok: true, approval: queue.decide(requiredId(args), args.decision, by) });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_models',
+    description: 'Real model ids discovered from the configured providers (/models endpoint) and the installed CLIs. list returns the cached catalog; discover refreshes one provider, one agent, or everything.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'discover'], description: 'Defaults to list.' },
+        provider_id: { type: 'string', description: 'Discover one provider from Settings → Providers.' },
+        agent_id: { type: 'string', description: 'Discover one CLI agent (opencode, codex).' },
+        force: { type: 'boolean', description: 'Ignore the cache.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}) {
+      try {
+        const action = actionOf(args, ['list', 'discover']);
+        const discovery = need(models, 'model discovery');
+        if (action === 'list') return JSON.stringify({ ok: true, catalog: discovery.list() });
+        const force = args.force === true;
+        let discovered;
+        if (typeof args.provider_id === 'string' && args.provider_id.trim().length > 0) {
+          discovered = await discovery.discoverProvider(args.provider_id.trim(), { force });
+        } else if (typeof args.agent_id === 'string' && args.agent_id.trim().length > 0) {
+          discovered = await discovery.discoverAgent(args.agent_id.trim(), { force });
+        } else {
+          discovered = await discovery.discoverAll({ force });
+        }
+        return JSON.stringify({ ok: true, result: discovered, catalog: discovery.list() });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_team_notes',
+    description: 'The shared team blackboard: list, get, set or delete a durable note (key ≤ 80 chars, value ≤ 8000) that every teammate can read instead of re-deriving facts.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'set', 'delete'], description: 'Defaults to list.' },
+        key: { type: 'string' },
+        value: { type: 'string', description: 'Note body for set; empty deletes.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}) {
+      try {
+        const action = actionOf(args, ['list', 'get', 'set', 'delete']);
+        const team = need(coordination, 'coordination');
+        if (action === 'list') return JSON.stringify({ ok: true, notes: team.listNotes() });
+        const key = typeof args.key === 'string' ? args.key.trim() : '';
+        if (key.length === 0) throw new Error('key is required');
+        if (action === 'get') return JSON.stringify({ ok: true, note: team.getNote(key) });
+        if (action === 'set') {
+          return JSON.stringify({ ok: true, note: team.setNote(key, args.value), notes: team.listNotes() });
+        }
+        return JSON.stringify({ ok: true, deleted: team.deleteNote(key), notes: team.listNotes() });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_team_messages',
+    description: 'Send, read or list team messages. Supply a stable key for retry-safe delivery. Use urgent only for blockers that need immediate attention; the complete message also stays in the mailbox.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['send', 'read', 'list'], description: 'Defaults to list.' },
+        from: { type: 'string' },
+        to: { type: 'string' },
+        text: { type: 'string' },
+        key: { type: 'string', description: 'Stable send request key. Required for urgent delivery.' },
+        urgent: { type: 'boolean', description: 'Notify an idle lead or steer a running worker, if supported.' },
+        reply_to: { type: 'string', description: 'Id of the message being answered.' },
+        agent: { type: 'string', description: 'Mailbox owner for read; defaults to architect.' },
+        cursor: { type: 'number', description: 'Last seen message time for read.' },
+        limit: { type: 'number', description: 'Batch size, 1..200.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        const action = actionOf(args, ['send', 'read', 'list']);
+        const team = need(coordination, 'coordination');
+        const { worker, sessionId, architectScope, scope } = coordinationOwner(exec);
+        const boundMailbox = worker?.id ?? ((sessionId || architectScope) ? 'architect' : null);
+        if (action === 'send') {
+          const input = {
+            from: boundMailbox ?? args.from,
+            to: args.to,
+            text: args.text,
+            replyTo: args.reply_to,
+            key: args.key,
+            urgent: args.urgent,
+          };
+          const saved = sendTeamMessage ? sendTeamMessage(input, exec)
+            : args.key === undefined && args.urgent !== true ? { message: team.send(input) } : team.sendTracked(input, { scope });
+          return JSON.stringify({ ok: true, ...saved });
+        }
+        if (action === 'read') {
+          const owner = boundMailbox ?? (typeof args.agent === 'string' && args.agent.trim().length > 0
+            ? args.agent.trim()
+            : (typeof args.to === 'string' && args.to.trim().length > 0 ? args.to.trim() : 'architect'));
+          const answer = team.readMailbox({ agent: owner, cursor: args.cursor, limit: args.limit, scope });
+          return JSON.stringify({ ok: true, ...answer });
+        }
+        const options = scope ? { scope } : {};
+        if (boundMailbox) options.to = boundMailbox;
+        else if (typeof args.to === 'string' && args.to.trim().length > 0) options.to = args.to.trim();
+        if (args.limit !== undefined && args.limit !== null) options.limit = args.limit;
+        return JSON.stringify({ ok: true, messages: team.listMessages(options) });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_checkpoint_worker',
+    description: 'Save one worker checkpoint (summary, next step, blocker) on the worker record so the team can resume after a turn ends. This is not a finish signal.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['summary'],
+      properties: {
+        id: { type: 'string', description: 'Worker id. Omit when checkpointing your own worker from its tool bridge.' },
+        summary: { type: 'string', description: 'What is done and verified so far.' },
+        next: { type: 'string', description: 'What the next turn should do.' },
+        blocker: { type: 'string', description: 'What blocks progress; empty clears it.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        const team = need(coordination, 'coordination');
+        const workerId = exec?.worker?.id;
+        if (workerId && args.id !== undefined && args.id !== workerId) throw new Error('You can only checkpoint your own worker.');
+        const checkpoint = team.checkpoint(workerId ?? requiredId(args), {
+          summary: args.summary,
+          next: args.next,
+          blocker: args.blocker,
+        });
+        return JSON.stringify({ ok: true, checkpoint });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_subagents',
+    description: 'Manage a one-level sub-worker roster. Dispatch queues assignments. A direct worker should end its turn after dispatch so it can resume with the reports. Next runs a manually queued assignment. Dependencies name previously returned sibling workers.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['roster', 'spawn', 'dispatch', 'assign', 'checkpoint', 'complete', 'cancel', 'next', 'digest'],
+          description: 'Defaults to roster.',
+        },
+        parent_id: { type: 'string', description: 'Parent sub-worker owner: the architect or one direct worker id. Defaults to architect.' },
+        id: { type: 'string', description: 'Sub-worker id for assign/checkpoint/complete/cancel.' },
+        name: { type: 'string', description: 'spawn: label, at most 80 characters.' },
+        agent: { type: 'string', description: 'spawn: catalog/harness id; defaults to the saved default agent.' },
+        model: { type: 'string', description: 'spawn: model id for this sub-worker.' },
+        effort: EFFORT_PROPERTY,
+        provider_id: { type: 'string', description: 'spawn: Settings → Providers row (glm, mimo …) belonging to the same harness.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Relative paths owned by this assignment. Empty means the whole checkout.' },
+        read_only: { type: 'boolean' },
+        assignments: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false,
+          required: ['key', 'name', 'prompt', 'files'], properties: {
+            key: { type: 'string', description: 'Stable assignment key. Repeating the same request returns its existing worker.' },
+            name: { type: 'string' }, prompt: { type: 'string' }, files: { type: 'array', items: { type: 'string' } },
+            read_only: { type: 'boolean' }, agent: { type: 'string' }, model: { type: 'string' }, effort: EFFORT_PROPERTY,
+            provider_id: { type: 'string' }, depends_on: { type: 'array', items: { type: 'string' } },
+            replaces: { type: 'string', description: 'ID of an earlier failed worker or a completed worker whose result failed your check.' },
+            replace_reason: { type: 'string', description: 'Which check the replaced assignment failed.' },
+          } } },
+        depends_on: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'spawn: sibling sub-worker ids that must be done before it runs.',
+        },
+        task: { type: 'string', description: 'assign: the self-contained assignment; next: the task for the chosen sub-worker.' },
+        summary: { type: 'string', description: 'checkpoint: what is done and verified so far.' },
+        next_steps: { type: 'string', description: 'checkpoint: what the next turn should do.' },
+        blocker: { type: 'string', description: 'checkpoint: what blocks it; empty clears the blocker.' },
+        ok: { type: 'boolean', description: 'complete: true for done (default) or false for failed.' },
+        reason: { type: 'string', description: 'cancel: why it is cancelled.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        const action = actionOf(args, ['roster', 'spawn', 'dispatch', 'assign', 'checkpoint', 'complete', 'cancel', 'next', 'digest']);
+        const roster = need(subagents, 'sub-agents');
+        const requestedParent = typeof args.parent_id === 'string' && args.parent_id.trim().length > 0
+          ? args.parent_id.trim()
+          : null;
+        const owner = exec?.worker?.id;
+        if (owner && requestedParent && owner !== requestedParent) throw new Error('This roster belongs to a different worker.');
+        const parent = owner ?? requestedParent ?? 'architect';
+        if (action === 'roster') {
+          return JSON.stringify({ ok: true, subagents: owner || requestedParent ? roster.roster(parent) : roster.roster() });
+        }
+        if (action === 'digest') return JSON.stringify({ ok: true, parentId: parent, digest: roster.digest(parent) });
+        if (action === 'dispatch') {
+          if (!Array.isArray(args.assignments)) throw new Error('assignments must be an array.');
+          const automatic = Boolean(owner && subagentScheduler);
+          const context = { state: store.get(), detection: detectionMap(detector), secrets };
+          const auto = args.assignments.some((item) => item?.model === 'auto' || (!item?.agent && !item?.model && !item?.provider_id
+            && routingByDefault(context)));
+          const languages = auto ? await Promise.resolve(repoLanguages?.(cwdOf(undefined, exec)) ?? []).catch(() => []) : [];
+          if (owner && exec.worker.runId && store.getWorker?.(owner)?.runId !== exec.worker.runId) throw new Error('This worker run is no longer active.');
+          const result = roster.dispatch(parent, args.assignments.map((assignment) => ({
+            key: assignment?.key, name: assignment?.name, task: assignment?.prompt, files: assignment?.files,
+            readOnly: assignment?.read_only, agent: assignment?.agent, model: assignment?.model,
+            effort: assignment?.effort, providerId: assignment?.provider_id, dependsOn: assignment?.depends_on,
+            replaces: assignment?.replaces, replaceReason: assignment?.replace_reason,
+          })), { automatic, languages });
+          if (automatic) subagentScheduler.notify();
+          return JSON.stringify({ ok: true, ...result, digest: roster.digest(parent) });
+        }
+        if (action === 'spawn') {
+          const subagent = roster.spawn(parent, {
+            name: args.name,
+            agent: args.agent,
+            model: args.model,
+            effort: args.effort,
+            providerId: args.provider_id,
+            dependsOn: args.depends_on,
+            files: args.files,
+            readOnly: args.read_only,
+          });
+          return JSON.stringify({ ok: true, subagent, digest: roster.digest(parent) });
+        }
+        if (action === 'next') {
+          const mode = { automatic: false };
+          const ready = args.task === undefined
+            ? roster.nextReady(parent, { ...mode, requireTask: true }) ?? roster.nextReady(parent, mode)
+            : roster.nextReady(parent, mode);
+          if (!ready) return JSON.stringify({ ok: true, subagent: null, digest: roster.digest(parent) });
+          // A missing runner must not mark the row running, and `assign` owns the
+          // task validation (a blank task is its error, not ours).
+          if (typeof roster.runTurn !== 'function') throw new Error('sub-worker turns are unavailable');
+          const assigned = roster.assign(ready.id, ready.key || args.task === undefined ? ready.task : args.task);
+          const input = roster.turnInput(assigned.id);
+          const worker = await roster.runTurn(input.worker, input.args);
+          const subagent = roster.roster(assigned.parentId).find((item) => item.id === assigned.id) ?? assigned;
+          return JSON.stringify({ ok: true, subagent, worker: worker ?? null });
+        }
+        const id = requiredId(args);
+        const owned = roster.roster(owner ? parent : undefined).find((child) => child.id === id);
+        if (owner && !owned) throw new Error('Unknown sub-worker in your roster.');
+        if (owned?.automatic && ['assign', 'complete'].includes(action)) throw new Error('The scheduler manages this assignment.');
+        if (action === 'assign') return JSON.stringify({ ok: true, subagent: roster.assign(id, args.task) });
+        if (action === 'checkpoint') {
+          const subagent = roster.checkpoint(id, {
+            summary: args.summary,
+            nextSteps: args.next_steps,
+            blocker: args.blocker,
+          });
+          return JSON.stringify({ ok: true, subagent });
+        }
+        if (action === 'complete') {
+          return JSON.stringify({ ok: true, subagent: roster.complete(id, { ok: args.ok }) });
+        }
+        const subagent = roster.cancel(id, { reason: args.reason });
+        if (subagent.automatic) subagentScheduler?.cancelChild(id);
+        return JSON.stringify({ ok: true, subagent });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_updates',
+    description: 'Agent release checks and explicitly requested updates. state reads the cached snapshot (current/latest/updateAvailable/kind/error per installed agent); check asks each vendor\'s public release feed (throttled to a 6h cache, force ignores it); install runs the agent\'s own fixed updater argv, then verifies the new --version. Only install when the user asks for it.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['state', 'check', 'install'], description: 'Defaults to state.' },
+        agent_id: { type: 'string', description: 'install: catalog agent id, e.g. claude or codex.' },
+        force: { type: 'boolean', description: 'check: ignore the 6h cache.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}) {
+      try {
+        const action = actionOf(args, ['state', 'check', 'install']);
+        // The module owns every version decision; these branches only forward.
+        const releases = need(updates, 'agent updates');
+        if (action === 'state') return JSON.stringify({ ok: true, updates: releases.state() });
+        if (action === 'check') {
+          return JSON.stringify({ ok: true, updates: await releases.check({ force: args.force === true }) });
+        }
+        const agentId = typeof args.agent_id === 'string' ? args.agent_id.trim() : '';
+        if (agentId.length === 0) throw new Error('agent_id is required');
+        return JSON.stringify({ ok: true, result: await releases.install(agentId) });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  return registry;
+}
