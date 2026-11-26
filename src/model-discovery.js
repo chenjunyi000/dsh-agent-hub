@@ -1629,12 +1629,13 @@ export function createModelDiscovery(options = {}) {
     });
   }
 
-  async function readKimiCommands({ cwd, connection }) {
-    if (!cwd) return null;
-    const executable = connection?.executable ?? pathOfProbe('kimi') ?? 'kimi';
-    const exchange = await probing.run({ harness: 'kimi', executable }, () => acpExchange(executable,
-      ['acp', ...(connection?.args ?? [])], { label: 'Kimi command discovery', timeoutMs: 20_000,
-        commandCatalog: true, spawnOptions: { cwd, env: connection?.env } }));
+  async function readAcpCommands(harness, { cwd, connection }) {
+    if (!cwd || !['kimi', 'opencode', 'kilo'].includes(harness)) return null;
+    const executable = connection?.executable ?? pathOfProbe(harness) ?? harness;
+    const spawnOptions = { cwd, env: { ...ACP_AGENTS[harness]?.env, ...connection?.env } };
+    const exchange = await probing.run({ harness, executable }, () => acpExchange(executable,
+      ['acp', ...(connection?.args ?? [])], { label: `${harness} command discovery`, timeoutMs: 20_000,
+        commandCatalog: true, spawnOptions }));
     return exchange.commands ?? null;
   }
 
@@ -2255,5 +2256,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands, readMuseCommands, readKimiCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands, readMuseCommands, readAcpCommands };
 }
