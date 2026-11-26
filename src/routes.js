@@ -131,7 +131,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -444,6 +444,12 @@ export function createRouteHandler({
         if (reading) return result(200, { ok: true, quota: await accountQuota.read(account) });
         if (typeof body.confirmation !== 'string' || !body.confirmation) return fail(400, 'INVALID_BODY', 'Confirm this reset first.');
         return result(200, { ok: true, ...await accountQuota.use(account, body.confirmation) });
+      }
+      if (pathname === '/turn-changes/review') {
+        if (method !== 'POST') return methodNotAllowed(method);
+        if (!changeReview) return missing('change review', false);
+        const review = await changeReview.prepare({ sessionId: body.sessionId, id: body.id });
+        return result(200, { ok: true, review });
       }
       if (pathname === '/turn-changes' || pathname === '/turn-changes/patch') {
         if (method !== 'GET') return methodNotAllowed(method);

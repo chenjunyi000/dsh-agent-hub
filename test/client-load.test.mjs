@@ -5644,6 +5644,66 @@ test('file view selects the matching original patch across a rename', async () =
   assert.ok(!view().texts.includes('这份补丁无法按行对齐，以下显示原始差异。'));
 });
 
+test('change review previews a scoped draft and inserts it only on confirmation', async () => {
+  const runtime = hookRuntime();
+  const oldReview = Promise.withResolvers();
+  const prepared = { path: 'new.txt', characters: 42, truncated: true, draft: '审查摘录\n+keep' };
+  const insertions = [];
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (url.endsWith('/turn-changes/review')) {
+      if (JSON.parse(init.body).id === 'old/patch') return oldReview.promise;
+      return JSON.stringify({ ok: true, review: prepared });
+    }
+    if (url.includes('/turn-changes/patch')) return JSON.stringify({ patch: '+change' });
+    return JSON.stringify({ turns: [{ id: 'one', turn: 1, files: [
+      { id: 'old/patch', path: 'old.txt', status: 'modified' },
+      { id: 'new+patch', path: 'new.txt', status: 'modified' },
+    ] }] });
+  } });
+  runtime.mount(probe.TurnChangesAction, { sessionId: 'session/a', inputActions: {
+    captureInsertion: () => ({ start: 2, end: 7, draftRev: 4 }),
+    insertText(text, span) {
+      return insertions.push([text, plain(span)]) > 1;
+    },
+  } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(node =>
+    node[0] === 'button' && (node[1]['aria-label'] === label || textOfNode(node, runtime.run) === label));
+  const click = label => button(label)[1].onClick();
+  const reviewRequests = () => calls.filter(call => call.url.endsWith('/turn-changes/review'));
+  click('团队改动');
+  await flushAsync();
+  click('查看改动 old.txt');
+  await flushAsync();
+  const prepare = button('准备审查')[1].onClick;
+  prepare();
+  prepare();
+  assert.equal(reviewRequests().length, 1);
+  assert.equal(button('加入输入框'), undefined);
+  click('查看改动 new.txt');
+  await flushAsync();
+  click('准备审查');
+  await flushAsync();
+  oldReview.resolve(JSON.stringify({ review: { draft: 'stale' } }));
+  await flushAsync();
+  assert.deepEqual(reviewRequests().map(call => [call.init.method, JSON.parse(call.init.body)]), [
+    ['POST', { sessionId: 'session/a', id: 'old/patch' }],
+    ['POST', { sessionId: 'session/a', id: 'new+patch' }],
+  ]);
+  assert.equal(insertions.length, 0);
+  const preview = view().nodes.find(([tag, props]) => tag === 'textarea' && props['aria-label'] === '审查草稿正文');
+  assert.equal(preview[1].value, prepared.draft);
+  assert.equal(preview[1].readOnly, true);
+  assert.ok(view().texts.includes('42 字符'));
+  assert.ok(view().texts.includes(' · 补丁不完整'));
+  click('加入输入框');
+  assert.ok(view().texts.includes('输入框当前无法插入，请稍后重试。'));
+  click('加入输入框');
+  assert.equal(button('团队改动')[1]['aria-expanded'], false);
+  assert.deepEqual(insertions, Array(2).fill(['\n\n' + prepared.draft + '\n\n', { start: 7, end: 7, draftRev: 4 }]));
+  assert.equal(calls.filter(call => call.init.method === 'POST').length, 2);
+});
+
 test('Codex account quota confirms the specific account, prevents duplicate use and renders returned windows', async () => {
   const pending = Promise.withResolvers();
   const quota = (remainingPercent, resetCredits, canReset) => ({ quota: { resetCredits, canReset, confirmation: 'confirm-' + resetCredits, windows: [

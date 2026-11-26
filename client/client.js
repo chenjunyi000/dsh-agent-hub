@@ -396,6 +396,14 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-change-file span{overflow-wrap:anywhere}.ah-change-file small{color:var(--ah-muted);margin-inline-start:auto}
 .ah-change-authors{margin:4px 0;color:var(--ah-muted);font-size:12px;overflow-wrap:anywhere}
 .ah-change-view{padding:12px 14px}.ah-change-view strong{overflow-wrap:anywhere}
+.ah-change-review-trigger{display:inline-flex;align-items:center;gap:5px;margin-top:8px}
+.ah-change-review-preview{margin-top:8px;padding:10px;border:1px solid var(--ah-line);border-radius:12px;background:var(--ah-card-inner)}
+.ah-change-review-title,.ah-change-review-actions{display:flex;align-items:center;gap:7px}
+.ah-change-review-title span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ah-change-review-meta,.ah-change-review-actions span{color:var(--ah-muted);font-size:12px}
+.ah-change-review-text{display:block;width:100%;min-width:0;box-sizing:border-box;margin:8px 0;padding:7px;border:1px solid var(--ah-line);border-radius:7px;resize:vertical;background:var(--ah-card);color:var(--ah-text);font:12px/1.5 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-change-review-actions{flex-wrap:wrap}.ah-change-review-actions span{margin-inline-end:auto}
+.ah-change-review-error{margin:7px 0;color:var(--ah-danger)}
 .ah-change-layout{width:max-content;margin-top:9px}
 .ah-change-split{width:100%;min-width:500px;margin-top:8px;border-collapse:collapse;border:1px solid var(--ah-line);font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace);tab-size:4}
 .ah-change-split :is(td,th){white-space:pre;text-align:start;padding:0 8px;border-inline-end:1px solid var(--ah-line)}
@@ -8895,12 +8903,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               notice ? h('p', { className: 'ah-token-feedback', role: 'status' }, notice) : null)) : null);
     }
 
-    function TurnChangesAction({ sessionId }) {
+    function TurnChangesAction({ sessionId, inputActions }) {
       const [open, setOpen] = useState(false);
       const [mode, setMode] = useState('turn');
       const [layout, setLayout] = useState('unified');
       const [list, setList] = useState({});
       const [diff, setDiff] = useState(null);
+      const [review, setReview] = useState(null);
+      const reviewAttempt = useRef(null);
       const generation = useRef(0);
       const trigger = useRef(null);
       const grouped = useMemo(() => groupTurnChangesByFile(list.turns ?? []), [list.turns]);
@@ -8910,6 +8920,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         const request = ++generation.current;
         setList({});
         setDiff(null);
+        setReview(null);
         try {
           const { turns } = await api('/turn-changes' + query);
           if (request === generation.current) setList({ turns: turns.filter(turn => turn.files.length || turn.concurrent || turn.truncated) });
@@ -8920,6 +8931,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       async function select(file, history = null) {
         const request = ++generation.current;
         setDiff({ file, history });
+        setReview(null);
         try {
           const detail = await api('/turn-changes/patch' + query + '&id=' + encodeURIComponent(file.id));
           if (request === generation.current) setDiff({ file, history, ...detail, loaded: true });
@@ -8931,12 +8943,57 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         if (mode === next) return;
         setMode(next);
         // Keep a list request in flight. Only a patch response can be stale here.
-        if (diff) { generation.current++; setDiff(null); }
+        if (diff) { generation.current++; setDiff(null); setReview(null); }
       }
       function close() {
         generation.current++;
+        setReview(null);
         setOpen(false);
         trigger.current?.focus();
+      }
+      async function prepareReview(file) {
+        const current = generation.current;
+        if (reviewAttempt.current?.generation === current) return;
+        const request = { generation: current };
+        reviewAttempt.current = request;
+        setReview({ pending: true });
+        try {
+          const { review: prepared } = await api('/turn-changes/review', {
+            method: 'POST', body: { sessionId, id: file.id },
+          });
+          if (!prepared?.draft?.trim()) throw new Error('没有可加入的审查草稿。');
+          if (current === generation.current) setReview({ prepared });
+        } catch (error) {
+          if (current === generation.current) setReview({ error: messageOf(error) });
+        } finally {
+          if (reviewAttempt.current === request) reviewAttempt.current = null;
+        }
+      }
+      function addReview() {
+        if (!review?.prepared || !inputActions?.captureInsertion || !inputActions?.insertText) return;
+        const span = inputActions.captureInsertion();
+        // Use a collapsed span so selected text and reference chips stay intact.
+        const inserted = inputActions.insertText('\n\n' + review.prepared.draft + '\n\n', { ...span, start: span.end });
+        if (inserted) close();
+        else setReview({ ...review, error: '输入框当前无法插入，请稍后重试。' });
+      }
+      function reviewPreview(file) {
+        const prepared = review?.prepared;
+        const canInsert = Boolean(inputActions?.captureInsertion && inputActions?.insertText);
+        return h(React.Fragment, null,
+          h('button', { type: 'button', className: 'ah-btn ah-change-review-trigger', disabled: Boolean(review?.pending || prepared),
+            onClick: () => void prepareReview(file) }, icon(h('path', { d: 'M8 2.3l1.3 4.4 4.4 1.3-4.4 1.3L8 13.7 6.7 9.3 2.3 8l4.4-1.3L8 2.3z' })), review?.pending ? '正在准备…' : '准备审查'),
+          review?.error ? h('p', { role: 'alert', className: 'ah-change-review-error' }, review.error) : null,
+          prepared ? h('section', { className: 'ah-change-review-preview', 'aria-label': '审查草稿预览' },
+            h('div', { className: 'ah-change-review-title' }, h('strong', null, '审查草稿'),
+              h('span', { title: prepared.path }, prepared.path)),
+            h('span', { className: 'ah-change-review-meta' }, Number.isFinite(prepared.characters) ? prepared.characters + ' 字符' : '',
+              prepared.truncated ? ' · 补丁不完整' : ''),
+            h('textarea', { className: 'ah-change-review-text', 'aria-label': '审查草稿正文', rows: 5, readOnly: true, value: prepared.draft }),
+            h('div', { className: 'ah-change-review-actions' },
+              h('span', null, canInsert ? '发送后开始审查' : '当前输入框暂不可用'),
+              h('button', { type: 'button', className: 'ah-btn', onClick: () => setReview(null) }, '取消'),
+              h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: !canInsert, onClick: addReview }, '加入输入框'))) : null);
       }
       function textPatch(patch) {
         const diffCell = (side, changeClass) => h('td', { className: side?.changed ? changeClass : undefined },
@@ -8982,7 +9039,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           !loaded ? h('p', { role: 'status' }, '正在读取补丁…') :
           binary ? h('p', null, '二进制文件没有文本补丁。') :
           !patch ? h('p', null, '此文件没有可显示的文本补丁。') :
-          textPatch(patch));
+          h(React.Fragment, null, reviewPreview(file), textPatch(patch)));
       }
       if (!sessionId) return null;
       return h(React.Fragment, null,

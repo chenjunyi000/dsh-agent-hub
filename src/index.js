@@ -38,6 +38,7 @@ import { createSubagentScheduler } from './subagent-scheduler.js';
 import { createMoodboards } from './moodboards.js';
 import { createMoodboardAttachments } from './moodboard-attachments.js';
 import { moodboardToolNames } from './moodboard-tools.js';
+import { createChangeReview } from './change-review.js';
 import { createTurnChanges } from './turn-changes.js';
 import { createEngine } from './engine.js';
 import { createHarnessDrivers } from './harness-drivers.js';
@@ -130,6 +131,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     return { id, cwd, busy: agent.status === 'running' };
   }
   const turnChanges = overrides.turnChanges ?? createTurnChanges({ directory: stateDir });
+  const changeReview = createChangeReview({ turnChanges });
   const workerBridgeFile = path.join(stateDir, 'mcp-worker.json');
   const workerConfigFile = path.join(stateDir, 'mcp-worker-claude.json');
   const workerMcpHolder = { current: null };
@@ -595,7 +597,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       connectionPool,
       btw,
       rewind,
-      turnChanges,
+      turnChanges, changeReview,
       recipes: recipeEditor(stateDir, ctx, engine),
       taskLimits, tokenSaver, rtk,
       async tokenSaverUsage(sessionId) {
