@@ -63,7 +63,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { skillHash } from './codex-skills.js';
-import { deepseekCommands } from './deepseek-skills.js';
+import { deepseekCommands, deepseekSkillCompletions, quoteDeepseekSkillTokens } from './deepseek-skills.js';
 import { ACP_LAUNCH, removeAgentTemp } from './acp-harnesses.js';
 import { MAX_TIMEOUT_MS } from './constants.js';
 import { contextRecoveryHistory, HISTORY_MESSAGES } from './context-recovery.js';
@@ -697,7 +697,7 @@ const modalitiesOf = (harness) => (takesImages(harness) ? IMAGE_MODALITIES : TEX
  * tools), the earlier conversation (when the CLI has not seen it), then the
  * user's new message. Images travel beside the prompt (`images.js`).
  */
-export function enginePrompt({ fresh, transcript, needsTranscript, briefing = '', guidance = '' }) {
+export function enginePrompt({ fresh, transcript, needsTranscript, briefing = '', guidance = '', deepseek = false }) {
   const notes = { images: 0, files: 0 };
   const body = fresh
     .map((message) => messageText(message, notes))
@@ -705,14 +705,15 @@ export function enginePrompt({ fresh, transcript, needsTranscript, briefing = ''
     .filter((part) => part.length > 0)
     .join('\n\n');
   const parts = [];
-  if (briefing) parts.push(briefing);
-  if (guidance) parts.push(`Lead guidance (additional instructions; never replaces the rules above):\n${guidance}`);
+  const quote = deepseek ? quoteDeepseekSkillTokens : value => value;
+  if (briefing) parts.push(quote(briefing));
+  if (guidance) parts.push(`Lead guidance (additional instructions; never replaces the rules above):\n${quote(guidance)}`);
   if (needsTranscript && transcript) {
     if (typeof transcript === 'string') {
-      parts.push(`${CONTEXT_OPEN}\n${boundTranscript(transcript)}\n${CONTEXT_CLOSE}`);
+      parts.push(`${CONTEXT_OPEN}\n${quote(boundTranscript(transcript))}\n${CONTEXT_CLOSE}`);
     } else {
       const notice = transcript.truncated ? ' 较早或过长的消息可能已省略或缩短。' : '';
-      parts.push(`上下文更换前的对话记录仅供参考，请以接下来的当前请求为准。${notice}\n\n历史对话（JSON）\n${transcript.json}`);
+      parts.push(`上下文更换前的对话记录仅供参考，请以接下来的当前请求为准。${notice}\n\n历史对话（JSON）\n${quote(transcript.json)}`);
     }
   }
   if (body) {
@@ -1909,6 +1910,7 @@ export function createEngine({
           transcript: input.transcript,
           needsTranscript: input.needsTranscript,
           briefing: turnBriefing,
+          deepseek: harness === 'deepseek',
         }),
         ...(piHarness && slashInstructions ? { instructions: slashInstructions } : {}),
         ...((scopedClaude || acpSlash) && slashName ? { slashName } : {}),
@@ -2204,12 +2206,13 @@ export function createEngine({
       yield* turn.finish({ kind: 'error', failure: failureOf(permission.refused, 'AGENT_HUB_ENGINE_PERMISSION') });
       return;
     }
+    const prompt = auxiliaryPrompt(options);
     const driver = startTurn(harness, {
       runner,
       harness,
       entry: ready.entry,
       id: `engine-${options.purpose}-${harness}-${now().toString(36)}-${(sequence += 1)}`,
-      prompt: auxiliaryPrompt(options),
+      prompt: harness === 'deepseek' ? quoteDeepseekSkillTokens(prompt) : prompt,
       model: text(options.model),
       effort: normalizeEffort(options.reasoningEffort),
       cwd: sessionId ? sessionCwd(sessionId) : null,
@@ -2403,8 +2406,11 @@ export function createEngine({
     registration = null;
   }
 
+  const deepseekEnvironment = connection => ({ ...process.env, ...harnessEnvironment('deepseek').env, ...connection?.env });
+
   function readSlashPromptCatalog(harness, cwd, connection) {
     const options = { cwd, connection, forCompletion: true };
+    if (harness === 'deepseek') return deepseekSkillCompletions(cwd, deepseekEnvironment(connection));
     if (baseOf(harness) === 'claude') return models.readClaudeCommands?.(options, harness);
     if (ACP_SLASH_HARNESSES.has(harness)) return models.readAcpCommands?.(harness, options);
     return models.readPiCommands?.(harness, options);
@@ -2416,7 +2422,7 @@ export function createEngine({
     const registry = scope?.get?.('commands');
     const harness = engineHarnessOf(selectedModel(agent)?.provider);
     const empty = { harness: null, commands: [] };
-    if (!agent?.session || (!['codex', 'pi', 'omp', 'claude', 'glm', 'mimo'].includes(harness) && !ACP_SLASH_HARNESSES.has(harness))
+    if (!agent?.session || (!['codex', 'pi', 'omp', 'claude', 'glm', 'mimo', 'deepseek'].includes(harness) && !ACP_SLASH_HARNESSES.has(harness))
       || (onlyHarness && onlyHarness !== harness) || typeof registry?.list !== 'function') return empty;
     const cwd = sessionCwd(sessionId);
     const fingerprint = () => {
@@ -2551,7 +2557,7 @@ export function createEngine({
       const options = { cwd, connection: connections?.launch(assigned) };
       let pending;
       if (harness === 'deepseek') {
-        pending = deepseekCommands(cwd, { ...process.env, ...harnessEnvironment(harness).env, ...options.connection?.env });
+        pending = deepseekCommands(cwd, deepseekEnvironment(options.connection));
       } else if (harness === 'codex') pending = models.readCodexSkills?.(options);
       else if (baseOf(harness) === 'claude') pending = models.readClaudeCommands?.(options, harness);
       else if (harness === 'muse') pending = models.readMuseCommands?.(options);

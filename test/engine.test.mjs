@@ -750,6 +750,43 @@ test('OpenCode, Kilo and Kimi keep ACP commands as a single native text request 
   }
 });
 
+test('DeepSeek completion uses its named skill directory and only fresh user text can activate skills', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-deepseek-slash-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const named = path.join(dir, 'named-agents');
+  const command = path.join(named, 'skills', 'local-brief', 'SKILL.md');
+  fs.mkdirSync(path.dirname(command), { recursive: true });
+  fs.writeFileSync(command, '---\nname: local-brief\ndescription: Write a local brief\n---\nSKILL BODY');
+  const env = { DSH_HOME: path.join(dir, 'empty'), DSH_AGENTS_HOME: named };
+  const session = fakeSession();
+  session.header.cwd = dir;
+  const agent = { session, options: { provider: engineProviderId('deepseek') } };
+  const launches = [];
+  const { engine } = makeEngine({ session, installed: ['deepseek'],
+    connections: { find: () => ({ id: 'named', revision: 1 }), launch: () => ({ env, args: [] }) },
+    services: { agents: { get: () => agent }, commands: { list: () => [] } },
+    drivers: { deepseek(options) {
+      launches.push(options);
+      return {
+        state: { decoded: 1, sessionId: 'deepseek-native' },
+        events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  assert.deepEqual(await engine.slashCompletions('sess-1'), {
+    harness: 'deepseek', commands: [{ name: 'local-brief', description: 'Write a local brief', skill: true }],
+  });
+  const messages = [user('old', 'Earlier /old-skill example'), assistant('reply', 'Done'), user('active', '/local-brief ARG')];
+  const options = { provider: engineProviderId('deepseek'), model: 'default', sessionId: 'sess-1', messages };
+  assert.equal(finishOf(await collect(engine.stream(options))).kind, 'stop');
+  assert.ok(launches[0].prompt.includes('Earlier \\/old-skill example'));
+  assert.ok(launches[0].prompt.includes('\n/local-brief ARG\n'));
+  assert.equal(finishOf(await collect(engine.stream({ ...options, purpose: 'session-title' }))).kind, 'stop');
+  assert.ok(launches[1].prompt.includes('Earlier \\/old-skill example'));
+  assert.doesNotMatch(launches[1].prompt, /(^|\s)\/local-brief(?=\s|$)/);
+});
+
 test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

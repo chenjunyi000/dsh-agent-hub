@@ -2,6 +2,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+const NATIVE_SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** Keep quoted skill names inert while DeepSeek scans the next user message. */
+export function quoteDeepseekSkillTokens(text) {
+  return text.replace(/(^|\s)\/(?=[a-z0-9]+(?:-[a-z0-9]+)*(?:\s|$))/g, '$1\\/');
+}
+
 // PandaCode slash_commands/deepseek.rs mirrors the host's fixed skill roots.
 async function projectRoot(cwd) {
   let current = cwd;
@@ -14,7 +21,7 @@ async function projectRoot(cwd) {
   return cwd;
 }
 
-function skillName(header) {
+function skillMetadata(header) {
   const lines = header.split(/\r?\n/);
   if (lines[0] !== '---') return null;
   const end = lines.indexOf('---', 1);
@@ -35,8 +42,11 @@ function skillName(header) {
   }
   const name = fields.get('name') ?? '';
   const description = [...(fields.get('description') ?? '')].slice(0, 500).join('').replace(/\p{Cc}/gu, ' ').trim();
-  return /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(name) && description
-    && /^(true|yes|on|1)$/i.test(fields.get('user-invocable') ?? 'true') ? name : null;
+  const invocation = fields.get('user-invocable') ?? 'true';
+  const userInvocable = /^(true|yes|on|1)$/i.test(invocation);
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(name) || !description
+    || (!userInvocable && !/^(false|no|off|0)$/i.test(invocation))) return null;
+  return { name, description, userInvocable };
 }
 
 async function readSkill(dir, entry) {
@@ -51,27 +61,49 @@ async function readSkill(dir, entry) {
     handle = await fs.open(file, 'r');
     const buffer = Buffer.alloc(8192);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return skillName(buffer.toString('utf8', 0, bytesRead));
+    return skillMetadata(buffer.toString('utf8', 0, bytesRead));
   } catch { return null; }
   finally { await handle?.close(); }
 }
 
-export async function deepseekCommands(cwd, env) {
+async function scanSkills(cwd, env = process.env) {
   if (!cwd) return null;
-  const project = await projectRoot(cwd);
+  const directory = path.resolve(cwd);
+  const project = await projectRoot(directory);
+  // Node sorts and deduplicates case-insensitive environment names on Windows.
+  const keys = process.platform === 'win32' ? Object.keys(env).sort() : null;
+  const value = name => env[keys?.find(key => key.toUpperCase() === name) ?? name];
+  const home = value(keys ? 'USERPROFILE' : 'HOME') || os.homedir();
+  const explicitHome = value('DSH_HOME')?.trim();
+  const dshHome = explicitHome?.replace(/^~(?=$|[/\\])/, () => home) || path.join(home, '.dsh');
   const roots = [path.join(project, '.dsh'), path.join(project, '.agents'),
-    env.DSH_HOME || path.join(os.homedir(), '.dsh'), env.DSH_AGENTS_HOME || path.join(os.homedir(), '.agents')];
-  const names = new Set();
+    dshHome, value('DSH_AGENTS_HOME') ?? path.join(home, '.agents')];
+  const rows = new Map();
   let scanned = 0;
+  let visible = 0;
+  const sorted = () => [...rows.keys()].sort().map(name => rows.get(name)).filter(row => row.userInvocable);
   for (const root of roots) {
-    const dir = path.join(root, 'skills');
+    const dir = path.resolve(directory, root, 'skills');
     try {
       for await (const entry of await fs.opendir(dir)) {
-        if (++scanned > 1200 || names.size >= 300) return [...names].sort();
-        const name = await readSkill(dir, entry);
-        if (name) names.add('/' + name);
+        if (++scanned > 1200 || visible >= 300) return sorted();
+        const skill = await readSkill(dir, entry);
+        if (skill && !rows.has(skill.name)) {
+          rows.set(skill.name, skill);
+          if (skill.userInvocable) visible++;
+        }
       }
     } catch { /* A missing or unreadable root does not hide later roots. */ }
   }
-  return [...names].sort();
+  return sorted();
+}
+
+export async function deepseekCommands(cwd, env) {
+  const rows = await scanSkills(cwd, env);
+  return rows?.map(({ name }) => '/' + name) ?? null;
+}
+
+export async function deepseekSkillCompletions(cwd, env) {
+  const rows = await scanSkills(cwd, env);
+  return rows?.filter(row => NATIVE_SKILL_NAME.test(row.name)).map(({ name, description }) => ({ name, description, skill: true })) ?? null;
 }

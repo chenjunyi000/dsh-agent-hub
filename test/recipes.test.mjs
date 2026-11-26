@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { deepseekCommands } from '../src/deepseek-skills.js';
+import { deepseekCommands, deepseekSkillCompletions } from '../src/deepseek-skills.js';
 import { recipeCommand, recipeEditor } from '../src/recipes.js';
 
 test('recipe catalog prefers valid project entries and previews steps without running them', async (t) => {
@@ -181,9 +181,14 @@ test('DeepSeek discovers only invocable skill metadata in the nearest repository
     write(env.DSH_HOME, 'duplicate.md', 'name: brief\ndescription: Global brief'),
     write(env.DSH_AGENTS_HOME, 'yes.md', 'name: visible\ndescription: User brief\nuser-invocable: YES'),
     write(project, 'no.md', 'name: hidden\ndescription: Hidden\nuser-invocable: OFF'),
+    write(env.DSH_HOME, 'public.md', 'name: hidden\ndescription: Lower priority'),
     write(project, 'invalid.md', 'name: repeated\nname: invalid\ndescription: Duplicate'),
     write(project, 'oversize.md', 'name: large\ndescription: ' + 'x'.repeat(8200)),
     write(path.join(cwd, '.agents'), 'nested.md', 'name: wrong-root\ndescription: ignored'),
   ]);
   assert.deepEqual(await deepseekCommands(cwd, env), ['/Other.v2', '/brief', '/visible']);
+  assert.deepEqual(await deepseekSkillCompletions(cwd, { ...env, DSH_AGENTS_HOME: path.relative(cwd, env.DSH_AGENTS_HOME) }), [
+    { name: 'brief', description: 'Project brief', skill: true },
+    { name: 'visible', description: 'User brief', skill: true },
+  ]);
 });
