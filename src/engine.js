@@ -149,7 +149,7 @@ const MAX_SESSIONS = 200;
 const MAX_USAGE_SESSIONS = 1_000;
 const MAX_USAGE_LINKS = 32;
 const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'github-copilot', 'antigravity', 'grok', 'hermes']);
+const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'github-copilot', 'antigravity', 'grok', 'hermes', 'commandcode']);
 
 /** Bounds on what a tool card and a context transcript carry into the session log. */
 const MAX_TOOL_FIELD_CHARS = 32 * 1024;
@@ -1817,11 +1817,16 @@ export function createEngine({
           yield* turn.finish({ kind: 'error', failure: failureOf('此命令需要单独发送。请先移除附件。', 'AGENT_HUB_ENGINE_COMMAND') });
           return;
         }
+        if (harness === 'commandcode' && /[\r\n]/u.test((slashInvocation[2] ?? '').trim())) {
+          yield* turn.finish({ kind: 'error', failure: failureOf('Command Code 的原生命令参数需要写在同一行。', 'AGENT_HUB_ENGINE_COMMAND') });
+          return;
+        }
         if (museHarness) {
           museSkill = { selector: command.name, arguments: (slashInvocation[2] ?? '').trim() };
         } else {
           slashName = command.name;
-          slashPrompt = '/' + slashName + (slashInvocation[2] ? ' ' + slashInvocation[2] : '');
+          const args = harness === 'commandcode' ? (slashInvocation[2] ?? '').trim() : slashInvocation[2];
+          slashPrompt = '/' + slashName + (args ? ' ' + args : '');
         }
       }
     }

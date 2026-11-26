@@ -716,8 +716,8 @@ test('Claude native slash turns keep team guidance outside the user text and rej
   assert.equal(fs.existsSync(calls[0].file), false);
 });
 
-test('OpenCode, Kilo and Kimi keep ACP commands as a single native text request and reject attachments', async () => {
-  for (const harness of ['opencode', 'kilo', 'kimi']) {
+test('ACP slash commands use a single text request and enforce each CLI input constraint', async () => {
+  for (const harness of ['opencode', 'kilo', 'kimi', 'commandcode']) {
     const session = fakeSession();
     const calls = [];
     const agent = { session, options: { provider: engineProviderId(harness) } };
@@ -744,8 +744,16 @@ test('OpenCode, Kilo and Kimi keep ACP commands as a single native text request 
     attached.content.push({ type: 'image', attachment: { attachmentId: 'none' } });
     assert.match(finishOf(await run(attached)).failure.message, /移除附件/);
     assert.equal(calls.length, 0);
-    assert.equal(finishOf(await run(user('plain', '/project-brief\tARG\nline  two'))).kind, 'stop');
-    assert.equal(calls[0].prompt, '/project-brief ARG\nline  two');
+    const multiline = await run(user('plain', '/project-brief\tARG\nline  two'));
+    if (harness === 'commandcode') {
+      assert.match(finishOf(multiline).failure.message, /同一行/);
+      assert.equal(calls.length, 0);
+      assert.equal(finishOf(await run(user('single', '/project-brief\tARG  more'))).kind, 'stop');
+      assert.equal(calls[0].prompt, '/project-brief ARG  more');
+    } else {
+      assert.equal(finishOf(multiline).kind, 'stop');
+      assert.equal(calls[0].prompt, '/project-brief ARG\nline  two');
+    }
     assert.equal(calls[0].slashName, 'project-brief');
   }
 });
