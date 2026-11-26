@@ -940,9 +940,16 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .ah-board-dialog-head h2{margin:0;font-size:17px;font-weight:600;letter-spacing:-.015em}
 .ah-board-field{display:flex;flex-direction:column;gap:5px;min-width:0}
-.ah-board-field>span{color:var(--ah-muted);font-size:13px}
+.ah-board-field>span,.ah-board-field>label{color:var(--ah-muted);font-size:13px}
 .ah-board-field .ah-input,.ah-board-field .ah-select,.ah-board-field .ah-textarea,.ah-board-field .ah-pick{width:100%;min-width:0}
 .ah-board-field .ah-textarea{min-height:96px}
+.ah-board-mentions{display:grid;gap:2px;max-height:210px;overflow:auto;padding:4px;border:1px solid var(--ah-line-2);border-radius:10px;background:var(--ah-card-inner)}
+.ah-board-mention-row{display:flex;align-items:center;gap:8px;width:100%;padding:5px 7px;border:0;border-radius:6px;background:transparent;color:var(--ah-text);text-align:start;cursor:pointer}
+.ah-board-mention-row[aria-selected=true]{background:var(--ah-accent-soft)}
+.ah-board-mention-row svg{flex:none;color:var(--ah-muted)}
+.ah-board-mention-row span{display:grid;min-width:0;overflow-wrap:anywhere}
+.ah-board-mention-row small,.ah-board-mention-status{color:var(--ah-muted);font-size:11px}
+.ah-board-mention-status{margin:0;padding:5px 7px}
 .ah-board-dialog-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:2px}
 .ah-board-dialog-foot .ah-btn{min-height:34px;font-size:14px}
 .ah-board-panel-btn{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:0 12px;border:1px solid var(--ah-line);border-radius:8px;background:transparent;color:var(--ah-muted);font-size:14px;cursor:pointer}
@@ -6315,7 +6322,125 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             : h('div', { className: 'ah-board-detail-empty' }, '还没有常驻工作智能体 · 启动任务后会创建')));
     }
 
-    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, onChange, onCreate, onClose, onPicker, onRefresh, editing = false }) {
+    let boardMentionId = 0;
+
+    function boardMentionToken({ value, selectionStart: caret, selectionEnd }) {
+      if (caret !== selectionEnd || typeof caret !== 'number') return null;
+      const raw = /(?:^|[\s([{])(@(?:["\u201C](?:[^"\u201C\u201D\\\r\n]|\\.)*|[^\s"\u201C\u201D@()[\]{},;]*))$/.exec(value.slice(0, caret))?.[1];
+      if (!raw) return null;
+      const start = caret - raw.length;
+      let end = caret;
+      let query = raw.slice(1);
+      if (/^["\u201C]/.test(query)) {
+        query = query.slice(1);
+        try { query = JSON.parse('"' + query + '"'); } catch { /* partial escape */ }
+        const tail = /^(?:[^"\u201C\u201D\\\r\n]|\\.)*["\u201D]?/.exec(value.slice(caret));
+        end += tail?.[0].length ?? 0;
+      } else end += /^[^\s"\u201C\u201D@()[\]{},;]*/.exec(value.slice(caret))[0].length;
+      return query.length <= 256 ? { start, end, query } : null;
+    }
+
+    function BoardDescription({ value, readOnly, source, onChange }) {
+      const input = useRef(null);
+      const listRef = useRef(null);
+      const id = useRef('');
+      if (!id.current) id.current = `ah-board-mentions-${++boardMentionId}`;
+      const composing = useRef(false);
+      const dismissed = useRef(null);
+      const restoreCaret = useRef(null);
+      const [token, setToken] = useState(null);
+      const [lookup, setLookup] = useState(null);
+      const [active, setActive] = useState(0);
+      const path = source && token && !readOnly ? `${source}&q=${encodeURIComponent(token.query)}` : '';
+      const ready = Boolean(path && lookup?.path === path);
+      const files = ready ? lookup.files : [];
+      const optionId = index => `${id.current}-${index}`;
+      useEffect(() => {
+        if (!path) return undefined;
+        const controller = new AbortController();
+        const timer = setTimeout(async () => {
+          try {
+            const result = await api(path, { signal: controller.signal });
+            if (!controller.signal.aborted) setLookup({ path, files: Array.isArray(result.files) ? result.files : [], error: '' });
+          } catch (failure) {
+            if (!controller.signal.aborted) setLookup({ path, files: [], error: messageOf(failure) });
+          }
+        }, 110);
+        return () => { clearTimeout(timer); controller.abort(); };
+      }, [path]);
+      useLayout(() => {
+        const caret = restoreCaret.current;
+        if (caret === null) return;
+        restoreCaret.current = null;
+        input.current?.setSelectionRange(caret, caret);
+      }, [value, path]);
+
+      const refresh = (target) => {
+        const next = !composing.current && dismissed.current !== target.value ? boardMentionToken(target) : null;
+        if (next?.query !== token?.query) setActive(0);
+        setToken(next);
+      };
+      const choose = (file) => {
+        const node = input.current;
+        const current = node && boardMentionToken(node);
+        if (!file || !current || current.query !== token?.query) return;
+        const relative = file.isDir ? `${file.path}/` : file.path;
+        const reference = '@' + (/^[\p{L}\p{N}_./-]+$/u.test(relative) ? relative : JSON.stringify(relative));
+        const suffix = node.value.slice(current.end);
+        const insertion = /^\s/.test(suffix) ? reference : reference + ' ';
+        const next = node.value.slice(0, current.start) + insertion + suffix;
+        dismissed.current = next;
+        restoreCaret.current = current.start + reference.length + 1;
+        setToken(null);
+        onChange(next);
+      };
+      const onKey = event => {
+        if (!path || composing.current || isImeKey(event.nativeEvent ?? event) || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+        const key = event.key;
+        if (key === 'Escape') {
+          dismissed.current = event.currentTarget.value;
+          setToken(null);
+        } else if (key === 'ArrowUp' || key === 'ArrowDown') {
+          if (files.length) {
+            const next = (active + (key === 'ArrowDown' ? 1 : -1) + files.length) % files.length;
+            setActive(next);
+            listRef.current?.children?.[next]?.scrollIntoView?.({ block: 'nearest' });
+          }
+        } else if (key === 'Tab' || key === 'Enter') {
+          if (key === 'Tab' && ready && !files.length) return;
+          if (files.length) choose(files[active] ?? files[0]);
+        } else return;
+        event.preventDefault();
+        event.stopPropagation();
+      };
+
+      return h('div', { className: 'ah-board-field' },
+        h('label', { htmlFor: `${id.current}-input` }, '描述'),
+        h('textarea', {
+          id: `${id.current}-input`, className: 'ah-textarea', ref: input, value,
+          readOnly, placeholder: '描述就是工作智能体的提示词；启动前必须填写。',
+          'aria-description': source ? '输入 @ 搜索项目文件。' : undefined,
+          ...(path ? { role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': true, 'aria-controls': id.current,
+            'aria-activedescendant': files.length ? optionId(files[active] ? active : 0) : undefined } : {}),
+          onChange: event => { dismissed.current = null; onChange(event.currentTarget.value); refresh(event.currentTarget); },
+          onFocus: event => refresh(event.currentTarget), onClick: event => refresh(event.currentTarget), onKeyUp: event => refresh(event.currentTarget),
+          onBlur: () => setToken(null), onKeyDown: onKey,
+          onCompositionStart: () => { composing.current = true; setToken(null); },
+          onCompositionEnd: event => { composing.current = false; refresh(event.currentTarget); },
+        }),
+        path ? h('div', { className: 'ah-board-mention-menu' },
+          h('div', { className: 'ah-board-mentions', id: id.current, ref: listRef, role: 'listbox', 'aria-label': '项目文件', 'aria-busy': !ready },
+            files.map((file, index) => h('button', {
+              key: file.path, id: optionId(index), type: 'button', role: 'option', tabIndex: -1, title: file.path,
+              className: 'ah-board-mention-row', 'data-file-path': file.path,
+              'aria-selected': index === (files[active] ? active : 0),
+              onMouseDown: event => event.preventDefault(), onClick: () => choose(file),
+            }, file.isDir ? icons.folder : icons.changes,
+            h('span', null, file.isDir ? `${file.name}/` : file.name, file.path !== file.name ? h('small', null, file.path) : null)))),
+          !files.length ? h('p', { className: 'ah-board-mention-status', role: 'status' }, !ready ? '正在搜索…' : lookup.error || '没有匹配的项目文件。') : null) : null);
+    }
+
+    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, descriptionSource, onChange, onCreate, onClose, onPicker, onRefresh, editing = false }) {
       // One shared picker (spec §3.4): agent + model + effort in one row.
       const [picker, setPicker] = useState(null);
       const agents = Array.isArray(catalogData?.agents)
@@ -6367,15 +6492,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           placeholder: '让智能体做什么？',
           onChange: (event) => onChange({ title: event.target.value }),
         })),
-      h('label', { className: 'ah-board-field' },
-        h('span', null, '描述'),
-        h('textarea', {
-          className: 'ah-textarea',
-          value: draft.description,
-          readOnly: editing && busy,
-          placeholder: '描述就是工作智能体的提示词；启动前必须填写。',
-          onChange: (event) => onChange({ description: event.target.value }),
-        })),
+      h(BoardDescription, { value: draft.description, readOnly: editing && busy, source: descriptionSource,
+        onChange: description => onChange({ description }) }),
       editing ? null : h('div', { className: 'ah-board-field' },
         h('span', null, '智能体'),
         h('button', {
@@ -6681,6 +6799,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         approval: 'ask',
         worktreeId: '',
       });
+      const draftTree = targetWorktrees.find(item => item.id === draft.worktreeId);
+      const draftDirectory = draftTree?.repo || targetCwd;
+      const draftSource = draftDirectory ? `/tasks/files?projectPath=${encodeURIComponent(draftDirectory)}`
+        + (draftTree ? `&worktreeId=${encodeURIComponent(draftTree.id)}` : '') : null;
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
       const [notice, setNotice] = useState(null);
@@ -6729,7 +6851,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       useEffect(() => {
         const onKey = (event) => {
-          if (event.key !== 'Escape') return;
+          if (event.key !== 'Escape' || event.defaultPrevented) return;
           // An open model picker consumes Escape on its own.
           if (dialogOpen && dialogPickerOpen) return;
           if (edit) { if (!busy) closeEdit(); }
@@ -6947,6 +7069,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         busy: Boolean(busy),
         error,
         project: edit.project,
+        descriptionSource: `/tasks/files?taskId=${encodeURIComponent(edit.id)}`,
         onChange: patch => setEdit(previous => previous ? { ...previous, ...patch } : null),
         onCreate: saveEdit,
         onClose: closeEdit,
@@ -6961,6 +7084,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           activeWorktrees: targetWorktrees,
           workspace: targetProject?.name ?? workspace,
           project: targetProject,
+          descriptionSource: draftSource,
           onChange: (patch) => setDraft((previous) => ({ ...previous, ...patch })),
           onPicker: setDialogPickerOpen,
           onCreate: () => void create(),

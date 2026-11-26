@@ -81,6 +81,37 @@ const request = (method, pathname, body = {}, query = new URLSearchParams()) => 
   headers: {},
 });
 
+test('task file mentions resolve project and task worktree scope on the server', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const project = path.join(dir, 'project');
+  const checkout = path.join(dir, 'checkout');
+  const unrelated = path.join(dir, 'unrelated');
+  for (const [root, file] of [[project, 'Project notes.md'], [checkout, 'Checkout notes.md'], [unrelated, 'Unrelated notes.md']]) {
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, file), 'file contents must stay out of the catalog');
+  }
+  const tasks = { get: id => id === 'draft' ? { cwd: project, worktreeId: 'tree' } : null, list: () => [] };
+  const tree = { id: 'tree', repo: project, path: checkout, status: 'active' };
+  const worktrees = { get: id => id === tree.id ? tree : null, list: () => [tree] };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, workspaceRoots: () => [project] });
+  const find = scope => handle(request('GET', '/tasks/files', {}, new URLSearchParams({ ...scope, q: 'notes' })));
+
+  const shared = await find({ projectPath: project });
+  assert.equal(shared.status, 200);
+  assert.deepEqual(shared.body.files, [{ name: 'Project notes.md', path: 'Project notes.md', isDir: false }]);
+  for (const scope of [{ projectPath: project, worktreeId: 'tree' }, { taskId: 'draft' }]) {
+    assert.deepEqual((await find(scope)).body.files, [{ name: 'Checkout notes.md', path: 'Checkout notes.md', isDir: false }]);
+  }
+  for (const scope of [{ projectPath: unrelated }, { projectPath: unrelated, worktreeId: 'tree' }, { taskId: 'absent' }, { taskId: 'draft', projectPath: unrelated }]) {
+    const response = await find(scope);
+    assert.equal(response.status, 404);
+    assert.equal(response.body.files, undefined);
+  }
+  tree.status = 'removed';
+  assert.equal((await find({ taskId: 'draft' })).status, 404);
+});
+
 test('Codex account quota and confirmed resets are scoped to the selected login', async (t) => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -6,11 +6,13 @@
  * `createRouteHandler` consumes, so the same logic is unit-testable without a
  * socket.
  */
+import path from 'node:path';
 import { architectDraftDestination } from './architect.js';
 import { CATALOG, publicAgent } from './catalog.js';
 import { PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
 import { providerRows } from './providers.js';
 import { modelHealthClear } from './model-health.js';
+import { searchTaskFiles } from './task-file-search.js';
 import { ROUTING_MODES, availablePool, modelRoutingTierModels, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
 
 export { ROUTE_PREFIX };
@@ -77,6 +79,12 @@ function attempt(read, fallback) {
   }
 }
 
+function taskProjectPathKey(value) {
+  if (typeof value !== 'string' || !value || value.includes('\0') || !path.isAbsolute(value)) return '';
+  const normalized = path.resolve(value);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
 /** The empty usage snapshot: what /overview shows when usage is unavailable. */
 function emptyUsage() {
   return { updatedAt: 0, ttlMs: 0, refreshTtlMs: 0, timeoutMs: 0, providers: {} };
@@ -133,6 +141,7 @@ export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
   tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, usageActivity, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, sessionExport, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
+  workspaceRoots = () => [],
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
 } = {}) {
@@ -780,6 +789,35 @@ export function createRouteHandler({
           const limit = query.get('limit');
           if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
           return result(200, { ok: true, tasks: tasks.list(options) });
+        }
+        if (pathname === '/tasks/files') {
+          if (!tasks) return missing('tasks');
+          const taskId = query.get('taskId');
+          const projectPath = query.get('projectPath');
+          const worktreeId = query.get('worktreeId');
+          const key = taskProjectPathKey(projectPath);
+          const task = taskId ? tasks.get(taskId) : null;
+          if (taskId && (!task || projectPath || worktreeId)) return fail(404, 'NOT_FOUND', '任务目录不可用。');
+          const treeId = task?.worktreeId || worktreeId;
+          const tree = treeId ? worktrees?.get?.(treeId) : null;
+          if (treeId && (tree?.status !== 'active' || (!task && (!key || taskProjectPathKey(tree.repo) !== key)))) {
+            return fail(404, 'NOT_FOUND', '工作树不可用。');
+          }
+          let root = tree?.path ?? task?.cwd;
+          if (!task && !tree && key) {
+            const knownRoots = [
+              ...attempt(workspaceRoots, []),
+              ...(tasks.list?.({ limit: 200 }) ?? []).map(row => row.cwd),
+              ...(worktrees?.list?.() ?? []).map(row => row.repo),
+            ];
+            root = knownRoots.find(value => taskProjectPathKey(value) === key);
+          }
+          if (!taskProjectPathKey(root)) return fail(404, 'NOT_FOUND', '项目目录不可用。');
+          try {
+            return result(200, { ok: true, files: await searchTaskFiles(root, query.get('q') ?? '', { limit: 40 }) });
+          } catch {
+            return fail(400, 'INVALID_BODY', '无法搜索项目文件。');
+          }
         }
         if (pathname === '/tasks/read') {
           if (!tasks) return missing('tasks');

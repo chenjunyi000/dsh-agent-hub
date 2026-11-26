@@ -595,6 +595,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       architectDrafts,
       tasks,
       worktrees,
+      workspaceRoots: () => ctx.get('workspaceRegistry')?.list?.()?.map(workspace => workspace.path) ?? [],
       approvals,
       models,
       coordination,
