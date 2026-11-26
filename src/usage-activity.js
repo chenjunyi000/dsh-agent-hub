@@ -79,7 +79,7 @@ async function readPromptActivity(ctx, since, now) {
 
 export function createUsageActivity({
   ctx, store, connections, environmentFor = () => ({}), env = process.env, now = Date.now,
-  readNative = readNativeActivity,
+  readNative = readNativeActivity, prices,
 }) {
   let cached;
   let active;
@@ -96,9 +96,11 @@ export function createUsageActivity({
     const [codexHomes, claudeHomes] = PROVIDERS.map(provider => activityHomeSet(provider, options));
     const since = start.getTime();
     active = (async () => {
-      const [native, prompts] = await Promise.all([
-        readNative({ codexHomes, claudeHomes, since, now: time }),
+      const book = prices?.load();
+      const [native, prompts, pricing] = await Promise.all([
+        Promise.resolve(book).then(pricing => readNative({ codexHomes, claudeHomes, since, now: time, pricing })),
         readPromptActivity(ctx, since, time),
+        book,
       ]);
       const days = new Map(native.map(row => [row.provider + ':' + row.date, { turns: 0, ...row }]));
       for (const row of prompts) {
@@ -107,6 +109,7 @@ export function createUsageActivity({
         days.set(key, { inputTokens: 0, outputTokens: 0, totalTokens: 0, reportedTurns: 0, ...nativeDay, ...row });
       }
       const result = { available: true, today,
+        ...(pricing ? { pricing: { source: pricing.source, fetchedAt: pricing.fetchedAt } } : {}),
         days: [...days.values()].sort((a, b) => a.date.localeCompare(b.date) || a.provider.localeCompare(b.provider)) };
       cached = { time, result };
       return result;

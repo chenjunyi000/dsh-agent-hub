@@ -4133,15 +4133,36 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       ['totalTokens', '累计 Token'], ['reportedTurns', '请求数'],
     ];
 
+    const activityUSD = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+
+    function estimatedUsageLabel(amount) {
+      if (amount === null) return '未定价';
+      return amount > 0 && amount < 0.000001 ? '< US$0.000001' : 'US$' + activityUSD.format(amount);
+    }
+
+    function pricingSourceLabel(pricing) {
+      const sources = { live: '当前 LiteLLM 价目表', saved: '已保存的 LiteLLM 价目表', bundled: '随包附带的价目表' };
+      const name = sources[pricing.source];
+      if (!name || !Number.isFinite(pricing.fetchedAt)) return name;
+      return name + '（' + new Date(pricing.fetchedAt).toLocaleDateString('zh-CN') + '）';
+    }
+
     function activityBreakdown(rows, today, length, by) {
       const end = activityDay(today);
       if (!end) return [];
       const start = new Date(end.getTime() - (length - 1) * activityDayMs).toISOString().slice(0, 10);
       const entries = new Map();
       function add(key, label, provider, amounts) {
-        const bucket = entries.get(key) ?? { key, label, provider, inputTokens: 0, outputTokens: 0, totalTokens: 0, reportedTurns: 0 };
+        const bucket = entries.get(key) ?? {
+          key, label, provider, inputTokens: 0, outputTokens: 0, totalTokens: 0, reportedTurns: 0,
+          estimatedUsd: null, pricedRequests: 0,
+        };
         for (const [field] of activityColumns) {
           if (Number.isFinite(amounts[field]) && amounts[field] >= 0) bucket[field] += amounts[field];
+        }
+        if (Number.isFinite(amounts.estimatedUsd) && Number.isSafeInteger(amounts.pricedRequests) && amounts.pricedRequests > 0) {
+          bucket.estimatedUsd = (bucket.estimatedUsd ?? 0) + amounts.estimatedUsd;
+          bucket.pricedRequests += amounts.pricedRequests;
         }
         entries.set(key, bucket);
       }
@@ -4160,11 +4181,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         : b.totalTokens - a.totalTokens || a.label.localeCompare(b.label));
     }
 
-    function UsageBreakdown({ rows, today, providerName }) {
+    function UsageBreakdown({ rows, today, providerName, pricing }) {
       const [length, setLength] = useState(30);
       const [by, setBy] = useState('model');
       const entries = useMemo(() => activityBreakdown(rows, today, length, by), [rows, today, length, by]);
       const tableLabel = by === 'model' ? '按模型的 Token 用量' : '按日期的 Token 用量';
+      const source = pricing ? pricingSourceLabel(pricing) : null;
+      const total = Object.fromEntries(activityColumns.map(([key]) => [key, entries.reduce((sum, row) => sum + row[key], 0)]));
+      const priced = entries.filter(row => row.pricedRequests > 0);
+      total.pricedRequests = priced.reduce((sum, row) => sum + row.pricedRequests, 0);
+      total.estimatedUsd = priced.length ? priced.reduce((sum, row) => sum + row.estimatedUsd, 0) : null;
+      const cells = row => [
+        ...activityColumns.map(([key]) => h('td', { key }, activityNumber.format(row[key]))),
+        pricing ? h('td', { key: 'estimate' }, estimatedUsageLabel(row.estimatedUsd),
+          row.pricedRequests > 0 && row.pricedRequests < row.reportedTurns ? h('small', null,
+            activityNumber.format(row.pricedRequests) + ' / ' + activityNumber.format(row.reportedTurns) + ' 次已定价') : null) : null,
+      ];
       return h('details', { className: 'ah-activity-breakdown' },
         h('summary', null, '用量明细'),
         h('header', { className: 'ah-activity-breakdown-head' },
@@ -4177,15 +4209,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               [['model', '按模型'], ['date', '按日期']].map(([key, label]) => h('button', {
                 key, type: 'button', className: 'ah-btn', 'aria-pressed': by === key, onClick: () => setBy(key),
               }, label))))),
+        pricing ? h('p', { className: 'ah-activity-meta' }, '标准 API 费率估算',
+          source ? ' · ' + source : '',
+          '。订阅额度、代理费率和工具费用请以实际账单为准。') : null,
         entries.length ? h('div', { className: 'ah-activity-breakdown-table', tabIndex: 0, role: 'region', 'aria-label': '用量明细表格' },
           h('table', { 'aria-label': tableLabel },
             h('thead', null, h('tr', null, h('th', { scope: 'col' }, by === 'model' ? '模型' : '日期'),
-              activityColumns.map(([key, label]) => h('th', { key, scope: 'col' }, label)))),
+              activityColumns.map(([key, label]) => h('th', { key, scope: 'col' }, label)),
+              pricing ? h('th', { scope: 'col' }, '估算费用') : null)),
             h('tbody', null, entries.map(row => h('tr', { key: row.key },
               h('th', { scope: 'row' }, row.label, row.provider ? h('small', null, providerName(row.provider)) : null),
-              activityColumns.map(([key]) => h('td', { key }, activityNumber.format(row[key])))))),
-            h('tfoot', null, h('tr', null, h('th', { scope: 'row' }, '合计'),
-              activityColumns.map(([key]) => h('td', { key }, activityNumber.format(entries.reduce((sum, row) => sum + row[key], 0))))))))
+              cells(row)))),
+            h('tfoot', null, h('tr', null, h('th', { scope: 'row' }, '合计'), cells(total)))))
           : h('p', { className: 'ah-activity-meta', role: 'status' }, '这段时间没有可用的 Token 记录。'));
     }
 
@@ -4306,7 +4341,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               shown.reportedTurns ? h('span', null, '输入 ' + activityNumber.format(shown.inputTokens) + ' · 输出 ' + activityNumber.format(shown.outputTokens)) : null),
             active ? h('span', { className: 'ah-activity-legend', 'aria-hidden': true }, '少',
               [0, 1, 2, 3, 4].map(level => h('i', { key: level, className: 'ah-activity-cell', 'data-level': level })), '多') : null),
-          hasTokens ? h(UsageBreakdown, { rows: filteredRows, today: activity.today, providerName }) : null) : null);
+          hasTokens ? h(UsageBreakdown, { rows: filteredRows, today: activity.today, providerName, pricing: activity.pricing }) : null) : null);
     }
 
     function ProvidersTab({ overview }) {

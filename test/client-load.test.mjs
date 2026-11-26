@@ -5718,13 +5718,14 @@ test('usage breakdown respects local date ranges and keeps model totals separate
     date, provider, ...amount(input, output), models: [{ model, ...amount(input, output) }],
   });
   const days = [
-    native('2026-11-27', 'codex', 'shared-model', 500, 40),
+    { ...native('2026-11-27', 'codex', 'shared-model', 500, 40), estimatedUsd: 0.015665, pricedRequests: 1,
+      models: [{ model: 'shared-model', ...amount(500, 40), estimatedUsd: 0.015665, pricedRequests: 1 }] },
     native('2026-11-17', 'codex', 'archived-model', 80, 20),
     native('2026-11-27', 'claude', 'shared-model', 100, 10),
     native('2026-11-21', 'claude', null, 70, 30),
   ];
   const { probe, calls } = probeClient(runtime.hooks, { respond() {
-    return JSON.stringify({ activity: { available: true, today: '2026-11-27', days } });
+    return JSON.stringify({ activity: { available: true, today: '2026-11-27', days, pricing: { source: 'saved', fetchedAt: 1795700000000 } } });
   } });
   runtime.mount(probe.UsageActivity, { agents: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }] });
   await flushAsync();
@@ -5736,11 +5737,15 @@ test('usage breakdown respects local date ranges and keeps model totals separate
   const dateLabel = '按日期的 Token 用量';
   assert.match(tableText(modelLabel), /shared-model Codex 500 40 540.*shared-model Claude Code 100 10 110/);
   assert.match(tableText(modelLabel), /archived-model/);
+  assert.match(tableText(modelLabel), /估算费用/);
+  assert.match(tableText(modelLabel), /US\$0\.015665/);
+  assert.match(tableText(modelLabel), /未定价/);
+  assert.match(textOfNode(runtime.tree, runtime.run), /已保存的 LiteLLM 价目表/);
   set('明细时间范围', '7');
   assert.doesNotMatch(tableText(modelLabel), /archived-model/);
   assert.match(tableText(modelLabel), /未知模型/);
   find(node => node[0] === 'button' && textOfNode(node, runtime.run) === '按日期')[1].onClick();
-  assert.match(tableText(dateLabel), /2026-11-27 600 50 650/);
+  assert.match(tableText(dateLabel), /2026-11-27 600 50 650 2 US\$0\.015665 1 \/ 2 次已定价/);
   assert.match(tableText(dateLabel), /2026-11-21 70 30 100/);
   assert.doesNotMatch(tableText(dateLabel), /2026-11-17/);
   set('智能体框架', 'claude');

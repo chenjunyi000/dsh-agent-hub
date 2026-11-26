@@ -112,3 +112,33 @@ test('Claude activity deduplicates streaming snapshots and resumed history, incl
   ]);
   assert.doesNotMatch(JSON.stringify(rows), /req-|msg-|private prompt/);
 });
+
+test('native price estimates use winning request cache buckets and omit unpriced requests from the subtotal', async t => {
+  const { root, write } = await fixture(t);
+  const record = codexRequest(0, 'session-prices', 'response-a', 12, 4, 16);
+  record.payload.model = 'priced-model';
+  Object.assign(record.payload.usage, {
+    cached_input_tokens: 3, cache_write_input_tokens: 2, reasoning_output_tokens: 2,
+  });
+  await write('sessions/price.jsonl', [codexMeta('session-prices'), record,
+    codexTokens(50, 12, 4, 16), codexTokens(65, 8, 1, 25)]);
+  const reply = claudeTokens(100, 'request-priced', 'msg-priced', 4);
+  reply.message.model = 'priced-claude';
+  reply.message.usage.cache_creation = { ephemeral_1h_input_tokens: 1 };
+  await write('projects/project/price.jsonl', [reply, reply]);
+  const calls = [];
+  const pricing = { estimate(provider, model, buckets) {
+    calls.push({ provider, model, buckets });
+    return model ? 0.001 : null;
+  } };
+  const rows = await readNativeActivity({ codexHomes: [root], claudeHomes: [root], since, now, pricing });
+  assert.deepEqual(calls.filter(call => call.model).sort((a, b) => a.provider.localeCompare(b.provider)), [
+    { provider: 'claude', model: 'priced-claude', buckets: { uncachedInput: 7, cacheRead: 4, cacheWrite: 1, cacheWriteLong: 1, output: 4 } },
+    { provider: 'codex', model: 'priced-model', buckets: { uncachedInput: 7, cacheRead: 3, cacheWrite: 2, cacheWriteLong: 0, output: 4 } },
+  ]);
+  const codex = rows.find(row => row.provider === 'codex');
+  assert.deepEqual([codex.totalTokens, codex.reportedTurns, codex.pricedRequests, codex.estimatedUsd], [25, 2, 1, 0.001]);
+  assert.deepEqual(codex.models.find(row => row.model === null), {
+    model: null, inputTokens: 8, outputTokens: 1, totalTokens: 9, reportedTurns: 1, pricedRequests: 0, estimatedUsd: null,
+  });
+});

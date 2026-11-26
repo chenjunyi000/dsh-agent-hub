@@ -80,20 +80,29 @@ function emptyUsage() {
   return { inputTokens: 0, outputTokens: 0, totalTokens: 0, reportedTurns: 0 };
 }
 
-function addUsage(usage, input, output) {
+function addUsage(usage, input, output, estimate) {
   usage.inputTokens = add(usage.inputTokens, input);
   usage.outputTokens = add(usage.outputTokens, output);
   usage.totalTokens = add(usage.totalTokens, add(input, output));
   usage.reportedTurns += 1;
+  if (estimate !== undefined) {
+    usage.estimatedUsd ??= null;
+    usage.pricedRequests ??= 0;
+    if (Number.isFinite(estimate)) {
+      usage.estimatedUsd = (usage.estimatedUsd ?? 0) + estimate;
+      usage.pricedRequests += 1;
+    }
+  }
 }
 
-function accumulate(days, provider, { time, input, output, model }) {
+function accumulate(days, provider, { time, input, output, model, buckets }, pricing) {
   if (!add(input, output)) return;
   const date = localActivityDate(time);
   const row = days.get(date) ?? { date, provider, ...emptyUsage(), models: new Map() };
   const bucket = row.models.get(model) ?? { model, ...emptyUsage() };
-  addUsage(row, input, output);
-  addUsage(bucket, input, output);
+  const estimate = pricing ? pricing.estimate(provider, model, { ...buckets, output }) : undefined;
+  addUsage(row, input, output, estimate);
+  addUsage(bucket, input, output, estimate);
   row.models.set(model, bucket);
   days.set(date, row);
 }
@@ -106,7 +115,7 @@ function dailyRows(days) {
   }));
 }
 
-async function codexActivity(homes, since, now) {
+async function codexActivity(homes, since, now, pricing) {
   const days = new Map();
   const requests = new Map();
   for await (const file of nativeLogs(homes, ['sessions', 'archived_sessions'], since)) {
@@ -133,6 +142,9 @@ async function codexActivity(homes, since, now) {
       const usage = explicit ? payload?.usage : payload.info?.last_token_usage;
       const time = timestamp(row.timestamp);
       const input = tokens(usage?.input_tokens);
+      const cacheRead = Math.min(input, tokens(usage?.cached_input_tokens));
+      const cacheWrite = Math.min(input - cacheRead, tokens(usage?.cache_write_input_tokens));
+      const buckets = { uncachedInput: input - cacheRead - cacheWrite, cacheRead, cacheWrite, cacheWriteLong: 0 };
       const output = tokens(usage?.output_tokens);
       if (!(time >= since && time <= now) || !add(input, output)) return;
       const total = tokens(explicit ? payload.thread_token_usage?.total_tokens : payload.info?.total_token_usage?.total_tokens);
@@ -149,18 +161,18 @@ async function codexActivity(homes, since, now) {
       const model = namedModel ?? (turnId ? turnModels.get(turnId) ?? null : activeModel);
       const rank = model === null ? 0 : namedModel ? 3 : turnId ? 2 : 1;
       const previous = requests.get(key);
-      const usageRecord = !previous || (explicit && !previous.explicit) ? { time, input, output, explicit } : previous;
+      const usageRecord = !previous || (explicit && !previous.explicit) ? { time, input, output, buckets, explicit } : previous;
       // Copies may omit the turn context. The most specific model attribution
       // survives deduplication independently of which usage record wins.
       const attribution = previous?.rank >= rank ? previous : { model, rank };
       requests.set(key, { ...usageRecord, model: attribution.model, rank: attribution.rank });
     }).catch(() => {});
   }
-  for (const request of requests.values()) accumulate(days, 'codex', request);
+  for (const request of requests.values()) accumulate(days, 'codex', request, pricing);
   return dailyRows(days);
 }
 
-async function claudeActivity(homes, since, now) {
+async function claudeActivity(homes, since, now, pricing) {
   const days = new Map();
   const replies = new Map();
   for await (const file of nativeLogs(homes, ['projects'], since)) {
@@ -171,26 +183,31 @@ async function claudeActivity(homes, since, now) {
       const time = timestamp(row.timestamp);
       const usage = row.message?.usage;
       // Claude reports uncached input, cache reads, and writes separately.
-      const input = add(add(tokens(usage?.input_tokens), tokens(usage?.cache_read_input_tokens)), tokens(usage?.cache_creation_input_tokens));
+      const uncachedInput = tokens(usage?.input_tokens);
+      const cacheRead = tokens(usage?.cache_read_input_tokens);
+      const totalCacheWrite = tokens(usage?.cache_creation_input_tokens);
+      const cacheWriteLong = Math.min(totalCacheWrite, tokens(usage?.cache_creation?.ephemeral_1h_input_tokens));
+      const buckets = { uncachedInput, cacheRead, cacheWrite: totalCacheWrite - cacheWriteLong, cacheWriteLong };
+      const input = add(add(uncachedInput, cacheRead), totalCacheWrite);
       const output = tokens(usage?.output_tokens);
       if (!(time >= since && time <= now) || !add(input, output)) return;
       const request = row.requestId;
       const message = row.message?.id;
       const model = modelName(row.message?.model);
       if (typeof request !== 'string' || !request || typeof message !== 'string' || !message) {
-        accumulate(days, 'claude', { time, input, output, model });
+        accumulate(days, 'claude', { time, input, output, model, buckets }, pricing);
         return;
       }
       const key = JSON.stringify([request, message]);
       const previous = replies.get(key);
       // Streaming snapshots and resumed history can repeat a request. Keep
       // one observation with the largest reported usage on its original day.
-      const observed = !previous || add(input, output) > add(previous.input, previous.output) ? { input, output, model } : previous;
+      const observed = !previous || add(input, output) > add(previous.input, previous.output) ? { input, output, model, buckets } : previous;
       replies.set(key, { ...observed, model: observed.model ?? previous?.model ?? model,
         time: Math.min(time, previous?.time ?? time) });
     }).catch(() => {});
   }
-  for (const reply of replies.values()) accumulate(days, 'claude', reply);
+  for (const reply of replies.values()) accumulate(days, 'claude', reply, pricing);
   return dailyRows(days);
 }
 
@@ -200,7 +217,10 @@ async function claudeActivity(homes, since, now) {
  * The fold retains only usage numbers, model names and request identities.
  * Only daily usage totals and model breakdowns leave it. The two scans each read one file at a time.
  */
-export async function readNativeActivity({ codexHomes, claudeHomes, now = Date.now(), since = now - 371 * DAY_MS } = {}) {
-  const [codex, claude] = await Promise.all([codexActivity(codexHomes, since, now), claudeActivity(claudeHomes, since, now)]);
+export async function readNativeActivity({ codexHomes, claudeHomes, pricing, now = Date.now(), since = now - 371 * DAY_MS } = {}) {
+  const [codex, claude] = await Promise.all([
+    codexActivity(codexHomes, since, now, pricing),
+    claudeActivity(claudeHomes, since, now, pricing),
+  ]);
   return [...codex, ...claude].sort((a, b) => a.date.localeCompare(b.date) || a.provider.localeCompare(b.provider));
 }
