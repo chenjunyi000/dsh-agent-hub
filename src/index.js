@@ -596,6 +596,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       coordination.markRead?.(id.slice(urgentMessagePrefix.length), 'architect', `session:${session.id}`);
     }
   });
+  ctx.on('agent/request', engine.trackModelRequest);
   ctx.on('agent/created', workerReviews.created);
   ctx.on('agent/status', (event) => { turnChecks.status(event); workerReviews.status(event); });
   ctx.on('agent/inbox/inserted', turnChecks.inserted);

@@ -123,6 +123,45 @@ test('desktop recipe runs use the reviewed plan and keep one queue identity acro
   assert.deepEqual(queued.map(m => m.content[0].text), ['after']);
 });
 
+test('desktop recipe requires a fresh review when a Codex skill keeps its command but changes native path', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-recipe-codex-skill-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const messages = [];
+  const agent = {
+    id: 'session-1',
+    session: {
+      header: { cwd: root },
+      snapshotEvents: () => [{ type: 'agent/inbox/spliced', data: { inserted: messages } }],
+    },
+    options: { provider: 'agent-hub:codex' },
+    followup: (message) => messages.push(message),
+  };
+  let skillPath = '/a/SKILL.md';
+  const engine = { async recipeSlashCommands(sessionId, provider) {
+    assert.equal(sessionId, agent.id);
+    assert.equal(provider, 'codex');
+    return [{ command: '/demo', name: 'demo', path: skillPath }];
+  } };
+  const ctx = { get: (service) => service === 'agents' ? { get: () => agent } : undefined };
+  const editor = recipeEditor(root, ctx, engine);
+  const recipe = { name: 'demo-recipe', steps: [{ kind: 'slash', command: '/demo arg' }] };
+  await editor.change(agent.id, '项目', recipe.name, recipe, false);
+  const check = { action: 'check', sessionId: agent.id, name: recipe.name };
+  const reviewed = await editor.act(check);
+  assert.equal(reviewed.runnable, true);
+  const run = { ...check, action: 'run', requestId: '3f2f7161-a884-4429-a3d4-1a1a19573276', revision: reviewed.revision };
+  skillPath = '/b/SKILL.md';
+  assert.equal((await editor.act(run)).kind, 'error');
+  assert.equal(messages.length, 0);
+  const refreshed = await editor.act(check);
+  assert.equal(refreshed.runnable, true);
+  assert.notEqual(refreshed.revision, reviewed.revision);
+  run.revision = refreshed.revision;
+  assert.equal((await editor.act(run)).kind, 'success');
+  assert.equal((await editor.act(run)).kind, 'success');
+  assert.deepEqual(messages.map(m => m.content[0].text), ['/demo arg']);
+});
+
 test('DeepSeek discovers only invocable skill metadata in the nearest repository and configured user roots', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-dsh-skills-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

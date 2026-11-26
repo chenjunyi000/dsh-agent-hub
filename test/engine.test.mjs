@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createEngineEventParser, ENGINE_ADAPTERS } from '../src/engine-events.js';
+import { skillHash } from '../src/codex-skills.js';
 import { createCodexProtocol } from '../src/codex-appserver-driver.js';
 import { createConnectionPool } from '../src/connection-pool.js';
 import { createConnections } from '../src/connections.js';
@@ -129,6 +130,59 @@ function makeEngine({ runner = fakeRunner(async () => []), installed, session, s
   engine.attach({ get: (name) => services[name] });
   return { engine, dir, state };
 }
+
+test('Pi session model discovery isolates the assignment and discards a result after reassignment', async () => {
+  const named = { id: 'named', revision: 1 };
+  const connection = { executable: 'configured-pi', args: ['--profile'], env: { PI_CODING_AGENT_DIR: 'private' } };
+  let assigned = named;
+  const pending = Promise.withResolvers();
+  const probes = [];
+  const { engine } = makeEngine({
+    session: fakeSession(),
+    connections: {
+      find: (sessionId, harness) => sessionId === 'sess-1' && harness === 'pi' ? assigned : null,
+      launch: () => connection,
+    },
+    models: { async readPiAvailableModels(options) { probes.push(options); return pending.promise; } },
+  });
+  assert.equal(await engine.scopedModels('another-session'), null);
+  const result = engine.scopedModels('sess-1');
+  assert.deepEqual(probes, [{ cwd: 'D:/work/project', connection }]);
+  assigned = null;
+  pending.resolve({ ok: true, models: [{ id: 'named-only' }] });
+  await assert.rejects(result, /connection changed/);
+  assigned = named;
+  assert.deepEqual(await engine.scopedModels('sess-1'), { ok: true, models: [{ id: 'named-only' }] });
+});
+
+test('host validation of a named-only Pi model sees it only within the selection request', async () => {
+  const pending = Promise.withResolvers();
+  const validated = Promise.withResolvers();
+  const { engine } = makeEngine({
+    session: fakeSession(),
+    drivers: { pi() {} },
+    models: { ...fakeModels(), readPiAvailableModels: async () => ({ ok: true, models: [{ id: 'named-only', reasoningEfforts: [{ id: 'high' }] }] }) },
+    connections: { find: (id) => id === 'sess-1' ? { id: 'named', revision: 1 } : null, launch: () => ({}) },
+    services: { sessionController: { async selectModel(request) {
+      validated.resolve();
+      await pending.promise;
+      assert.deepEqual((await engine.adapter.listModels('agent-hub:pi')).map((row) => row.id), ['named-only']);
+      return { selected: request };
+    } } },
+  });
+  const result = engine.selectScopedPi('sess-1', { model: 'named-only' });
+  await validated.promise;
+  assert.deepEqual((await engine.adapter.listModels('agent-hub:pi')).map((row) => row.id), ['pi-model']);
+  const { signal } = new AbortController();
+  const original = await engine.trackModelRequest({ signal, agent: { id: 'sess-1' } }, () => 'original');
+  assert.equal(original, 'original');
+  const prepared = await engine.adapter.prepareCall('agent-hub:pi', 'named-only', signal);
+  assert.equal(prepared.model.reasoning.efforts[0].id, 'high');
+  assert.equal((await engine.adapter.prepareCall('agent-hub:pi', 'named-only')).model.reasoning, undefined);
+  pending.resolve();
+  assert.deepEqual((await result).selected, { sessionId: 'sess-1', provider: 'agent-hub:pi', model: 'named-only' });
+  await assert.rejects(engine.selectScopedPi('sess-1', { model: 'pi-model' }), /unavailable/);
+});
 
 async function collect(iterable) {
   const chunks = [];
@@ -539,6 +593,53 @@ test('Invalid Codex native commands fail before reading screenshots or starting 
     assert.match(reason.failure.message, expected);
   }
   assert.equal(imageReads, 0);
+  assert.equal(driverStarts, 0);
+});
+
+test('manual Codex skill commands dispatch a typed skill while unknown slash commands remain ordinary prompts', async () => {
+  const skill = { name: 'demo', path: '/repo/demo/SKILL.md' };
+  const calls = [];
+  const { engine } = makeEngine({
+    session: fakeSession(),
+    models: { ...fakeModels(), async readCodexSkills() { return [{ command: '/demo', ...skill }]; } },
+    drivers: { codex(options) {
+      calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: 'native' },
+        events: { next: async () => ({ done: true, value: { result: { ok: true } } }) },
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  const send = (messages) => collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages }));
+  const first = user('q1', '/demo extra');
+  await send([first]);
+  await send([first, assistant('a1', 'done'), user('q2', '/unknown extra')]);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].skill, skill);
+  assert.ok(calls[0].prompt.includes('$demo extra'));
+  assert.equal(calls[1].skill ?? null, null);
+  assert.ok(calls[1].prompt.includes('/unknown extra'));
+});
+
+test('queued recipe skill fails before dispatch when its reviewed identity changes or disappears', async () => {
+  let catalog = [{ command: '/demo', name: 'demo', path: '/new/SKILL.md' }];
+  let driverStarts = 0;
+  const { engine } = makeEngine({
+    session: fakeSession(),
+    models: { ...fakeModels(), async readCodexSkills() { return catalog; } },
+    drivers: { codex() { driverStarts += 1; throw new Error('unexpected dispatch'); } },
+  });
+  const id = 'agent-hub-recipe-test-1~skill-' + skillHash('demo', '/old/SKILL.md');
+  const send = () => collect(engine.stream({
+    provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [user(id, '/demo arg')],
+  }));
+  for (const inventory of [catalog, []]) {
+    catalog = inventory;
+    const reason = finishOf(await send());
+    assert.equal(reason.failure.code, 'AGENT_HUB_ENGINE_COMMAND');
+    assert.match(reason.failure.message, /重新预检/);
+  }
   assert.equal(driverStarts, 0);
 });
 

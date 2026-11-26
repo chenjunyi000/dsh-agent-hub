@@ -17,8 +17,7 @@
 - `npm test`：**1358 项，1355 通过，0 失败，3 跳过**（57 个 `test/*.test.mjs`，自动发现；2026-11-26 凌晨实测）。
 - `npm run check`：**116 个 JS 文件通过**（逐个 `node --check` + 客户端“提前 return 之后不得调用 Hook”）。
 - 安装包 `dsh-agent-hub-0.1.0.tgz`：**本轮已重打**（2026-11-26，89 个文件，4.6 MB）。以后改了 `src/`、`client/`、`docs/` 或 `README.md` 记得再 `npm pack`。
-- 这个目录**没有 git**；改动靠测试、预览和文档兜底。大改之前先打快照：
-  `tar --force-local -czf ../ah-before-$(date +%m%d-%H%M).tgz .`
+- 项目已建立本地 Git 仓库。接手时用 `git status` 核对未提交改动，用 `git log -1` 查看当前版本。
 - 预览（真 React + 宿主主题 + 插件自己的后端，跑在状态的脱敏副本上）：`node tools/preview/serve.mjs [端口]`，默认 4173，只监听 127.0.0.1。本轮在 4187 端口起过一个预览做设置页的实看；会话结束后它可能已经不在，重开即可。
 
 ### 0.3 这一轮做完的（2026-11-25 晚 → 11-26 凌晨）
@@ -89,7 +88,9 @@
 
 ### 0.5 剩下的工作（按优先级）
 
-当前工作区实测 1506 项测试，1503 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 141 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse 和 OpenCode 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+本轮已在正式桌面核对 Pi 侧栏所列的两项本机模型。Codex 项目技能已走通流程预检及实际执行，原生输入包含技能文件和调用参数。详见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证) 和 [Pi 桌面截图](picker-pi-dark.png)。
+
+当前工作区实测 1518 项测试，1515 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 142 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse 和 OpenCode 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 
@@ -209,7 +210,7 @@ node tools/e2e/engine-turn.mjs opencode --model opencode-go/deepseek-v4.1-flash 
 node tools/e2e/engine-turn.mjs claude --image <一张 PNG> --resume
 ```
 
-**这个目录没有 git 仓库**，改动只能靠测试、预览和文档兜底。动手前先打一份快照（`tar --force-local -czf ../x.tgz .`）。本轮的单文件备份、补丁脚本和改前文档在 `%TEMP%\ah-exp\`（`*.before-*.js`、`patch-*.mjs`、`ENGINE.before.md`、`HANDOFF.before.md`）。
+项目现由本地 Git 仓库管理。本轮的单文件备份、补丁脚本和改前文档在 `%TEMP%\ah-exp\`（`*.before-*.js`、`patch-*.mjs`、`ENGINE.before.md`、`HANDOFF.before.md`）。
 
 ## 3. 代码地图
 
@@ -256,7 +257,7 @@ node tools/e2e/engine-turn.mjs claude --image <一张 PNG> --resume
 
 - 按钮显示会话**实际在用**的模型和推理强度，读 `ctx.modelDirectories.directoryFor(sessionId).store`，与 `/model` 同一份状态。
 - 面板顶部「当前对话」按提供方分组，选中即 `directory.select()`（`session.selectModel`），下一条消息起生效；推理强度立即保存。
-- 面板下半部分「团队默认 · CLI 智能体」才写 `/defaults`，并写明不改变当前对话的模型。
+- 模型位侧栏「当前对话 · CLI 智能体」将所选 CLI 和模型应用到当前会话。团队默认模型从「智能体框架」设置。
 
 宿主契约对照已发布的实现逐条核实过（`dsh-client-ui-slots/lib/index.js`、`dsh-client-ui-renderer/lib/client.js`）：
 `single` 插槽只对**同 priority** 报错、不同 priority 共存且最低者渲染；`slots.inject(key, cb)` 在插槽已声明时同步执行；
@@ -282,7 +283,7 @@ node tools/e2e/engine-turn.mjs claude --image <一张 PNG> --resume
 - “默认”行只写「默认」（原版 `fallbackModel`：使用 harness 自己选定的模型）；原来写的“默认 · <第一个模型>”是臆断。
 - 搜索完全没命中时给一条自定义模型 id 行（`custom`）；GitHub Copilot CLI / Devin 除外（`advertisedModelsOnly`）。
 - 面板关闭时把原因交给调用方（`escape / select / save / button / backdrop`），模型位据此决定是否把焦点还给触发按钮。
-- 锚定在触发按钮上方（520×440，原版 `position()` 的几何），不再居中遮罩。
+- 锚定在触发按钮上方（桌面最大 592×500 CSS 像素，按可用视口收缩），不再居中遮罩。
 
 ### 4.4 工具
 
@@ -409,7 +410,7 @@ node tools/preview/serve.mjs        # http://127.0.0.1:4173/
 2. 「当前对话」里选一个别的模型 → 面板关闭、按钮更新 → 发一条消息，确认回答的模型变了；`/model` 里显示的也是它。
 3. 点一下推理强度 → 立即保存、面板保持打开、下一条消息生效。
 4. 在 `/model` 里切换 → 模型位的按钮同步变化。
-5. 「团队默认 · CLI 智能体」里选一个框架的模型 → 当前对话模型不变，新建任务默认用它。
+5. 在模型位侧栏选 Pi，然后点一个具体模型。重开选择器，检查模型位与勾选项一致，再核对团队默认设置保留原值。
 6. 窗口拉窄到放不下 → 模型位收成只剩图标。
 7. 设置里切到浅色主题 → 所有面板可读。
 8. **团队弹层 → 架构师**：原生会话模式下那一行是“当前会话 · <对话的模型>”，点开是 DSH 已接入的模型（现在也包括各 CLI 的路由，如「Claude Code」），选一个后对话下一条消息用它、composer 模型位同步变。
@@ -455,4 +456,4 @@ node tools/preview/serve.mjs        # http://127.0.0.1:4173/
 
 正式桌面已验证 Claude、OpenCode ACP、Pi RPC 和 Codex app-server 命令审批的拒绝与允许一次。Claude 快照重放去重及各 CLI 的审批日志与文件核对，见 [ENGINE.md §8.2](./ENGINE.md#82-桌面验收记录) 第 9 项和 §9。
 
-最近一次全量结果为 `npm test` **1506 项，1503 通过，0 失败，3 跳过**，`npm run check` **141 个文件**通过。
+最近一次全量结果为 `npm test` **1518 项，1515 通过，0 失败，3 跳过**，`npm run check` **142 个文件**通过。

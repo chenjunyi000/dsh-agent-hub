@@ -491,6 +491,22 @@ export function createRouteHandler({
         }
         return methodNotAllowed(method);
       }
+      if (pathname === '/models/session') {
+        const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
+        if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) return fail(400, 'INVALID_BODY', 'Unknown task.');
+        if (method === 'PUT') {
+          if (typeof body.model !== 'string' || !body.model || body.model.length > 256
+            || (body.reasoningEffort !== undefined && typeof body.reasoningEffort !== 'string')) {
+            return fail(400, 'INVALID_BODY', 'Choose a Pi model.');
+          }
+          if (!engine?.selectScopedPi) throw missing('session model selection', false);
+          const value = await engine.selectScopedPi(sessionId, body);
+          return result(200, { ok: true, ...value });
+        }
+        if (method !== 'GET') return methodNotAllowed(method);
+        if (!engine?.scopedModels) throw missing('session model catalog', false);
+        return result(200, { ok: true, pi: await engine.scopedModels(sessionId) });
+      }
       if (pathname === '/codex-settings') {
         const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
         if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) {

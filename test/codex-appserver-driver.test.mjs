@@ -1307,6 +1307,25 @@ test('what run_inner refuses never starts a process', async () => {
   assert.deepEqual([review.events, effort.events, aborted.events], [[], [], []]);
 });
 
+test('an explicit Codex skill is a typed input after images and optional text, including command-like arguments', async () => {
+  const skill = { name: 'review', path: 'C:/workspace/.agents/skills/review/SKILL.md' };
+  const image = { type: 'localImage', path: 'C:/store/screenshot.png' };
+  for (const prompt of ['', '$review Check cancellation', '/review', '/compact', '/goal pause']) {
+    const received = [];
+    const spawnImpl = fakeCodex({ turn: (child, frame, done) => {
+      received.push(frame.params.input);
+      child.say(turnStarted());
+      child.say(turnCompleted('completed'));
+      done();
+    } });
+    const images = prompt ? [image] : [];
+    const { final } = await drain(start(spawnImpl, { prompt, skill, images }));
+    assert.equal(final.result.ok, true);
+    const text = prompt ? [{ type: 'text', text: prompt, text_elements: [] }] : [];
+    assert.deepEqual(received, [[...images, ...text, { type: 'skill', ...skill }]]);
+  }
+});
+
 test('the images of the prompt go ahead of its text, as localImage elements', async () => {
   // `providers.rs` `prompt_content` with `attachments.rs` `load("codex", ..)`: the app-server's v2
   // `TurnStartParams` takes a stored image by its path (`LocalImageUserInput`).
@@ -1383,7 +1402,8 @@ test('Codex holds a steer for the next turn of the same thread', async () => {
     on: (child, frame) => frame.method === 'initialize',
     turn: (child, frame, done) => { inputs.push(frame.params.input); done(); },
   });
-  const driver = start(spawnImpl);
+  const skill = { name: 'brief', path: '/workspace/.agents/skills/brief/SKILL.md' };
+  const driver = start(spawnImpl, { skill });
   const run = drain(driver);
   const child = spawnImpl.children[0];
   await until(() => child.frames().some((frame) => frame.method === 'initialize'), 'initialize was not sent');
@@ -1415,6 +1435,7 @@ test('Codex holds a steer for the next turn of the same thread', async () => {
   ]);
   assert.deepEqual(events.filter(({ boundary }) => boundary).map(({ id }) => id), ['first', 'second']);
   assert.equal(inputs.length, 2, 'the steered turn ran on the same thread');
+  assert.deepEqual(inputs.flat().filter((part) => part.type === 'skill'), [{ type: 'skill', ...skill }]);
 });
 
 test('a Codex run that ends before a live steer was echoed reports it, and steers are validated', async () => {

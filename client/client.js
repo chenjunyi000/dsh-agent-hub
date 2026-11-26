@@ -823,20 +823,41 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 /* Anchored above the composer trigger like PandaCode's .model-menu (model-picker.ts):
    no scrim, a 160px rail, and the model list as the one inset panel beside it. */
 .ah-picker-overlay.is-anchor{display:block;padding:0;background:transparent;backdrop-filter:none}
-.ah-picker.is-anchored{position:fixed;border-radius:18px}
-@media(prefers-reduced-transparency:reduce){.ah-pop,.ah-modal,.ah-picker{background:var(--ah-glass-solid);backdrop-filter:none}.ah-picker-overlay,.ah-overlay{backdrop-filter:none}}
-.ah-picker.is-anchored .ah-picker-search{padding:6px 10px}
-.ah-picker.is-anchored .ah-picker-body{grid-template-columns:minmax(120px,160px) minmax(0,1fr);gap:8px;padding:0 8px}
-.ah-picker.is-anchored .ah-picker-side{border-right:0;padding:6px 0}
-.ah-picker.is-anchored .ah-picker-main{border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner);box-shadow:var(--ah-shadow-card);padding:4px}
-.ah-picker.is-anchored .ah-picker-side-item{min-height:32px}
-/* The narrow rail names a harness and nothing more; its state is in the panel heading. */
+.ah-picker.is-anchored{position:fixed;isolation:isolate;border-radius:22px;border-color:color-mix(in srgb,var(--ah-text) 13%,transparent);background:color-mix(in srgb,var(--ah-glass-solid) 86%,transparent);backdrop-filter:blur(30px) saturate(1.45);box-shadow:inset 0 1px 0 rgb(255 255 255 / .50),inset 0 -1px 0 rgb(255 255 255 / .09),0 18px 50px -12px rgb(0 0 0 / .22),0 3px 10px -3px rgb(0 0 0 / .12)}
+body[data-ds-dark-theme] .ah-picker.is-anchored{border-color:rgb(255 255 255 / .16);box-shadow:inset 0 1px 0 rgb(255 255 255 / .15),inset 0 -1px 0 rgb(255 255 255 / .045),0 18px 50px -12px rgb(0 0 0 / .50),0 3px 10px -3px rgb(0 0 0 / .24)}
+.ah-picker-query{flex:1;min-width:0;display:flex;align-items:center;gap:9px}
+.ah-picker.is-anchored .ah-picker-search{padding:10px 12px 8px;border:0;gap:8px}
+.ah-picker.is-anchored .ah-picker-query{padding:0 11px;border:1px solid var(--ah-line);border-radius:11px;background:var(--ah-raised);transition:border-color .15s}
+.ah-picker.is-anchored .ah-picker-query:focus-within{border-color:color-mix(in srgb,var(--ah-accent) 58%,var(--ah-line))}
+.ah-picker.is-anchored .ah-picker-search-input{height:34px;border:0;border-radius:0;background:transparent;font-size:14px;outline:none;box-shadow:none}
+.ah-picker.is-anchored .ah-picker-search-input:focus,.ah-picker.is-anchored .ah-picker-search-input:focus-visible{outline:none;box-shadow:none}
+.ah-picker.is-anchored .ah-icon-btn{flex:none;border-radius:50%}
+.ah-picker.is-anchored .ah-picker-tools{display:flex;align-items:center;gap:4px 14px;flex-wrap:wrap;padding:0 14px}
+.ah-picker.is-anchored .ah-picker-tools:has(>*){padding-bottom:7px}
+.ah-picker.is-anchored .ah-picker-tools .ah-picker-search{padding:0;font-size:12px;gap:9px}
+.ah-picker.is-anchored .ah-picker-tools .ah-picker-search label{display:inline-flex;align-items:center;gap:5px;color:var(--ah-muted)}
+.ah-picker.is-anchored .ah-picker-tools .ah-select{min-height:26px;height:26px;width:auto;padding:0 6px}
+.ah-picker.is-anchored .ah-picker-tools input[type=checkbox]{accent-color:var(--ah-accent);margin:0}
+.ah-picker.is-anchored .ah-codex-activity{flex:1 0 100%;min-width:0;max-height:25vh;padding:0;font-size:12px}
+.ah-picker.is-anchored .ah-codex-activity>summary{color:var(--ah-muted);width:fit-content}
+.ah-picker.is-anchored .ah-picker-body{grid-template-columns:clamp(112px,28%,164px) minmax(0,1fr);gap:0;border-top:1px solid var(--ah-line)}
+.ah-picker.is-anchored .ah-picker-side{gap:2px;padding:8px 6px 8px 9px;background:var(--ah-card);border-right:1px solid var(--ah-line)}
+.ah-picker.is-anchored .ah-picker-main{padding:8px 10px 12px;border:0;border-radius:0;background:transparent;box-shadow:none}
+.ah-picker.is-anchored .ah-picker-main-head,.ah-picker.is-anchored .ah-picker-live{min-height:23px;padding:1px 7px}
+.ah-picker.is-anchored .ah-picker-side-item,.ah-picker.is-anchored .ah-picker-harness{min-height:32px;padding:0 8px;gap:7px}
+.ah-picker.is-anchored .ah-picker-side-head,.ah-picker.is-anchored .ah-picker-group{font-size:11px;font-weight:550;color:var(--ah-muted)}
 .ah-picker.is-anchored .ah-picker-harness-state{display:none}
-/* Footer on the glass, in the body's two columns: 推理强度 over the rail, the
-   levels under the list, the hint under the levels. */
-.ah-picker.is-anchored .ah-picker-effort{display:grid;grid-template-columns:minmax(120px,160px) minmax(0,1fr);gap:2px 8px;align-items:center;min-height:38px;padding:0 8px 8px;border-top:0;overflow:visible}
-.ah-picker.is-anchored .ah-picker-effort-label{padding-left:8px}
-.ah-picker.is-anchored .ah-picker-effort-hint{grid-column:2;min-width:0;padding-left:8px}
+.ah-picker.is-anchored .ah-picker-model{padding:3px 8px;min-height:33px;gap:7px;border-radius:9px}
+.ah-picker.is-anchored .ah-picker-model.is-active{background:color-mix(in srgb,var(--ah-accent) 12%,transparent);color:var(--ah-text);font-weight:550}
+.ah-picker.is-anchored .ah-picker-model-check{height:19px;width:19px;flex:0 0 auto;align-items:center;justify-content:center;border-radius:50%;color:var(--ah-accent);background:color-mix(in srgb,var(--ah-accent) 11%,transparent)}
+.ah-picker.is-anchored .ah-picker-model-check svg{width:13px;height:13px}
+.ah-picker.is-anchored .ah-picker-group{margin-top:7px}
+.ah-picker.is-anchored .ah-picker-effort{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;min-height:40px;padding:7px 12px;border-top:1px solid var(--ah-line);overflow:visible}
+.ah-picker.is-anchored .ah-picker-effort-options{height:auto;min-height:29px;flex:1 1 auto;max-width:100%;border-radius:999px;background:var(--ah-raised);box-shadow:none}
+.ah-picker.is-anchored .ah-picker-effort-option{flex:1 1 auto;padding:2px 5px;line-height:1.25;white-space:normal;overflow:visible;overflow-wrap:anywhere;border-radius:999px}
+.ah-picker.is-anchored .ah-seg-thumb{border-radius:999px;background:var(--ah-glass-solid)}
+.ah-picker.is-anchored .ah-picker-effort-hint{font-size:11px}
+@media(prefers-reduced-transparency:reduce){.ah-pop,.ah-modal,.ah-picker,.ah-picker.is-anchored{background:var(--ah-glass-solid);backdrop-filter:none}.ah-picker-overlay,.ah-overlay{backdrop-filter:none}}
 .ah-picker-error{flex:0 0 auto;margin:0;padding:6px 12px 0;color:var(--ah-danger);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .ah-picker-note{margin:0;padding:0 8px 6px;color:var(--ah-faint);font-size:12px;line-height:1.5}
 @media (max-width:1100px){
@@ -1419,7 +1440,9 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
      */
     function routeHarnessOf(catalog, providerId) {
       const id = harnessRouteOf(providerId);
-      return id ? (catalog?.harnesses ?? []).find((item) => item.id === id) ?? null : null;
+      if (!id) return null;
+      const owner = catalog?.providers?.find((item) => item.id === id)?.agent ?? id;
+      return catalog?.harnesses?.find((item) => item.id === owner) ?? null;
     }
 
     /** Harnesses that take only the model ids they advertise (model-catalog.ts `advertisedModelsOnly`): no custom id row. */
@@ -1903,9 +1926,9 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
     }
 
     // PandaCode's picker geometry (model-picker.ts WIDTH/HEIGHT and `position()`):
-    // at most 520x440, an 8px gap above the trigger, 12px of viewport padding.
-    const PICKER_WIDTH = 520;
-    const PICKER_HEIGHT = 440;
+    // at most 592x500, an 8px gap above the trigger, 12px of viewport padding.
+    const PICKER_WIDTH = 592;
+    const PICKER_HEIGHT = 500;
     const PICKER_GAP = 8;
     const PICKER_PAD = 12;
 
@@ -1984,6 +2007,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       const [discovery, setDiscovery] = useState({ agent: '', loading: false, error: '' });
       // Per-provider discovery state, keyed by provider id (`{ loading, error }`).
       const [providerDiscovery, setProviderDiscovery] = useState({});
+      const selecting = useRef(false);
       const [seatPending, setSeatPending] = useState(false);
       const [seatError, setSeatError] = useState('');
       const [saving, setSaving] = useState(false);
@@ -2042,7 +2066,13 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       // only probed once a harness is actually being browsed.
       const browsingHarnesses = directory === null || (side !== 'conversation' && !conversationOnly);
       // 最近使用 lists the conversation's own picks only where they can be applied again.
-      const recent = recentAll.filter((entry) => directory !== null || !entry.conversation);
+      const recent = recentAll.filter((entry) => {
+        if (!directory && entry.conversation) return false;
+        if (conversation?.scopedPi && (entry.provider === 'agent-hub:pi' || entry.agent === 'pi')) {
+          return conversation.scopedPi.models.some((model) => model.id === entry.model);
+        }
+        return true;
+      });
 
       // The first Esc clears the query, the next closes (model-picker.ts onEscape).
       useEffect(() => {
@@ -2151,8 +2181,12 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       // A catalog whose latest read failed keeps its rows on screen but takes
       // them out of reach until a 重试 answers (model-picker.ts: a harness whose
       // catalog failed is disabled, and hovering it shows why).
-      const pickable = (item) => !item?.stale && (!runnableOnly || Boolean(item?.adapter));
-      const selected = (item) => item.id === harness?.id && item.model === modelId;
+      const pickable = (item) => !item?.stale && (!runnableOnly || Boolean(item?.adapter))
+        && !(item?.id === 'pi' && conversation?.scopedPi && !conversation.scopedPi.ok);
+      const selected = (item) => directory
+        ? directory.current?.provider === ENGINE_PROVIDER_PREFIX + (item.providerId ?? item.id)
+          && directory.current.model === item.model
+        : item.id === harness?.id && (item.providerId ?? null) === (providerRow?.id ?? null) && item.model === modelId;
 
       /** Ask the host for one harness's real catalog, then reload the overview. */
       const discover = useCallback(async (id, { force = false } = {}) => {
@@ -2161,15 +2195,19 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         inflight.current.add(key);
         setDiscovery({ agent: id, loading: true, error: '' });
         try {
-          await api('/models/discover', { method: 'POST', body: { agent_id: id, force } });
-          await onRefresh?.();
+          if (id === 'pi' && conversation?.scopedPi) {
+            if (force) await conversation.refreshPi();
+          } else {
+            await api('/models/discover', { method: 'POST', body: { agent_id: id, force } });
+            await onRefresh?.();
+          }
           setDiscovery({ agent: id, loading: false, error: '' });
         } catch (error) {
           setDiscovery({ agent: id, loading: false, error: messageOf(error) });
         } finally {
           inflight.current.delete(key);
         }
-      }, [onRefresh]);
+      }, [onRefresh, conversation]);
 
       // Opening the picker refreshes the selected harness when its live rows are
       // missing or stale; a cached fresh entry is reused (backend TTL).
@@ -2237,8 +2275,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [harness?.id, providerNeed, browsingHarnesses]);
 
-      /** A harness row saves the team default; a save in flight keeps the panel until it settles. */
-      const commit = useCallback((selection) => {
+      /** A harness row changes the model of the picker’s caller. */
+      const commit = (selection) => {
         if (saving) return;
         const agent = selection.agent ?? harness?.id ?? '';
         const target = catalog.harnesses.find((item) => item.id === agent) ?? null;
@@ -2248,6 +2286,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         if (runnableOnly && !target?.adapter) return;
         if (target?.stale || provider?.stale) return;
         if (selection.providerId && !provider) return;
+        if (agent === 'pi' && conversation?.scopedPi
+          && !conversation.scopedPi.models.some((row) => row.id === selection.model)) return;
         const allowed = effortIdsFor(provider ?? target, selection.model);
         const wanted = selection.effort ?? null;
         const value = {
@@ -2256,6 +2296,14 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
           model: selection.model || 'default',
           effort: wanted && allowed.includes(wanted) ? wanted : null,
         };
+        if (directory && conversation?.select) {
+          void selectConversation({
+            provider: ENGINE_PROVIDER_PREFIX + (value.providerId ?? value.agent),
+            model: value.model,
+            ...(value.effort ? { reasoningEffort: value.effort } : {}),
+          }, value);
+          return;
+        }
         setRecent(pushRecentModel(value));
         const outcome = onSelect?.(value);
         if (outcome && typeof outcome.then === 'function') {
@@ -2268,7 +2316,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         } else if (outcome !== false) {
           close('save');
         }
-      }, [catalog, harness?.id, onClose, onSelect, saving]);
+      };
 
       /**
        * One 当前对话 row or reasoning level: submitted to the host, effective
@@ -2277,7 +2325,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
        * keeps it open (PandaCode's picker does the same for `saveEffort`).
        */
       const selectConversation = async (selection, remembered, { keepOpen = false } = {}) => {
-        if (!conversation?.select || seatPending) return;
+        if (!conversation?.select || seatBusy || selecting.current) return;
+        selecting.current = true;
         // Seen to when the save is over (the effect at `seatBusy`). The level being saved
         // is what the directory shows only once the host answers, so it is kept here.
         focusBack.current = {
@@ -2299,6 +2348,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         } catch (error) {
           setSeatError(messageOf(error));
         } finally {
+          selecting.current = false;
           setSeatPending(false);
         }
       };
@@ -2368,6 +2418,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
        */
       const optionRow = ({ key, optionKey, optionCurrent, ...props }, ...children) => h('button', {
         ...props,
+        disabled: props.disabled || seatBusy,
         key,
         id: optionId(optionKey),
         'data-option-key': optionKey,
@@ -2546,7 +2597,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 
       /** One 提供方 row: clicking it selects the provider and its first model. */
       const providerButton = (entry) => {
-        const current = providerRow?.id === entry.id;
+        const current = directory ? directory.current?.provider === ENGINE_PROVIDER_PREFIX + entry.id : providerRow?.id === entry.id;
         const fallback = entry.models.find((model) => model.id !== 'default') ?? entry.models[0] ?? null;
         return optionRow({
           key: `provider:${entry.id}`,
@@ -2587,7 +2638,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       },
       h('span', { className: 'ah-picker-model-main' },
         h('span', { className: 'ah-picker-model-name' }, model.name),
-        h('span', { className: 'ah-picker-model-id' }, [model.id, entry.name].filter(Boolean).join(' · '))),
+        h('span', { className: 'ah-picker-model-id' }, entry.name)),
       current ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null);
 
       /** Loading / error / 刷新 line of one 提供方 row; never hides its models. */
@@ -2700,7 +2751,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
             mixed || harnessRouteOf(provider.id)
               ? h('div', { className: 'ah-picker-group', key: `group:${provider.id}` }, provider.name)
               : null,
-            ...provider.models.map((model) => conversationRow(provider, model, mixed)),
+            ...provider.models.map((model) => conversationRow(provider, model)),
           ]),
           ...directory.failures.map((item) => h('div', {
             className: 'ah-picker-live ah-picker-live-error',
@@ -2739,15 +2790,14 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
               onClick: () => { void discover(item.id, { force: true }); },
             }, failure ? '重试' : '刷新'),
             status?.loading ? h('span', { className: 'ah-spinner', 'aria-hidden': 'true' }) : null),
-          // On the composer seat a harness is never the conversation: say what it changes.
           directory ? h('p', { className: 'ah-picker-note', key: 'note' },
-            '团队默认：新建的任务、工作智能体与架构师使用它，不改变当前对话的模型。') : null,
+            '选择后，当前对话的下一条消息将使用此 CLI 和模型。') : null,
           optionRow({
             key: 'default',
             optionKey: 'default',
-            optionCurrent: modelId === 'default' && !providerRow,
+            optionCurrent: selected({ id: item.id, model: 'default' }),
             type: 'button',
-            className: `ah-picker-model${modelId === 'default' && !providerRow ? ' is-active' : ''}`,
+            className: `ah-picker-model${selected({ id: item.id, model: 'default' }) ? ' is-active' : ''}`,
             disabled: !pickable(item) || saving,
             // model-catalog.ts `fallbackModel`: Default means the model the
             // harness itself selects; no listed model is claimed to be it.
@@ -2762,8 +2812,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
           h('span', { className: 'ah-picker-model-main' },
             h('span', { className: 'ah-picker-model-name' }, '默认'),
             h('span', { className: 'ah-picker-model-id' }, 'default')),
-          modelId === 'default' && !providerRow ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null),
-          ...item.models.filter((entry) => entry.id !== 'default').map((entry) => modelRow(item, entry, entry.id === modelId && !providerRow)),
+          selected({ id: item.id, model: 'default' }) ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null),
+          ...item.models.filter((entry) => entry.id !== 'default').map((entry) => modelRow(item, entry, selected({ id: item.id, model: entry.id }))),
           aliasProviders.length === 0 ? null : h('div', { className: 'ah-picker-group', key: 'providers' }, `提供方 · ${aliasProviders.length}`),
           ...aliasProviders.map((entry) => h('div', { className: 'ah-picker-provider-slot', key: `provider:${entry.id}` },
             providerButton(entry),
@@ -2779,13 +2829,18 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
        * for any other setup, its lead's model is picked as a harness row is.
        */
       const pickTeam = (team) => {
-        if (!teamPickable(team)) return;
+        if (!teamPickable(team) || seatBusy || selecting.current) return;
         if (team.rosterOnly === true && typeof onTeamSelect === 'function') {
-          const outcome = onTeamSelect(team);
-          // Applied: the panel closes on the pick as on any other. A refusal is reported by the caller.
-          if (outcome && typeof outcome.then === 'function') {
-            outcome.then((applied) => { if (applied !== false) close('select'); }, () => {});
-          }
+          selecting.current = true;
+          setSeatPending(true);
+          void Promise.resolve().then(() => onTeamSelect(team)).then((applied) => {
+            if (applied !== false) close('select');
+          }).catch((failure) => {
+            setSeatError(messageOf(failure));
+          }).finally(() => {
+            selecting.current = false;
+            setSeatPending(false);
+          });
           return;
         }
         commit({ agent: team.agent ?? harness?.id ?? '', model: team.model, effort: team.effort });
@@ -2864,9 +2919,9 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
             return optionRow({
               key: `${entry.agent}:${entry.providerId ?? ''}:${entry.model}`,
               optionKey: `recent:${entry.agent}:${entry.providerId ?? ''}:${entry.model}`,
-              optionCurrent: owner?.id === harness?.id && entry.model === modelId,
+              optionCurrent: selected({ id: entry.agent, providerId: entry.providerId, model: entry.model }),
               type: 'button',
-              className: `ah-picker-model${owner?.id === harness?.id && entry.model === modelId ? ' is-active' : ''}`,
+              className: `ah-picker-model${selected({ id: entry.agent, providerId: entry.providerId, model: entry.model }) ? ' is-active' : ''}`,
               disabled: runnableOnly && !owner?.adapter,
               onClick: () => {
                 if (runnableOnly && !owner?.adapter) return;
@@ -2877,7 +2932,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
               h('span', { className: 'ah-picker-model-name' }, model?.name ?? entry.model),
               h('span', { className: 'ah-picker-model-id' },
                 [owner?.name ?? entry.agent, provider?.name, entry.model, effortLabelOf(entry.effort)].filter(Boolean).join(' · '))),
-            owner?.id === harness?.id && entry.model === modelId
+            selected({ id: entry.agent, providerId: entry.providerId, model: entry.model })
               ? h('span', { className: 'ah-picker-model-check' }, icons.check)
               : null);
           }),
@@ -2901,7 +2956,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         const target = (side === 'harness' ? harness : null)
           ?? catalog.harnesses.find((item) => item.id === seedAgent)
           ?? harness;
-        if (!target || !pickable(target) || ADVERTISED_ONLY.has(target.id)) return null;
+        if (!target || !pickable(target) || ADVERTISED_ONLY.has(target.id) || (target.id === 'pi' && conversation?.scopedPi)) return null;
         const named = wanted.toLowerCase();
         const exact = (value) => typeof value === 'string' && value.toLowerCase() === named;
         if (catalog.harnesses.some((item) => exact(item.id) || exact(item.name))) return null;
@@ -2948,7 +3003,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
                 // it commits the providerId together with the model.
                 ...(group.provider ? [providerButton(group.provider)] : []),
                 ...group.models.map((entry) => (group.provider
-                  ? providerModelRow(group.provider, entry, providerRow?.id === group.provider.id && entry.id === modelId)
+                  ? providerModelRow(group.provider, entry, selected({ id: group.provider.agent, providerId: group.provider.id, model: entry.id }))
                   : modelRow(group.owner, entry, selected({ id: group.owner.id, model: entry.id })))),
               ]),
           ]);
@@ -2979,12 +3034,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       const rowActive = seatEffortOn ? directory.effort : (effort ?? null);
       const rowEnabled = seatEffortOn
         ? seatEfforts.length > 0 && !seatBusy && Boolean(directory.current)
-        : effortOn;
-      const rowHint = seatEffortOn
-        ? (seatEfforts.length === 0
-          ? '当前模型不提供推理强度。'
-          : (seatBusy ? '' : '调整后立即保存，下一条消息起使用。'))
-        : (effortOn ? null : '当前模型不提供推理强度，选择后按 CLI 默认运行。');
+        : effortOn && !seatBusy;
+      const rowHint = (seatEffortOn ? seatEfforts.length === 0 : !effortOn) ? '当前模型不提供推理强度。' : null;
       const floating = anchorRef !== null;
       const shownError = seatError || error;
       const panelStyle = floating
@@ -3015,7 +3066,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         ...(panelStyle ? { style: panelStyle } : {}),
       },
       h('div', { className: 'ah-picker-search' },
-        h('span', { className: 'ah-picker-search-icon' }, icons.search),
+        h('div', { className: 'ah-picker-query' }, h('span', { className: 'ah-picker-search-icon' }, icons.search),
         h('input', {
           ref: inputRef,
           className: 'ah-picker-search-input',
@@ -3033,10 +3084,10 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
             : `搜索 ${searchableModels + (directory?.models.length ?? 0)} 个模型、${searchableFrameworks} 个框架…`,
           'aria-label': '搜索模型',
           onChange: (event) => setQuery(event.target.value),
-        }),
+        })),
         h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭', onClick: () => close('button') }, icons.close)),
       shownError ? h('p', { className: 'ah-picker-error', role: 'alert' }, shownError) : null,
-      connectionControl,
+      connectionControl ? h('div', { className: 'ah-picker-tools' }, connectionControl) : null,
       h('div', { className: 'ah-picker-body' },
         // A conversation-only picker has the one view: no rail, the list takes the whole panel.
         conversationOnly ? null : h('aside', { className: 'ah-picker-side', ref: sideRef, onScroll: syncRailFade, role: 'tablist', 'aria-orientation': 'vertical', 'aria-label': directory ? '模型与智能体框架' : '智能体框架', onClick: onRailClick },
@@ -3077,7 +3128,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
             key: 'head',
             className: 'ah-picker-side-head',
             title: directory ? '这些框架只决定团队默认：新建任务、工作智能体与架构师使用的 CLI 和模型' : undefined,
-          }, directory ? '团队默认 · CLI 智能体' : '智能体框架'),
+          }, directory ? '当前对话 · CLI 智能体' : '智能体框架'),
             // Only harnesses there is something to pick from are listed. The dot
             // (`has-current`) marks the one the saved selection uses, whoever is
             // being viewed; `is-dim` is one that cannot be picked from right now
@@ -3097,7 +3148,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
               h('span', { className: 'ah-picker-harness-state' },
                 item.stale ? '读取失败'
                   : item.adapter ? (item.installed ? '已安装' : '未安装') : '需配置')),
-            item.id === seedAgent ? h(Dot, { tone: 'is-on' }) : null)),
+            (directory ? routeHarnessOf(catalog, directory.current?.provider)?.id === item.id : item.id === seedAgent)
+              ? h(Dot, { tone: 'is-on' }) : null)),
           ]),
           h('section', { className: 'ah-picker-main', id: listId, ref: listRef, role: 'listbox', 'aria-label': '模型' }, panel)),
         h('div', { className: 'ah-picker-effort' },
@@ -3164,9 +3216,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
      * name. Nothing is invented for a CLI that reports no window.
      */
     function modelMetaOf(entry) {
-      return [tokenCount(entry?.contextWindow), entry?.name !== entry?.id ? entry?.id : '']
-        .filter(Boolean)
-        .join(' · ');
+      return tokenCount(entry?.contextWindow);
     }
 
     /**
@@ -4083,7 +4133,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
             : button('添加连接', () => edit(null))) : null);
     }
 
-    function SessionConnection({ sessionId, harness }) {
+    function SessionConnection({ sessionId, harness, onAssigned }) {
       const [snapshot, setSnapshot] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
@@ -4103,6 +4153,7 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
           setSnapshot(await api('/connections/assignment', {
             method: 'PUT', body: { sessionId, connectionId: value || null },
           }));
+          onAssigned?.();
         } catch (failure) {
           setError(messageOf(failure));
         } finally {
@@ -4111,7 +4162,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       };
       if (rows.length === 0 && !error) return null;
       return h('div', { className: 'ah-picker-search' },
-        rows.length > 0 ? h('label', null, '当前对话的连接 ', h('select', {
+        rows.length > 0 ? h('label', null, '连接 ', h('select', {
+          'aria-label': '当前对话的连接',
           className: 'ah-select', 'data-ah-task-setting': '', disabled: busy,
           value: rows.some((row) => row.id === assigned) ? assigned : '',
           onChange: (event) => void select(event.target.value),
@@ -8361,9 +8413,39 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       const [open, setOpen] = useState(false);
       const [saveError, setSaveError] = useState('');
       const triggerRef = useRef(null);
-      const view = useMemo(() => conversationCatalog(snapshot), [snapshot]);
-      const data = overview.data;
-      const defaults = data?.defaults ?? {};
+      const [piScope, setPiScope] = useState(null);
+      const piRequest = useRef(0);
+      const refreshPi = async () => {
+        if (!sessionId) return;
+        const request = ++piRequest.current;
+        setPiScope({ sessionId, entry: { ok: false, models: [] } });
+        let entry;
+        try {
+          const result = await api(`/models/session?sessionId=${encodeURIComponent(sessionId)}`);
+          entry = result.pi ?? null;
+        } catch (failure) {
+          entry = { ok: false, models: [], error: messageOf(failure) };
+        }
+        if (piRequest.current === request) setPiScope({ sessionId, entry });
+      };
+      const piEntry = piScope?.sessionId === sessionId ? piScope?.entry : null;
+      const data = useMemo(() => {
+        const data = overview.data;
+        if (!piEntry || !data) return data;
+        return { ...data, models: { ...data.models, agents: { ...data.models?.agents, pi: piEntry } } };
+      }, [overview.data, piEntry]);
+      const pickerSnapshot = useMemo(() => {
+        if (!piEntry || !snapshot) return snapshot;
+        const groups = (snapshot.groups ?? []).filter((group) => group.id !== 'agent-hub:pi');
+        if (piEntry.ok) groups.push({
+          id: 'agent-hub:pi', name: 'Pi',
+          models: piEntry.models.map((row) => ({
+            ...row, reasoning: { efforts: row.reasoningEfforts ?? [], defaultEffort: row.defaultReasoningEffort },
+          })),
+        });
+        return { ...snapshot, groups };
+      }, [snapshot, piEntry]);
+      const view = useMemo(() => conversationCatalog(pickerSnapshot), [pickerSnapshot]);
       const catalog = useMemo(() => buildModelCatalog(data), [data]);
       if (!available && !resolved?.available) {
         if (addressed || resolved?.addressed || !inputActions?.setDraft) return null;
@@ -8397,10 +8479,9 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 
       const show = async () => {
         setSaveError('');
+        void refreshPi();
         loadModel();
-        // The harness rows open on the saved team default. When the first read
-        // is still on its way the panel waits for it instead of seeding on
-        // nothing, which would mark the wrong row as the default.
+        // Wait for the first catalog so an existing CLI selection can be resolved.
         if (overview.data) void overview.reload();
         else await overview.reload();
         setOpen(true);
@@ -8418,10 +8499,12 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         });
         await overview.reload();
       };
-      // A conversation model goes through the host's verb; it leaves a named team first.
       const seatSelect = async (selection) => {
-        if (namedTeam) await leaveNamedTeam();
-        return selectModel(selection);
+        const result = selection.provider === 'agent-hub:pi' && piEntry
+          ? await api('/models/session', { method: 'PUT', body: { ...selection, sessionId } })
+          : await selectModel(selection);
+        if (namedTeam && result !== undefined && result?.ok !== false) await leaveNamedTeam();
+        return result;
       };
 
       /**
@@ -8448,20 +8531,6 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         return !outcome.refused;
       };
 
-      /** A harness row of the seat's picker: the team default, never the conversation. */
-      const saveTeamDefault = async (selection) => {
-        setSaveError('');
-        try {
-          if (namedTeam) await leaveNamedTeam();
-          await postDefaults(defaults, catalog, selection);
-          await overview.reload();
-          return true;
-        } catch (error) {
-          setSaveError(messageOf(error));
-          return false;
-        }
-      };
-
       return h('div', { className: 'ah-root ah-seat' },
         h('button', {
           type: 'button',
@@ -8483,18 +8552,16 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
           : h('span', { className: 'ah-chevron' }, icons.chevron)),
         open ? h(ModelPicker, {
           data,
-          // The harness rows open on the saved team default.
           initial: {
-            agent: defaults.agent ?? '',
-            providerId: defaults.providerId ?? null,
-            model: typeof defaults.model === 'string' && defaults.model.length > 0 ? defaults.model : 'default',
-            effort: typeof defaults.effort === 'string' ? defaults.effort : null,
+            agent: answering.id,
+            providerId: catalog.providers.find((row) => row.id === harnessRouteOf(view.current?.provider))?.id,
+            model: view.current?.model ?? 'default',
+            effort: harnessRouteOf(view.current?.provider) ? view.current?.reasoningEffort ?? null : null,
           },
-          // A conversation model goes through the seat's own verb: it leaves a named team first.
-          conversation: { snapshot, select: seatSelect, load: loadModel },
+          conversation: { snapshot: pickerSnapshot, select: seatSelect, load: loadModel, scopedPi: piEntry, refreshPi },
           connectionControl: sessionId && answering.id !== CONVERSATION_AGENT.id
             ? h(React.Fragment, null,
-              h(SessionConnection, { sessionId, harness: answering.id }),
+              h(SessionConnection, { sessionId, harness: answering.id, onAssigned: refreshPi }),
               answering.id === 'codex' ? h(React.Fragment, null,
                 h(CodexTaskSettings, { sessionId }), h(CodexTaskActivity, {
                   key: sessionId, sessionId, sessionRunning: sessionState?.running,
@@ -8503,7 +8570,6 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
           anchorRef: triggerRef,
           error: saveError,
           runnableOnly: true,
-          onSelect: saveTeamDefault,
           // A named agent team is applied as itself (the team turns on, the conversation takes its lead).
           onTeamSelect: activateTeam,
           // The trigger gets its focus back after Escape or a pick, never after

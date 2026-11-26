@@ -34,6 +34,7 @@
  */
 import { familyDiscoverySettings } from './claude-family.js';
 import { normalizeProviders } from './providers.js';
+import { codexSkills } from './codex-skills.js';
 import { slashCommandNames } from './slash-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -297,6 +298,7 @@ function retainLastGood(previous, entry) {
   return {
     ...entry,
     models,
+    ...(previous.piRelayOrigin ? { piRelayOrigin: previous.piRelayOrigin } : {}),
     lastOkAt: Number.isFinite(previous.lastOkAt) ? previous.lastOkAt : previous.fetchedAt,
   };
 }
@@ -609,6 +611,23 @@ function parseKimiModels(raw) {
     });
   }
   return { models };
+}
+
+// Pi's Anthropic transport sends requests to the model's baseUrl. Its catalog
+// also treats credentials supplied for Claude Code's custom base URL as proof
+// of access to the unrelated built-in Anthropic endpoint.
+function httpOrigin(value) {
+  try {
+    const url = new URL(value);
+    return ['https:', 'http:'].includes(url.protocol) ? url.origin : null;
+  } catch { return null; }
+}
+
+function piRelay(env) {
+  const origin = httpOrigin(env.ANTHROPIC_BASE_URL);
+  if (!origin || origin === 'https://api.anthropic.com') return null;
+  const remove = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].filter(key => env[key]);
+  return remove.length ? { origin, remove } : null;
 }
 
 /**
@@ -941,7 +960,7 @@ export function createModelDiscovery(options = {}) {
       raw = undefined;
     }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptySection();
-    return {
+    const section = {
       updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
       providers: raw.providers && typeof raw.providers === 'object' && !Array.isArray(raw.providers)
         ? { ...raw.providers }
@@ -950,6 +969,17 @@ export function createModelDiscovery(options = {}) {
         ? { ...raw.agents }
         : {},
     };
+    // Discard old relay-derived Pi lists before the seat can paint them. A
+    // missing agent entry also lets engine.warm schedule a fresh native read.
+    const origin = piRelay({ ...env, ...environmentFor?.('pi') })?.origin;
+    for (const entries of [section.agents, section.providers]) {
+      for (const [id, entry] of Object.entries(entries)) {
+        const stale = entry?.piRelayOrigin !== undefined ? entry.piRelayOrigin !== origin
+          : origin && entry?.models?.some(row => row?.source === PI_SOURCE && row.id?.startsWith('anthropic/'));
+        if (stale) delete entries[id];
+      }
+    }
+    return section;
   }
 
   function persist(section) {
@@ -1351,10 +1381,12 @@ export function createModelDiscovery(options = {}) {
 
   function exchangeCodex(request, onReply, { command = 'codex', args = [], cwd, env } = {}) {
     const readGoal = request.method === 'thread/goal/get';
-    const label = readGoal ? 'Codex goal refresh' : 'Codex model discovery';
+    const readSkills = request.method === 'skills/list';
+    const label = readGoal ? 'Codex goal refresh' : readSkills ? 'Codex skill discovery' : 'Codex model discovery';
     return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(readGoal ? ['--enable', 'goals'] : [])], {
       label,
       timeoutMs: CODEX_TIMEOUT_MS,
+      ...(readSkills ? { maxBytes: LARGE_CATALOG_BYTES } : {}),
       ...(cwd || env ? { spawnOptions: { cwd, env } } : {}),
       start: (handle) => {
         handle.write(`${JSON.stringify({
@@ -1367,7 +1399,7 @@ export function createModelDiscovery(options = {}) {
       onFrame: (frame, handle) => {
         if (!frame || typeof frame !== 'object') return undefined;
         if (frame.id === 1 && frame.method === undefined) {
-          if (frame.error) return { error: readGoal ? 'Codex refused the goal refresh' : 'Codex refused model discovery' };
+          if (frame.error) return { error: readGoal ? 'Codex refused the goal refresh' : readSkills ? 'Codex refused skill discovery' : 'Codex refused model discovery' };
           handle.write(`${JSON.stringify({ method: 'initialized', params: {} })}
 `);
           handle.write(`${JSON.stringify({ id: 2, ...request })}
@@ -1375,12 +1407,23 @@ export function createModelDiscovery(options = {}) {
           return undefined;
         }
         if (frame.id === 2 && frame.method === undefined) {
-          if (frame.error) return { error: readGoal ? 'Codex could not read the saved goal' : 'Codex could not list its models' };
+          if (frame.error) return { error: readGoal ? 'Codex could not read the saved goal' : readSkills ? 'Codex could not list its skills' : 'Codex could not list its models' };
           return onReply(frame.result, handle);
         }
         return undefined;
       },
     });
+  }
+
+  async function readCodexSkills({ cwd, connection } = {}) {
+    if (!cwd) return null;
+    const executable = connection?.executable ?? pathOfProbe('codex') ?? 'codex';
+    const result = await probing.run({ harness: 'codex', executable }, () => exchangeCodex(
+      { method: 'skills/list', params: { cwds: [cwd], forceReload: true } },
+      (inventory) => ({ skills: codexSkills(inventory) }),
+      { command: executable, args: connection?.args, cwd, env: connection?.env },
+    ));
+    return result.skills ?? null;
   }
 
   function exchangeCodexModels(onPage, { includeHidden = false, ...launch } = {}) {
@@ -1496,7 +1539,7 @@ export function createModelDiscovery(options = {}) {
    * `providers/pi.rs::models` and `Discovery::receive/reassemble`.
    */
   async function probePi(id) {
-    if (id !== 'omp') return probePiCatalog(id);
+    if (id !== 'omp') return probePiAvailableModels();
 
     // omp can inspect its working directory before the RPC ready frame.
     // Give it an empty child of the temp directory instead of scanning temp itself.
@@ -1513,19 +1556,46 @@ export function createModelDiscovery(options = {}) {
     }
   }
 
-  async function probePiCatalog(id, spawnOptions) {
+  async function readPiAvailableModels(options) {
+    return cloneEntry(await probePiAvailableModels(options));
+  }
+
+  async function probePiAvailableModels({ cwd, connection } = {}) {
+    const executable = connection?.executable ?? pathOfProbe('pi') ?? 'pi';
+    const vars = { ...env, ...environmentFor?.('pi'), ...connection?.env };
+    const relay = piRelay(vars);
+    const spawnOptions = cwd || connection?.env ? { cwd, env: connection?.env } : undefined;
+    return probing.run({ harness: 'pi', executable }, () => probePiCatalog('pi', spawnOptions, connection, relay, executable));
+  }
+
+  async function probePiCatalog(id, spawnOptions, connection, relay, executable = id) {
     const omp = id === 'omp';
     const label = omp ? 'Oh My Pi' : 'Pi';
     const request = { type: 'get_available_models', id: 'pandacode-models' };
     const args = omp
       ? ['--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-rules', '--no-lsp', '--no-title']
       : ['--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-mcp', '--no-context-files', '--offline'];
-    const exchange = await exchangePi(id, args, spawnOptions, request,
-      (data) => parsePiModels(data, omp ? OMP_SOURCE : PI_SOURCE, label));
+    const argv = [...(connection?.args ?? []), ...args];
+    const parse = data => parsePiModels(data, omp ? OMP_SOURCE : PI_SOURCE, label);
+    const exchange = await exchangePi(id, argv, spawnOptions, request, (data) => {
+      const parsed = parse(data);
+      if (parsed.error || !relay) return parsed;
+      const mismatched = data.models.filter(row => row.provider === 'anthropic' && httpOrigin(row.baseUrl) !== relay.origin);
+      return { ...parsed, mismatched: new Set(mismatched.map(row => `anthropic/${row.id}`)) };
+    }, executable);
     if (exchange.error) return failEntry(exchange.error);
     if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
       return failEntry(`${label} did not return a model catalog`);
     }
+    if (exchange.mismatched?.size) {
+      // Ask Pi again without the relay credentials. Explicit Pi auth, custom
+      // model keys and independently configured providers remain available.
+      const corroborated = await exchangePi(id, argv, { ...spawnOptions, envRemove: relay.remove }, request, parse, executable);
+      if (!Array.isArray(corroborated.models)) return failEntry('Pi could not verify the models available with this configuration.');
+      const available = new Set(corroborated.models.map(row => row.id));
+      exchange.models = exchange.models.filter(row => !exchange.mismatched.has(row.id) || available.has(row.id));
+    }
+    if (relay) return { ...okEntry(exchange.models), piRelayOrigin: relay.origin };
     return okEntry(exchange.models);
   }
 
@@ -2324,5 +2394,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readCodexSkills, readSavedCodexGoal, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
 }

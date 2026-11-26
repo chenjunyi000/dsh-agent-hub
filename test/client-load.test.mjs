@@ -3575,10 +3575,10 @@ test('p15 model seat: the directory snapshot normalizes into the host order, nam
 
 test('p15 model seat: the anchored panel takes the room above its trigger (model-picker.ts position)', () => {
   const { probe } = probeClient(fakeReact());
-  // A trigger low in a wide window: 520x440, its bottom one gap above the trigger, its left edge clamped.
-  assert.deepEqual(plain(probe.pickerPlacement({ left: 900, top: 700 }, 1280, 800)), { width: 520, height: 440, left: 748, top: 252 });
+  // A trigger low in a wide window: 592x500, its bottom one gap above the trigger, its left edge clamped.
+  assert.deepEqual(plain(probe.pickerPlacement({ left: 900, top: 700 }, 1280, 800)), { width: 592, height: 500, left: 676, top: 192 });
   // A trigger near the top-left corner: clamped to the 12px viewport padding.
-  assert.deepEqual(plain(probe.pickerPlacement({ left: 0, top: 60 }, 1280, 800)), { width: 520, height: 440, left: 12, top: 12 });
+  assert.deepEqual(plain(probe.pickerPlacement({ left: 0, top: 60 }, 1280, 800)), { width: 592, height: 500, left: 12, top: 12 });
   // A narrow window shrinks the panel with it.
   assert.deepEqual(plain(probe.pickerPlacement({ left: 100, top: 300 }, 400, 300)), { width: 376, height: 276, left: 12, top: 12 });
   // A very short window never goes under 120px: the panel overlaps the composer instead of leaving it.
@@ -3673,7 +3673,7 @@ test('p15 model seat: the trigger shows what answers the composer, and the panel
   first[1].ref.current = { getBoundingClientRect: () => ({ left: 900, top: 700, right: 1100, bottom: 728 }) };
   runtime.flushEffects();
   view = seat.snapshotOf();
-  assert.deepEqual(plain(seat.picker(view)[1].style), { left: '748px', top: '252px', width: '520px', height: '440px' });
+  assert.deepEqual(plain(seat.picker(view)[1].style), { left: '676px', top: '192px', width: '592px', height: '500px' });
 
   // The first view is the conversation, grouped the way the host groups it.
   const text = view.texts.join(' | ');
@@ -3681,7 +3681,7 @@ test('p15 model seat: the trigger shows what answers the composer, and the panel
   assert.ok(text.includes('下一条消息起生效'), 'the panel says when a pick applies');
   assert.ok(text.includes('可用模型 · 3 个'), 'the read state names the model count');
   assert.ok(text.includes('DeepSeek 账号'), 'provider groups are headed');
-  assert.ok(text.includes('团队默认 · CLI 智能体'), 'harnesses sit under their own heading');
+  assert.ok(text.includes('当前对话 · CLI 智能体'), 'harnesses sit under their own heading');
   const rows = seat.byClass(view, 'ah-picker-conversation-model');
   assert.equal(rows.length, 3);
   const active = rows.filter((node) => classesOfNode(node).includes('is-active'));
@@ -3831,7 +3831,7 @@ test('p15 model seat: the effort row is the host contract for the session model 
   assert.equal(options()[0][1]['aria-checked'], false);
   assert.equal(options()[1][1]['aria-checked'], true);
   assert.ok(options().every((node) => node[1].disabled === false));
-  assert.ok(seat.snapshotOf().texts.join(' ').includes('调整后立即保存，下一条消息起使用。'));
+  assert.ok(!seat.snapshotOf().texts.join(' ').includes('调整后立即保存，下一条消息起使用。'));
 
   // The level in use submits nothing.
   options()[1][1].onClick();
@@ -3876,45 +3876,71 @@ test('p15 model seat: the effort row is the host contract for the session model 
   assert.deepEqual(plain(seat.selections[2]), { provider: 'relay', model: 'm' });
 });
 
-test('p15 model seat: a harness row saves the team default and never touches the conversation', async () => {
-  const seat = seatClient(hookRuntime());
-  const { runtime } = seat;
-  let view = await seat.open();
-  seat.byClass(view, 'ah-picker-harness').find((node) => textOfNode(node, runtime.run).includes('Codex'))[1].onClick();
-  view = seat.snapshotOf();
-  const text = view.texts.join(' | ');
-  assert.ok(text.includes('团队默认：新建的任务、工作智能体与架构师使用它，不改变当前对话的模型。'), 'a harness says what it changes');
-  assert.equal(seat.byClass(view, 'ah-picker-conversation-model').length, 0, 'the conversation rows are not mixed in');
-
-  // The row of that model, never the `默认 · <first model>` row that names it too.
-  const modelRowOf = (client, view, name) => client.byClass(view, 'ah-picker-model')
-    .find((node) => textOfNode(node, client.runtime.run).includes(name) && !textOfNode(node, client.runtime.run).includes('默认 · '));
-  modelRowOf(seat, view, 'GPT-6.2-Sol')[1].onClick();
-  view = seat.snapshotOf();
-  assert.ok(seat.byClass(view, 'ah-picker-model').every((node) => node[1].disabled === true), 'rows wait for the save');
+test('p15 model seat: a CLI row selects the session provider and model once, even with an old directory', async () => {
+  let finish;
+  const seat = seatClient(hookRuntime(), { select: () => new Promise((resolve) => { finish = resolve; }) });
+  const openCodex = async () => {
+    const view = await seat.open();
+    seat.byClass(view, 'ah-picker-harness').find((node) => textOfNode(node, seat.runtime.run).includes('Codex'))[1].onClick();
+    return seat.snapshotOf();
+  };
+  const modelRow = (view) => seat.byClass(view, 'ah-picker-model')
+    .find((node) => node[1]['data-option-key'] === 'codex:gpt-6.2-sol');
+  let view = await openCodex();
+  const row = modelRow(view);
+  assert.equal(row[1]['aria-current'], undefined, 'a team default cannot mark the current session model');
+  row[1].onClick();
+  row[1].onClick();
+  assert.deepEqual(plain(seat.selections), [{ provider: 'agent-hub:codex', model: 'gpt-6.2-sol' }]);
+  assert.ok(seat.byClass(seat.snapshotOf(), 'ah-picker-model').every((node) => node[1].disabled));
+  finish({ ok: false, error: { message: 'selection refused' } });
   await flushAsync();
-  const post = seat.calls.find((call) => String(call.url).endsWith('/defaults'));
-  assert.ok(post, 'the harness row posts the team default');
-  const body = plain(JSON.parse(post.init.body));
-  assert.equal(body.agent, 'codex');
-  assert.equal(body.model, 'gpt-6.2-sol');
-  assert.equal(body.providerId, null);
-  assert.equal(body.effort, null);
-  assert.equal(seat.selections.length, 0, 'the conversation is untouched');
-  assert.equal(seat.picker(seat.snapshotOf()), null, 'the panel closes once the save settled');
-
-  // A refused save is reported inside the panel, which stays open with its rows back.
-  const failing = seatClient(hookRuntime(), { answer: (url) => (url.endsWith('/defaults') ? '{"ok":false,"error":"store is read-only"}' : undefined) });
-  view = await failing.open();
-  failing.byClass(view, 'ah-picker-harness').find((node) => textOfNode(node, failing.runtime.run).includes('Codex'))[1].onClick();
-  view = failing.snapshotOf();
-  modelRowOf(failing, view, 'GPT-6.2-Sol')[1].onClick();
+  view = seat.snapshotOf();
+  assert.ok(seat.picker(view));
+  assert.equal(modelRow(view)[1]['aria-current'], undefined, 'a rejected pick never looks active');
+  assert.equal(textOfNode(seat.byClass(view, 'ah-picker-error')[0], seat.runtime.run), 'selection refused');
+  modelRow(view)[1].onClick();
+  const current = seat.selections[1];
+  seat.store.set(directorySnapshot({ current }));
+  finish({ ok: true });
   await flushAsync();
-  view = failing.snapshotOf();
-  assert.ok(failing.picker(view), 'a failed save keeps the panel open');
-  assert.equal(textOfNode(failing.byClass(view, 'ah-picker-error')[0], failing.runtime.run), 'store is read-only');
-  assert.equal(failing.byClass(view, 'ah-picker-model').some((node) => node[1].disabled === false), true, 'rows are back');
-  assert.equal(textOfNode(failing.trigger(view), failing.runtime.run).includes('9op-DeepSeek V4.1 Flash'), true, 'the trigger still shows the conversation');
+  assert.equal(seat.picker(seat.snapshotOf()), null);
+  assert.ok(!seat.calls.some((call) => String(call.url).endsWith('/defaults')));
+  view = await openCodex();
+  assert.equal(modelRow(view)[1]['aria-current'], 'true');
+});
+
+test('the session picker uses named Pi models on both tabs and keeps global models out on discovery failure', async () => {
+  const data = pickerFixture();
+  const pi = { ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' };
+  data.agents.push(pi);
+  data.models.agents.pi = { ok: true, models: [{ id: 'global', name: 'Global model' }] };
+  const snapshot = directorySnapshot();
+  snapshot.groups.push({ id: 'agent-hub:pi', models: [{ id: 'global', name: 'Global model' }] });
+  for (const result of [
+    { ok: true, models: [{ id: 'default' }, { id: 'private', name: 'Named model' }] },
+    { ok: false, models: [], error: 'Named connection unavailable' },
+  ]) {
+    const seat = seatClient(hookRuntime(), { snapshot, face: { sessionId: 'session' }, answer: (url) => {
+      if (url.endsWith('/overview')) return JSON.stringify(data);
+      if (url.endsWith('/models/session?sessionId=session')) return JSON.stringify({ ok: true, pi: result });
+    } });
+    let view = await seat.open();
+    assert.equal(view.texts.includes('Global model'), false);
+    assert.equal(view.texts.includes('Named model'), result.ok);
+    seat.byClass(view, 'ah-picker-harness').find((node) => node[1]['data-stop'] === 'pi')[1].onClick();
+    view = seat.snapshotOf();
+    assert.equal(view.texts.includes('Global model'), false);
+    assert.equal(view.texts.includes('Named model'), result.ok);
+    if (result.ok) {
+      const row = seat.byClass(view, 'ah-picker-model').find((node) => node[1]['data-option-key'] === 'pi:private');
+      row[1].onClick();
+      await flushAsync();
+      const saved = seat.calls.find((call) => String(call.url).endsWith('/models/session') && call.init.method === 'PUT');
+      assert.deepEqual(JSON.parse(saved.init.body), { sessionId: 'session', provider: 'agent-hub:pi', model: 'private' });
+      assert.equal(seat.selections.length, 0);
+    }
+  }
 });
 
 test('p7 picker: a query that is no listed model becomes a custom id row, except for a harness that takes only advertised ids', async () => {

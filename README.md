@@ -29,7 +29,7 @@ PandaCode 风格的 **CLI 智能体中枢**，把 PandaCode 的设置页、Team 
 - 更新检查：有 npm 发布源的条目（Claude/Codex/OpenCode/Grok/Pi/DeepSeek/Cline/Copilot）查询 registry；其余显示「手动更新」。
 - 默认智能体 / 默认模型：`agent_hub_run` 省略参数时使用。
 - 「每轮结束后检查项目」默认关闭。开启后，普通会话完成时按当前权限执行项目声明的 `npm test`，或在 Cargo 项目中执行 `cargo check`。失败时修复消息会进入原生队列，五秒内可以编辑或删除。一次手动发送最多触发一次自动修复。
-- 在会话顶部点击「任务流程」可编辑项目和全局流程，点击「预检」查看每一步，全部就绪后可直接运行。输入 `/recipes` 查看可用任务流程，输入 `/recipes 名称` 预览步骤，输入 `/recipes check 名称` 查看逐步能力检查。输入 `/recipes run 名称` 会重新预检，所有步骤就绪后按顺序加入当前会话的追问队列。确认步骤按原版生成一条要求模型等待用户确认的提示。Codex 使用驱动已接入的原生命令。Claude 系列和 ACP 会话完成回合后使用该 CLI 公布的命令目录；Pi 和 Oh My Pi 按需在当前项目查询 RPC 命令目录，沿用所选连接的程序、参数和环境。Muse Code 则通过当前项目的临时 MSP 会话读取技能命令。DeepSeek Harness 从最近项目及用户的技能目录读取可调用技能名，支持 DSH_HOME 和 DSH_AGENTS_HOME。Claude Code、GLM 和 MiMo 在新会话中通过流式初始化查询命令。GLM 和 MiMo 的预检使用各自的提供方设置，MiMo 需要先选择集群；Kimi、OpenCode、Kilo、Cline、GitHub Copilot、Hermes、Antigravity、Grok、Command Code 和 Devin 则通过 ACP 查询。Devin 在取得临时会话 ID 后会于查询结束时请求删除该会话。两种方式都可在首条消息前使用。未取得已接入的命令目录时显示待发现。ZCode 缺少可预检的斜杠命令目录，普通提示和检查步骤仍可使用。项目配置位于 `.pandacode/recipes/*.json`，全局配置位于插件状态目录的 `recipes/`；同名时优先使用项目版本。
+- 在会话顶部点击「任务流程」可编辑项目和全局流程，点击「预检」查看每一步，全部就绪后可直接运行。输入 `/recipes` 查看可用任务流程，输入 `/recipes 名称` 预览步骤，输入 `/recipes check 名称` 查看逐步能力检查。输入 `/recipes run 名称` 会重新预检，所有步骤就绪后按顺序加入当前会话的追问队列。确认步骤按原版生成一条要求模型等待用户确认的提示。Codex 支持原生命令，也可运行当前项目中由 Codex 公布的技能。在流程的 slash 步骤中填写 `/技能名 参数`，预检会查询技能，运行时把技能及参数交给 Codex。Claude 系列和 ACP 会话完成回合后使用该 CLI 公布的命令目录；Pi 和 Oh My Pi 按需在当前项目查询 RPC 命令目录，沿用所选连接的程序、参数和环境。Muse Code 则通过当前项目的临时 MSP 会话读取技能命令。DeepSeek Harness 从最近项目及用户的技能目录读取可调用技能名，支持 DSH_HOME 和 DSH_AGENTS_HOME。Claude Code、GLM 和 MiMo 在新会话中通过流式初始化查询命令。GLM 和 MiMo 的预检使用各自的提供方设置，MiMo 需要先选择集群；Kimi、OpenCode、Kilo、Cline、GitHub Copilot、Hermes、Antigravity、Grok、Command Code 和 Devin 则通过 ACP 查询。Devin 在取得临时会话 ID 后会于查询结束时请求删除该会话。两种方式都可在首条消息前使用。未取得已接入的命令目录时显示待发现。ZCode 缺少可预检的斜杠命令目录，普通提示和检查步骤仍可使用。项目配置位于 `.pandacode/recipes/*.json`，全局配置位于插件状态目录的 `recipes/`；同名时优先使用项目版本。
 - 在项目会话中输入 `/btw 问题` 或点「旁路提问」，可用同一工作目录、模型和权限在独立会话中提问。第一次带入最近的主会话文字，追问只发送新增的文字。正在生成的主会话也能提供实时文字。
 - 会话头部「编辑提示」可以从某条已发送提示之前创建分支，并把原输入预填为文字草稿。修改后发送会启动新的 CLI 会话，由分支保留的前文提供上下文。
 
@@ -40,7 +40,7 @@ PandaCode 风格的 **CLI 智能体中枢**，把 PandaCode 的设置页、Team 
 - 原版形式的浮动选择器（`src/model-picker.ts` 的结构）：搜索 `N 个模型、M 个框架…`（只计列出来的框架与提供方），左侧最近使用 / 团队 / **已安装**的智能体框架（带圆点的是当前保存的选择在用的那个），右侧当前框架的「默认」与全部模型。每一行是单行：名称在左，上下文窗口（如 `200K`）和模型 id 在右。
 - 搜索会跨所有列出来的 harness 过滤模型 id/显示名和框架名；选中后写入 recent（localStorage，最多 6 条）。搜索完全没有命中时给出一条「使用“<你输入的 id>”」的自定义模型行（GitHub Copilot CLI 与 Devin 只接受它们公布的 id，除外）。
 - 同一个 picker 用在：
-  - **composer 模型位**：顶部「当前对话」分组切换本会话的模型与推理强度（见下面「Composer 模型位」）；下面的 CLI 框架写入团队默认（新建任务 / 工作智能体 / 架构师使用的 CLI 和模型）
+  - **composer 模型位**：顶部「当前对话」分组切换本会话的模型与推理强度（见下面「Composer 模型位」）；从侧栏选择 CLI 后，可以从它的目录直接切换本会话的模型
   - 智能体框架 → 默认智能体 / 默认模型（POST `/defaults`）
   - 架构师与工作智能体 → 架构师 / 每个 Worker（保存到 profile）
   - 任务看板 → 添加任务（POST `/tasks`，带 model/effort）
@@ -55,7 +55,8 @@ PandaCode 的 composer 只有一个模型选择器，选中即 `configure_sessio
 
 - **显示的就是会话实际在用的模型和推理强度**，读的是宿主 `ctx.modelDirectories.directoryFor(sessionId).store`——与 `/model` 命令同一份状态，所以在 `/model` 里切换后这里同步变化。
 - 点开是锚定在按钮上方的面板，顶部「当前对话」分组按提供方列出可用模型；选中即调用宿主 `session.selectModel`，**下一条消息起生效**，运行中的一步保留它启动时的模型。推理强度按该模型公布的档位显示，点一下立即保存。
-- 面板下半部分「团队默认 · CLI 智能体」才是 hub 的 `/defaults`：新建任务、工作智能体和架构师用它，**不改变当前对话的模型**。
+- 侧栏「当前对话 · CLI 智能体」按 CLI 展示模型。选择模型后，当前会话下一条消息由对应的 CLI 和模型回答。新建任务的默认模型可在「智能体框架」设置。
+- Pi 从本机配置读取可用模型。示例中的两个模型均来自本机 Pi 目录，另有一个「默认」选项。[深色桌面截图](docs/picker-pi-dark.png)
 - 宿主的规则原样保留：模型已不在目录中时按钮显示保存的 `provider/model` id；被别的 DSH 实例占用时显示宿主自己的那句提示；子智能体会话没有模型位。
 - 插件停用即把模型位还给宿主（宿主对遮蔽类插槽有“崩溃即退位”：插件的组件若渲染出错，宿主自动换回原生选择器）。宿主没有 `modelDirectories` 服务时不会接管，composer 保持原样（原生选择器 + 插件的 CLI 按钮）。
 
@@ -526,7 +527,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-26 本机实测：1506 项，1503 通过，0 失败，3 跳过（65 个测试文件）
+npm test          # 2026-11-26 本机实测：1518 项，1515 通过，0 失败，3 跳过（65 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -573,7 +574,7 @@ cd ../../..; node tools/preview/serve.mjs      # 默认 http://127.0.0.1:4173/
 - 团队笔记/消息游标/未读/广播、Worker checkpoint；
 - index 的工具/路由/section/dispose 装配；
 - client bundle 的 ModuleLoader 闭包、四个 slot（含 composer 模型位的 priority 遮蔽与回退）与四个页签；
-- composer 模型位与选择器：会话目录的归一化、锚定定位、当前对话分组的选择 / 拒绝 / 推理强度、团队默认分组、失败后保留上次的模型列表、未安装框架不列出、自定义模型 id 行、关闭原因、浅色 / 深色两套 token；键盘（方向键 / Home / End / Enter、Tab 在搜索框 / 侧栏 / 推理强度间循环、在面板任何地方打字都进搜索框）、分段强度控件与保存后的焦点归还、团队行、侧栏底部的渐隐；设置里的「模型路由」页（开关、模式、最低成功率、试一试、不可用的模型、用于团队的模型、模型分级）与团队页；
+- composer 模型位与选择器：会话目录的归一化、锚定定位、当前对话分组的选择 / 拒绝 / 推理强度、当前会话的 CLI 分组、独立的团队默认设置、失败后保留上次的模型列表、未安装框架不列出、自定义模型 id 行、关闭原因、浅色 / 深色两套 token；键盘（方向键 / Home / End / Enter、Tab 在搜索框 / 侧栏 / 推理强度间循环、在面板任何地方打字都进搜索框）、分段强度控件与保存后的焦点归还、团队行、侧栏底部的渐隐；设置里的「模型路由」页（开关、模式、最低成功率、试一试、不可用的模型、用于团队的模型、模型分级）与团队页；
 - 会话引擎：路由与 `llm/stream` 接管、会话绑定与续接、权限映射、工具卡片写进真实的 DSH `Session`（`test/engine.test.mjs`、`test/engine-dsh-session.test.mjs`）；各协议驱动（ACP、Codex app-server、Muse、Pi / omp 的 RPC、ZCode）的握手、回合、审批与收尾，一律用假进程，绝不启动真实的 CLI（`test/acp-driver.test.mjs`、`test/codex-appserver-driver.test.mjs`、`test/muse-driver.test.mjs`、`test/pi-rpc-driver.test.mjs`、`test/zcode-driver.test.mjs`）；
 - agent 的提问 ↔ DSH 的问题卡片、附件库里的图片 → 各 harness 的图片块（`test/host-questions.test.mjs`、`test/images.test.mjs`：原版 `host_inputs.rs`、`attachments.rs` 的测试逐条改写）；
 - 仓库自己的检查工具（`test/check-tools.test.mjs`）：语法检查与 Hook 顺序检查在该报错时真的报错。
@@ -649,7 +650,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1506 项，1503 通过，0 失败，3 跳过**（65 个测试文件，2026-11-26 本机实测）
+- `npm test` **1518 项，1515 通过，0 失败，3 跳过**（65 个测试文件，2026-11-26 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

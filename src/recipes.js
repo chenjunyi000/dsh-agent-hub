@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { skillHash } from './codex-skills.js';
 import { engineHarnessOf } from './engine.js';
 import { codexSlashCommand } from './codex-appserver-driver.js';
 
@@ -137,7 +138,7 @@ function preflight(step, harness, commands) {
   return ['支持', (step.kind === 'slash' ? step.command : step.text).trim()];
 }
 
-function queueRecipe(agent, recipe, reports, commandId, signal) {
+function queueRecipe(agent, recipe, reports, commandId, signal, commands) {
   const runId = `agent-hub-recipe-${commandId || randomUUID()}-`;
   // The durable insertion also survives claiming or cancellation. Replaying the
   // same command must never resurrect an already accepted step.
@@ -145,12 +146,14 @@ function queueRecipe(agent, recipe, reports, commandId, signal) {
   for (const event of agent.session.snapshotEvents()) {
     if (event.type !== 'agent/inbox/spliced') continue;
     for (const message of event.data.inserted ?? []) {
-      if (message.id.startsWith(runId)) accepted.add(message.id);
+      if (message.id.startsWith(runId)) accepted.add(message.id.slice(runId.length).split('~')[0]);
     }
   }
   for (const [index, step] of recipe.steps.entries()) {
-    const id = runId + index;
-    if (accepted.has(id)) continue;
+    if (accepted.has(String(index))) continue;
+    const command = step.kind === 'slash' ? step.command.trim().split(/\s+/)[0] : '';
+    const skill = commands?.get(command);
+    const id = runId + index + (skill ? '~skill-' + skillHash(skill.name, skill.path) : '');
     let text = step.text?.trim() ?? '';
     if (step.kind === 'slash' && reports[index][0] !== '替代') text = step.command.trim();
     if (step.kind === 'check') text = `Run this check and report the result, including any failures:\n${text}`;
@@ -179,18 +182,23 @@ async function recipeAction(recipe, agent, ctx, engine, action, commandId, signa
   if (selectedHarness() !== harness || agent.session.header?.cwd !== root) {
     return { kind: 'error', text: '会话的 CLI 或工作目录已更改，请重新检查流程。' };
   }
-  const commands = catalog ? new Set(catalog) : null;
+  const commands = catalog ? new Map(catalog.map(row => typeof row === 'string' ? [row, null] : [row.command, row])) : null;
   const reports = recipe.steps.map((step) => preflight(step, harness, commands));
   const heading = reports.some(([status]) => status === '阻断') ? '流程受阻'
     : reports.some(([status]) => status === '待发现') ? '待核对命令' : '可执行';
   const rows = reports.map(([status, reason], i) => `${i + 1}. [${status}] ${reason}`);
   const report = [`${recipe.name}（${harness} · ${heading}）`, ...rows].join('\n');
   const runnable = heading === '可执行';
-  const revision = createHash('sha256').update(JSON.stringify([root, harness, recipe, reports])).digest('hex');
+  const reviewedSkills = recipe.steps.flatMap(step => {
+    const used = (step.requires ?? []).filter(need => need.startsWith('slash:')).map(need => '/' + need.slice(6).replace(/^\/+/, ''));
+    if (step.kind === 'slash') used.push(step.command.trim().split(/\s+/)[0]);
+    return used.map(command => commands?.get(command)).filter(Boolean).map(({ command, name, path }) => [command, name, path]);
+  });
+  const revision = createHash('sha256').update(JSON.stringify([root, harness, recipe, reports, reviewedSkills])).digest('hex');
   if (action === 'check') return { kind: 'success', text: report, runnable, revision, harness, heading, steps: reports.map(([status, reason]) => ({ status, reason })) };
   if (expectedRevision && expectedRevision !== revision) return { kind: 'error', text: '流程或执行条件已更改，请重新预检。' };
   if (heading !== '可执行') return { kind: 'error', text: report };
-  return queueRecipe(agent, recipe, reports, commandId, signal);
+  return queueRecipe(agent, recipe, reports, commandId, signal, commands);
 }
 
 export function recipeCommand(stateDir, ctx, engine) {

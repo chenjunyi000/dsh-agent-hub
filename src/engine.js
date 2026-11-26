@@ -56,9 +56,11 @@
  * steered: DSH runs it as a turn of its own.
  */
 import fs from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { skillHash } from './codex-skills.js';
 import { deepseekCommands } from './deepseek-skills.js';
 import { ACP_LAUNCH, removeAgentTemp } from './acp-harnesses.js';
 import { MAX_TIMEOUT_MS } from './constants.js';
@@ -956,7 +958,26 @@ export function createEngine({
 
   /* -------------------------------------------------------------- catalog */
 
+  async function scopedModels(sessionId) {
+    const assigned = connections?.find(sessionId, 'pi');
+    if (!assigned) return null;
+    const epoch = connections.contextEpoch?.(sessionId);
+    const connection = connections.launch(assigned);
+    const catalog = await models.readPiAvailableModels({ cwd: sessionCwd(sessionId), connection });
+    const current = connections.find(sessionId, 'pi');
+    if (current?.id !== assigned.id || current.revision !== assigned.revision || connections.contextEpoch?.(sessionId) !== epoch) {
+      throw new Error('The Pi connection changed during discovery. Refresh its models.');
+    }
+    return catalog;
+  }
+
+  // The host validates a selectModel request against listModels(provider),
+  // which has no session argument. Only this controller call sees the named list.
+  const piSelection = new AsyncLocalStorage();
+  const modelRequestSessions = new WeakMap();
+
   function discovered(adapter) {
+    if (adapter === 'pi' && piSelection.getStore()) return piSelection.getStore();
     let list = null;
     try {
       list = models?.list?.();
@@ -981,10 +1002,10 @@ export function createEngine({
   }
 
   /** The harness's models as DSH catalog rows: unique, non-empty ids, in the discovered order. */
-  function modelRows(adapter) {
+  function modelRows(adapter, entries = discovered(adapter)) {
     const seen = new Set();
     const rows = [];
-    for (const model of discovered(adapter)) {
+    for (const model of entries) {
       const id = cleanId(model?.id);
       if (!id || seen.has(id)) continue;
       seen.add(id);
@@ -1041,14 +1062,20 @@ export function createEngine({
     },
     async resolveModel(provider, model, signal) {
       signal?.throwIfAborted();
-      const row = modelRows(engineHarnessOf(provider)).find((candidate) => candidate.id === model);
-      const reasoning = row ? reasoningOf(engineHarnessOf(provider), row) : undefined;
+      const harness = engineHarnessOf(provider);
+      const sessionId = harness === 'pi' && signal ? modelRequestSessions.get(signal) : null;
+      const catalog = sessionId ? await scopedModels(sessionId) : null;
+      if (catalog && (!catalog.ok || !catalog.models.some((item) => item.id === model))) {
+        throw new Error(catalog.error || 'The selected model is unavailable in this Pi connection.');
+      }
+      const row = modelRows(harness, catalog?.models).find((candidate) => candidate.id === model);
+      const reasoning = row ? reasoningOf(harness, row) : undefined;
       return {
         provider,
         id: model,
         name: row?.name ?? model,
         ...(row?.description ? { description: row.description } : {}),
-        inputModalities: modalitiesOf(engineHarnessOf(provider)),
+        inputModalities: modalitiesOf(harness),
         ...(reasoning ? { reasoning } : {}),
       };
     },
@@ -1259,7 +1286,7 @@ export function createEngine({
    * Null where there is nothing to steer with: no session, or a driver
    * without `steer`.
    */
-  function startSteerWatch(driver, sessionId, signal, known) {
+  function startSteerWatch(driver, sessionId, signal, known, harness) {
     if (typeof driver?.steer !== 'function' || !sessionId) return null;
     const taken = new Set(keepSteered(known?.steered ?? []));
     const statuses = new Map(); // message id -> the last status the driver reported
@@ -1276,7 +1303,7 @@ export function createEngine({
         const body = messageText(message, notes).trim();
         // Live driver steers carry only text. Keep the whole attachment message
         // and everything after it ordered for the next ordinary request.
-        if (notes.images || notes.files) {
+        if (notes.images || notes.files || (harness === 'codex' && body.startsWith('/'))) {
           attachmentClaimed = claimed;
           break;
         }
@@ -1471,6 +1498,11 @@ export function createEngine({
       yield* turn.finish({ kind: 'error', failure: failureOf('Send a normal message to restore the conversation before running this command.', 'AGENT_HUB_ENGINE_CONNECTION') });
       return;
     }
+    const queuedSkill = input.fresh.find(message => /^agent-hub-recipe-.*~skill-[a-f0-9]{16}$/.test(message?.id));
+    if (queuedSkill && (harness !== 'codex' || input.fresh.length !== 1)) {
+      yield* turn.finish({ kind: 'error', failure: failureOf('流程技能需要在原 Codex 会话中单独执行，请重新预检流程。', 'AGENT_HUB_ENGINE_COMMAND') });
+      return;
+    }
     const storedImages = retry?.resumeId ? [] : input.fresh.flatMap(({ content }) =>
       Array.isArray(content) ? content.filter((block) => block?.type === 'image') : []);
     try {
@@ -1502,6 +1534,20 @@ export function createEngine({
     const redact = (message) => secretsToRedact.reduce(
       (current, secret) => current.replaceAll(secret, '[redacted]'), message,
     );
+    const invocation = !nativeCommand && /^\s*(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?=\s|$)([\s\S]*)$/.exec(commandText);
+    const skillCwd = invocation && sessionId ? sessionCwd(sessionId) : null;
+    let skill = null;
+    if (invocation && !retry?.resumeId) {
+      let entries;
+      try { entries = await models.readCodexSkills?.({ cwd: skillCwd, connection }); }
+      catch { /* Ordinary unknown commands can still be sent as text. */ }
+      const selected = entries?.find(row => row.command === invocation[1]);
+      if (selected) skill = { name: selected.name, path: selected.path };
+    }
+    if (queuedSkill && !retry?.resumeId && (!skill || !queuedSkill.id.endsWith('~skill-' + skillHash(skill.name, skill.path)))) {
+      yield* turn.finish({ kind: 'error', failure: failureOf('已预检的 Codex 技能已更改或不可用，请重新预检流程。', 'AGENT_HUB_ENGINE_COMMAND') });
+      return;
+    }
     const ready = await harnessEntry(harness, connection?.executable);
     if (ready.error) {
       yield* turn.finish({ kind: 'error', failure: failureOf(ready.error, 'AGENT_HUB_ENGINE_UNAVAILABLE') });
@@ -1547,6 +1593,12 @@ export function createEngine({
     }
     if (sessionId) active.set(sessionId, runId);
     const cwd = sessionId ? sessionCwd(sessionId) : null;
+    if (skill && skillCwd !== cwd) {
+      if (sessionId) active.delete(sessionId);
+      for (const file of scratch) void removeAgentTemp(file);
+      yield* turn.finish({ kind: 'error', failure: failureOf('技能所在的项目目录已更改，请重新选择技能。', 'AGENT_HUB_ENGINE_COMMAND') });
+      return;
+    }
     let mcpServer;
     let driver;
     let turnAgent;
@@ -1589,7 +1641,7 @@ export function createEngine({
         entry: ready.entry,
         id: runId,
         prompt: retry?.resumeId ? 'Continue where you left off.' : nativeCommand ? commandText : enginePrompt({
-          fresh: input.fresh,
+          fresh: skill ? [{ content: '$' + skill.name + invocation[2] }] : input.fresh,
           transcript: input.transcript,
           needsTranscript: input.needsTranscript,
           briefing: turnBriefing,
@@ -1618,6 +1670,7 @@ export function createEngine({
         ...(harnessEnvironment(harness)),
         ...(connection ? { connection } : {}),
         ...(codexSettings ? { codexSettings } : {}),
+        ...(skill ? { skill } : {}),
         ...(harness === 'codex' && sessionId ? {
           onGoal: (goal) => {
             // A stop can be acknowledged just after the DSH stream settles.
@@ -1647,7 +1700,7 @@ export function createEngine({
     }
     const tools = createToolWriter(hostSession(sessionId), turn.source);
     // What DSH queues as a steer from here on goes to the CLI while it runs.
-    const steer = startSteerWatch(driver, sessionId, signal, known);
+    const steer = startSteerWatch(driver, sessionId, signal, known, harness);
     const steersAfterTools = new Set();
     const replyAfterTools = [];
     function* flushSteerReply() {
@@ -2080,6 +2133,24 @@ export function createEngine({
     isActive: (sessionId) => active.has(sessionId),
     codexTaskState,
     codexGoalAction,
+    scopedModels,
+    trackModelRequest(event, next) {
+      // prepareCall receives this same request signal, without a session id.
+      if (event.signal && event.agent?.id) modelRequestSessions.set(event.signal, event.agent.id);
+      return next();
+    },
+    async selectScopedPi(sessionId, selection) {
+      const catalog = await scopedModels(sessionId);
+      if (!catalog?.ok || !catalog.models.some((row) => row.id === selection.model)) {
+        throw new Error('The selected model is unavailable in this Pi connection.');
+      }
+      const controller = scope?.get?.('sessionController');
+      if (!controller?.selectModel) throw new Error('Host model selection is unavailable.');
+      return piSelection.run(catalog.models, () => controller.selectModel({
+        sessionId, provider: engineProviderId('pi'), model: selection.model,
+        ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+      }));
+    },
     codexPreferenceModel(sessionId) {
       const agent = scope?.get?.('agents')?.get?.(sessionId);
       if (!agent) return null;
@@ -2132,16 +2203,17 @@ export function createEngine({
       const assigned = connections?.find(sessionId, harness);
       const epoch = connections?.contextEpoch?.(sessionId);
       const key = assigned ? `${assigned.id}#${assigned.revision}` : null;
-      if (binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
+      if (harness !== 'codex' && binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
         && (binding.connectionEpoch ?? null) === (epoch ?? null) && Array.isArray(binding.slashCommands)) return binding.slashCommands;
-      if (!['pi', 'omp', 'muse', 'deepseek', 'kimi', 'opencode', 'kilo', 'claude', 'glm', 'mimo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin'].includes(harness)) return null;
+      if (!['codex', 'pi', 'omp', 'muse', 'deepseek', 'kimi', 'opencode', 'kilo', 'claude', 'glm', 'mimo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin'].includes(harness)) return null;
       const probeKey = JSON.stringify([sessionId, harness, cwd, key, epoch]);
       if (recipeProbes.has(probeKey)) return recipeProbes.get(probeKey);
       const options = { cwd, connection: connections?.launch(assigned) };
       let pending;
       if (harness === 'deepseek') {
         pending = deepseekCommands(cwd, { ...process.env, ...harnessEnvironment(harness).env, ...options.connection?.env });
-      } else if (baseOf(harness) === 'claude') pending = models.readClaudeCommands?.(options, harness);
+      } else if (harness === 'codex') pending = models.readCodexSkills?.(options);
+      else if (baseOf(harness) === 'claude') pending = models.readClaudeCommands?.(options, harness);
       else if (harness === 'muse') pending = models.readMuseCommands?.(options);
       else if (harness === 'pi' || harness === 'omp') pending = models.readPiCommands?.(harness, options);
       else pending = models.readAcpCommands?.(harness, options);

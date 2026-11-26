@@ -903,6 +903,7 @@ export function createCodexProtocol(config = {}, out = {}) {
   const effort = typeof config.effort === 'string' && config.effort.length > 0 ? config.effort : null;
   const model = field(config, 'model');
   let prompt = typeof config.prompt === 'string' ? config.prompt : '';
+  let skill = config.skill ?? null;
   // The stored images of the prompt, ahead of its text (`prompt_content`).
   const images = Array.isArray(config.images) ? config.images.filter(isRecord) : [];
   const settings = isRecord(config.codexSettings) ? config.codexSettings : {};
@@ -1586,10 +1587,15 @@ export function createCodexProtocol(config = {}, out = {}) {
 
   /* ------------------------------------------- starting the thread and the turn */
 
-  /** `Protocol::prompt_content`: the images first, then the prompt as its own text element (a skill would go last). */
+  /** `Protocol::prompt_content`: the images first, then the prompt as its own text element, then the selected skill. */
   function promptContent(body = prompt, withImages = true) {
     const content = [...(withImages ? images : [])];
     if (body.trim().length > 0) content.push({ type: 'text', text: body, text_elements: [] });
+    if (withImages && skill !== null) {
+      if (!field(skill, 'name').trim() || !field(skill, 'path').trim()) throw new ProtocolError('Codex needs the selected skill name and path.');
+      content.push({ type: 'skill', name: skill.name, path: skill.path });
+      skill = null;
+    }
     return content;
   }
 
@@ -1624,7 +1630,7 @@ export function createCodexProtocol(config = {}, out = {}) {
 
   /** `goals.rs` `codex_bootstrap`: a saved thread is asked for its goal before it is loaded. */
   function codexBootstrap(into) {
-    const slash = codexSlashCommand(prompt);
+    const slash = skill === null ? codexSlashCommand(prompt) : null;
     if (slash?.command === '/goal' && ['', 'pause', 'clear'].includes(slash.args)) {
       if (!p.remoteId) throw new ProtocolError('Start a Codex conversation before managing its goal.');
       requestNativeGoal(slash.args, into);
@@ -1678,7 +1684,7 @@ export function createCodexProtocol(config = {}, out = {}) {
    * corresponding app-server operations and still wait for turn completion.
    */
   function codexPrompt(into, body = prompt, withImages = true) {
-    const slash = withImages ? codexSlashCommand(body) : null;
+    const slash = withImages && skill === null ? codexSlashCommand(body) : null;
     if (slash?.command === '/goal') {
       requestNativeGoal(slash.args, into);
       return;
@@ -2628,7 +2634,7 @@ export function startCodexAppServerTurn(options = {}) {
   });
 
   protocol = createCodexProtocol(
-    { mode, cwd, model, effort, prompt, images, resumeSessionId: resume, now, mcpServer: options.mcpServer, codexSettings: options.codexSettings },
+    { mode, cwd, model, effort, prompt, images, skill: options.skill, resumeSessionId: resume, now, mcpServer: options.mcpServer, codexSettings: options.codexSettings },
     {
       event: sink, approval: answerApproval, input: answerInput, tool: answerTool,
       goal: (goal) => {

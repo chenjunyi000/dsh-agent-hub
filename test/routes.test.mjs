@@ -177,6 +177,22 @@ test('refresh and check-updates force the corresponding detector paths', async (
   assert.equal(claude.updateAvailable, true);
 });
 
+test('session model catalogs require a session id and return only that session’s Pi discovery', async () => {
+  const { store, detector, runner } = fixture();
+  const pi = { ok: true, models: [{ id: 'named/model' }] };
+  const handler = createRouteHandler({ store, detector, runner, engine: {
+    selectScopedPi: async (sessionId, { model }) => ({ selected: { sessionId, provider: 'agent-hub:pi', model } }),
+    scopedModels: async (id) => id === 'named' ? pi : null,
+  } });
+  const get = (id) => handler(request('GET', '/models/session', {}, new URLSearchParams({ sessionId: id })));
+  assert.equal((await handler(request('PUT', '/models/session', { sessionId: 'named' }))).status, 400);
+  const selected = await handler(request('PUT', '/models/session', { sessionId: 'named', model: 'named/model' }));
+  assert.deepEqual(selected.body.selected, { sessionId: 'named', provider: 'agent-hub:pi', model: 'named/model' });
+  assert.equal((await get('')).status, 400);
+  assert.deepEqual((await get('named')).body, { ok: true, pi });
+  assert.deepEqual((await get('other')).body, { ok: true, pi: null });
+});
+
 test('Codex task settings serialize acknowledgements per session and reject stale saves after context changes', async () => {
   const { store, detector, runner } = fixture();
   const epochs = new Map();

@@ -356,6 +356,9 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 ## 9. 2026-11-26 本轮验证
 
+- 深色桌面模型选择器中，Pi 实时目录显示本机配置的 GLM-5.3 Flash 和 DeepSeek V4.1 Flash，另有「默认」选项。核对当前模型的勾选标记及七档推理强度时未发起推理请求。Pi 查询会复核 Anthropic 中转配置与模型端点不匹配的条目。[桌面截图](picker-pi-dark.png)
+- Codex 项目技能在隔离的正式 Electron 和真实 CLI 中完成验收。`/recipes check native-skill` 按项目路径调用 `skills/list`，未发送模型请求。`/recipes run native-skill` 的 `turn/start` 同时包含项目 `SKILL.md` 的原生 skill 输入和用户参数。本地 Responses 端点收到一次请求，包含技能正文与参数，回合正常结束（`dsh-codex-skill-desktop-QciiXk/proof.json`）。
+
 - **会话浮层的玻璃材质**。模型选择器、会话弹层和团队对话框共用半透明背景、柔化和边缘高光。安装版 Electron 在浅色桌面打开模型选择器，核对面板完整位于视口内；模拟减少透明度时，同一面板切成不透明底色并关闭模糊，Escape 可关闭。截图与计算样式保存在 `dsh-glass-picker-desktop-UirfYO/{picker.png,proof.json}`。 隔离安装版 Electron 模拟系统深色偏好后，宿主切换至深色主题。模型选择器与团队对话框均显示深色半透明底和浅色正文，减少透明度时采用不透明 #222，Escape 可关闭。团队设置的工作智能体模型按钮已修正缩进后右边缘溢出，并在桌面逐行核对边界。深色两组截图及计算样式见 `dsh-glass-dark-desktop-Se45Ea/{picker.png,team.png,proof.json}`。
 
 - 独立 DSH Electron 实例加载本地插件，修复了团队按钮与右侧栏争用单占位的问题。团队按钮移到官方 `conversation.session.header.utilities` 列表插槽。真实会话验证了 CLI 模型分组、Claude Code 回答与续接、命令审批、PNG 附件、停止生成、插话在当轮被接收，以及设置页保存和对话选择命名连接。Codex 计划协作设置生效后，问题卡片显示两项并正确回传选择。
@@ -491,7 +494,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **会话用量上限恢复**。对照原版 `src/usage-limit.ts` 和 `main.ts::continueAfterLimit`，结构化限额导致回合失败且账号池未成功接手时，在当前会话输入区显示上限提示。支持立即继续、切换同一 CLI 的其他命名连接后继续、关闭提示，以及在已知重置时间时勾选自动继续。调度意图保存在插件状态中，恢复提示使用稳定消息 ID，优先于已有的下一轮队列。普通 DSH 会话采用宿主调度。已启用团队或存在后台 worker 本身不会触发原版独立团队调度器的 held 行为。
 - 隔离正式安装版 Electron 使用真实 Codex 0.169.1 和回环模型端点，分别验证未知重置时间时的三种手动操作。关闭提示没有发出请求，切换连接后持久化了新归属。带明确重置时间的独立场景中，勾选自动继续后切到空白会话，完全退出并重开 Electron。宿主日志依次为原请求失败、恢复请求完成、旧队列消息完成。见 `dsh-limit-desktop-F9E4q7/proof.json` 和 `dsh-reset-desktop-DUvb9T/proof.json`。两项均使用本地 429，未消耗真实账号额度。另有定向回归覆盖归档期间到期的任务。归档时限额提示隐藏，调度器跳过该会话并保留用户的自动恢复选择。取消归档后原选择再次可用。插件卸载期间的回归另验证了迟到的事件和维护回调不会覆盖持久记录，也不会再发送恢复提示。
 - **桌面带图插话**。隔离正式安装版 Electron 通过真实编辑器文件输入附加 PNG，Ctrl+Enter 提交图文插话，Enter 将后续文字排队。宿主记录两个回合、三步和一份持久附件，真实 Claude 的本地端点只在图文请求中收到逐字节相同的图片。见 `dsh-image-steer-desktop-sUORqj/proof.json`。
-- 本轮全量测试 1506 项，1503 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 141 个文件。
+- 本轮全量测试 1518 项，1515 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 142 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。

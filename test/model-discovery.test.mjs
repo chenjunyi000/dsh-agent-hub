@@ -7,6 +7,7 @@
  * (`app-server` initialize/initialized/model-list) really send.
  */
 import test from 'node:test';
+import { codexSkills } from '../src/codex-skills.js';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -706,6 +707,56 @@ test('claude: a missing models array and an oversized frame are refused', async 
   assert.equal(oversized.error, 'Claude model discovery returned an oversized frame');
 });
 
+test('Codex skill inventory resolves enabled native paths, reserved names and duplicate scopes deterministically', () => {
+  const file = (part) => path.resolve('fixture', part, 'SKILL.md');
+  const skill = (name, part, metadata = {}) => ({ name, path: file(part), enabled: true, description: 'Description', ...metadata });
+  const values = [
+    skill('compact', 'reserved'), skill('audit', 'a', { scope: 'repo' }), skill('audit', 'b', { pluginId: 'tools@org' }),
+    skill('audit', 'b', { description: 'ZZ', scope: 'user' }), skill('dup', 'c'), skill('dup', 'd'),
+    skill('off', 'off', { enabled: false }), skill('not enabled', 'bad'), skill('bad', 'bad', { path: 'relative' }),
+    skill('bad', 'bad', { path: file('bad') + path.sep + '..' + path.sep + 'SKILL.md' }),
+  ];
+  const inventory = skills => ({ data: [{ skills }] });
+  const rows = codexSkills(inventory(values));
+  assert.deepEqual(rows, codexSkills(inventory(values.toReversed())));
+  assert.equal(rows.length, 5);
+  assert.deepEqual(rows.slice(0, 3), [
+    { command: '/audit:repo', name: 'audit', path: file('a') },
+    { command: '/audit:tools', name: 'audit', path: file('b') },
+    { command: '/skills:compact', name: 'compact', path: file('reserved') },
+  ]);
+  for (const row of rows.slice(3)) assert.match(row.command, /^\/dup:[a-f0-9]{16}$/);
+  assert.equal(new Set(rows.map(row => row.command)).size, rows.length);
+  assert.deepEqual(codexSkills(inventory([])), []);
+  assert.equal(codexSkills({}), null);
+});
+
+test('Codex skill discovery refreshes one project in the active connection without opening a thread', async () => {
+  const cwd = path.resolve('project');
+  const file = path.join(cwd, '.agents', 'skills', 'demo', 'SKILL.md');
+  const executable = 'named-codex';
+  const methods = [];
+  const script = scriptedSpawn({ [executable]: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    methods.push(frame.method);
+    if (frame.id === 1) emit({ id: 1, result: {} });
+    if (frame.id === 2) {
+      assert.deepEqual(frame.params, { cwds: [cwd], forceReload: true });
+      emit({ id: 2, result: { data: [{ cwd, skills: [{ name: 'demo', path: file, description: 'A project skill', enabled: true }] }] } });
+    }
+  } }) });
+  const models = makeDiscovery({ spawnProcess(command, args, options) {
+    assert.equal(command, executable);
+    assert.deepEqual(args, ['--config', 'demo=true', 'app-server']);
+    assert.equal(options.cwd, cwd);
+    assert.equal(options.env.CODEX_HOME, '/named');
+    return script.spawnProcess(command, args, options);
+  } });
+  assert.deepEqual(await models.readCodexSkills({ cwd, connection: { executable, args: ['--config', 'demo=true'], env: { CODEX_HOME: '/named' } } }),
+    [{ command: '/demo', name: 'demo', path: file }]);
+  assert.deepEqual(methods, ['initialize', 'initialized', 'skills/list']);
+});
+
 test('codex: app-server initialize → model/list supplies the live catalog', async () => {
   const script = scriptedSpawn(CODEX_PLAN);
   const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
@@ -1017,6 +1068,48 @@ test('pi: rpc argv, get_available_models request and provider/model ids', async 
   assert.deepEqual(sonnet.reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high', 'xhigh']);
   assert.deepEqual(entry.models[2].reasoningEfforts, []);
   assert.ok(entry.models.every((model) => model.source === 'pi'));
+});
+
+test('pi: confirms relay credentials against the advertised endpoint and preserves independent auth', async () => {
+  const endpoint = 'http://localhost:5555';
+  const connection = { executable: 'workspace-pi', args: ['--fixture'], env: {
+    PI_CODING_AGENT_DIR: '/fixture/agent', ANTHROPIC_BASE_URL: endpoint, ANTHROPIC_AUTH_TOKEN: 'fixture-secret',
+  } };
+  const official = 'https://api.anthropic.com';
+  const primary = [
+    { provider: 'anthropic', id: 'relay-only', baseUrl: official },
+    { provider: 'anthropic', id: 'separate-auth', baseUrl: official },
+    { provider: 'anthropic', id: 'matching-endpoint', baseUrl: endpoint + '/v1' },
+    { provider: 'custom', id: 'configured', baseUrl: endpoint },
+  ];
+  let probes = 0;
+  const script = scriptedSpawn({ 'workspace-pi': () => ({
+    onWrite(line, emit) {
+      assert.equal(JSON.parse(line).type, 'get_available_models');
+      emit({ ...PI_MODELS_RESPONSE, data: { models: ++probes === 1 ? primary : [primary[1]] } });
+    },
+  }) });
+  const discovery = makeDiscovery({ spawnProcess: script.spawnProcess });
+  const entry = await discovery.readPiAvailableModels({ cwd: '/fixture/work', connection });
+  assert.equal(entry.ok, true, entry.error);
+  assert.deepEqual(entry.models.map(row => row.id), ['default', 'anthropic/separate-auth', 'anthropic/matching-endpoint', 'custom/configured']);
+  assert.equal(probes, 2);
+  assert.deepEqual(script.calls[1].options.envRemove, ['ANTHROPIC_AUTH_TOKEN']);
+  for (const call of script.calls) {
+    assert.equal(call.options.cwd, '/fixture/work');
+    assert.equal(call.options.env.PI_CODING_AGENT_DIR, '/fixture/agent');
+    assert.equal(call.args[0], '--fixture');
+  }
+  assert.doesNotMatch(JSON.stringify(entry), /fixture-secret|localhost/);
+  assert.deepEqual(discovery.list().agents, {});
+});
+
+test('pi: refreshes legacy cached relay catalogs before showing their models', () => {
+  const cached = { ok: true, models: [{ source: 'pi', id: 'anthropic/old' }] };
+  const store = makeStore({ section: { agents: { pi: cached }, providers: {} } });
+  const env = { ANTHROPIC_BASE_URL: 'http://localhost:5555', ANTHROPIC_API_KEY: 'fixture-only' };
+  assert.equal(makeDiscovery({ store, env }).list().agents.pi, undefined);
+  assert.equal(makeDiscovery({ store }).list().agents.pi.models[0].id, 'anthropic/old');
 });
 
 test('omp: ready frame, protocol v2 chunks and a refused catalog', async () => {
