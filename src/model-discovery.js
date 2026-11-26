@@ -1669,15 +1669,19 @@ export function createModelDiscovery(options = {}) {
   }
 
   async function readAcpCommands(harness, { cwd, connection }) {
-    if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot'].includes(harness)) return null;
+    if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot', 'hermes', 'antigravity'].includes(harness)) return null;
     const spec = ACP_AGENTS[harness] ?? { command: harness, args: ['acp'] };
-    const executable = connection?.executable ?? pathOfProbe(harness) ?? spec.command;
+    const executable = connection?.executable ?? pathOfProbe(harness);
     const baseEnv = { ...env, ...environmentFor?.(harness), ...connection?.env };
     const given = acpDiscoveryEnvironment(harness, { baseEnv });
     const spawnOptions = spawnOptionsFor(spec, given, { cwd, env: { ...spec.env, ...given.env, ...connection?.env } });
-    const exchange = await probing.run({ harness, executable }, () => acpExchange(executable,
-      [...spec.args, ...(connection?.args ?? [])], { label: `${harness} command discovery`, timeoutMs: 20_000,
-        commandCatalog: true, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions }));
+    const exchange = await probing.run({ harness, executable }, async () => {
+      const target = await acpArgv(spec);
+      return acpExchange(executable || target.command, [...target.args, ...(connection?.args ?? [])], {
+        label: `${harness} command discovery`, timeoutMs: harness === 'kimi' ? 20_000 : 60_000,
+        commandCatalog: true, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
+      });
+    });
     return exchange.commands ?? null;
   }
 

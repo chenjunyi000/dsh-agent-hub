@@ -1202,6 +1202,28 @@ for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
   });
 }
 
+for (const [harness, binary, prefix] of [
+  ['hermes', 'hermes.exe', ['acp']], ['hermes', 'hermes-acp.exe', []],
+  ['antigravity', 'agy.exe', ['acp']], ['antigravity', 'agy_acp_server.exe', []],
+]) {
+  test(`cold command discovery launches the selected ${binary} entry point`, async () => {
+    const executable = '/named/' + binary;
+    const script = scriptedSpawn({ [executable]: () => ({ onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      if (frame.id === 1) emit({ id: 1, result: { protocolVersion: 1 } });
+      if (frame.id === 2) {
+        emit({ id: 2, result: { sessionId: 'own' } });
+        emit({ method: 'session/update', params: { sessionId: 'own', update: {
+          sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'review' }],
+        } } });
+      }
+    } }) });
+    const models = makeDiscovery({ spawnProcess: script.spawnProcess, resolveExecutable: () => '/elsewhere/other' });
+    assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project', connection: { executable, args: ['--extra'] } }), ['/review']);
+    assert.deepEqual(script.calls[0].args, [...prefix, '--extra']);
+  });
+}
+
 test('Muse command discovery binds skill selectors to the project using a memory-only UUIDv7 session', async () => {
   const writes = [];
   const script = scriptedSpawn({ muse: () => ({ onWrite(line, emit) {
