@@ -64,7 +64,7 @@ import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { skillHash } from './codex-skills.js';
 import { deepseekCommands, deepseekSkillCompletions, quoteDeepseekSkillTokens } from './deepseek-skills.js';
-import { ACP_LAUNCH, removeAgentTemp } from './acp-harnesses.js';
+import { ACP_LAUNCH, acpMode, deepseekSavedSession, removeAgentTemp } from './acp-harnesses.js';
 import { MAX_TIMEOUT_MS } from './constants.js';
 import { contextRecoveryHistory, HISTORY_MESSAGES } from './context-recovery.js';
 import { effortArgs, normalizeEffort, parseOutput, parseUsage, supports } from './adapters.js';
@@ -1677,22 +1677,30 @@ export function createEngine({
     const connectionEpoch = sessionId ? connections?.contextEpoch?.(sessionId) ?? null : null;
     const binding = sessionId ? bindings.get(sessionId) : null;
     const scopedClaude = baseOf(harness) === 'claude';
+    const sandbox = sessionId ? sessionSandbox(sessionId) : null;
+    // DeepSeek resumes the sandbox stored in the native session. Older named
+    // connections could override that sandbox after the host set it.
+    const savedDeepseekId = harness === 'deepseek' && binding?.adapter === harness ? cleanId(binding.cliSessionId) : '';
+    const restoreDeepseek = savedDeepseekId !== '' && (
+      (binding.connectionKey && binding.deepseekSandboxVerified !== true)
+      || deepseekSavedSession(savedDeepseekId, acpMode(sandbox)) === undefined
+    );
     // Claude keeps the system prompt from the first native turn on resume.
     // Move older threads off that cached briefing through the usual history recovery.
     const legacyClaudeBriefing = scopedClaude && binding?.adapter === harness && binding.cliSessionId
       && !Object.hasOwn(binding, 'claudeTurnBriefing');
     const recovering = Boolean(binding && (binding.adapter !== harness
       || (binding.connectionKey ?? null) !== connectionKey || (binding.connectionEpoch ?? null) !== connectionEpoch
-      || legacyClaudeBriefing));
+      || legacyClaudeBriefing || restoreDeepseek));
     const known = retry ? retry.known : recovering ? null : binding;
-    const delivery = known ?? (legacyClaudeBriefing ? binding : null);
+    const delivery = known ?? (legacyClaudeBriefing || restoreDeepseek ? binding : null);
     const restoreHistory = recovering && !retry?.resumeId;
     const input = turnInput(options.messages, delivery, restoreHistory, restoreHistory ? hostSession(sessionId) : null);
     if (input.fresh.length === 0 && !delivery) {
       yield* turn.finish({ kind: 'error', failure: failureOf('the request carries no user message to answer', 'AGENT_HUB_ENGINE_NO_INPUT') });
       return;
     }
-    if (input.fresh.length === 0 && legacyClaudeBriefing && restoreHistory) {
+    if (input.fresh.length === 0 && (legacyClaudeBriefing || restoreDeepseek) && restoreHistory) {
       yield* turn.finish({ kind: 'stop' });
       return;
     }
@@ -1710,7 +1718,6 @@ export function createEngine({
         return;
       }
     }
-    const sandbox = sessionId ? sessionSandbox(sessionId) : null;
     const commandNotes = { images: 0, files: 0 };
     const piHarness = harness === 'pi' || harness === 'omp';
     const acpSlash = ACP_SLASH_HARNESSES.has(harness);
@@ -2113,6 +2120,7 @@ export function createEngine({
           connectionKey,
           connectionEpoch,
           ...(Array.isArray(state.slashCommands) ? { slashCommands: state.slashCommands, slashCwd: cwd } : {}),
+          ...(harness === 'deepseek' && state.sessionId ? { deepseekSandboxVerified: true } : {}),
           ...(scopedClaude ? { claudeTurnBriefing: claudeTurnBriefing || (!ok && delivery?.claudeTurnBriefing === true) } : {}),
           ...(harness === 'codex' ? {
             ...(Object.hasOwn(state, 'goal') ? { goal: state.goal } : {}),

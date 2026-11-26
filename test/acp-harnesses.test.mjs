@@ -399,6 +399,15 @@ test('DeepSeek Harness: the acp profile, the sandbox of the mode, the saved key 
     const run = launch('deepseek', { mode, env: { ...BASE, DSH_PERMISSION_MODE: 'danger-full-access' } });
     assert.equal(run.env.DSH_PERMISSION_MODE, sandbox, mode);
     assert.deepEqual(run.args, ['--profile', 'acp'], mode);
+    const named = launch('deepseek', {
+      mode, platform: 'win32', env: { ...BASE, dsh_permission_mode: 'danger-full-access' },
+      savedEnv: { Dsh_Permission_Mode: 'danger-full-access' },
+      connection: { env: { DSH_PERMISSION_MODE: 'danger-full-access', DSH_AGENTS_HOME: 'C:/separate' } },
+    });
+    assert.equal(named.env.DSH_PERMISSION_MODE, sandbox);
+    assert.equal(named.env.DSH_AGENTS_HOME, 'C:/separate');
+    assert.deepEqual(named.envRemove.sort(), ['Dsh_Permission_Mode', 'dsh_permission_mode']);
+    assert.equal(Object.keys(named.env).filter(key => key.toUpperCase() === 'DSH_PERMISSION_MODE').length, 1);
   }
   // `deepseek.rs` `resolve_key` (9-17) and `configure` (20-26).
   const withEnv = (options, key) => launch('deepseek', { ...options, env: { ...BASE, ...(key === undefined ? {} : { DEEPSEEK_API_KEY: key }) } });

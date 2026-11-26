@@ -787,6 +787,60 @@ test('DeepSeek completion uses its named skill directory and only fresh user tex
   assert.doesNotMatch(launches[1].prompt, /(^|\s)\/local-brief(?=\s|$)/);
 });
 
+test('DeepSeek replaces an older named binding and carries history across permission changes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-deepseek-policy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const sessionFile = path.join(dir, 'engine-sessions.json');
+  fs.writeFileSync(sessionFile, JSON.stringify({ sessions: { 'sess-1': {
+    adapter: 'deepseek', cliSessionId: 'legacy#workspace-write',
+    connectionKey: 'named#1', connectionEpoch: 'named-context', lastMessageId: 'old',
+  } } }));
+  let sandbox = 'workspace-write';
+  let fail = true;
+  const launches = [];
+  const engine = createEngine({
+    sessionFile, store: { file: path.join(dir, 'state.json'), get: () => ({}) },
+    detector: fakeDetector(['deepseek']), models: fakeModels(), runner: fakeRunner(async () => []),
+    connections: {
+      find: () => ({ id: 'named', revision: 1 }), contextEpoch: () => 'named-context',
+      launch: () => ({ env: { DSH_PERMISSION_MODE: 'danger-full-access' }, args: [] }),
+    },
+    drivers: { deepseek(options) {
+      launches.push(options);
+      return {
+        state: { decoded: 1, sessionId: sandbox === 'read-only' ? 'new-plan#read-only' : 'new-edit#workspace-write' },
+        events: (async function* () { return { result: { ok: !fail, error: fail ? 'stopped' : null } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  const session = fakeSession();
+  const services = { sessions: { get: () => session }, sandboxPolicy: { resolve: () => ({ mode: sandbox }) } };
+  engine.attach({ get: name => services[name] });
+  const run = (...messages) => collect(engine.stream({ provider: engineProviderId('deepseek'), model: 'default', sessionId: 'sess-1', messages }));
+  const history = [user('old', 'Past user request'), assistant('reply', 'Past response')];
+  const current = user('current', 'Current question');
+  assert.equal(finishOf(await run(...history, current)).kind, 'error');
+  assert.equal(engine.bindingOf('sess-1').cliSessionId, 'legacy#workspace-write');
+  assert.equal(launches[0].resumeSessionId, null);
+  fail = false;
+  assert.equal(finishOf(await run(...history, current)).kind, 'stop');
+  assert.match(launches[1].prompt, /Past response/);
+  assert.equal(launches[1].resumeSessionId, null);
+  assert.equal(engine.bindingOf('sess-1').deepseekSandboxVerified, true);
+  const next = user('next', 'Follow-up');
+  await run(...history, current, next);
+  assert.equal(launches[2].resumeSessionId, 'new-edit#workspace-write');
+  sandbox = 'read-only';
+  const plan = user('plan', 'Plan this');
+  await run(...history, current, next, plan);
+  assert.equal(launches[3].resumeSessionId, null);
+  assert.match(launches[3].prompt, /Past response/);
+  assert.match(launches[3].prompt, /Follow-up/);
+  await run(...history, current, next, plan, user('later', 'Keep planning'));
+  assert.equal(launches[4].resumeSessionId, 'new-plan#read-only');
+});
+
 test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

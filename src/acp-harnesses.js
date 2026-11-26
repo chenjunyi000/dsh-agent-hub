@@ -712,8 +712,15 @@ function applyInlinePolicy(launch, { baseEnv, platform, options }, prefix, confi
   if (isRecord(options.connection)) launch.redact.push(config);
 }
 
-/** `providers.rs` `run_inner` (3372-3382): the keys are the last thing a launch adds. */
-function deepseekAfter(launch, { baseEnv, options }) {
+/** Apply the host sandbox and saved key after merging the named connection. */
+function deepseekAfter(launch, { baseEnv, platform, options }) {
+  // The host's selected sandbox takes precedence over every launch layer.
+  if (platform === 'win32') {
+    for (const name of Object.keys(launch.env)) {
+      if (name !== 'DSH_PERMISSION_MODE' && name.toUpperCase() === 'DSH_PERMISSION_MODE') removeEnv(launch, name);
+    }
+  }
+  launch.env.DSH_PERMISSION_MODE = deepseekSandbox(launch.mode);
   const keys = isRecord(options.keys) ? options.keys : {};
   const resolved = deepseekKey(keys.deepseek, keys.storeError, baseEnv.DEEPSEEK_API_KEY);
   if (resolved.error !== undefined) throw new Error(resolved.error);
@@ -843,10 +850,6 @@ export const ACP_LAUNCH = Object.freeze({
     args: ['--profile', 'acp'],
     env: ['DSH_PERMISSION_MODE', 'DEEPSEEK_API_KEY'],
     sessionModes: () => [],
-    configure(launch) {
-      // Overrides any inherited value so the mode picks the sandbox.
-      launch.env.DSH_PERMISSION_MODE = deepseekSandbox(launch.mode);
-    },
     after: deepseekAfter,
   }),
   commandcode: entry({
