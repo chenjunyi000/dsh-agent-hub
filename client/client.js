@@ -375,6 +375,15 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-changes.ah-pop{width:min(800px,calc(100vw - 36px));padding:0;gap:0;overflow:hidden;border-radius:20px}
 .ah-changes .ah-pop-head{padding:12px 16px;margin:0;gap:8px;border-bottom:1px solid var(--ah-line)}
 .ah-changes .ah-pop-head strong{margin-inline-end:auto}
+.ah-change-toolbar{display:flex;align-items:center;padding:7px 14px;border-bottom:1px solid var(--ah-line)}
+.ah-change-segments{display:flex;flex-wrap:wrap;gap:3px;padding:3px;border-radius:10px;background:var(--ah-card-inner)}
+.ah-change-segments .ah-btn{min-height:26px;padding:3px 9px;border-color:transparent;background:transparent;box-shadow:none;font-size:12px}
+.ah-change-segments .ah-btn:hover{background:var(--ah-hover)}
+.ah-change-segments .ah-btn[aria-pressed=true]{background:var(--ah-accent-soft);color:var(--ah-text)}
+.ah-change-history{display:grid;grid-template-columns:minmax(0,1fr);justify-items:start;gap:6px;margin-bottom:10px}
+.ah-change-history .ah-change-segments{max-width:100%;box-sizing:border-box;flex-wrap:nowrap;overflow:auto}
+.ah-change-history .ah-change-segments .ah-btn{flex:none}
+.ah-change-source-path{color:var(--ah-muted);overflow-wrap:anywhere}
 .ah-change-body{display:grid;grid-template-columns:minmax(130px,32%) minmax(0,1fr);height:min(420px,65vh);min-height:0}
 .ah-change-files,.ah-change-view{min-width:0;overflow:auto;overscroll-behavior:contain}
 .ah-change-files{padding:10px 8px;background:var(--ah-card);border-inline-end:1px solid var(--ah-line)}
@@ -8291,6 +8300,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       return '';
     }
 
+    const changeFileStatus = { added: '新增', deleted: '删除', modified: '修改', renamed: '重命名' };
+
     function changeCounts(row) {
       return Number.isFinite(row.additions) && Number.isFinite(row.deletions)
         ? h('small', { className: 'ah-change-counts' }, h('span', null, '+' + row.additions), ' ', h('span', null, '−' + row.deletions)) : null;
@@ -8308,14 +8319,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         }
         folder.files.push({ name, file });
       }
-      const status = { added: '新增', deleted: '删除', modified: '修改', renamed: '重命名' };
+
       function render(folder) {
         return [
           ...Array.from(folder.folders, ([name, child]) => h('details', { key: 'folder:' + name, open: true },
             h('summary', null, name), render(child))),
           ...folder.files.map(({ name, file }) => h('button', { key: file.id, type: 'button',
             className: 'ah-change-file', 'aria-pressed': file.id === selectedId, 'aria-label': '查看改动 ' + file.path,
-            title: file.oldPath ? file.oldPath + ' → ' + file.path : file.path, onClick: () => select(file) }, h('span', null, name), h('small', null, status[file.status] || file.status), changeCounts(file))),
+            title: file.oldPath ? file.oldPath + ' → ' + file.path : file.path, onClick: () => select(file) }, h('span', null, name), h('small', null, changeFileStatus[file.status] || file.status), changeCounts(file))),
         ];
       }
       return render(root);
@@ -8532,12 +8543,73 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             h('p', null, light.image.caption || light.image.name)) : null) : null);
     }
 
+    // Walk the original snapshots in conversation order. A deletion ends a
+    // file identity even if a later turn creates another file at that path.
+    function groupTurnChangesByFile(turns) {
+      const ordered = turns.slice().reverse();
+      if (ordered.every(row => Number.isSafeInteger(row.turn))) ordered.sort((a, b) => a.turn - b.turn);
+      const openPaths = new Map();
+      const finished = [];
+      let omitted = 0;
+      const count = (a, b) => Number.isFinite(a) && Number.isFinite(b) ? a + b : null;
+      for (const turn of ordered) {
+        // Every delta in a snapshot starts from the same pre-turn state.
+        // Remove each previous path first so rename-and-replace and swaps
+        // work regardless of how the snapshot sorted its files.
+        const changes = turn.files.map(file => {
+          const renamed = file.status === 'renamed' && file.oldPath;
+          const origin = renamed ? file.oldPath : file.path;
+          const previous = file.status === 'added' ? undefined : openPaths.get(origin);
+          return { file, renamed, origin, previous };
+        });
+        for (const { origin, previous } of changes) if (previous) openPaths.delete(origin);
+        for (const { file, renamed, origin, previous } of changes) {
+          const entries = previous?.entries ?? [];
+          entries.push({ turn, file });
+          const originalPath = previous ? previous.originalPath : origin;
+          if (file.status === 'deleted' && entries[0].file.status === 'added') {
+            omitted++;
+            continue;
+          }
+
+          const authors = new Map((previous?.authors ?? []).map(author => [author.workerId ?? author.sessionId ?? author.name, author]));
+          for (const author of file.authors ?? []) {
+            const key = author.workerId ?? author.sessionId ?? author.name;
+            authors.set(key, { ...authors.get(key), ...author });
+          }
+          const initialStatus = entries[0].file.status;
+          const status = file.status === 'deleted' ? 'deleted' : initialStatus === 'added' ? 'added' :
+            previous || renamed ? originalPath === file.path ? 'modified' : 'renamed' : file.status;
+          const path = status === 'deleted' ? originalPath : file.path;
+          const group = {
+            id: entries[0].file.id, path, originalPath, status, entries, authors: [...authors.values()],
+            ...(status === 'renamed' ? { oldPath: originalPath } : {}),
+            additions: count(previous ? previous.additions : 0, file.additions),
+            deletions: count(previous ? previous.deletions : 0, file.deletions),
+            binary: Boolean(previous?.binary || file.binary),
+            truncated: Boolean(previous?.truncated || file.truncated),
+          };
+          if (status === 'deleted') finished.push(group);
+          else {
+            // Keep the old history if a later addition or rename reuses its path.
+            const displaced = openPaths.get(file.path);
+            if (displaced) finished.push(displaced);
+            openPaths.set(file.path, group);
+          }
+        }
+      }
+      const files = [...finished, ...openPaths.values()].sort((a, b) => a.path.localeCompare(b.path));
+      return { files, omitted };
+    }
+
     function TurnChangesAction({ sessionId }) {
       const [open, setOpen] = useState(false);
+      const [mode, setMode] = useState('turn');
       const [list, setList] = useState({});
       const [diff, setDiff] = useState(null);
       const generation = useRef(0);
       const trigger = useRef(null);
+      const grouped = useMemo(() => groupTurnChangesByFile(list.turns ?? []), [list.turns]);
       const query = '?sessionId=' + encodeURIComponent(sessionId);
       async function refresh() {
         const request = ++generation.current;
@@ -8550,15 +8622,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           if (request === generation.current) setList({ error: messageOf(error) });
         }
       }
-      async function select(file) {
+      async function select(file, history = null) {
         const request = ++generation.current;
-        setDiff({ file });
+        setDiff({ file, history });
         try {
           const detail = await api('/turn-changes/patch' + query + '&id=' + encodeURIComponent(file.id));
-          if (request === generation.current) setDiff({ file, ...detail, loaded: true });
+          if (request === generation.current) setDiff({ file, history, ...detail, loaded: true });
         } catch (error) {
-          if (request === generation.current) setDiff({ file, error: messageOf(error) });
+          if (request === generation.current) setDiff({ file, history, error: messageOf(error) });
         }
+      }
+      function switchMode(next) {
+        if (mode === next) return;
+        setMode(next);
+        // Keep a list request in flight. Only a patch response can be stale here.
+        if (diff) { generation.current++; setDiff(null); }
       }
       function close() {
         generation.current++;
@@ -8571,10 +8649,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         const { file, patch, error, loaded, binary, truncated } = diff;
         const authors = (file.authors || (file.worker ? [file.worker] : []))
           .map(author => typeof author === 'string' ? author : author.name || author.workerId || (author.sessionId === sessionId ? '当前会话' : author.sessionId)).filter(Boolean);
+        const history = diff.history;
         return h(React.Fragment, null,
-          h('strong', null, file.oldPath ? file.oldPath + ' → ' + file.path : file.path), authors.length ? h('p', { className: 'ah-change-authors' }, '参与者 · ', authors.join('、')) : null,
+          history ? h('div', { className: 'ah-change-history' },
+            h('strong', null, history.oldPath ? history.oldPath + ' → ' + history.path : history.path),
+            h('div', { className: 'ah-change-segments', role: 'group', 'aria-label': '文件所在回合' },
+              history.entries.map(({ turn, file: source }) => h('button', {
+                key: source.id, type: 'button', className: 'ah-btn', 'aria-pressed': file.id === source.id,
+                title: source.path, onClick: () => { if (file.id !== source.id) void select(source, history); },
+              }, '第 ' + turn.turn + ' 轮')))) : null,
+          h(history ? 'span' : 'strong', { className: history ? 'ah-change-source-path' : undefined }, file.oldPath ? file.oldPath + ' → ' + file.path : file.path), authors.length ? h('p', { className: 'ah-change-authors' }, '参与者 · ', authors.join('、')) : null,
           truncated ? h('p', { role: 'status' }, '仅显示已保存的部分补丁。') : null,
-          error ? h('div', { role: 'alert' }, error, h('button', { type: 'button', className: 'ah-btn', onClick: () => select(file) }, '重试')) :
+          error ? h('div', { role: 'alert' }, error, h('button', { type: 'button', className: 'ah-btn', onClick: () => select(file, history) }, '重试')) :
           !loaded ? h('p', { role: 'status' }, '正在读取补丁…') :
           binary ? h('p', null, '二进制文件没有文本补丁。') :
           !patch ? h('p', null, '此文件没有可显示的文本补丁。') :
@@ -8595,9 +8681,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           h('div', { className: 'ah-pop-head' }, h('strong', null, '团队改动'),
             h('button', { type: 'button', className: 'ah-btn', onClick: refresh }, '刷新'),
             h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭团队改动', onClick: close }, icons.close)),
+          h('div', { className: 'ah-change-toolbar' },
+            h('div', { className: 'ah-change-segments', role: 'group', 'aria-label': '改动浏览方式' },
+              h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': mode === 'turn', onClick: () => switchMode('turn') }, '按回合'),
+              h('button', { type: 'button', className: 'ah-btn', 'aria-pressed': mode === 'file', onClick: () => switchMode('file') }, '按文件'))),
           list.error ? errorBox(list.error) :
           !list.turns?.length ? h('p', { className: 'ah-change-status', role: 'status' }, list.turns ? '当前会话暂无已记录的团队改动。' : '正在读取回合…') :
-          h('div', { className: 'ah-change-body' }, h('nav', { className: 'ah-change-files', 'aria-label': '按回合浏览文件' },
+          h('div', { className: 'ah-change-body' }, h('nav', { className: 'ah-change-files', 'aria-label': mode === 'file' ? '按文件浏览改动' : '按回合浏览文件' },
+            mode === 'file' ? h(React.Fragment, null,
+              grouped.files.map(history => h('button', { key: history.id, type: 'button', className: 'ah-change-file',
+                'aria-pressed': diff?.history?.id === history.id, 'aria-label': '查看文件历史 ' + history.path,
+                title: history.oldPath ? history.oldPath + ' → ' + history.path : history.path,
+                onClick: () => { if (diff?.history?.id !== history.id) void select(history.entries.at(-1).file, history); },
+              }, h('span', null, history.path), h('small', null, changeFileStatus[history.status]), changeCounts(history))),
+              grouped.files.some(history => history.entries.length > 1) ? h('p', { className: 'ah-change-status' }, '行数为各回合累计。') : null,
+              grouped.omitted ? h('p', { className: 'ah-change-status' }, grouped.omitted + ' 个文件新增后已删除，可按回合查看。') : null,
+              list.turns.some(turn => turn.concurrent || turn.truncated) ? h('p', { className: 'ah-change-status' }, '部分回合存在并发或截断。') : null) :
             list.turns.map((turn, index) => h('details', { key: turn.id, open: index === 0 },
               h('summary', { title: String(turn.id) }, turn.title || ('回合 ' + (turn.turn ?? turn.id)), ' · ', turn.files.length ? turn.files.length + ' 个文件 ' : '记录不完整', turn.files.length ? changeCounts(turn) : null),
               turn.concurrent || turn.truncated ? h('p', { className: 'ah-change-status' },

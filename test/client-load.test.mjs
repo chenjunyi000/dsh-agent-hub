@@ -1201,7 +1201,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { MoodboardsAction, CodexAccountQuota, TurnChangesAction, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { MoodboardsAction, CodexAccountQuota, TurnChangesAction, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -5316,6 +5316,41 @@ test('p19 picker: the rail fades at its bottom edge while more harnesses sit bel
 });
 
 
+test('file history traces renames, keeps original patch IDs, and separates a recreated path', () => {
+  const { probe } = probeClient(hookRuntime().hooks);
+  const file = (id, path, status, details = {}) => ({ id, path, status, additions: 2, deletions: 1, ...details });
+  const snapshot = (turn, ...files) => ({ turn, files });
+  const { files, omitted } = probe.groupTurnChangesByFile([
+    // A revised snapshot for an older numbered turn can be listed first.
+    snapshot(1, file('first-patch', 'a.js', 'modified'), file('old', 'reused.js', 'modified'),
+      file('transient-first', 'temporary.js', 'added')),
+    snapshot(3, file('third-patch', 'c.js', 'renamed', { oldPath: 'b.js', additions: null, binary: true }),
+      file('new', 'reused.js', 'added')),
+    snapshot(2, file('second-patch', 'b.js', 'renamed', { oldPath: 'a.js', truncated: true }),
+      file('removed', 'reused.js', 'deleted'), file('transient-last', 'temporary.js', 'deleted')),
+  ]);
+  const [chain] = files;
+  assert.equal(chain.path, 'c.js');
+  assert.equal(chain.oldPath, 'a.js');
+  assert.equal(chain.status, 'renamed');
+  assert.equal(chain.additions, null);
+  assert.equal(chain.deletions, 3);
+  assert.equal(chain.binary && chain.truncated, true);
+  assert.deepEqual(Array.from(chain.entries, row => [row.turn.turn, row.file.path, row.file.id]), [
+    [1, 'a.js', 'first-patch'], [2, 'b.js', 'second-patch'], [3, 'c.js', 'third-patch'],
+  ]);
+  assert.deepEqual(Array.from(files.slice(1), row => [row.id, row.status]), [['old', 'deleted'], ['new', 'added']]);
+  assert.equal(omitted, 1);
+
+  const renamedAndReplaced = probe.groupTurnChangesByFile([
+    snapshot(2, file('replacement', 'old.js', 'added'), file('renamed', 'new.js', 'renamed', { oldPath: 'old.js' })),
+    snapshot(1, file('original', 'old.js', 'modified')),
+  ]).files;
+  assert.deepEqual(Array.from(renamedAndReplaced, row => Array.from(row.entries, entry => entry.file.id)), [
+    ['original', 'renamed'], ['replacement'],
+  ]);
+});
+
 test('turn changes loads attributed files on open and ignores late patch responses', async () => {
   const runtime = hookRuntime();
   const first = Promise.withResolvers();
@@ -5350,6 +5385,37 @@ test('turn changes loads attributed files on open and ignores late patch respons
   assert.equal(button('团队改动')[1]['aria-expanded'], false);
 });
 
+
+test('file view selects the matching original patch across a rename', async () => {
+  const runtime = hookRuntime();
+  const oldPatch = Promise.withResolvers();
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (url.includes('id=old%2Fpatch')) return oldPatch.promise;
+    if (url.includes('id=new%2Bpatch')) return JSON.stringify({ patch: '+new file' });
+    return JSON.stringify({ turns: [
+      { id: 'two', turn: 2, files: [{ id: 'new+patch', path: 'after.txt', oldPath: 'before.txt', status: 'renamed' }] },
+      { id: 'one', turn: 1, files: [{ id: 'old/patch', path: 'before.txt', status: 'modified' }] },
+    ] });
+  } });
+  runtime.mount(probe.TurnChangesAction, { sessionId: 'same' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const click = label => view().nodes.find(([tag, props, text]) =>
+    tag === 'button' && (props['aria-label'] === label || text === label))[1].onClick();
+  click('团队改动');
+  await flushAsync();
+  click('按文件');
+  click('查看文件历史 after.txt');
+  await flushAsync();
+  assert.ok(calls.some(call => String(call.url).includes('id=new%2Bpatch')));
+  click('第 1 轮');
+  click('第 2 轮');
+  oldPatch.resolve(JSON.stringify({ patch: '+stale' }));
+  await flushAsync();
+  assert.ok(calls.some(call => String(call.url).includes('id=old%2Fpatch')));
+  const text = view().nodes.map(([, , value]) => value).join(' ');
+  assert.match(text, /\+new file/);
+  assert.doesNotMatch(text, /\+stale/);
+});
 
 test('Codex account quota confirms the specific account, prevents duplicate use and renders returned windows', async () => {
   const pending = Promise.withResolvers();
