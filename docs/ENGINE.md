@@ -516,7 +516,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **Token Saver 消息正文与复制**。原版 `main.ts` 和 `message-attachments.ts` 会在渲染和编辑时分离提示。DSH 从新消息起把提示保存为独立上下文，外部 CLI 按原消息 ID 读取当条提示。正式 Electron 与 Codex 的本地端点验证了启用后的真实投递、原生复制、重开及重发。重发的新正文只有用户文本，旧提示只保留在原生历史中（`dsh-token-fold-proof-J5il91/proof.json`）。以前已经保存的消息内容不作迁移。
 - **团队改动差异布局**。参考原版 `diff-viewer.ts` 的统一与并排选项，DSH 在同一补丁内支持两种布局。并排显示左右行号和新增、删除空位。补丁不完整时保留原文视图。隔离正式 Electron 的深浅主题核对新增行、上下文行号偏移、跨回合及布局切换（`dsh-turn-split-desktop-MDFBwC/proof.json`、`dsh-turn-split-desktop-NAKAet/proof.json`）。
 - **团队改动的审查草稿**。参考原版 `change-review.ts` 与 `jev-assist.ts` 的证据预览和附入输入框，DSH 按会话和原始补丁 ID 准备单文件证据，预览上限 12,000 字符并标明截断。用户可以编辑草稿后交给当前会话的模型。真实隔离 Electron 中，预览、插入时端点请求数保持原值，发送后 Codex 恰好收到所选回合的补丁与已有草稿（`dsh-saved-review-desktop-y0D9Aa/proof.json`）。
-- 本轮全量测试 1593 项，1590 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 164 个文件。
+- 同回合审查支持勾选最多 8 个文件，审查草稿上限为 12,000 字符。安装版 Electron 与真实 Codex 通过本地 Responses 服务验收，提交时仅发送勾选的两份补丁，保留已有草稿，预览和插入均未提交请求（`dsh-multi-review-desktop-Whz8zX/proof.json`）。
+- 本轮全量测试 1596 项，1593 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 164 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。

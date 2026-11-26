@@ -5704,6 +5704,67 @@ test('change review previews a scoped draft and inserts it only on confirmation'
   assert.equal(calls.filter(call => call.init.method === 'POST').length, 2);
 });
 
+test('change review selects up to eight text patches in a saved turn and previews its scope', async () => {
+  const runtime = hookRuntime();
+  const files = Array.from({ length: 9 }, (_, index) => ({ id: 'text-' + index, path: 'text-' + index + '.js', status: 'modified' }));
+  const pending = Promise.withResolvers();
+  const insertions = [];
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (url.endsWith('/turn-changes/review')) return pending.promise;
+    if (url.includes('/turn-changes/patch')) return JSON.stringify({ patch: '+change' });
+    return JSON.stringify({ turns: [
+      { id: 'one', turn: 1, files: [...files, { id: 'bin', path: 'asset.bin', binary: true, status: 'modified' }] },
+      { id: 'two', turn: 2, files: [{ id: 'other', path: 'other.js', status: 'modified' }] },
+    ] });
+  } });
+  runtime.mount(probe.TurnChangesAction, { sessionId: 'session/a', inputActions: {
+    captureInsertion: () => ({ start: 1, end: 1, draftRev: 1 }),
+    insertText: text => { insertions.push(text); return true; },
+  } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(node =>
+    node[0] === 'button' && (node[1]['aria-label'] === label || textOfNode(node, runtime.run) === label));
+  const click = label => button(label)[1].onClick();
+  const checkboxes = () => view().nodes.filter(([tag, props]) => tag === 'input' && props.type === 'checkbox');
+  const check = (index, checked) => checkboxes()[index][1].onChange({ target: { checked } });
+  click('团队改动');
+  await flushAsync();
+  click('查看改动 text-0.js');
+  await flushAsync();
+  assert.ok(view().texts.includes('选择审查文件'));
+  assert.equal(checkboxes().length, 9);
+  assert.equal(checkboxes()[0][1].checked, true);
+  check(0, false);
+  assert.equal(button('准备审查')[1].disabled, true);
+  for (let index = 0; index < 8; index++) check(index, true);
+  assert.equal(checkboxes()[8][1].disabled, true);
+  assert.ok(checkboxes().slice(0, 8).every(([, props]) => props.checked && !props.disabled));
+  assert.equal(calls.some(call => call.init.method === 'POST'), false);
+  click('准备审查');
+  assert.ok(checkboxes().every(([, props]) => props.disabled));
+  assert.deepEqual(JSON.parse(calls.find(call => call.url.endsWith('/turn-changes/review')).init.body),
+    { sessionId: 'session/a', ids: files.slice(0, 8).map(file => file.id) });
+  pending.resolve(JSON.stringify({ review: {
+    paths: ['text-0.js', 'text-1.js'], draft: 'scoped draft', characters: 12, truncated: true,
+    omitted: files.slice(2, 8).map(file => ({ path: file.path, reason: 'unavailable' })),
+  } }));
+  await flushAsync();
+  const paths = view().nodes.find(([tag, props]) => tag === 'ul' && props['aria-label'] === '审查范围');
+  assert.equal(textOfNode(paths, runtime.run), 'text-0.js text-1.js');
+  assert.ok(view().texts.includes(' · 已略过 6 个文件'));
+  const omitted = view().nodes.find(([tag, props]) => tag === 'ul' && props['aria-label'] === '已略过的文件');
+  assert.match(textOfNode(omitted, runtime.run), /text-2\.js （补丁不可用）/);
+  assert.ok(view().texts.includes(' · 补丁不完整'));
+  assert.deepEqual(insertions, []);
+  click('查看改动 other.js');
+  await flushAsync();
+  assert.equal(checkboxes().length, 0);
+  assert.equal(button('加入输入框'), undefined);
+  click('查看改动 text-5.js');
+  await flushAsync();
+  assert.deepEqual(checkboxes().map(([, props]) => props.checked), files.map((_, index) => index === 5));
+});
+
 test('Codex account quota confirms the specific account, prevents duplicate use and renders returned windows', async () => {
   const pending = Promise.withResolvers();
   const quota = (remainingPercent, resetCredits, canReset) => ({ quota: { resetCredits, canReset, confirmation: 'confirm-' + resetCredits, windows: [

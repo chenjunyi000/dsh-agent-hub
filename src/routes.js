@@ -448,7 +448,7 @@ export function createRouteHandler({
       if (pathname === '/turn-changes/review') {
         if (method !== 'POST') return methodNotAllowed(method);
         if (!changeReview) return missing('change review', false);
-        const review = await changeReview.prepare({ sessionId: body.sessionId, id: body.id });
+        const review = await changeReview.prepare({ sessionId: body.sessionId, id: body.id, ids: body.ids });
         return result(200, { ok: true, review });
       }
       if (pathname === '/turn-changes' || pathname === '/turn-changes/patch') {
