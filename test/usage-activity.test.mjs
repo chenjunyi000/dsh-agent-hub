@@ -29,7 +29,13 @@ test('usage activity combines native token rows with visible host prompts withou
     },
     remoteAccess: { allows: ({ id }) => id !== 'hidden' },
   };
-  const native = { date: today, provider: 'codex', inputTokens: 10, outputTokens: 4, totalTokens: 14, reportedTurns: 2 };
+  const native = {
+    date: today, provider: 'codex', inputTokens: 10, outputTokens: 4, totalTokens: 14, reportedTurns: 2,
+    models: [
+      { model: 'gpt-5.4', inputTokens: 6, outputTokens: 3, totalTokens: 9, reportedTurns: 1 },
+      { model: null, inputTokens: 4, outputTokens: 1, totalTokens: 5, reportedTurns: 1 },
+    ],
+  };
   const activity = createUsageActivity({
     ctx: { get: name => services[name] },
     store: { get: () => ({}) },

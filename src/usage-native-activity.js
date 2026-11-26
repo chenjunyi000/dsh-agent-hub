@@ -21,6 +21,13 @@ export function localActivityDate(time) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
+function modelName(value) {
+  if (typeof value !== 'string') return null;
+  const name = value.trim();
+  return name && name.length <= 128 && !name.startsWith('<') && !/[\u0000-\u001f\u007f-\u009f]/.test(name)
+    ? name.toLowerCase() : null;
+}
+
 function timestamp(value) {
   return typeof value === 'string' && RFC3339.test(value) ? Date.parse(value) : NaN;
 }
@@ -69,16 +76,34 @@ function json(line) {
   try { return JSON.parse(line); } catch { return null; }
 }
 
-function accumulate(days, provider, time, input, output) {
-  const total = add(input, output);
-  if (!total) return;
+function emptyUsage() {
+  return { inputTokens: 0, outputTokens: 0, totalTokens: 0, reportedTurns: 0 };
+}
+
+function addUsage(usage, input, output) {
+  usage.inputTokens = add(usage.inputTokens, input);
+  usage.outputTokens = add(usage.outputTokens, output);
+  usage.totalTokens = add(usage.totalTokens, add(input, output));
+  usage.reportedTurns += 1;
+}
+
+function accumulate(days, provider, { time, input, output, model }) {
+  if (!add(input, output)) return;
   const date = localActivityDate(time);
-  const row = days.get(date) ?? { date, provider, inputTokens: 0, outputTokens: 0, totalTokens: 0, reportedTurns: 0 };
-  row.inputTokens = add(row.inputTokens, input);
-  row.outputTokens = add(row.outputTokens, output);
-  row.totalTokens = add(row.totalTokens, total);
-  row.reportedTurns += 1;
+  const row = days.get(date) ?? { date, provider, ...emptyUsage(), models: new Map() };
+  const bucket = row.models.get(model) ?? { model, ...emptyUsage() };
+  addUsage(row, input, output);
+  addUsage(bucket, input, output);
+  row.models.set(model, bucket);
   days.set(date, row);
+}
+
+function dailyRows(days) {
+  return [...days.values()].map(row => ({
+    ...row,
+    models: [...row.models.values()].sort((a, b) =>
+      Number(a.model === null) - Number(b.model === null) || (a.model ?? '').localeCompare(b.model ?? '')),
+  }));
 }
 
 async function codexActivity(homes, since, now) {
@@ -87,12 +112,20 @@ async function codexActivity(homes, since, now) {
   for await (const file of nativeLogs(homes, ['sessions', 'archived_sessions'], since)) {
     let session = path.basename(file).match(SESSION_ID)?.[0].toLowerCase().slice(0, -6) ?? file;
     const explicitTotals = new Set();
+    const turnModels = new Map();
+    let activeModel = null;
     await readLines(file, line => {
-      if (!line.includes('"session_meta"') && !line.includes('"token_count"') && !line.includes('"token_usage_record"')) return;
+      if (!line.includes('"session_meta"') && !line.includes('"turn_context"')
+          && !line.includes('"token_count"') && !line.includes('"token_usage_record"')) return;
       const row = json(line);
       const payload = row?.payload;
       if (row?.type === 'session_meta' && typeof payload?.id === 'string' && payload.id) {
         session = payload.id;
+        return;
+      }
+      if (row?.type === 'turn_context') {
+        activeModel = modelName(payload?.model);
+        if (typeof payload?.turn_id === 'string' && payload.turn_id) turnModels.set(payload.turn_id, activeModel);
         return;
       }
       const explicit = row?.type === 'token_usage_record';
@@ -111,12 +144,20 @@ async function codexActivity(homes, since, now) {
       const thread = explicit && typeof payload.thread_id === 'string' && payload.thread_id ? payload.thread_id : session;
       const response = explicit && typeof payload.response_id === 'string' && payload.response_id;
       const key = JSON.stringify([thread, total || response || `${time}:${input}:${output}`]);
+      const namedModel = modelName(payload.model);
+      const turnId = typeof payload.turn_id === 'string' && payload.turn_id;
+      const model = namedModel ?? (turnId ? turnModels.get(turnId) ?? null : activeModel);
+      const rank = model === null ? 0 : namedModel ? 3 : turnId ? 2 : 1;
       const previous = requests.get(key);
-      if (!previous || (explicit && !previous.explicit)) requests.set(key, { time, input, output, explicit });
+      const usageRecord = !previous || (explicit && !previous.explicit) ? { time, input, output, explicit } : previous;
+      // Copies may omit the turn context. The most specific model attribution
+      // survives deduplication independently of which usage record wins.
+      const attribution = previous?.rank >= rank ? previous : { model, rank };
+      requests.set(key, { ...usageRecord, model: attribution.model, rank: attribution.rank });
     }).catch(() => {});
   }
-  for (const { time, input, output } of requests.values()) accumulate(days, 'codex', time, input, output);
-  return [...days.values()];
+  for (const request of requests.values()) accumulate(days, 'codex', request);
+  return dailyRows(days);
 }
 
 async function claudeActivity(homes, since, now) {
@@ -135,27 +176,29 @@ async function claudeActivity(homes, since, now) {
       if (!(time >= since && time <= now) || !add(input, output)) return;
       const request = row.requestId;
       const message = row.message?.id;
+      const model = modelName(row.message?.model);
       if (typeof request !== 'string' || !request || typeof message !== 'string' || !message) {
-        accumulate(days, 'claude', time, input, output);
+        accumulate(days, 'claude', { time, input, output, model });
         return;
       }
       const key = JSON.stringify([request, message]);
       const previous = replies.get(key);
       // Streaming snapshots and resumed history can repeat a request. Keep
       // one observation with the largest reported usage on its original day.
-      const observed = !previous || add(input, output) > add(previous.input, previous.output) ? { input, output } : previous;
-      replies.set(key, { ...observed, time: Math.min(time, previous?.time ?? time) });
+      const observed = !previous || add(input, output) > add(previous.input, previous.output) ? { input, output, model } : previous;
+      replies.set(key, { ...observed, model: observed.model ?? previous?.model ?? model,
+        time: Math.min(time, previous?.time ?? time) });
     }).catch(() => {});
   }
-  for (const { time, input, output } of replies.values()) accumulate(days, 'claude', time, input, output);
-  return [...days.values()];
+  for (const reply of replies.values()) accumulate(days, 'claude', reply);
+  return dailyRows(days);
 }
 
 /**
  * Daily local-calendar totals from the CLIs' own complete usage records.
  * Provider logs may contain prompts and credentials elsewhere in their homes.
- * Only usage numbers and request identities are read into the fold, and only
- * daily totals leave it. The two scans each read one file at a time.
+ * The fold retains only usage numbers, model names and request identities.
+ * Only daily usage totals and model breakdowns leave it. The two scans each read one file at a time.
  */
 export async function readNativeActivity({ codexHomes, claudeHomes, now = Date.now(), since = now - 371 * DAY_MS } = {}) {
   const [codex, claude] = await Promise.all([codexActivity(codexHomes, since, now), claudeActivity(claudeHomes, since, now)]);

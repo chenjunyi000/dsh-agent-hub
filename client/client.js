@@ -270,6 +270,17 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-activity-footer{border-top:1px solid var(--ah-line);padding-top:10px;margin-top:8px}
 .ah-activity-readout{display:flex;align-items:baseline;gap:4px 8px;flex-wrap:wrap;margin:0}
 .ah-activity-readout strong{color:var(--ah-text);font-weight:600}
+.ah-activity-breakdown{margin-top:12px;border-top:1px solid var(--ah-line);padding-top:9px}
+.ah-activity-breakdown summary{width:fit-content;padding:4px 2px;color:var(--ah-text);font-weight:600;cursor:pointer}
+.ah-activity-breakdown-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin:8px 0}
+.ah-activity-breakdown-head h5{margin:0;font-size:13px}
+.ah-activity-breakdown-table{max-height:260px;overflow:auto;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card)}
+.ah-activity-breakdown-table table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+.ah-activity-breakdown-table :is(th,td){padding:7px 10px;text-align:end;white-space:nowrap}
+.ah-activity-breakdown-table :is(th,td):first-child{text-align:start;white-space:normal;overflow-wrap:anywhere}
+.ah-activity-breakdown-table thead th{position:sticky;top:0;background:var(--ah-glass-solid);color:var(--ah-muted)}
+.ah-activity-breakdown-table tbody tr+tr,.ah-activity-breakdown-table tfoot{border-top:1px solid var(--ah-line)}
+.ah-activity-breakdown-table small{display:block;color:var(--ah-muted);font-weight:400}
 .ah-activity-legend{gap:4px}.ah-activity-legend .ah-activity-cell{width:10px;height:10px;border-radius:3px}
 @media(forced-colors:active){.ah-activity-cell[aria-selected=true]{outline-color:Highlight}.ah-activity-cell:not([data-level="0"]){background:Highlight;border-color:Highlight}}
 .ah-provider-list{display:flex;flex-direction:column;gap:8px;min-width:0;padding:0}
@@ -4117,6 +4128,67 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       return { days, weeks, total, active, latest, hasTokens };
     }
 
+    const activityColumns = [
+      ['inputTokens', '输入 Token'], ['outputTokens', '输出 Token'],
+      ['totalTokens', '累计 Token'], ['reportedTurns', '请求数'],
+    ];
+
+    function activityBreakdown(rows, today, length, by) {
+      const end = activityDay(today);
+      if (!end) return [];
+      const start = new Date(end.getTime() - (length - 1) * activityDayMs).toISOString().slice(0, 10);
+      const entries = new Map();
+      function add(key, label, provider, amounts) {
+        const bucket = entries.get(key) ?? { key, label, provider, inputTokens: 0, outputTokens: 0, totalTokens: 0, reportedTurns: 0 };
+        for (const [field] of activityColumns) {
+          if (Number.isFinite(amounts[field]) && amounts[field] >= 0) bucket[field] += amounts[field];
+        }
+        entries.set(key, bucket);
+      }
+      for (const row of rows) {
+        if (row.date < start || row.date > today || !(row.reportedTurns > 0)) continue;
+        if (by === 'date') {
+          add(row.date, row.date, null, row);
+        } else {
+          const models = row.models?.length ? row.models : [{ ...row, model: null }];
+          for (const model of models) {
+            add(JSON.stringify([row.provider, model.model ?? null]), model.model ?? '未知模型', row.provider, model);
+          }
+        }
+      }
+      return [...entries.values()].sort((a, b) => by === 'date' ? b.label.localeCompare(a.label)
+        : b.totalTokens - a.totalTokens || a.label.localeCompare(b.label));
+    }
+
+    function UsageBreakdown({ rows, today, providerName }) {
+      const [length, setLength] = useState(30);
+      const [by, setBy] = useState('model');
+      const entries = useMemo(() => activityBreakdown(rows, today, length, by), [rows, today, length, by]);
+      const tableLabel = by === 'model' ? '按模型的 Token 用量' : '按日期的 Token 用量';
+      return h('details', { className: 'ah-activity-breakdown' },
+        h('summary', null, '用量明细'),
+        h('header', { className: 'ah-activity-breakdown-head' },
+          h('h5', null, 'Token 用量明细'),
+          h('div', { className: 'ah-activity-tools' },
+            h('select', { className: 'ah-select', 'aria-label': '明细时间范围', value: length,
+              onChange: event => setLength(Number(event.target.value)) },
+              [7, 30, 365].map(days => h('option', { key: days, value: days }, '最近 ' + days + ' 天'))),
+            h('div', { className: 'ah-change-segments', role: 'group', 'aria-label': '用量分组' },
+              [['model', '按模型'], ['date', '按日期']].map(([key, label]) => h('button', {
+                key, type: 'button', className: 'ah-btn', 'aria-pressed': by === key, onClick: () => setBy(key),
+              }, label))))),
+        entries.length ? h('div', { className: 'ah-activity-breakdown-table', tabIndex: 0, role: 'region', 'aria-label': '用量明细表格' },
+          h('table', { 'aria-label': tableLabel },
+            h('thead', null, h('tr', null, h('th', { scope: 'col' }, by === 'model' ? '模型' : '日期'),
+              activityColumns.map(([key, label]) => h('th', { key, scope: 'col' }, label)))),
+            h('tbody', null, entries.map(row => h('tr', { key: row.key },
+              h('th', { scope: 'row' }, row.label, row.provider ? h('small', null, providerName(row.provider)) : null),
+              activityColumns.map(([key]) => h('td', { key }, activityNumber.format(row[key])))))),
+            h('tfoot', null, h('tr', null, h('th', { scope: 'row' }, '合计'),
+              activityColumns.map(([key]) => h('td', { key }, activityNumber.format(entries.reduce((sum, row) => sum + row[key], 0))))))))
+          : h('p', { className: 'ah-activity-meta', role: 'status' }, '这段时间没有可用的 Token 记录。'));
+    }
+
     const activityGlyph = icon(h('path', { d: 'M2.5 4.5h11v9h-11zM2.5 7h11M5 2.5v3.2M11 2.5v3.2M5 10h1M8 10h1M11 10h.1' }));
     let activityInstance = 0;
 
@@ -4151,8 +4223,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const rows = useMemo(() => Array.isArray(activity?.days) ? activity.days : [], [activity]);
       const providers = useMemo(() => [...new Set(rows.map(row => row.provider).filter(Boolean))], [rows]);
       const currentFilter = providers.includes(filter) ? filter : '';
-      const calendar = useMemo(() => usageCalendarDays(activity?.today, currentFilter ? rows.filter(row => row.provider === currentFilter) : rows),
-        [activity, currentFilter, rows]);
+      const filteredRows = useMemo(() => currentFilter ? rows.filter(row => row.provider === currentFilter) : rows, [currentFilter, rows]);
+      const calendar = useMemo(() => usageCalendarDays(activity?.today, filteredRows), [activity, filteredRows]);
       const { days, weeks, active, total, hasTokens, latest } = calendar;
       const picked = days.findIndex(day => day.key === selected);
       const index = picked >= 0 ? picked : latest;
@@ -4233,7 +4305,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               h('strong', null, dayAmount(shown)),
               shown.reportedTurns ? h('span', null, '输入 ' + activityNumber.format(shown.inputTokens) + ' · 输出 ' + activityNumber.format(shown.outputTokens)) : null),
             active ? h('span', { className: 'ah-activity-legend', 'aria-hidden': true }, '少',
-              [0, 1, 2, 3, 4].map(level => h('i', { key: level, className: 'ah-activity-cell', 'data-level': level })), '多') : null)) : null);
+              [0, 1, 2, 3, 4].map(level => h('i', { key: level, className: 'ah-activity-cell', 'data-level': level })), '多') : null),
+          hasTokens ? h(UsageBreakdown, { rows: filteredRows, today: activity.today, providerName }) : null) : null);
     }
 
     function ProvidersTab({ overview }) {

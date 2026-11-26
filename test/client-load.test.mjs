@@ -5711,6 +5711,43 @@ test('local usage calendar keeps civil dates, falls back to actual prompts and s
   assert.ok(walkTree(settings.tree, settings.run).nodes.some(([, props]) => props?.['aria-label'] === '本机用量活动'));
 });
 
+test('usage breakdown respects local date ranges and keeps model totals separated by harness', async () => {
+  const runtime = hookRuntime();
+  const amount = (inputTokens, outputTokens) => ({ inputTokens, outputTokens, totalTokens: inputTokens + outputTokens, reportedTurns: 1 });
+  const native = (date, provider, model, input, output) => ({
+    date, provider, ...amount(input, output), models: [{ model, ...amount(input, output) }],
+  });
+  const days = [
+    native('2026-11-27', 'codex', 'shared-model', 500, 40),
+    native('2026-11-17', 'codex', 'archived-model', 80, 20),
+    native('2026-11-27', 'claude', 'shared-model', 100, 10),
+    native('2026-11-21', 'claude', null, 70, 30),
+  ];
+  const { probe, calls } = probeClient(runtime.hooks, { respond() {
+    return JSON.stringify({ activity: { available: true, today: '2026-11-27', days } });
+  } });
+  runtime.mount(probe.UsageActivity, { agents: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex' }] });
+  await flushAsync();
+  const find = (predicate) => walkTree(runtime.tree, runtime.run).nodes.find(predicate);
+  const table = label => find(([tag, props]) => tag === 'table' && props?.['aria-label'] === label);
+  const tableText = label => textOfNode(table(label), runtime.run);
+  const set = (label, value) => find(([tag, props]) => tag === 'select' && props['aria-label'] === label)[1].onChange({ target: { value } });
+  const modelLabel = '按模型的 Token 用量';
+  const dateLabel = '按日期的 Token 用量';
+  assert.match(tableText(modelLabel), /shared-model Codex 500 40 540.*shared-model Claude Code 100 10 110/);
+  assert.match(tableText(modelLabel), /archived-model/);
+  set('明细时间范围', '7');
+  assert.doesNotMatch(tableText(modelLabel), /archived-model/);
+  assert.match(tableText(modelLabel), /未知模型/);
+  find(node => node[0] === 'button' && textOfNode(node, runtime.run) === '按日期')[1].onClick();
+  assert.match(tableText(dateLabel), /2026-11-27 600 50 650/);
+  assert.match(tableText(dateLabel), /2026-11-21 70 30 100/);
+  assert.doesNotMatch(tableText(dateLabel), /2026-11-17/);
+  set('智能体框架', 'claude');
+  assert.match(tableText(dateLabel), /2026-11-27 100 10 110/);
+  assert.equal(calls.length, 1);
+});
+
 test('conversation search scopes requests, ignores stale results and appends more matches', async () => {
   const runtime = hookRuntime();
   const stale = Promise.withResolvers();

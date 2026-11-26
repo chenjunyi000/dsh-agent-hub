@@ -518,7 +518,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **团队改动的审查草稿**。参考原版 `change-review.ts` 与 `jev-assist.ts` 的证据预览和附入输入框，DSH 按会话和原始补丁 ID 准备单文件证据，预览上限 12,000 字符并标明截断。用户可以编辑草稿后交给当前会话的模型。真实隔离 Electron 中，预览、插入时端点请求数保持原值，发送后 Codex 恰好收到所选回合的补丁与已有草稿（`dsh-saved-review-desktop-y0D9Aa/proof.json`）。
 - 同回合审查支持勾选最多 8 个文件，审查草稿上限为 12,000 字符。安装版 Electron 与真实 Codex 通过本地 Responses 服务验收，提交时仅发送勾选的两份补丁，保留已有草稿，预览和插入均未提交请求（`dsh-multi-review-desktop-Whz8zX/proof.json`）。
 - 差异查看对照原版 `src/diff-viewer.ts` 加入自动换行。隔离安装版 Electron 的深浅两种主题均通过长行实测，关闭换行时补丁区独立横向滚动，开启后两种布局均适应可视宽度。减少透明度时以实色显示面板。对照 `src-tauri/src/jev_decisions.rs`，审查预览和草稿提示回合记录不完整及并发归属不明，SQLite 回归覆盖历史快照。
-- 本轮全量测试 1607 项，1604 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 170 个文件。
+- 本轮全量测试 1608 项，1605 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 170 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。
@@ -553,7 +553,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 | 优先级 | 原版行为 | 在 DSH 中的落点 |
 | --- | --- | --- |
 | 已实现 | **回合结束后运行项目检查**。原版从项目清单选 `npm test` 或 `cargo check`，只在空闲的普通项目回合后运行。失败时生成一条可编辑、可取消的修复消息，同一次手动发送最多触发一次自动修复。见原版 `src-tauri/src/checks.rs` 和 `src/turn-checks.ts`。 | `src/turn-checks.js` 使用 DSH 的项目权限和原生会话输入队列。桌面实测见 §9。 |
-| 已接入并完成桌面验收 | **用量日历**。原版 `src/usage-heatmap.ts` 按日显示 Token，`src/usage-ledger.ts` 对没有用量日志的框架回退到已发送提示数。 | DSH 从当前 CLI 配置和账号目录读取 Codex、Claude Code 本机日志，只返回按日计数，按请求去除累计通知、归档副本及流式重复，再用宿主已发送提示作为回退。隔离安装版以真实 Codex 和本地端点逐笔核对 4,016 Token，包括两次手动请求和一次自动标题，桌面验证筛选、方向键及深浅主题（`dsh-usage-calendar-desktop-nmcAZb/proof.json`）。Claude 的去重覆盖日志样本。统计口径限于可读日志和 DSH 记录，价格估算与账单对账仍待实现。 |
+| 已接入并完成桌面验收 | **用量日历**。原版 `src/usage-heatmap.ts` 按日显示 Token，`src/usage-ledger.ts` 对没有用量日志的框架回退到已发送提示数。 | DSH 从当前 CLI 配置和账号目录读取 Codex、Claude Code 本机日志，只返回按日计数，按请求去除累计通知、归档副本及流式重复，再用宿主已发送提示作为回退。隔离安装版以真实 Codex 和本地端点逐笔核对 4,016 Token，包括两次手动请求和一次自动标题，桌面验证筛选、方向键及深浅主题（`dsh-usage-calendar-desktop-nmcAZb/proof.json`）。Claude 的去重和模型归属覆盖日志样本。原版 `src/usage-ledger.ts` 的模型与日期明细已接入最近 7、30、365 天视图。隔离安装版以真实 Codex 的两个模型验证当天合计 4,080 Token，并用一条旧归档样本验证日期范围（`dsh-usage-breakdown-desktop-Xw3oxp/proof.json`）。统计口径限于可读日志和 DSH 记录，价格估算与账单对账仍待实现。 |
 | 已接入并完成桌面验收 | **会话内查找**。原版 `src/thread-find.ts` 从消息正文查找并在对话中切换命中项。 | DSH 使用 `sessionController.inspect` 查询本会话已保存的用户与智能体文字。大小写无关，分页显示高亮片段及宿主回合号。正式安装版实测覆盖两段会话隔离、精确命中、空结果及零模型请求。用宿主目录跳转到结果所在回合，宿主尚无公开的逐条消息跳转接口。 |
 | 已实现 | **`/btw` 旁路提问**。独立对话只带主会话最近 24 KB 的文字，之后只同步新增内容。见原版 `src/btw.ts` 和 `src/btw-panel.ts`。 | DSH 复用原生会话、斜杠命令和工作区。旁路面板显示文字并支持追问、停止及新建；工具和审批通过「打开完整会话」使用宿主界面。完整会话会显示附加的上下文。 |
 | 已实现 | **编辑已发送的提示并回到发送前**。从该消息前创建一条新会话，预填文字草稿，再用复制的前文启动新的原生 CLI 会话。见原版 `src-tauri/src/conversation_fork.rs::before_message`。 | DSH 从会话头部列出已发送的提示。原生分支保留该边界之前的事件，分支创建时清理继承的待发送队列。早先的入队事件可能仍在诊断日志中，所选消息不进入分支正文或模型请求。 |
