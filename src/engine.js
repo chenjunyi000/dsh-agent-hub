@@ -149,6 +149,7 @@ const MAX_SESSIONS = 200;
 const MAX_USAGE_SESSIONS = 1_000;
 const MAX_USAGE_LINKS = 32;
 const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi']);
 
 /** Bounds on what a tool card and a context transcript carry into the session log. */
 const MAX_TOOL_FIELD_CHARS = 32 * 1024;
@@ -1711,7 +1712,9 @@ export function createEngine({
     const sandbox = sessionId ? sessionSandbox(sessionId) : null;
     const commandNotes = { images: 0, files: 0 };
     const piHarness = harness === 'pi' || harness === 'omp';
-    const commandText = (harness === 'codex' || piHarness || scopedClaude) && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
+    const acpSlash = ACP_SLASH_HARNESSES.has(harness);
+    const nativePromptHarness = piHarness || scopedClaude || acpSlash;
+    const commandText = (harness === 'codex' || nativePromptHarness) && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
     const nativeCommand = harness === 'codex' ? codexSlashCommand(commandText) : null;
     const commandError = nativeCommand && codexCommandError(nativeCommand, commandNotes.images > 0);
     if (commandError) {
@@ -1770,7 +1773,7 @@ export function createEngine({
     }
     let slashPrompt = '';
     let slashName;
-    const slashInvocation = (piHarness || scopedClaude) && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
+    const slashInvocation = nativePromptHarness && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
     const slashCwd = slashInvocation ? sessionCwd(sessionId) : null;
     if (slashInvocation) {
       if (scopedClaude && isClaudeLocalSlash(slashInvocation[1])) {
@@ -1784,8 +1787,8 @@ export function createEngine({
           yield* turn.finish({ kind: 'error', failure: failureOf('请先发送一条普通消息恢复对话，再执行此命令。', 'AGENT_HUB_ENGINE_CONNECTION') });
           return;
         }
-        if (command.maintenance && (commandNotes.images > 0 || commandNotes.files > 0)) {
-          yield* turn.finish({ kind: 'error', failure: failureOf('此 Claude Code 命令需要单独发送。请先移除附件。', 'AGENT_HUB_ENGINE_COMMAND') });
+        if ((acpSlash || command.maintenance) && (commandNotes.images > 0 || commandNotes.files > 0)) {
+          yield* turn.finish({ kind: 'error', failure: failureOf('此命令需要单独发送。请先移除附件。', 'AGENT_HUB_ENGINE_COMMAND') });
           return;
         }
         slashName = command.name;
@@ -1885,7 +1888,7 @@ export function createEngine({
       const turnBriefing = scopedClaude && (briefing || claudeTurnBriefing)
         ? `${CLAUDE_BRIEFING_OPEN}\n${briefing || 'No team briefing applies to this turn.'}\n${CLAUDE_BRIEFING_CLOSE}` : briefing;
       let slashInstructions;
-      if (slashPrompt && turnBriefing) {
+      if (slashPrompt && turnBriefing && !acpSlash) {
         const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-slash-prompt-'));
         scratch.push(folder);
         slashInstructions = path.join(folder, 'briefing.txt');
@@ -1908,7 +1911,7 @@ export function createEngine({
           briefing: turnBriefing,
         }),
         ...(piHarness && slashInstructions ? { instructions: slashInstructions } : {}),
-        ...(scopedClaude && slashName ? { slashName } : {}),
+        ...((scopedClaude || acpSlash) && slashName ? { slashName } : {}),
         model: text(options.model),
         effort,
         cwd,
@@ -2402,7 +2405,9 @@ export function createEngine({
 
   function readSlashPromptCatalog(harness, cwd, connection) {
     const options = { cwd, connection, forCompletion: true };
-    return baseOf(harness) === 'claude' ? models.readClaudeCommands?.(options, harness) : models.readPiCommands?.(harness, options);
+    if (baseOf(harness) === 'claude') return models.readClaudeCommands?.(options, harness);
+    if (ACP_SLASH_HARNESSES.has(harness)) return models.readAcpCommands?.(harness, options);
+    return models.readPiCommands?.(harness, options);
   }
 
   async function slashCompletions(sessionId, onlyHarness = null) {
@@ -2411,7 +2416,7 @@ export function createEngine({
     const registry = scope?.get?.('commands');
     const harness = engineHarnessOf(selectedModel(agent)?.provider);
     const empty = { harness: null, commands: [] };
-    if (!agent?.session || !['codex', 'pi', 'omp', 'claude', 'glm', 'mimo'].includes(harness)
+    if (!agent?.session || (!['codex', 'pi', 'omp', 'claude', 'glm', 'mimo'].includes(harness) && !ACP_SLASH_HARNESSES.has(harness))
       || (onlyHarness && onlyHarness !== harness) || typeof registry?.list !== 'function') return empty;
     const cwd = sessionCwd(sessionId);
     const fingerprint = () => {

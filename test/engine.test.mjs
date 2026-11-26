@@ -716,6 +716,40 @@ test('Claude native slash turns keep team guidance outside the user text and rej
   assert.equal(fs.existsSync(calls[0].file), false);
 });
 
+test('OpenCode, Kilo and Kimi keep ACP commands as a single native text request and reject attachments', async () => {
+  for (const harness of ['opencode', 'kilo', 'kimi']) {
+    const session = fakeSession();
+    const calls = [];
+    const agent = { session, options: { provider: engineProviderId(harness) } };
+    const commands = [{ name: 'project-brief', description: 'Brief the project', skill: false }];
+    const { engine } = makeEngine({ session, installed: [harness],
+      services: { agents: { get: () => agent }, commands: { list: () => [] } },
+      models: { ...fakeModels(), async readAcpCommands(name, options) {
+        assert.equal(name, harness);
+        assert.equal(options.cwd, session.header.cwd);
+        assert.equal(options.forCompletion, true);
+        return commands;
+      } }, drivers: { [harness](options) {
+        calls.push(options);
+        return {
+          state: { decoded: 1, sessionId: `${harness}-native` },
+          events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+          stdout: () => '', cancel() {},
+        };
+      } },
+    });
+    assert.deepEqual(await engine.slashCompletions('sess-1'), { harness, commands });
+    const run = message => collect(engine.stream({ provider: engineProviderId(harness), model: 'default', sessionId: 'sess-1', messages: [message] }));
+    const attached = user('attached', '/project-brief ARG');
+    attached.content.push({ type: 'image', attachment: { attachmentId: 'none' } });
+    assert.match(finishOf(await run(attached)).failure.message, /移除附件/);
+    assert.equal(calls.length, 0);
+    assert.equal(finishOf(await run(user('plain', '/project-brief\tARG\nline  two'))).kind, 'stop');
+    assert.equal(calls[0].prompt, '/project-brief ARG\nline  two');
+    assert.equal(calls[0].slashName, 'project-brief');
+  }
+});
+
 test('deleting an assigned connection invalidates even a cached default thread and retries recovery after failure', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-reset-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

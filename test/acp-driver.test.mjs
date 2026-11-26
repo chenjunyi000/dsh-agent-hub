@@ -1498,3 +1498,29 @@ test('ACP command catalogs follow the confirmed native session and replace prior
     assert.deepEqual(driver.state.slashCommands, clear ? [] : ['/test', '/verify']);
   }
 });
+
+test('ACP rejects a stale native slash or a text-based plan fallback before prompting', async () => {
+  const command = '/task-brief ARG';
+  const scenario = async (entries, extra = {}, session) => {
+    const agent = fakeAgent(cooperative({ session, script(frame, peer) {
+      if (frame.method === 'session/new') peer.say(update('remote', {
+        sessionUpdate: 'available_commands_update', availableCommands: entries,
+      }));
+      return false;
+    } }));
+    const { end } = await collect(turn(agent, { prompt: command, slashName: 'task-brief', ...extra }));
+    return { result: end.result, calls: agent.written.filter(row => row.method === 'session/prompt') };
+  };
+  const stale = await scenario([{ name: 'other' }]);
+  assert.match(stale.result.error, /task-brief/);
+  assert.deepEqual(stale.calls, []);
+  const offered = [{ name: 'task-brief' }];
+  const fallback = await scenario(offered, { harness: 'antigravity', sandbox: 'read-only' }, {
+    sessionId: 'remote', modes: { currentModeId: 'agent', availableModes: [{ id: 'agent', name: 'Agent' }] },
+  });
+  assert.match(fallback.result.error, /提示前缀/);
+  assert.deepEqual(fallback.calls, []);
+  const native = await scenario(offered);
+  assert.equal(native.result.ok, true);
+  assert.deepEqual(native.calls[0].params.prompt, [{ type: 'text', text: command }]);
+});

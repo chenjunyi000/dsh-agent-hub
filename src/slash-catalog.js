@@ -70,3 +70,25 @@ export function claudePromptCommands(data) {
   }
   return [...commands.values()];
 }
+
+const ACP_DESKTOP_COMMANDS = new Set([
+  'new', 'model', 'permissions', 'settings', 'theme', 'resume', 'rename', 'btw', 'copy', 'pwd', 'diff', 'console', 'resume-claude', 'resume-codex',
+]);
+
+/** ACP only publishes commands usable by session/prompt. Desktop controls keep their own entry points. */
+export function acpPromptCommands(entries, hidden) {
+  const commands = new Map();
+  for (const entry of entries.slice(0, 512)) {
+    const primary = typeof entry === 'string' ? entry : entry?.name;
+    if (!validSlashName(primary) || ACP_DESKTOP_COMMANDS.has(primary.replace(/^\//, ''))) continue;
+    const description = typeof entry.description === 'string'
+      ? entry.description.replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '').trim().slice(0, 600) : '';
+    for (const spelling of slashCommandNames([entry], hidden)) {
+      const name = spelling.slice(1);
+      if (!ACP_DESKTOP_COMMANDS.has(name) && !commands.has(name) && commands.size < 512) {
+        commands.set(name, { name, description, skill: name.startsWith('skill:') });
+      }
+    }
+  }
+  return [...commands.values()];
+}

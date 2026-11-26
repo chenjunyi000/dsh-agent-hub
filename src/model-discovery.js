@@ -36,7 +36,7 @@ import { reserveKiloStartup } from './kilo-startup.js';
 import { familyDiscoverySettings } from './claude-family.js';
 import { normalizeProviders } from './providers.js';
 import { codexSkills } from './codex-skills.js';
-import { claudePromptCommands, piPromptCommands, slashCommandNames } from './slash-catalog.js';
+import { acpPromptCommands, claudePromptCommands, piPromptCommands, slashCommandNames } from './slash-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1748,7 +1748,7 @@ export function createModelDiscovery(options = {}) {
     });
   }
 
-  async function readAcpCommands(harness, { cwd, connection }) {
+  async function readAcpCommands(harness, { cwd, connection, forCompletion = false }) {
     if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin'].includes(harness)) return null;
     const spec = ACP_AGENTS[harness] ?? { command: harness, args: harness === 'grok' ? GROK_ACP_ARGS : ['acp'] };
     const executable = connection?.executable ?? pathOfProbe(harness);
@@ -1761,7 +1761,8 @@ export function createModelDiscovery(options = {}) {
         kilo: harness === 'kilo',
         label: `${harness} command discovery`, timeoutMs: harness === 'kimi' ? 20_000 : 60_000,
         authenticate: harness === 'grok', commandCatalog: true, deleteAfterCatalog: harness === 'devin',
-        hiddenCommands: ACP_LAUNCH[harness]?.hiddenCommands, commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
+        hiddenCommands: ACP_LAUNCH[harness]?.hiddenCommands, commandDetails: forCompletion,
+        commandGraceMs: harness === 'kimi' ? null : 1000, spawnOptions,
       });
     });
     return exchange.commands ?? null;
@@ -1899,6 +1900,7 @@ export function createModelDiscovery(options = {}) {
     timeoutMs = ACP_TIMEOUT_MS,
     session = true,
     commandCatalog = false,
+    commandDetails = false,
     deleteAfterCatalog = false,
     hiddenCommands,
     commandGraceMs = null,
@@ -1961,9 +1963,10 @@ export function createModelDiscovery(options = {}) {
           const { update, sessionId } = frame.params ?? {};
           if (!initialize || typeof sessionId !== 'string' || !sessionId || sessionId.length > 256
             || update?.sessionUpdate !== 'available_commands_update' || !Array.isArray(update.availableCommands)) return undefined;
-          if (owner === sessionId) return finishCatalog(handle, { commands: slashCommandNames(update.availableCommands, hiddenCommands) });
+          const commands = commandDetails ? acpPromptCommands(update.availableCommands, hiddenCommands) : slashCommandNames(update.availableCommands, hiddenCommands);
+          if (owner === sessionId) return finishCatalog(handle, { commands });
           if (!owner && (earlyCatalogs.has(sessionId) || earlyCatalogs.size < 16)) {
-            earlyCatalogs.set(sessionId, slashCommandNames(update.availableCommands, hiddenCommands));
+            earlyCatalogs.set(sessionId, commands);
           }
           return undefined;
         }

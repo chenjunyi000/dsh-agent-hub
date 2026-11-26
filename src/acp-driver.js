@@ -45,7 +45,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { reserveKiloStartup } from './kilo-startup.js';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
-import { slashCommandNames } from './slash-catalog.js';
+import { acpPromptCommands, slashCommandNames } from './slash-catalog.js';
 import { ACP_LAUNCH, deepseekResumeId, deepseekSavedSession } from './acp-harnesses.js';
 
 /** `Protocol::initial`: ACP v1, and no client capability at all, so the agent runs its own tools. */
@@ -864,7 +864,11 @@ export function startAcpTurn(options = {}) {
   const state = createTurnState();
   const earlyCatalogs = new Map();
   function bindSession(saved) {
-    if (earlyCatalogs.has(protocol.sessionId)) state.slashCommands = earlyCatalogs.get(protocol.sessionId);
+    if (earlyCatalogs.has(protocol.sessionId)) {
+      const catalog = earlyCatalogs.get(protocol.sessionId);
+      state.slashCommands = catalog.names;
+      state.slashCatalog = catalog.commands;
+    }
     earlyCatalogs.clear();
     state.sessionId = saved;
     emit({ type: 'session', id: saved });
@@ -1136,9 +1140,13 @@ export function startAcpTurn(options = {}) {
       const owner = field(params, 'sessionId');
       if (!owner || Buffer.byteLength(owner) > 256 || !Array.isArray(update.availableCommands)) return;
       if (state.sessionId && owner !== protocol.sessionId) return;
-      const names = slashCommandNames(update.availableCommands, ACP_LAUNCH[harness]?.hiddenCommands);
-      if (state.sessionId) state.slashCommands = names;
-      else if (earlyCatalogs.has(owner) || earlyCatalogs.size < 16) earlyCatalogs.set(owner, names);
+      const hidden = ACP_LAUNCH[harness]?.hiddenCommands;
+      const catalog = { names: slashCommandNames(update.availableCommands, hidden),
+        commands: acpPromptCommands(update.availableCommands, hidden) };
+      if (state.sessionId) {
+        state.slashCommands = catalog.names;
+        state.slashCatalog = catalog.commands;
+      } else if (earlyCatalogs.has(owner) || earlyCatalogs.size < 16) earlyCatalogs.set(owner, catalog);
       return;
     }
     // A settings change pushed between two requests is read by the next one.
@@ -1402,12 +1410,14 @@ export function startAcpTurn(options = {}) {
     throw new Error('This model does not advertise an adjustable reasoning effort. Choose harness settings.');
   }
 
+  const usePlanPrefix = () => protocol.mode === 'plan' && (PLAN_PREFIX_HARNESSES.includes(harness) || protocol.planFallback);
+
   /** `providers.rs::prompt_content`: the screenshots first, then the text, with the plan prefix where plan mode is enforced here. */
   function promptContent(body = typeof options.prompt === 'string' ? options.prompt : '') {
     // Only the opening request owns these attachments (providers.rs::prompt_content).
     const content = images.splice(0);
     let text = body;
-    if ((PLAN_PREFIX_HARNESSES.includes(harness) || protocol.planFallback) && protocol.mode === 'plan' && text.trim() !== '') {
+    if (usePlanPrefix() && text.trim() !== '') {
       text = `${READ_ONLY_PLAN_PREFIX}\n\n${text}`;
     }
     if (text.trim() !== '') content.push({ type: 'text', text });
@@ -1420,6 +1430,10 @@ export function startAcpTurn(options = {}) {
    * agent cancelled it.
    */
   async function prompt() {
+    if (options.slashName && usePlanPrefix()) throw new Error('当前框架的只读模式依赖提示前缀。请在支持原生只读模式的会话中执行斜杠命令。');
+    if (options.slashName && state.slashCatalog && !state.slashCatalog.some(row => row.name === options.slashName)) {
+      throw new Error(`当前会话不再提供 /${options.slashName}，请重新选择命令。`);
+    }
     // `acp_startup_status` is `Protocol::acp`'s: Kimi's path shows no stage line. There, a fallback mode's note replaces "Waiting for response".
     if (!kimi) status(protocol.modeNote ?? 'Waiting for response');
     protocol.modeNote = null;

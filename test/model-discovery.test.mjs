@@ -1299,15 +1299,19 @@ for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
         assert.deepEqual(frame.params, { cwd: '/project', mcpServers: [] });
         const notify = (id, commands) => emit({ method: 'session/update', params: { sessionId: id,
           update: { sessionUpdate: 'available_commands_update', availableCommands: commands } } });
-        if (early) notify('current', [{ name: 'status' }]);
+        if (early) notify('current', [{ name: 'status', description: 'Show status' }, { name: 'model', aliases: ['pick'] }]);
         notify('foreign', [{ name: 'wrong' }]);
         emit({ id: 2, result: { sessionId: 'current' } });
         if (!early) notify('current', []);
       } }) });
       const models = makeDiscovery({ spawnProcess: script.spawnProcess });
-      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project' }), early ? ['/status'] : []);
+      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project' }), early ? ['/status', '/model', '/pick'] : []);
       if (harness === 'github-copilot') assert.deepEqual(script.calls[0].args, ['--no-auto-update', '--acp', '--stdio']);
       if (harness === 'cline') assert.deepEqual(script.calls[0].args, ['--acp']);
+      assert.deepEqual(writes, ['initialize', 'session/new']);
+      writes.length = 0;
+      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project', forCompletion: true }), early
+        ? [{ name: 'status', description: 'Show status', skill: false }] : []);
       assert.deepEqual(writes, ['initialize', 'session/new']);
     }
   });
