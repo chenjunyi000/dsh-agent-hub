@@ -97,3 +97,24 @@ test('recipe editor validates before replacing a file and exposes the global fal
   assert.deepEqual(restored.map(r => [r.scope, r.steps[0].text]), [['全局', 'global']]);
   assert.deepEqual(await editor.change('s', '全局', 'review', null, true), []);
 });
+
+test('desktop recipe runs use the reviewed plan and keep one queue identity across retries', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-recipe-panel-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const queued = [];
+  const agent = { session: { header: { cwd: root }, snapshotEvents: () => [{ type: 'agent/inbox/spliced', data: { inserted: queued } }] },
+    options: { provider: 'agent-hub:codex' }, followup: (message) => queued.push(message) };
+  const editor = recipeEditor(root, { get: (service) => service === 'agents' ? { get: () => agent } : undefined });
+  const save = (text) => editor.change('s', '项目', 'example', { name: 'example', steps: [{ kind: 'prompt', text }] }, false);
+  const check = { sessionId: 's', name: 'example', action: 'check' };
+  await save('before');
+  const first = await editor.act(check);
+  assert.equal(first.runnable, true);
+  const run = { ...check, action: 'run', revision: first.revision, requestId: '130805db-c812-4fe1-928c-b02a27d24456' };
+  await save('after');
+  assert.equal((await editor.act(run)).kind, 'error');
+  assert.equal(queued.length, 0);
+  run.revision = (await editor.act(check)).revision;
+  await Promise.all([editor.act(run), editor.act(run)]);
+  assert.deepEqual(queued.map(m => m.content[0].text), ['after']);
+});

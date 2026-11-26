@@ -353,6 +353,7 @@ export function createRouteHandler({
     try {
       if (pathname === '/recipes') {
         if (!recipes) throw missing('recipe editor', false);
+        if (method === 'POST') return result(200, { ok: true, ...await recipes.act(body) });
         if (method === 'GET') return result(200, { ok: true, recipes: await recipes.list(query.get('sessionId')) });
         if (method === 'PUT' || method === 'DELETE') {
           const rows = await recipes.change(body.sessionId, body.scope, body.name, body.recipe, method === 'DELETE');

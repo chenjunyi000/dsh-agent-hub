@@ -319,6 +319,22 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-btw-entry p{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
 .ah-btw-form{display:grid;gap:8px}
 .ah-btw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+.ah-recipes.ah-pop{width:min(408px,calc(100vw - 32px));padding:18px;border-radius:20px;color:var(--ah-text);background:color-mix(in srgb,var(--ah-page) 83%,transparent);border-color:var(--ah-line-2);backdrop-filter:blur(26px) saturate(1.35);box-shadow:inset 0 1px 0 rgb(255 255 255 / .23),inset 1px 0 0 rgb(255 255 255 / .08),var(--ah-shadow-pop)}
+.ah-recipes .ah-pop-head{margin-bottom:6px;font-size:17px}
+.ah-recipes.ah-pop .ah-btn{border-radius:999px;box-shadow:none}
+.ah-recipes .ah-recipe-new{margin-inline-start:auto}
+.ah-recipes.ah-pop .ah-btn-primary{justify-self:end;padding-inline:20px}
+.ah-recipes.ah-pop .ah-recipe-row>.ah-btn{background:transparent;border-color:var(--ah-line-2)}
+.ah-recipes .ah-btw-transcript{max-height:min(34vh,320px);margin-bottom:12px}
+.ah-recipe-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--ah-line)}
+.ah-recipe-name{flex:1;min-width:0;display:grid;gap:3px;text-align:start;background:transparent;border:0;color:inherit;padding:4px 6px;cursor:pointer;border-radius:8px}
+.ah-recipe-name:hover{background:var(--ah-hover)}
+.ah-recipe-name strong{font-size:14px;overflow-wrap:anywhere}.ah-recipe-name small,.ah-recipe-report small{font-size:12px;color:var(--ah-muted)}
+.ah-recipe-report{background:var(--ah-card-inner);border:1px solid var(--ah-line);border-radius:12px;padding:12px;margin:10px 0;overflow-wrap:anywhere}
+.ah-recipe-report p{display:flex;align-items:baseline;justify-content:space-between;margin:0 0 8px}.ah-recipe-report ol{margin:0;padding-inline-start:22px}.ah-recipe-report li{padding:3px 0;font-size:13px;line-height:1.55}
+.ah-recipes :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
+@media(prefers-reduced-transparency:reduce){.ah-recipes.ah-pop{background:var(--ah-page);backdrop-filter:none}}
+
 .ah-rewind-list{min-height:0;max-height:54vh;overflow:auto;display:grid;gap:7px}
 .ah-rewind-item{width:100%;padding:9px 10px;text-align:left;white-space:normal;overflow-wrap:anywhere;justify-content:flex-start}
 .ah-pop-title{display:flex;align-items:center;gap:8px;min-width:0}
@@ -7904,10 +7920,12 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       const [draft, setDraft] = useState(null);
       const [scope, setScope] = useState('项目');
       const [selected, setSelected] = useState(null);
+      const [plan, setPlan] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
-      const button = (label, onClick) => h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick }, label);
+      const button = (label, onClick, style = '') => h('button', { type: 'button', className: `ah-btn ${style}`, disabled: busy, onClick }, label);
       async function request(method, body) {
+        setPlan(null);
         setBusy(true);
         setError('');
         try {
@@ -7919,7 +7937,21 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
         } catch (failure) { setError(messageOf(failure)); }
         finally { setBusy(false); }
       }
+      async function act(row, action) {
+        setBusy(true);
+        setError('');
+        if (action === 'check') setPlan(null);
+        try {
+          const result = await api('/recipes', { method: 'POST', body: {
+            sessionId, action, name: row.name,
+            ...(action === 'run' ? { requestId: plan.requestId, revision: plan.revision } : {}),
+          } });
+          setPlan({ ...result, row, requestId: action === 'check' ? crypto.randomUUID() : plan.requestId });
+        } catch (failure) { setError(messageOf(failure)); }
+        finally { setBusy(false); }
+      }
       function edit(row) {
+        setPlan(null);
         setSelected(row);
         setScope(row?.scope ?? '项目');
         setDraft(JSON.stringify(row ? { name: row.name, description: row.description, steps: row.steps }
@@ -7936,16 +7968,24 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
       return h(React.Fragment, null,
         h('button', { type: 'button', className: 'ah-root ah-trigger', 'aria-expanded': open, disabled: busy,
           onClick: () => { if (!open) void request('GET'); setOpen(!open); } }, '任务流程'),
-        open ? h('section', { className: 'ah-root ah-pop ah-btw', role: 'region', 'aria-label': '任务流程',
+        open ? h('section', { className: 'ah-root ah-pop ah-btw ah-recipes', role: 'region', 'aria-label': '任务流程',
           onKeyDown: (event) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); } } },
           h('div', { className: 'ah-pop-head' }, h('strong', null, '任务流程'),
+            draft === null ? button('新建流程', () => edit(null), 'ah-recipe-new') : null,
             h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭流程编辑器', onClick: () => setOpen(false) }, icons.close)),
           errorBox(error),
           draft === null ? h(React.Fragment, null,
-            h('div', { className: 'ah-btw-transcript' }, rows.map((row) => h('button', {
-              key: row.name, type: 'button', className: 'ah-btn', disabled: busy, onClick: () => edit(row),
-            }, `${row.name}（${row.scope}，${row.steps.length} 步）`))),
-            button('新建流程', () => edit(null))) : h('div', { className: 'ah-btw-form' },
+            h('div', { className: 'ah-btw-transcript' }, rows.map((row) => h('div', {
+              key: row.name, className: 'ah-recipe-row',
+            }, h('button', { type: 'button', className: 'ah-recipe-name', disabled: busy, onClick: () => edit(row),
+              'aria-label': `编辑 ${row.name}` }, h('strong', null, row.name), h('small', null, `${row.scope} · ${row.steps.length} 步`)),
+            h('button', { type: 'button', className: 'ah-btn', disabled: busy, 'aria-label': `预检 ${row.name}`,
+              onClick: () => void act(row, 'check') }, '预检')))),
+            plan ? h(React.Fragment, null, plan.steps ? h('div', { className: 'ah-recipe-report', 'aria-label': '预检结果' },
+              h('p', { role: 'status' }, h('strong', null, plan.heading), h('small', null, plan.harness)),
+              h('ol', null, plan.steps.map((step, index) => h('li', { key: index },
+                h('strong', null, step.status), ' ', step.reason)))) : h('p', { role: 'status' }, plan.text),
+              plan.runnable ? button(`运行 ${plan.row.name}`, () => void act(plan.row, 'run'), 'ah-btn-primary') : null) : null) : h('div', { className: 'ah-btw-form' },
             h('label', null, '保存位置 ', h('select', { value: scope, disabled: busy, onChange: (event) => setScope(event.target.value) },
               ['项目', '全局'].map((value) => h('option', { key: value, value }, value)))),
             h('textarea', { className: 'ah-input', 'aria-label': '流程 JSON', rows: 12, value: draft,

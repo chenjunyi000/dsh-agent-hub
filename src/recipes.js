@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { engineHarnessOf } from './engine.js';
 import { codexSlashCommand } from './codex-appserver-driver.js';
 
@@ -66,18 +66,26 @@ function invalidRecipe(message) {
   return Object.assign(new Error(message), { code: 'AGENT_HUB_INVALID_RECIPE' });
 }
 
-export function recipeEditor(stateDir, ctx) {
-  async function projectRoot(sessionId) {
+export function recipeEditor(stateDir, ctx, engine) {
+  async function sessionAgent(sessionId) {
     if (typeof sessionId !== 'string' || !sessionId) throw invalidRecipe('请选择项目会话。');
     const agent = ctx.get('agents')?.get(sessionId) ?? (await ctx.get('sessionController')?.resolveAgent(sessionId))?.agent;
     if (!agent) throw invalidRecipe('会话不存在。');
-    return agent.session?.header?.cwd;
+    return agent;
   }
   let writing = Promise.resolve();
   return {
-    async list(sessionId) { return listRecipes(await projectRoot(sessionId), stateDir); },
+    async list(sessionId) { return listRecipes((await sessionAgent(sessionId)).session?.header?.cwd, stateDir); },
+    async act({ sessionId, name, action, revision, requestId }) {
+      if (!['check', 'run'].includes(action) || typeof name !== 'string' || !validName.test(name)) throw invalidRecipe('无效的流程操作。');
+      if (action === 'run' && (!/^[a-f0-9]{64}$/.test(revision ?? '') || !/^[a-f0-9-]{36}$/.test(requestId ?? ''))) throw invalidRecipe('请先预检流程。');
+      const agent = await sessionAgent(sessionId);
+      const recipe = (await listRecipes(agent.session?.header?.cwd, stateDir)).find((item) => item.name === name);
+      if (!recipe) throw invalidRecipe('该流程已不存在。');
+      return recipeAction(recipe, agent, ctx, engine, action, requestId, undefined, revision);
+    },
     async change(sessionId, scope, name, recipe, remove) {
-      const root = await projectRoot(sessionId);
+      const root = (await sessionAgent(sessionId)).session?.header?.cwd;
       if (!['项目', '全局'].includes(scope) || (scope === '项目' && !root)) throw invalidRecipe('请选择可用的保存位置。');
       if (typeof name !== 'string' || !validName.test(name)) throw invalidRecipe('名称限 64 个小写字母、数字、短横线或下划线，首字符须为字母或数字。');
       if (!remove && (!validRecipe(recipe) || recipe.name !== name)) throw invalidRecipe('流程格式无效，请检查名称、描述及 1–50 个步骤的内容和依赖。');
@@ -156,6 +164,34 @@ function queueRecipe(agent, recipe, reports, commandId, signal) {
   return { kind: 'success', text: `${recipe.name} 已提交 ${recipe.steps.length} 步。` };
 }
 
+async function recipeAction(recipe, agent, ctx, engine, action, commandId, signal, expectedRevision) {
+  const root = agent.session?.header?.cwd;
+  const selectedHarness = () => {
+    const projection = ctx?.get?.('sessionProjections')?.stateOf?.(agent.session, 'modelSelection');
+    const selection = projection?.pending ?? agent.session.requestHeader?.()?.config ?? agent.options;
+    return engineHarnessOf(selection?.provider);
+  };
+  const harness = selectedHarness();
+  if (!harness) return { kind: 'error', text: '请先为当前会话选择 CLI 模型。' };
+  const needsCommands = recipe.steps.some((step) => step.kind === 'slash' || step.requires?.some((need) => need.startsWith('slash:')));
+  const catalog = needsCommands ? await engine?.recipeSlashCommands?.(agent.id, harness) : null;
+  if (selectedHarness() !== harness || agent.session.header?.cwd !== root) {
+    return { kind: 'error', text: '会话的 CLI 或工作目录已更改，请重新检查流程。' };
+  }
+  const commands = catalog ? new Set(catalog) : null;
+  const reports = recipe.steps.map((step) => preflight(step, harness, commands));
+  const heading = reports.some(([status]) => status === '阻断') ? '流程受阻'
+    : reports.some(([status]) => status === '待发现') ? '待核对命令' : '可执行';
+  const rows = reports.map(([status, reason], i) => `${i + 1}. [${status}] ${reason}`);
+  const report = [`${recipe.name}（${harness} · ${heading}）`, ...rows].join('\n');
+  const runnable = heading === '可执行';
+  const revision = createHash('sha256').update(JSON.stringify([root, harness, recipe, reports])).digest('hex');
+  if (action === 'check') return { kind: 'success', text: report, runnable, revision, harness, heading, steps: reports.map(([status, reason]) => ({ status, reason })) };
+  if (expectedRevision && expectedRevision !== revision) return { kind: 'error', text: '流程或执行条件已更改，请重新预检。' };
+  if (heading !== '可执行') return { kind: 'error', text: report };
+  return queueRecipe(agent, recipe, reports, commandId, signal);
+}
+
 export function recipeCommand(stateDir, ctx, engine) {
   return {
     name: 'recipes', description: '查看、预检和运行任务流程', input: { hint: '流程名称、check 名称或 run 名称' }, recordInput: false,
@@ -169,27 +205,8 @@ export function recipeCommand(stateDir, ctx, engine) {
         const recipe = recipes.find((row) => row.name === name);
         if (!recipe) return { kind: 'error', text: '未找到该流程。使用 /recipes 查看可用流程。' };
         if (action) {
-          const selectedHarness = () => {
-            const projection = ctx?.get?.('sessionProjections')?.stateOf?.(agent.session, 'modelSelection');
-            const selection = projection?.pending ?? agent.session.requestHeader?.()?.config ?? agent.options;
-            return engineHarnessOf(selection?.provider);
-          };
-          const harness = selectedHarness();
-          if (!harness) return { kind: 'error', text: '请先为当前会话选择 CLI 模型。' };
-          const needsCommands = recipe.steps.some((step) => step.kind === 'slash' || step.requires?.some((need) => need.startsWith('slash:')));
-          const catalog = needsCommands ? await engine?.recipeSlashCommands?.(agent.id, harness) : null;
-          if (selectedHarness() !== harness || agent.session.header?.cwd !== root) {
-            return { kind: 'error', text: '会话的 CLI 或工作目录已更改，请重新检查流程。' };
-          }
-          const commands = catalog ? new Set(catalog) : null;
-          const reports = recipe.steps.map((step) => preflight(step, harness, commands));
-          const heading = reports.some(([status]) => status === '阻断') ? '流程受阻'
-            : reports.some(([status]) => status === '待发现') ? '待核对命令' : '可执行';
-          const rows = reports.map(([status, reason], i) => `${i + 1}. [${status}] ${reason}`);
-          const report = [`${recipe.name}（${harness} · ${heading}）`, ...rows].join('\n');
-          if (action[1] === 'check') return { kind: 'success', text: report };
-          if (heading !== '可执行') return { kind: 'error', text: report };
-          return queueRecipe(agent, recipe, reports, commandId, signal);
+          const { kind, text } = await recipeAction(recipe, agent, ctx, engine, action[1], commandId, signal);
+          return { kind, text };
         }
         const steps = recipe.steps.map((step, index) => {
           const value = step.kind === 'slash' ? step.command : step.text;

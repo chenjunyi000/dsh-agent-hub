@@ -557,7 +557,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       connectionPool,
       btw,
       rewind,
-      recipes: recipeEditor(stateDir, ctx),
+      recipes: recipeEditor(stateDir, ctx, engine),
       taskLimits,
       isConnectionActive: (id) => engine.isActive?.(id) || pooled.isActive(id) || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
     });
