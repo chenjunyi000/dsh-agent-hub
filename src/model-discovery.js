@@ -32,6 +32,7 @@
  *
  * Only `createModelDiscovery` is exported; the spawn/exec defaults stay internal.
  */
+import { slashCommandNames } from './slash-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1475,6 +1476,29 @@ export function createModelDiscovery(options = {}) {
     const args = omp
       ? ['--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-rules', '--no-lsp', '--no-title']
       : ['--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-mcp', '--no-context-files', '--offline'];
+    const exchange = await exchangePi(id, args, spawnOptions, request,
+      (data) => parsePiModels(data, omp ? OMP_SOURCE : PI_SOURCE, label));
+    if (exchange.error) return failEntry(exchange.error);
+    if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
+      return failEntry(`${label} did not return a model catalog`);
+    }
+    return okEntry(exchange.models);
+  }
+
+  async function readPiCommands(id, { cwd, connection }) {
+    if (!['pi', 'omp'].includes(id) || !cwd) return null;
+    const executable = connection?.executable ?? pathOfProbe(id) ?? id;
+    const args = [...(connection?.args ?? []), '--mode', 'rpc', '--no-session'];
+    const request = { type: id === 'omp' ? 'get_available_commands' : 'get_commands', id: 'agent-hub-commands' };
+    const result = await probing.run({ harness: id, executable }, () => exchangePi(id, args,
+      { cwd, env: connection?.env }, request, (data) => Array.isArray(data?.commands)
+        ? { commands: slashCommandNames(data.commands) } : { error: 'Missing command catalog' }, executable));
+    return result.commands ?? null;
+  }
+
+  function exchangePi(id, args, spawnOptions, request, parse, executable = id) {
+    const omp = id === 'omp';
+    const label = omp ? 'Oh My Pi' : 'Pi';
     let asked = !omp;
     let chunks = null;
     const invalidChunk = () => ({ error: `${label} sent an invalid response chunk` });
@@ -1518,8 +1542,9 @@ export function createModelDiscovery(options = {}) {
       return { frame: parsed };
     };
 
-    const exchange = await runCliExchange(spawnProcess, omp ? 'omp' : 'pi', args, {
-      label: `${label} model discovery`,
+    const resource = request.type === 'get_available_models' ? 'models' : 'commands';
+    return runCliExchange(spawnProcess, executable, args, {
+      label: `${label} ${resource === 'models' ? 'model' : 'command'} discovery`,
       timeoutMs: PI_TIMEOUT_MS,
       maxBytes: LARGE_CATALOG_BYTES,
       spawnOptions,
@@ -1548,24 +1573,19 @@ export function createModelDiscovery(options = {}) {
           handle.write(jsonLine(request));
           return undefined;
         }
-        if (type === 'response' && frame.id === 'pandacode-models') {
+        if (type === 'response' && frame.id === request.id) {
           if (frame.success !== true) {
             return {
               error: typeof frame.error === 'string' && frame.error.trim().length > 0
-                ? `${label} could not load models`
-                : `${label} could not load models. Check its login and configuration.`,
+                ? `${label} could not load ${resource}`
+                : `${label} could not load ${resource}. Check its login and configuration.`,
             };
           }
-          return parsePiModels(frame.data, omp ? OMP_SOURCE : PI_SOURCE, label);
+          return parse(frame.data);
         }
         return undefined;
       },
     });
-    if (exchange.error) return failEntry(exchange.error);
-    if (!Array.isArray(exchange.models) || exchange.models.length === 0) {
-      return failEntry(`${label} did not return a model catalog`);
-    }
-    return okEntry(exchange.models);
   }
 
   /* ----------------------------------------------------------- Muse Code */
@@ -2182,5 +2202,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkCodexPreference, readSavedCodexGoal, readPiCommands };
 }

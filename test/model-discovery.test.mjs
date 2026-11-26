@@ -1015,6 +1015,25 @@ test('omp: ready frame, protocol v2 chunks and a refused catalog', async () => {
   assert.ok(entry.models.every((model) => model.source === 'omp'));
 });
 
+test('Pi command discovery keeps project resources enabled and uses the named connection and actual cwd', async () => {
+  const { spawnProcess } = scriptedSpawn({
+    'selected-pi': () => ({ onWrite(line, emit) {
+      const request = JSON.parse(line);
+      emit({ type: 'response', id: request.id, success: true, data: { commands: [{ name: 'local-brief', aliases: ['brief'] }] } });
+    } }),
+  });
+  const discovery = makeDiscovery({ spawnProcess(command, args, options) {
+    assert.equal(command, 'selected-pi');
+    assert.deepEqual(args, ['--offline', '--mode', 'rpc', '--no-session']);
+    assert.equal(options.cwd, '/work/project');
+    assert.equal(options.env.PI_CODING_AGENT_DIR, '/named');
+    return spawnProcess(command, args, options);
+  } });
+  const catalog = await discovery.readPiCommands('pi', { cwd: '/work/project',
+    connection: { executable: 'selected-pi', args: ['--offline'], env: { PI_CODING_AGENT_DIR: '/named' } } });
+  assert.deepEqual(catalog, ['/local-brief', '/brief']);
+});
+
 test('pi and omp: a refused request, an invalid id and a broken chunk are short failures', async () => {
   const refused = scriptedSpawn({
     pi: () => ({

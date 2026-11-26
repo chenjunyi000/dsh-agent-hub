@@ -2125,6 +2125,17 @@ export function createEngine({
     },
     /** The binding of one DSH session (diagnostics; tests). */
     recipeSlashCommands(sessionId, harness) {
+      if (harness === 'pi' || harness === 'omp') {
+        const cwd = sessionCwd(sessionId);
+        const assigned = connections?.find(sessionId, harness);
+        const epoch = connections?.contextEpoch?.(sessionId);
+        return models.readPiCommands?.(harness, { cwd, connection: connections?.launch(assigned) })?.then((commands) => {
+          const current = connections?.find(sessionId, harness);
+          if (cwd !== sessionCwd(sessionId) || current?.id !== assigned?.id || current?.revision !== assigned?.revision
+            || epoch !== connections?.contextEpoch?.(sessionId)) return null;
+          return commands;
+        }) ?? null;
+      }
       const binding = bindings.get(sessionId);
       const assigned = connections?.find(sessionId, harness);
       const key = assigned ? `${assigned.id}#${assigned.revision}` : null;

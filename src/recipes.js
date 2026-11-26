@@ -118,11 +118,18 @@ export function recipeCommand(stateDir, ctx, engine) {
         const recipe = recipes.find((row) => row.name === name);
         if (!recipe) return { kind: 'error', text: '未找到该流程。使用 /recipes 查看可用流程。' };
         if (action) {
-          const projection = ctx?.get?.('sessionProjections')?.stateOf?.(agent.session, 'modelSelection');
-          const selection = projection?.pending ?? agent.session.requestHeader?.()?.config ?? agent.options;
-          const harness = engineHarnessOf(selection?.provider);
+          const selectedHarness = () => {
+            const projection = ctx?.get?.('sessionProjections')?.stateOf?.(agent.session, 'modelSelection');
+            const selection = projection?.pending ?? agent.session.requestHeader?.()?.config ?? agent.options;
+            return engineHarnessOf(selection?.provider);
+          };
+          const harness = selectedHarness();
           if (!harness) return { kind: 'error', text: '请先为当前会话选择 CLI 模型。' };
-          const catalog = engine?.recipeSlashCommands?.(agent.id, harness);
+          const needsCommands = recipe.steps.some((step) => step.kind === 'slash' || step.requires?.some((need) => need.startsWith('slash:')));
+          const catalog = needsCommands ? await engine?.recipeSlashCommands?.(agent.id, harness) : null;
+          if (selectedHarness() !== harness || agent.session.header?.cwd !== root) {
+            return { kind: 'error', text: '会话的 CLI 或工作目录已更改，请重新检查流程。' };
+          }
           const commands = catalog ? new Set(catalog) : null;
           const reports = recipe.steps.map((step) => preflight(step, harness, commands));
           const heading = reports.some(([status]) => status === '阻断') ? '流程受阻'
