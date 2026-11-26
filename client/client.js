@@ -413,6 +413,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-token-pack:has(input:disabled){cursor:default}
 .ah-token-level{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) minmax(155px,1fr);gap:8px;padding:2px 1px}
 .ah-token-saver-actions,.ah-token-defaults{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:7px}
+.ah-token-tighten{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--ah-line);border-radius:10px;background:color-mix(in srgb,var(--ah-accent-soft) 58%,var(--ah-card));font-size:12px}
+.ah-token-tighten strong{font-variant-numeric:tabular-nums}
+.ah-token-tighten .ah-btn{min-height:26px}
 .ah-token-saver-actions{padding-top:10px;border-top:1px solid var(--ah-line)}
 .ah-token-defaults{color:var(--ah-muted);font-size:12px}
 .ah-token-defaults span{min-width:0;overflow-wrap:anywhere}
@@ -8634,6 +8637,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
     ];
     const tokenSaverIcon = icon(h('path', { d: 'M8.8 1.8 4.2 8.6H8l-.8 5.6 4.6-6.8H8z' }));
 
+    function tokenSaverContextFill(usage) {
+      if (!Number.isFinite(usage?.usedTokens) || !Number.isFinite(usage?.contextWindow) || usage.contextWindow <= 0) return 0;
+      return usage.usedTokens / usage.contextWindow;
+    }
+
     function TokenSaverAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [loading, setLoading] = useState(false);
@@ -8644,6 +8652,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const [defaults, setDefaults] = useState(null);
       const [draft, setDraft] = useState(null);
       const [rtk, setRtk] = useState(null);
+      const [usage, setUsage] = useState(null);
       const [toolAction, setToolAction] = useState('');
       const trigger = useRef(null);
       const revision = useRef(0);
@@ -8652,6 +8661,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       const busy = saving || Boolean(toolAction);
       const dirty = Boolean(draft && saved && (draft.level !== saved.level || draft.packs.join(',') !== saved.packs.join(',')));
 
+      const fill = tokenSaverContextFill(usage);
+      const recommended = draft && fill >= 0.75 &&
+        (draft.level !== 'ultra' || !draft.packs.includes('caveman') || !draft.packs.includes('quiet-tools'));
       useEffect(() => () => { revision.current++; }, [sessionId]);
 
       async function read() {
@@ -8660,6 +8672,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         setNotice('');
         setLoading(true);
         setDraft(null);
+        setUsage(null);
         try {
           await pending.current?.catch(() => {});
           if (version !== revision.current) return;
@@ -8669,6 +8682,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           setDraft(answer.settings);
           setDefaults(answer.defaults ?? null);
           setRtk(answer.rtk ?? null);
+          setUsage(answer.usage ?? null);
         } catch (failure) {
           if (version === revision.current) setError(messageOf(failure));
         } finally {
@@ -8676,22 +8690,28 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         }
       }
 
-      async function save(target, clear = false) {
-        if (pending.current || !draft) return;
+      async function save(target, clear = false, settings = draft, recheckContext = false) {
+        if (pending.current || !settings) return;
         const version = revision.current;
         setSaving(true);
         setError('');
         setNotice('');
         try {
           const updatingDefaults = target === 'defaults';
-          const request = api(updatingDefaults ? '/token-saver/defaults' + query : '/token-saver', {
+          const put = () => api(updatingDefaults ? '/token-saver/defaults' + query : '/token-saver', {
             method: 'PUT',
-            body: updatingDefaults ? (clear ? { clear: true } : draft) : { sessionId, ...draft },
+            body: updatingDefaults ? (clear ? { clear: true } : settings) : { sessionId, ...settings },
           });
+          const request = recheckContext ? api('/token-saver' + query).then(current => {
+            if (version !== revision.current) return null;
+            setUsage(current.usage ?? null);
+            return tokenSaverContextFill(current.usage) >= 0.75 ? put() : null;
+          }) : put();
           pending.current = request;
           const answer = await request;
-          if (version !== revision.current) return;
+          if (!answer || version !== revision.current) return;
           setDefaults(answer.defaults ?? null);
+          if (Object.hasOwn(answer, 'usage')) setUsage(answer.usage ?? null);
           if (answer.settings) {
             setSaved(answer.settings);
             if (!updatingDefaults || !dirty) setDraft(answer.settings);
@@ -8726,6 +8746,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         }
       }
 
+      function tighten() {
+        if (!recommended || pending.current) return;
+        const packs = tokenSaverPacks.filter(pack =>
+          pack.id === 'caveman' || pack.id === 'quiet-tools' || draft.packs.includes(pack.id)).map(pack => pack.id);
+        void save('session', false, { packs, level: 'ultra' }, true);
+      }
+
       function toggle(pack, enabled) {
         if (pending.current || (pack === 'rtk' && enabled && !rtk?.available)) return;
         setNotice('');
@@ -8757,6 +8784,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         loading ? h('p', { className: 'ah-token-feedback', role: 'status' }, '正在读取会话设置…') :
           !draft ? h('button', { type: 'button', className: 'ah-btn', onClick: read }, '重新读取') :
             h(React.Fragment, null,
+              recommended ? h('div', { className: 'ah-token-tighten' },
+                h('span', null, '上下文已用 ', h('strong', null, Math.round(fill * 100) + '%')),
+                h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+                  title: '添加 Caveman 与 Quiet tools，切换为极简回答', onClick: tighten }, '应用精简建议')) : null,
               h('fieldset', { className: 'ah-token-packs', 'aria-label': '会话提示包', disabled: busy },
                 tokenSaverPacks.filter(pack => pack.id !== 'rtk' || rtk).map(pack => h(React.Fragment, { key: pack.id },
                   h('label', { className: 'ah-token-pack' },

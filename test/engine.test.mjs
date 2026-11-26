@@ -131,6 +131,31 @@ function makeEngine({ runner = fakeRunner(async () => []), installed, session, s
   return { engine, dir, state };
 }
 
+test('native context pressure stays scoped to its sampled model and selection', async () => {
+  const session = fakeSession();
+  session.seq = 4;
+  const journal = [];
+  session.snapshotEvents = () => journal;
+  const contextUsage = { usedTokens: 72000, contextWindow: 95000 };
+  const codex = () => ({
+    state: { decoded: 1, sessionId: 'native', contextUsage },
+    events: (async function* () { return { result: { ok: true } }; })(),
+    stdout: () => '',
+    cancel() {},
+  });
+  const { engine } = makeEngine({ session, drivers: { codex }, installed: ['codex'] });
+  const options = { provider: 'agent-hub:codex', model: 'selected', sessionId: 'sess-1', messages: [user('u1', 'One')] };
+  assert.deepEqual(finishOf(await collect(engine.stream(options))), { kind: 'stop' });
+  const agent = { session, options: { provider: options.provider, model: options.model } };
+  assert.deepEqual(engine.contextPressure(options.sessionId, agent), { ...contextUsage, seq: 4 });
+  assert.equal(engine.contextPressure('another', agent), null);
+  agent.options.model = 'other';
+  assert.equal(engine.contextPressure(options.sessionId, agent), null);
+  agent.options.model = 'selected';
+  journal.push({ type: 'model/selection', seq: 5 });
+  assert.equal(engine.contextPressure(options.sessionId, agent), null);
+});
+
 test('Pi session model discovery isolates the assignment and discards a result after reassignment', async () => {
   const named = { id: 'named', revision: 1 };
   const connection = { executable: 'configured-pi', args: ['--profile'], env: { PI_CODING_AGENT_DIR: 'private' } };

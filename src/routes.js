@@ -131,7 +131,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, tokenSaver, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -370,10 +370,14 @@ export function createRouteHandler({
           return result(200, { ok: true, defaults, ...(sessionId === null ? {} : { settings: tokenSaver.get(sessionId) }) });
         }
         if (method !== 'GET' && method !== 'PUT') return methodNotAllowed(method);
-        const settings = method === 'GET'
-          ? tokenSaver.get(query.get('sessionId'))
-          : tokenSaver.update(body.sessionId, { packs: body.packs, level: body.level });
-        return result(200, { ok: true, settings, defaults: tokenSaver.defaults(), rtk: await rtk?.get() });
+        const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
+        const settings = method === 'GET' ? tokenSaver.get(sessionId) : tokenSaver.update(sessionId, { packs: body.packs, level: body.level });
+        let pressure;
+        try { pressure = await tokenSaverUsage?.(sessionId); } catch { /* Older hosts may not expose the meter. */ }
+        const { usedTokens, contextWindow } = pressure ?? {};
+        const usage = Number.isFinite(usedTokens) && usedTokens >= 0 && Number.isFinite(contextWindow) && contextWindow > 0
+          ? { usedTokens, contextWindow } : null;
+        return result(200, { ok: true, settings, defaults: tokenSaver.defaults(), rtk: await rtk?.get(), usage });
       }
 
       if (pathname === '/architect/drafts') {

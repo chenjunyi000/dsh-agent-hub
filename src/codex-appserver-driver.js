@@ -1077,6 +1077,7 @@ export function createCodexProtocol(config = {}, out = {}) {
     const used = unsigned(isRecord(usage.last) ? usage.last.totalTokens : undefined);
     const window = unsigned(usage.modelContextWindow);
     if (used === null || used > 1e9 || (window !== null && (window === 0 || window > 1e9))) return;
+    out.contextUsage?.(window === null ? null : { usedTokens: used, contextWindow: window });
     const buckets = usageBuckets(usage);
     if (buckets.inputTokens + buckets.outputTokens + buckets.cacheReadTokens === 0) return;
     emit({ type: 'usage', usage: buckets });
@@ -2643,6 +2644,7 @@ export function startCodexAppServerTurn(options = {}) {
   protocol = createCodexProtocol(
     { mode, cwd, model, effort, prompt, images, skill: options.skill, resumeSessionId: resume, now, mcpServer: options.mcpServer, codexSettings: options.codexSettings },
     {
+      contextUsage: (usage) => { state.contextUsage = usage; },
       event: sink, approval: answerApproval, input: answerInput, tool: answerTool,
       goal: (goal) => {
         state.goal = goal;

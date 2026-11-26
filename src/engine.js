@@ -1863,6 +1863,9 @@ export function createEngine({
           } : {}),
           cliSessionId,
           model: text(options.model),
+          ...(state.contextUsage || known?.contextPressure ? {
+            contextPressure: ok && state.contextUsage ? { ...state.contextUsage, seq: hostSession(sessionId)?.seq ?? 0 } : null,
+          } : {}),
           // A failed turn leaves the message undelivered, so a retry sends it again.
           lastMessageId: ok ? input.lastMessageId : (known?.lastMessageId ?? null),
           // The steered messages it has taken stay in it a while: an inbox that still lists one has it said once.
@@ -2243,6 +2246,19 @@ export function createEngine({
       }).finally(() => recipeProbes.delete(probeKey));
       recipeProbes.set(probeKey, probe);
       return probe;
+    },
+    contextPressure(sessionId, agent) {
+      const selection = selectedModel(agent);
+      const saved = bindings.get(sessionId);
+      if (!saved?.contextPressure || selection?.provider !== engineProviderId(saved.adapter)
+        || selection.model !== saved.model) return null;
+      const assigned = connections?.find(sessionId, saved.adapter);
+      const key = assigned ? assigned.id + '#' + assigned.revision : null;
+      if ((saved.connectionKey ?? null) !== key
+        || (saved.connectionEpoch ?? null) !== (connections?.contextEpoch(sessionId) ?? null)) return null;
+      const lastSelection = agent?.session?.snapshotEvents?.()?.findLast(event => event.type === 'model/selection');
+      if (lastSelection && lastSelection.seq > saved.contextPressure.seq) return null;
+      return saved.contextPressure;
     },
     bindingOf: (sessionId) => bindings.get(cleanId(sessionId)) ?? null,
   };

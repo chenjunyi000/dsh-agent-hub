@@ -5434,6 +5434,66 @@ test('Token Saver keeps unsaved edits local and writes the session or defaults e
   assert.deepEqual(settings, { packs: ['caveman', 'lean-code'], level: 'ultra' });
 });
 
+test('Token Saver recommends tightening at 75% and saves draft choices only to the current session', async () => {
+  const runtime = hookRuntime();
+  const pending = Promise.withResolvers();
+  let usage = null;
+  const settings = { packs: [], level: 'full' };
+  const defaults = { packs: ['rtk'], level: 'lite' };
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (init.method === 'PUT') return pending.promise;
+    return JSON.stringify({ ok: true, settings, defaults, usage });
+  } });
+  runtime.mount(probe.TokenSaverAction, { sessionId: 'tighten/a' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(([tag, props, text]) =>
+    tag === 'button' && (props['aria-label'] === label || text === label))?.[1];
+  const writes = () => calls.filter(call => call.init.method === 'PUT');
+  const open = () => button('Token Saver').onClick();
+  open();
+  await flushAsync();
+  assert.equal(button('应用精简建议'), undefined);
+  for (const measured of [{ usedTokens: 1499, contextWindow: 2000 }, { usedTokens: 1500, contextWindow: 0 }]) {
+    button('关闭 Token Saver').onClick();
+    usage = measured;
+    open();
+    await flushAsync();
+    assert.equal(button('应用精简建议'), undefined);
+  }
+  button('关闭 Token Saver').onClick();
+  usage = { usedTokens: 1500, contextWindow: 2000 };
+  open();
+  await flushAsync();
+  assert.ok(button('应用精简建议'));
+  const choices = view().nodes.filter(([tag, props]) => tag === 'input' && props.type === 'checkbox');
+  choices[1][1].onChange({ target: { checked: true } });
+  assert.equal(writes().length, 0);
+  usage = { usedTokens: 12, contextWindow: 2000 };
+  button('应用精简建议').onClick();
+  await flushAsync();
+  assert.equal(button('应用精简建议'), undefined);
+  assert.equal(writes().length, 0);
+  button('关闭 Token Saver').onClick();
+  usage = { usedTokens: 1500, contextWindow: 2000 };
+  open();
+  await flushAsync();
+  view().nodes.filter(([tag, props]) => tag === 'input' && props.type === 'checkbox')[1][1]
+    .onChange({ target: { checked: true } });
+  button('应用精简建议').onClick();
+  assert.equal(button('应用精简建议').disabled, true);
+  button('应用精简建议').onClick();
+  await flushAsync();
+  assert.equal(writes().length, 1);
+  const choice = { packs: ['caveman', 'lean-code', 'quiet-tools'], level: 'ultra' };
+  assert.ok(writes()[0].url.endsWith('/token-saver'));
+  assert.deepEqual(JSON.parse(writes()[0].init.body), { sessionId: 'tighten/a', ...choice });
+  pending.resolve(JSON.stringify({ ok: true, settings: choice, defaults }));
+  await flushAsync();
+  assert.equal(button('应用精简建议'), undefined);
+  assert.equal(button('保存到当前会话').disabled, true);
+  assert.match(view().nodes.map(([, , text]) => text).join(' '), /默认 · RTK/);
+});
+
 test('Token Saver reopening waits for a pending write and reads the committed settings', async () => {
   const runtime = hookRuntime();
   const write = Promise.withResolvers();

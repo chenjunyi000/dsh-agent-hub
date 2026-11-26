@@ -598,6 +598,23 @@ export function apply(ctx, _config = {}, overrides = {}) {
       turnChanges,
       recipes: recipeEditor(stateDir, ctx, engine),
       taskLimits, tokenSaver, rtk,
+      async tokenSaverUsage(sessionId) {
+        const agent = ctx.get('agents')?.get?.(sessionId) ?? (await ctx.get('sessionController')?.resolveAgent(sessionId))?.agent;
+        const session = agent?.session;
+        if (!session) return null;
+        const projections = ctx.get('sessionProjections');
+        const pending = projections?.stateOf?.(session, 'modelSelection')?.pending;
+        const selected = pending ?? session.requestHeader?.()?.config ?? agent.options;
+        if (typeof selected?.provider !== 'string') return null;
+        if (selected.provider.startsWith('agent-hub:')) return engine.contextPressure?.(sessionId, agent) ?? null;
+        const context = session.requestContext?.();
+        if (!context?.contextWindow || selected.provider !== context.provider || selected.model !== context.model) return null;
+        const latest = session.snapshotEvents?.()?.findLast(event => event.type === 'model/selection'
+          || event.type === 'request/context' || event.type === 'assistant/message' && event.data?.usage);
+        if (latest?.type !== 'assistant/message') return null;
+        const pressure = projections?.snapshot?.(session, ['contextPressure'])?.values?.contextPressure;
+        return { usedTokens: pressure?.projectedTokens ?? pressure?.pressureTokens, contextWindow: context.contextWindow };
+      },
       isConnectionActive: (id) => engine.isActive?.(id) || pooled.isActive(id) || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
     });
     const wrapped = async (request) => {

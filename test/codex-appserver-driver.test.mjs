@@ -399,7 +399,9 @@ test('other activities keep a label, the stdout reader gave them', () => {
 
 test('usage is the thread\'s own, within the bounds the reference keeps', () => {
   // providers.rs `usage_uses_current_context_not_cumulative_cost_or_subagent_tokens`
-  const p = protocol();
+  const pressure = [];
+  const p = createCodexProtocol({ resumeSessionId: THREAD }, { contextUsage: sample => pressure.push(sample) });
+  p.turnId = TURN;
   assert.deepEqual(read(p, { method: 'thread/tokenUsage/updated', params: { threadId: 'other', tokenUsage: { last: { totalTokens: 1234 } } } }), []);
   assert.deepEqual(read(p, { method: 'thread/tokenUsage/updated', params: { threadId: THREAD, tokenUsage: TOKEN_USAGE } }), [USAGE_EVENT]);
   // A metric past the bound is dropped, never clipped into a figure of its own.
@@ -409,6 +411,7 @@ test('usage is the thread\'s own, within the bounds the reference keeps', () => 
   assert.deepEqual(read(p, { method: 'thread/tokenUsage/updated', params: { threadId: THREAD, tokenUsage: noWindow } }), []);
   const noLast = { total: TOKEN_USAGE.total, modelContextWindow: 200000 };
   assert.deepEqual(read(p, { method: 'thread/tokenUsage/updated', params: { threadId: THREAD, tokenUsage: noLast } }), []);
+  assert.deepEqual(pressure, [{ usedTokens: 1040, contextWindow: 200000 }]);
 });
 
 test('an error ends the turn with its message; one Codex retries from does not', () => {
@@ -920,6 +923,7 @@ test('a turn: the handshake, thread/start, the catalog, turn/start, its items, t
     error: null,
     readerErrors: 0,
     usage: USAGE_EVENT.usage,
+    contextUsage: { usedTokens: 1040, contextWindow: 200000 },
     children: new Map(),
   });
   // The raw output is kept for the engine's fallback; a finished turn has nothing left to cancel.
