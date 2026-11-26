@@ -3972,12 +3972,12 @@ test('named Pi previews stay read-only and select the model together with the ex
   };
   await browse('connection:north');
   assert.deepEqual(selected, []);
-  assert.equal(nodeWith('data-option-key', 'default:default-model'), undefined);
+  assert.equal(nodeWith('data-option-key', 'pi:default:default-model'), undefined);
   nodeWith('data-option-key', 'north:north-model')[1].onClick();
   await flushAsync();
   await browse('pi');
   assert.equal(nodeWith('data-option-key', 'north:north-model'), undefined);
-  nodeWith('data-option-key', 'default:default-model')[1].onClick();
+  nodeWith('data-option-key', 'pi:default:default-model')[1].onClick();
   await flushAsync();
   assert.ok(previews.includes('north') && previews.at(-1) === 'default');
   assert.deepEqual(selected, [
@@ -3986,6 +3986,94 @@ test('named Pi previews stay read-only and select the model together with the ex
   ]);
   const recent = JSON.parse(window.localStorage.getItem('ah:recent-models'));
   assert.deepEqual(recent.map(entry => [entry.modelName, entry.connectionId]), [['default display', null], ['north display', 'north']]);
+});
+
+test('picker search uses each named connection catalog and shares the bounded Pi reads with browsing', async () => {
+  const runtime = hookRuntime();
+  const { probe } = probeClient(runtime.hooks);
+  const data = pickerFixture();
+  data.agents.push({ ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' });
+  data.models.agents.pi = { ok: true, models: [{ id: 'ghost', name: 'Shared widget from stale global Pi' }] };
+  const choices = [], reads = [], pending = new Map();
+  const connections = [
+    { id: 'north', provider: 'pi', name: 'North link', revision: 1 },
+    { id: 'south', provider: 'pi', name: 'South link', revision: 1 },
+    { id: 'offline', provider: 'pi', name: 'Offline link', revision: 1 },
+    { id: 'codex-work', provider: 'codex', name: 'Work Codex', revision: 1 },
+  ];
+  runtime.mount(props => probe.ModelPicker(props), {
+    data,
+    conversation: {
+      snapshot: directorySnapshot({ current: { provider: 'agent-hub:pi', model: 'shared' } }),
+      namedConnections: connections, currentConnectionId: 'north', connectionSelection: true,
+      previewPi: key => {
+        reads.push(key);
+        const deferred = Promise.withResolvers();
+        pending.set(key, deferred.resolve);
+        return deferred.promise;
+      },
+      select: async selection => { choices.push(plain(selection)); return true; },
+    },
+  });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const find = (prop, value) => view().nodes.find(node => node[1]?.[prop] === value);
+  const search = value => {
+    find('type', 'search')[1].onChange({ target: { value } });
+    runtime.flushEffects();
+  };
+  const finish = async (key, entry) => {
+    pending.get(key)(entry);
+    await flushAsync();
+    runtime.flushEffects();
+  };
+  const models = (...rows) => ({ ok: true, models: rows.map(([id, name]) => ({ id, name })) });
+  assert.deepEqual(reads, []);
+  search('shared');
+  assert.deepEqual(reads, ['default', 'north']);
+  assert.ok(view().texts.includes('正在读取 Pi 连接的模型…'));
+  search('shared widget');
+  assert.deepEqual(reads, ['default', 'north']);
+  await finish('north', models(['shared', 'Shared widget'], ['private', 'North-only model']));
+  assert.deepEqual(reads, ['default', 'north', 'south']);
+  assert.equal(find('data-option-key', 'north:shared')[1]['aria-current'], 'true');
+  await finish('default', models(['home', 'Default-only model']));
+  assert.deepEqual(reads, ['default', 'north', 'south', 'offline']);
+  await finish('south', models(['shared', 'Shared widget']));
+  await finish('offline', { ok: false, error: 'Authorization required' });
+  assert.ok(view().texts.includes('Pi · North link') && view().texts.includes('Pi · South link'));
+  assert.equal(find('data-option-key', 'south:shared')[1]['aria-current'], undefined);
+  assert.ok(!view().texts.includes('Shared widget from stale global Pi'));
+  assert.ok(view().texts.includes('部分 Pi 连接的目录读取失败，可从左栏打开对应连接重试。'));
+  assert.deepEqual(choices, []);
+  find('data-option-key', 'south:shared')[1].onClick();
+  await flushAsync();
+  search('Offline link');
+  assert.ok(view().texts.includes('读取失败 · Authorization required'));
+  find('data-option-key', 'open-connection:connection:offline')[1].onClick();
+  runtime.flushEffects();
+  assert.ok(view().texts.includes('重试'));
+  search('Default-only');
+  assert.ok(find('data-option-key', 'pi:default:home'));
+  search('North-only');
+  assert.ok(find('data-option-key', 'north:private'));
+  assert.equal(find('data-option-key', 'south:shared'), undefined);
+  find('data-stop', 'connection:north')[1].onClick();
+  runtime.flushEffects();
+  assert.ok(find('data-option-key', 'north:private'));
+  search('GPT-6.2-Sol');
+  assert.ok(find('data-option-key', 'codex-work:gpt-6.2-sol'));
+  find('data-option-key', 'codex:default:gpt-6.2-sol')[1].onClick();
+  await flushAsync();
+  find('data-stop', 'connection:codex-work')[1].onClick();
+  search('custom-codex-id');
+  find('data-option-key', 'custom:codex')[1].onClick();
+  await flushAsync();
+  assert.deepEqual(choices, [
+    { provider: 'agent-hub:pi', model: 'shared', connectionId: 'south' },
+    { provider: 'agent-hub:codex', model: 'gpt-6.2-sol', connectionId: null },
+    { provider: 'agent-hub:codex', model: 'custom-codex-id', connectionId: 'codex-work' },
+  ]);
+  assert.deepEqual(reads, ['default', 'north', 'south', 'offline']);
 });
 
 test('Pi picker on older hosts refreshes the default CLI and verifies the connection again on selection', async () => {

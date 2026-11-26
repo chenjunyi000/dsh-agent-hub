@@ -2304,31 +2304,63 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       // `close(restoreFocus)`): that click chose somewhere else to be.
       const close = (reason) => onClose?.(reason);
       const [query, setQuery] = useState('');
+      const q = query.trim().toLowerCase();
       const [side, setSide] = useState(teamSelected ? 'teams' : (directory ? 'conversation' : 'harness'));
       const [agentId, setAgentId] = useState(seedAgent);
       const [connectionView, setConnectionView] = useState('');
-      const [connectionPreview, setConnectionPreview] = useState(null);
-      const [previewRevision, setPreviewRevision] = useState(0);
+      const [connectionCatalogs, setConnectionCatalogs] = useState(new Map());
+      const previewing = useRef(new Map());
       const namedConnections = conversationOnly ? [] : (conversation?.namedConnections ?? []);
       const connectionFor = id => namedConnections.find(row => row.id === id);
       const railHarnesses = catalog.harnesses.filter(item => listed(item)
         || namedConnections.some(row => row.provider === item.id));
+      const hasNamed = provider => namedConnections.some(row => row.provider === provider);
+      const defaultConnection = provider => ({ id: null, provider, name: '默认配置' });
       const connectionChoice = side === 'connection' ? connectionFor(connectionView)
-        : side === 'harness' && namedConnections.some(row => row.provider === agentId)
-          ? { id: null, provider: agentId, name: '默认配置' } : null;
-      const previewKey = connectionChoice?.provider === 'pi' ? connectionChoice.id ?? 'default' : null;
+        : side === 'harness' && hasNamed(agentId) ? defaultConnection(agentId) : null;
       const previewPi = conversation?.previewPi;
+      const previewKey = target => target.id ?? 'default';
+      const previewEntry = target => {
+        const saved = connectionCatalogs.get(previewKey(target));
+        return saved && saved.source === previewPi && saved.revision === (target.revision ?? null) ? saved.entry : null;
+      };
+      const wantedPi = [];
+      if (connectionChoice?.provider === 'pi') wantedPi.push(connectionChoice);
+      if (q && hasNamed('pi')) {
+        const targets = namedConnections.filter(row => row.provider === 'pi');
+        if (catalog.harnesses.some(item => item.id === 'pi' && listed(item))) targets.unshift(defaultConnection('pi'));
+        for (const target of targets) {
+          if (connectionChoice?.provider !== 'pi' || target.id !== connectionChoice.id) wantedPi.push(target);
+        }
+      }
+      const previewSignature = JSON.stringify(wantedPi.map(target => [previewKey(target), target.revision]));
+      useEffect(() => () => {
+        for (const request of previewing.current.values()) request.controller.abort();
+        previewing.current.clear();
+      }, [previewPi]);
       useEffect(() => {
-        if (!previewKey || !previewPi) return undefined;
-        const controller = new AbortController();
-        setConnectionPreview(null);
-        void previewPi(previewKey, controller.signal).then(entry => {
-          if (!controller.signal.aborted) setConnectionPreview({ key: previewKey, entry });
-        }).catch(error => {
-          if (!controller.signal.aborted) setConnectionPreview({ key: previewKey, entry: { ok: false, error: messageOf(error) } });
-        });
-        return () => controller.abort();
-      }, [previewKey, previewPi, connectionChoice?.revision, previewRevision]);
+        if (!previewPi) return;
+        // A catalog read launches Pi. Drain at most two at a time and share
+        // completed reads between search and the connection's own tab.
+        for (const [key, revision] of JSON.parse(previewSignature)) {
+          const current = previewing.current.get(key);
+          const saved = connectionCatalogs.get(key);
+          if (current?.revision === revision || (saved?.source === previewPi && saved.revision === revision)) continue;
+          if (current) {
+            current.controller.abort();
+            previewing.current.delete(key);
+          }
+          if (previewing.current.size >= 2) break;
+          const controller = new AbortController();
+          previewing.current.set(key, { revision, controller });
+          const complete = entry => {
+            if (controller.signal.aborted) return;
+            previewing.current.delete(key);
+            setConnectionCatalogs(previous => new Map(previous).set(key, { source: previewPi, revision, entry }));
+          };
+          void previewPi(key, controller.signal).then(complete, error => complete({ ok: false, error: messageOf(error) }));
+        }
+      }, [previewPi, previewSignature, connectionCatalogs]);
       // A saved provider (GLM/MiMo) keeps the harness agent and rides along as
       // its own selectable row; an unknown or mismatched id seeds as none.
       const seedProviderId = providerOf(catalog, seedAgent, initial?.providerId)?.id ?? null;
@@ -2704,7 +2736,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         }
       };
 
-      const q = query.trim().toLowerCase();
+      const connectionModels = target => {
+        if (target.provider === 'pi') {
+          const entry = previewEntry(target);
+          return entry?.ok ? entry.models : [];
+        }
+        return directory?.providers.find(row => row.id === ENGINE_PROVIDER_PREFIX + target.provider)?.models
+          ?? catalog.harnesses.find(row => row.id === target.provider)?.models ?? [];
+      };
+      const searchingPi = Boolean(q && hasNamed('pi') && previewPi && wantedPi.some(target => !previewEntry(target)));
       /**
        * Search groups. A row is a harness group when the harness name/id or one
        * of its models matches; a 提供方 row is its own group, matched by the
@@ -2738,10 +2778,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           if (rows.length > 0) result.push({ id: 'c:conversation', title: '当前对话', conversation: true, models: rows });
         }
         if (conversationOnly) return result;
-        for (const item of catalog.harnesses.filter(listed)) {
+        for (const item of railHarnesses) {
           const nameHit = hit(item.name) || hit(item.id);
-          const models = matching(item, nameHit);
-          if (nameHit || models.length > 0) result.push({ id: `h:${item.id}`, title: item.name, owner: item, provider: null, models });
+          if (hasNamed(item.id)) {
+            const targets = namedConnections.filter(row => row.provider === item.id);
+            if (listed(item)) targets.unshift(defaultConnection(item.id));
+            for (const target of targets) {
+              const connectionHit = hit(target.name);
+              const models = connectionModels(target).filter(model => nameHit || connectionHit || hit(model.id) || hit(model.name));
+              if (!models.length && !connectionHit) continue;
+              result.push({ id: `l:${item.id}:${target.id ?? 'default'}`, title: `${item.name} · ${target.name}`, target, models });
+            }
+          } else {
+            const models = matching(item, nameHit);
+            if (nameHit || models.length > 0) result.push({ id: `h:${item.id}`, title: item.name, owner: item, provider: null, models });
+          }
         }
         for (const entry of catalog.providers) {
           // The provider that owns the harness id is the harness row itself.
@@ -2752,7 +2803,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           result.push({ id: `p:${entry.id}`, title: `${entry.name} · ${entry.agentName}`, owner: entry, provider: entry, models });
         }
         return result;
-      }, [catalog, directory, q, seedAgent]);
+      }, [catalog, directory, q, seedAgent, namedConnections, connectionCatalogs, previewPi]);
 
       // Same tile as every other row: the real mark when the id has one (the owner
       // of a picker entry is a catalog harness or a catalog provider row).
@@ -3325,13 +3376,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         // A conversation-only picker offers what the host lists and nothing
         // else, even when it was handed the CLI catalog (it only names the CLI
         // behind a harness route).
-        if (conversationOnly || groups.length > 0) return null;
+        if (conversationOnly || searchingPi || groups.length > 0) return null;
         const wanted = query.trim();
         if (wanted.length === 0) return null;
-        const target = (side === 'harness' ? harness : null)
+        const target = (side === 'connection' || side === 'harness' ? harness : null)
           ?? catalog.harnesses.find((item) => item.id === seedAgent)
           ?? harness;
-        if (!target || !pickable(target) || ADVERTISED_ONLY.has(target.id) || (target.id === 'pi' && conversation?.scopedPi)) return null;
+        if (!target || !pickable(target) || ADVERTISED_ONLY.has(target.id)
+          || (target.id === 'pi' && (hasNamed(target.id) || conversation?.scopedPi))) return null;
         const named = wanted.toLowerCase();
         const exact = (value) => typeof value === 'string' && value.toLowerCase() === named;
         if (catalog.harnesses.some((item) => exact(item.id) || exact(item.name))) return null;
@@ -3340,30 +3392,35 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         // Code): that row already offers the id with the provider it needs.
         if (catalog.providers.some((entry) => exact(entry.id) || exact(entry.name)
           || entry.models.some((model) => exact(model.id) || exact(model.name)))) return null;
-        return { target, wanted };
+        const connection = hasNamed(target.id)
+          ? (connectionChoice?.provider === target.id ? connectionChoice : defaultConnection(target.id)) : null;
+        return { target, wanted, connection };
       };
 
       const searchPanel = () => {
         const custom = customModel();
         if (custom) {
+          const context = custom.connection ? `${custom.target.name} · ${custom.connection.name}` : custom.target.name;
           return [
-            h('div', { className: 'ah-picker-group', key: 'g:custom' }, custom.target.name),
+            h('div', { className: 'ah-picker-group', key: 'g:custom' }, context),
             optionRow({
               key: `custom:${custom.target.id}`,
               optionKey: `custom:${custom.target.id}`,
               type: 'button',
               className: 'ah-picker-model ah-picker-custom',
-              'aria-label': `使用“${custom.wanted}” · ${custom.target.name}`,
-              title: `使用“${custom.wanted}” · ${custom.target.name}`,
-              onClick: () => commit({ agent: custom.target.id, providerId: null, model: custom.wanted, effort }),
+              'aria-label': `使用“${custom.wanted}” · ${context}`,
+              title: `使用“${custom.wanted}” · ${context}`,
+              onClick: () => custom.connection
+                ? applyConnectionModel(custom.connection, { id: custom.wanted })
+                : commit({ agent: custom.target.id, providerId: null, model: custom.wanted, effort }),
             },
             h('span', { className: 'ah-picker-model-main' },
               h('span', { className: 'ah-picker-model-name' }, `使用“${custom.wanted}”`),
-              h('span', { className: 'ah-picker-model-id' }, custom.target.name)),
+              h('span', { className: 'ah-picker-model-id' }, context)),
             h('span', { className: 'ah-picker-model-check' }, icons.plus)),
           ];
         }
-        return groups.length === 0
+        return groups.length === 0 && !searchingPi
           ? h('div', { className: 'ah-picker-empty' }, `没有匹配“${query.trim()}”的模型。`)
           : groups.map((group) => [
             h('div', { className: 'ah-picker-group', key: `g:${group.id}` }, group.title),
@@ -3373,6 +3430,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
               ? group.teams.map(teamRow)
               : group.conversation
               ? group.models.map((row) => conversationRow(row.provider, row.model, true))
+              : group.target
+              ? group.models.length ? group.models.map(model => connectionModelRow(group.target, model))
+                : [connectionSearchStatus(group.target)]
               : [
                 // A 提供方 group leads with its own row, then its models; every row of
                 // it commits the providerId together with the model.
@@ -3384,47 +3444,65 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
           ]);
       };
 
+      const isCurrentConnection = target => (conversation?.currentConnectionId ?? null) === target.id
+        && directory?.current?.provider === ENGINE_PROVIDER_PREFIX + target.provider && !teamSelected;
+      const applyConnectionModel = (target, model) => {
+        const provider = ENGINE_PROVIDER_PREFIX + target.provider;
+        void selectConversation({ provider, model: model.id, connectionId: target.id }, {
+          conversation: true, provider, model: model.id, modelName: model.name, effort: null, connectionId: target.id,
+        });
+      };
+      const connectionModelRow = (target, model) => {
+        const chosen = isCurrentConnection(target) && directory.current.model === model.id;
+        const key = (target.id ?? `${target.provider}:default`) + ':' + model.id;
+        const label = model.name || model.id;
+        return optionRow({
+          key, optionKey: key, optionCurrent: chosen,
+          type: 'button', className: 'ah-picker-model' + (chosen ? ' is-active' : ''), disabled: seatBusy,
+          'aria-label': q ? `${label} · ${target.name} · ${catalog.harnesses.find(row => row.id === target.provider)?.name ?? target.provider}` : undefined,
+          title: model.id,
+          onClick: () => applyConnectionModel(target, model),
+        }, h('span', { className: 'ah-picker-glyph', 'aria-hidden': true }, pickerSymbols.model),
+        h('span', { className: 'ah-picker-model-main' }, h('span', { className: 'ah-picker-model-name' }, label)),
+        chosen ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null);
+      };
+      const connectionSearchStatus = target => {
+        const stop = target.id === null ? target.provider : 'connection:' + target.id;
+        const entry = target.provider === 'pi' ? previewEntry(target) : null;
+        const detail = target.provider === 'pi' && !entry ? '正在读取模型目录…'
+          : entry?.ok === false ? `读取失败 · ${entry.error || '无法读取模型目录'}` : '暂无可选模型';
+        return optionRow({
+          key: stop, optionKey: 'open-connection:' + stop, type: 'button', className: 'ah-picker-model',
+          onClick: () => showStop(stop, true),
+        }, h('span', { className: 'ah-picker-model-main' },
+          h('span', { className: 'ah-picker-model-name' }, '查看连接'),
+          h('span', { className: 'ah-picker-model-id' }, detail)));
+      };
       const connectionPanel = target => {
         const item = catalog.harnesses.find(row => row.id === target.provider);
-        const provider = ENGINE_PROVIDER_PREFIX + target.provider;
-        const scoped = target.provider === 'pi';
-        const entry = connectionPreview?.key === previewKey ? connectionPreview?.entry : null;
-        const fallback = item?.models ?? [];
-        const models = scoped ? entry?.ok ? entry.models : [] : directory?.providers.find(row => row.id === provider)?.models ?? fallback;
-        const active = conversation?.currentConnectionId ?? null;
-        const current = directory?.current;
-        const connectionCurrent = active === target.id && current?.provider === provider && !teamSelected;
+        const entry = previewEntry(target);
+        const models = connectionModels(target);
         return [
           h('div', { key: 'head', className: 'ah-picker-main-head' }, avatar(item),
             h('strong', null, target.name), h('span', { className: 'ah-picker-main-state' }, item?.name)),
-          h('p', { key: 'hint', className: 'ah-picker-note' }, connectionCurrent ? '当前对话正在使用此连接' : '选择模型后应用此连接'),
-          scoped && !entry ? h('p', { key: 'pending', role: 'status', className: 'ah-picker-live' }, '正在读取此连接的模型…')
+          h('p', { key: 'hint', className: 'ah-picker-note' }, isCurrentConnection(target) ? '当前对话正在使用此连接' : '选择模型后应用此连接'),
+          target.provider === 'pi' && !entry ? h('p', { key: 'pending', role: 'status', className: 'ah-picker-live' }, '正在读取此连接的模型…')
             : entry?.ok === false ? h('div', { key: 'error', className: 'ah-picker-live' },
               h('span', { role: 'alert' }, entry.error || '无法读取此连接的模型。'),
-              h('button', { type: 'button', className: 'ah-link-btn', onClick: () => setPreviewRevision(value => value + 1) }, '重试'))
+              h('button', { type: 'button', className: 'ah-link-btn', onClick: () => setConnectionCatalogs(previous => {
+                const next = new Map(previous);
+                next.delete(previewKey(target));
+                return next;
+              }) }, '重试'))
               : !models.length ? h('p', { key: 'empty', className: 'ah-picker-note' }, '此连接暂无可选模型。') : null,
-          ...models.map(model => {
-            const chosen = connectionCurrent && current.model === model.id;
-            return optionRow({
-              key: model.id, optionKey: (target.id ?? 'default') + ':' + model.id, optionCurrent: chosen,
-              type: 'button', className: 'ah-picker-model' + (chosen ? ' is-active' : ''), disabled: seatBusy,
-              title: model.id,
-              onClick: () => void selectConversation({ provider, model: model.id, connectionId: target.id }, {
-                conversation: true, provider, model: model.id, modelName: model.name, effort: null, connectionId: target.id,
-              }),
-            }, h('span', { className: 'ah-picker-glyph', 'aria-hidden': true }, pickerSymbols.model),
-            h('span', { className: 'ah-picker-model-main' }, h('span', { className: 'ah-picker-model-name' }, model.name || model.id)),
-            chosen ? h('span', { className: 'ah-picker-model-check' }, icons.check) : null);
-          }),
+          ...models.map(model => connectionModelRow(target, model)),
         ];
       };
-      const connectionMatches = q ? namedConnections.filter(row => row.name.toLowerCase().includes(q)) : [];
+      const searchPiFailed = q && wantedPi.some(target => previewEntry(target)?.ok === false);
       const panel = q.length > 0
-        ? [...connectionMatches.map(row => optionRow({
-          key: 'connection:' + row.id, optionKey: 'connection:' + row.id, type: 'button', className: 'ah-picker-model',
-          onClick: () => showStop('connection:' + row.id, true),
-        }, h('span', { className: 'ah-picker-glyph', 'aria-hidden': true }, pickerSymbols.model),
-        h('span', { className: 'ah-picker-model-main' }, row.name))), ...searchPanel()]
+        ? [searchPanel(),
+          searchingPi ? h('p', { key: 'pending', role: 'status', className: 'ah-picker-live' }, '正在读取 Pi 连接的模型…') : null,
+          searchPiFailed ? h('p', { key: 'failure', role: 'status', className: 'ah-picker-note' }, '部分 Pi 连接的目录读取失败，可从左栏打开对应连接重试。') : null]
         : side === 'conversation' && directory
           ? conversationPanel()
           : side === 'teams'
