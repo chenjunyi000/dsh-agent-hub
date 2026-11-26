@@ -45,7 +45,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { reserveKiloStartup } from './kilo-startup.js';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
-import { acpPromptCommands, isCopilotPermissionCommand, slashCommandNames } from './slash-catalog.js';
+import { acpPromptCommands, isAcpPermissionCommand, isAcpReadOnlyDiagnostic, slashCommandNames } from './slash-catalog.js';
 import { ACP_LAUNCH, deepseekResumeId, deepseekSavedSession } from './acp-harnesses.js';
 
 /** `Protocol::initial`: ACP v1, and no client capability at all, so the agent runs its own tools. */
@@ -1413,11 +1413,11 @@ export function startAcpTurn(options = {}) {
   const usePlanPrefix = () => protocol.mode === 'plan' && (PLAN_PREFIX_HARNESSES.includes(harness) || protocol.planFallback);
 
   /** `providers.rs::prompt_content`: the screenshots first, then the text, with the plan prefix where plan mode is enforced here. */
-  function promptContent(body = typeof options.prompt === 'string' ? options.prompt : '') {
+  function promptContent(body = typeof options.prompt === 'string' ? options.prompt : '', nativeDiagnostic = false) {
     // Only the opening request owns these attachments (providers.rs::prompt_content).
     const content = images.splice(0);
     let text = body;
-    if (usePlanPrefix() && text.trim() !== '') {
+    if (usePlanPrefix() && !nativeDiagnostic && text.trim() !== '') {
       text = `${READ_ONLY_PLAN_PREFIX}\n\n${text}`;
     }
     if (text.trim() !== '') content.push({ type: 'text', text });
@@ -1430,10 +1430,13 @@ export function startAcpTurn(options = {}) {
    * agent cancelled it.
    */
   async function prompt() {
-    if (options.slashName && usePlanPrefix()) throw new Error('当前框架的只读模式依赖提示前缀。请在支持原生只读模式的会话中执行斜杠命令。');
-    if (options.slashName && state.slashCatalog && !state.slashCatalog.some(row => row.name === options.slashName)) {
+    const advertised = state.slashCatalog?.some(row => row.name === options.slashName);
+    if (options.slashName && advertised === false) {
       throw new Error(`当前会话不再提供 /${options.slashName}，请重新选择命令。`);
     }
+    let nativeDiagnostic = advertised === true && images.length === 0 && isAcpReadOnlyDiagnostic(harness, options.slashName)
+      && typeof options.prompt === 'string' && options.prompt.trim() === `/${options.slashName}`;
+    if (options.slashName && usePlanPrefix() && !nativeDiagnostic) throw new Error('当前框架的只读模式依赖提示前缀。请在支持原生只读模式的会话中执行斜杠命令。');
     // `acp_startup_status` is `Protocol::acp`'s: Kimi's path shows no stage line. There, a fallback mode's note replaces "Waiting for response".
     if (!kimi) status(protocol.modeNote ?? 'Waiting for response');
     protocol.modeNote = null;
@@ -1441,8 +1444,9 @@ export function startAcpTurn(options = {}) {
     clearTimeout(startupTimer);
     let body = typeof options.prompt === 'string' ? options.prompt : '';
     for (;;) {
-      if (harness === 'github-copilot' && isCopilotPermissionCommand(body)) throw new Error('请在桌面权限控件中修改 Copilot 会话权限。');
-      const result = await send('session/prompt', { sessionId: protocol.sessionId, prompt: promptContent(body) }, 'session/prompt');
+      if (isAcpPermissionCommand(harness, body)) throw new Error('请在桌面权限控件中修改会话权限。');
+      const result = await send('session/prompt', { sessionId: protocol.sessionId, prompt: promptContent(body, nativeDiagnostic) }, 'session/prompt');
+      nativeDiagnostic = false;
       if (grok) {
         const total = count(isRecord(result) ? result._meta?.totalTokens : null);
         if (total !== null) contextUsage(protocol, total, grokContextWindow());
@@ -1466,8 +1470,8 @@ export function startAcpTurn(options = {}) {
       return { ok: false, error: 'The turn is over; the message stays queued.' };
     }
     if (body === '' || Buffer.byteLength(body, 'utf8') > STEER_LIMIT) return { ok: false, error: 'Write a steering message under 16 MiB.' };
-    if (harness === 'github-copilot' && isCopilotPermissionCommand(body)) {
-      return { ok: false, error: '请在桌面权限控件中修改 Copilot 会话权限。' };
+    if (isAcpPermissionCommand(harness, body)) {
+      return { ok: false, error: '请在桌面权限控件中修改会话权限。' };
     }
     if (steers.held.length + steers.live.length >= MAX_STEERS) {
       return { ok: false, error: 'Too many steering messages are waiting; the message stays queued.' };

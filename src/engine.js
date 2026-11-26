@@ -56,7 +56,7 @@
  * steered: DSH runs it as a turn of its own.
  */
 import { TOKEN_SAVER_NOTICE_KIND } from './token-saver.js';
-import { isClaudeLocalSlash, isCopilotPermissionCommand } from './slash-catalog.js';
+import { isAcpPermissionCommand, isClaudeLocalSlash } from './slash-catalog.js';
 import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import os from 'node:os';
@@ -149,7 +149,7 @@ const MAX_SESSIONS = 200;
 const MAX_USAGE_SESSIONS = 1_000;
 const MAX_USAGE_LINKS = 32;
 const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'github-copilot', 'antigravity']);
+const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'github-copilot', 'antigravity', 'grok', 'hermes']);
 
 /** Bounds on what a tool card and a context transcript carry into the session log. */
 const MAX_TOOL_FIELD_CHARS = 32 * 1024;
@@ -1786,15 +1786,18 @@ export function createEngine({
     const slashInvocation = nativePromptHarness && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
     const slashCwd = slashInvocation ? sessionCwd(sessionId) : null;
     if (slashInvocation) {
-      if (harness === 'github-copilot' && isCopilotPermissionCommand(commandText)) {
-        yield* turn.finish({ kind: 'error', failure: failureOf('请在桌面权限控件中修改 Copilot 会话权限。', 'AGENT_HUB_ENGINE_COMMAND') });
+      if (isAcpPermissionCommand(harness, commandText)) {
+        yield* turn.finish({ kind: 'error', failure: failureOf(`请在桌面权限控件中修改 ${name} 会话权限。`, 'AGENT_HUB_ENGINE_COMMAND') });
         return;
       }
       if (scopedClaude && isClaudeLocalSlash(slashInvocation[1])) {
         yield* turn.finish({ kind: 'error', failure: failureOf('此命令由桌面控件或 Claude Code 终端处理。可在 / 菜单中选择当前会话支持的命令。', 'AGENT_HUB_ENGINE_COMMAND') });
         return;
       }
-      const entries = await Promise.resolve().then(() => readSlashPromptCatalog(harness, slashCwd, connection)).catch(() => null);
+      const cached = acpSlash ? slashCompletionCatalogs.get(sessionId) : null;
+      const entries = await Promise.resolve().then(() => cached?.expires > Date.now()
+        && cached.key === slashCatalogKey(sessionId, harness, slashCwd)
+        ? cached.pending : readSlashPromptCatalog(harness, slashCwd, connection)).catch(() => null);
       const command = entries?.find(row => row.name === slashInvocation[1]);
       if (command) {
         if (recovering || (input.needsTranscript && input.transcript)) {
@@ -2438,6 +2441,14 @@ export function createEngine({
     return models.readPiCommands?.(harness, options);
   }
 
+  function slashCatalogKey(sessionId, harness, cwd) {
+    const connection = connections?.find(sessionId, harness);
+    const executable = store.getSection?.('harnessSettings')?.executablePaths?.[harness];
+    return createHash('sha256').update(JSON.stringify([
+      harness, cwd, connection?.id, connection?.revision, connections?.contextEpoch?.(sessionId), executable, harnessEnvironment(harness).env,
+    ])).digest('hex');
+  }
+
   async function slashCompletions(sessionId, onlyHarness = null) {
     checkConnectionSession(sessionId);
     const agent = hostAgent(sessionId);
@@ -2447,14 +2458,7 @@ export function createEngine({
     if (!agent?.session || (!['codex', 'pi', 'omp', 'claude', 'glm', 'mimo', 'deepseek', 'muse'].includes(harness) && !ACP_SLASH_HARNESSES.has(harness))
       || (onlyHarness && onlyHarness !== harness) || typeof registry?.list !== 'function') return empty;
     const cwd = sessionCwd(sessionId);
-    const fingerprint = () => {
-      const connection = connections?.find(sessionId, harness);
-      const executable = store.getSection?.('harnessSettings')?.executablePaths?.[harness];
-      return createHash('sha256').update(JSON.stringify([
-        harness, cwd, connection?.id, connection?.revision, connections?.contextEpoch?.(sessionId), executable, harnessEnvironment(harness).env,
-      ])).digest('hex');
-    };
-    const key = fingerprint();
+    const key = slashCatalogKey(sessionId, harness, cwd);
     let cached = slashCompletionCatalogs.get(sessionId);
     if (cached?.key !== key || cached.expires <= Date.now()) {
       const connection = connections?.launch(connections.find(sessionId, harness));
@@ -2472,7 +2476,7 @@ export function createEngine({
     const [catalog, hostCatalog] = await Promise.all([cached.pending, hostSkillDirectory]);
     if (cached.expires === Infinity) cached.expires = Date.now() + (catalog ? 30_000 : 2_000);
     if (hostAgent(sessionId) !== agent || engineHarnessOf(selectedModel(agent)?.provider) !== harness
-      || cwd !== sessionCwd(sessionId) || key !== fingerprint() || slashCompletionCatalogs.get(sessionId) !== cached) return empty;
+      || cwd !== sessionCwd(sessionId) || key !== slashCatalogKey(sessionId, harness, cwd) || slashCompletionCatalogs.get(sessionId) !== cached) return empty;
     checkConnectionSession(sessionId);
     const reserved = new Set(registry.list(agent).map(row => row.name.toLowerCase()));
     for (const skill of hostCatalog?.skills ?? []) reserved.add(skill.name.toLowerCase());

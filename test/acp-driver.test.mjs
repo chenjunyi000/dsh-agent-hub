@@ -1532,3 +1532,27 @@ test('Copilot cannot change the selected access mode through typed slash control
   assert.ok(!agent.written.some(frame => frame.method === 'session/prompt'));
   assert.ok(agent.written.some(frame => frame.method === 'session/set_config_option' && frame.params.value === 'off'));
 });
+
+test('an exact advertised Hermes diagnostic works in read-only while other prompts keep the plan guard', async () => {
+  const run = async (prompt, advertise) => {
+    const agent = fakeAgent(cooperative({
+      session: { sessionId: 'remote', modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } },
+      script(frame, peer) {
+        if (advertise && frame.method === 'session/new') peer.say(update('remote', {
+          sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'context' }],
+        }));
+        return false;
+      },
+    }));
+    const { end } = await collect(turn(agent, { harness: 'hermes', sandbox: 'read-only', prompt, slashName: 'context' }));
+    return { result: end.result, calls: agent.written.filter(frame => frame.method === 'session/prompt') };
+  };
+  const local = await run('/context', true);
+  assert.equal(local.result.ok, true);
+  assert.deepEqual(local.calls[0].params.prompt, [{ type: 'text', text: '/context' }]);
+  for (const [prompt, advertise] of [['/context', false], ['/context extra', true]]) {
+    const blocked = await run(prompt, advertise);
+    assert.match(blocked.result.error, /提示前缀/);
+    assert.deepEqual(blocked.calls, []);
+  }
+});

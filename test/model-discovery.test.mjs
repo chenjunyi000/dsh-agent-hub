@@ -1333,6 +1333,17 @@ test('Copilot only suggests ACP skills and verified controls, while Antigravity 
   assert.equal(agy.find(row => row.name === 'project-brief').maintenance, undefined);
 });
 
+test('Grok skill metadata and Hermes verified diagnostics shape their ACP completion menus', () => {
+  const grok = acpPromptCommands([
+    { name: 'context' }, { name: 'always-approve' }, { name: 'workflow' }, { name: 'session-info' },
+    { name: 'project-skill', _meta: { path: '/private/path', bareName: 'project-skill', qualifiedName: 'project:project-skill' }, aliases: ['always-approve'] },
+  ], [], 'grok');
+  assert.deepEqual(grok.map(row => [row.name, row.skill]), [['context', false], ['session-info', false], ['project-skill', true]]);
+  assert.doesNotMatch(JSON.stringify(grok), /private\/path/);
+  assert.deepEqual(acpPromptCommands(['context', 'model', 'steer', 'compress', 'reset', 'version', 'usage', 'status'], [], 'hermes').map(row => row.name),
+    ['context', 'compress', 'version', 'usage', 'status']);
+});
+
 for (const [harness, binary, prefix] of [
   ['hermes', 'hermes.exe', ['acp']], ['hermes', 'hermes-acp.exe', []],
   ['antigravity', 'agy.exe', ['acp']], ['antigravity', 'agy.mjs', ['acp']], ['antigravity', 'agy_acp_server.exe', []],

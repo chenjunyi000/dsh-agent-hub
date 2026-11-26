@@ -76,11 +76,19 @@ const ACP_DESKTOP_COMMANDS = new Set([
 ]);
 const COPILOT_ACP_COMMANDS = new Set(['compact', 'context', 'usage']);
 const COPILOT_PERMISSION_COMMANDS = new Set(['allow-all', 'permissions', 'autopilot', 'add-dir', 'sandbox', 'reset-allowed-tools']);
+const GROK_ACP_COMMANDS = new Set(['compact', 'context', 'session-info']);
+const HERMES_LOCAL_COMMANDS = new Set(['help', 'tools', 'context', 'usage', 'status', 'version']);
 const ACP_MAINTENANCE = new Set(['compact', 'status', 'context', 'usage', 'cost', 'mcp', 'tasks', 'help']);
 
-export function isCopilotPermissionCommand(text) {
+export function isAcpPermissionCommand(harness, text) {
+  if (harness !== 'github-copilot' && harness !== 'grok') return false;
   const command = /^\s*\/([^\s]+)(?=\s|$)/u.exec(text)?.[1];
-  return COPILOT_PERMISSION_COMMANDS.has(command?.toLowerCase());
+  return harness === 'grok' ? command?.toLowerCase() === 'always-approve' : COPILOT_PERMISSION_COMMANDS.has(command?.toLowerCase());
+}
+
+export function isAcpReadOnlyDiagnostic(harness, name) {
+  if (harness === 'hermes') return HERMES_LOCAL_COMMANDS.has(name);
+  return harness === 'grok' && (name === 'context' || name === 'session-info');
 }
 
 /** Commands that can be dispatched from a conversation through the ACP prompt. */
@@ -94,13 +102,16 @@ export function acpPromptCommands(entries, hidden, harness) {
     // Copilot's catalogue also lists desktop/terminal actions with side effects.
     const copilotSkill = harness === 'github-copilot' && entry?.input?.hint === 'instructions for the skill';
     if (harness === 'github-copilot' && !copilotSkill && !COPILOT_ACP_COMMANDS.has(primaryName)) continue;
+    const grokSkill = harness === 'grok' && validSlashName(entry?._meta?.bareName) && validSlashName(entry?._meta?.qualifiedName);
+    if (harness === 'grok' && !grokSkill && !GROK_ACP_COMMANDS.has(primaryName)) continue;
+    if (harness === 'hermes' && !HERMES_LOCAL_COMMANDS.has(primaryName) && primaryName !== 'compress') continue;
     const description = typeof entry.description === 'string'
       ? entry.description.replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '').trim().slice(0, 600) : '';
     for (const spelling of slashCommandNames([entry], hidden)) {
       const name = spelling.slice(1);
       if (!ACP_DESKTOP_COMMANDS.has(name) && !hidden?.includes(name) && !commands.has(name) && commands.size < 512
-        && (harness !== 'github-copilot' || !COPILOT_PERMISSION_COMMANDS.has(name.toLowerCase()))) {
-        commands.set(name, { name, description, skill: copilotSkill || name.startsWith('skill:'),
+        && !isAcpPermissionCommand(harness, spelling)) {
+        commands.set(name, { name, description, skill: copilotSkill || grokSkill || name.startsWith('skill:'),
           ...(harness === 'antigravity' && (ACP_MAINTENANCE.has(primaryName) || ACP_MAINTENANCE.has(name)) ? { maintenance: true } : {}) });
       }
     }

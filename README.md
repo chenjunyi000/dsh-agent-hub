@@ -35,6 +35,7 @@ PandaCode 风格的 **CLI 智能体中枢**，把 PandaCode 的设置页、Team 
 - DeepSeek 会话也支持 `/` 技能补全，按项目目录与当前连接的 `DSH_HOME`、`DSH_AGENTS_HOME` 查找。发送后由 DeepSeek 原生展开技能，团队说明和只读前缀可同行送达。
 - Muse Code 会话的 `/` 菜单读取当前项目和连接的原生技能，支持 Tab 补全以及带图发送。带前文切换连接时，先发一条普通消息恢复上下文，再执行技能。
 - GitHub Copilot CLI 的 `/` 菜单支持项目技能与原生用量查询，权限由桌面控件管理。Antigravity 的项目技能可随 PNG 一起发送。两家都可用 Tab 补全草稿。
+- Grok Build 的 `/` 菜单支持项目技能和会话诊断。Hermes Agent 支持原生帮助、工具列表、上下文、用量、状态与压缩命令。两家的斜杠命令需要和附件分开发送。
 - 模型选择器固定「当前对话」「最近使用」「团队」，CLI 框架列表单独滚动。命名团队选用 Pi 时，主导模型按当前会话所分配的 Pi 连接验证。
 - 在「设置 → 智能体 → 提供方 → CLI 程序与环境变量 → Antigravity」点「检查连接」，可区分程序缺失、启动失败、需要登录、会话建立失败和就绪。
 - 从会话标题栏点「导出会话」，或输入 `/export-md [文件名]`，预览后复制或保存 Markdown。文件名是可选的保存建议。文件保留标题和已保存的用户、智能体正文，附件只保留占位提示，单份上限 8 MiB。
@@ -545,7 +546,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1646 项，1643 通过，0 失败，3 跳过（79 个测试文件）
+npm test          # 2026-11-27 本机实测：1648 项，1645 通过，0 失败，3 跳过（79 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -668,7 +669,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1646 项，1643 通过，0 失败，3 跳过**（79 个测试文件，2026-11-27 本机实测）
+- `npm test` **1648 项，1645 通过，0 失败，3 跳过**（79 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 
