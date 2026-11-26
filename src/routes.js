@@ -484,7 +484,7 @@ export function createRouteHandler({
       if (pathname === '/session-export') {
         if (method !== 'GET') return methodNotAllowed(method);
         if (!sessionExport) return missing('conversation export', false);
-        return result(200, { ok: true, ...await sessionExport.exportSession(query.get('sessionId')) });
+        return result(200, { ok: true, ...await sessionExport.exportSession(query.get('sessionId'), undefined, query.get('filename')) });
       }
       if (pathname === '/thread-find') {
         if (method !== 'POST') return methodNotAllowed(method);

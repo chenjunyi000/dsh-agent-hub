@@ -569,6 +569,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   ctx.inject(['commands'], (commandCtx) => {
     if (typeof commandCtx.commands?.register === 'function') {
       commandCtx.effect(() => commandCtx.commands.register(btw.command), 'agent-hub: /btw');
+      commandCtx.effect(() => commandCtx.commands.register(sessionExport.command), 'agent-hub: /export-md');
       commandCtx.effect(() => commandCtx.commands.register(recipeCommand(stateDir, ctx, engine)), 'agent-hub: /recipes');
     }
   });

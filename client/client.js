@@ -9938,25 +9938,55 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
 
     const exportGlyph = icon(h('path', { d: 'M9.5 2H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5L9.5 2v3.5H13M8 6.5v5m-2-2 2 2 2-2' }));
 
+    const exportActions = new Set();
+    const exportSuccessText = '导出预览已准备。';
+    const exportFilenameText = exportSuccessText + '建议文件名：';
+
+    function onExportCommandExecuted(sessionId, name, result) {
+      if (name !== 'export-md' || result?.kind !== 'success' || typeof result.text !== 'string') return;
+      if (result.text !== exportSuccessText && !result.text.startsWith(exportFilenameText)) return;
+      const filename = result.text.startsWith(exportFilenameText) ? result.text.slice(exportFilenameText.length) : null;
+      const scoped = [...exportActions].filter(action => action.sessionId === sessionId);
+      const action = scoped.find(candidate => candidate.visible()) ?? (scoped.length === 1 ? scoped[0] : null);
+      action?.show(filename);
+    }
+
     function SessionExportAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [preview, setPreview] = useState(null);
       const [error, setError] = useState('');
       const [feedback, setFeedback] = useState('');
       const [reload, setReload] = useState(0);
+      const [filename, setFilename] = useState(null);
       const trigger = useRef(null);
+      useEffect(() => {
+        if (!sessionId) return undefined;
+        const action = { sessionId, show, visible: () => Boolean(trigger.current?.getClientRects().length) };
+        exportActions.add(action);
+        return () => exportActions.delete(action);
+      }, [sessionId]);
       useEffect(() => {
         if (!open || !sessionId) return undefined;
         const request = new AbortController();
         setPreview(null);
         setError('');
-        void api('/session-export?sessionId=' + encodeURIComponent(sessionId), { signal: request.signal }).then(result => {
+        const query = '?sessionId=' + encodeURIComponent(sessionId) + (filename ? '&filename=' + encodeURIComponent(filename) : '');
+        void api('/session-export' + query, { signal: request.signal }).then(result => {
           if (!request.signal.aborted) setPreview(result);
         }).catch(failure => {
           if (!request.signal.aborted) setError(messageOf(failure));
         });
         return () => request.abort();
-      }, [open, sessionId, reload]);
+      }, [open, sessionId, filename, reload]);
+
+      function show(suggestedFilename = null) {
+        setPreview(null);
+        setError('');
+        setFeedback('');
+        setFilename(suggestedFilename);
+        setOpen(true);
+        setReload(value => value + 1);
+      }
 
       function close() {
         setOpen(false);
@@ -9995,7 +10025,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       return h(React.Fragment, null,
         h('button', { ref: trigger, type: 'button', className: 'ah-root ah-trigger ah-tool-trigger',
           title: '导出会话', 'aria-label': '导出会话', 'aria-expanded': open,
-          onClick: () => { if (open) close(); else setOpen(true); },
+          onClick: () => { if (open) close(); else show(); },
         }, exportGlyph, h('span', { className: 'ah-tool-label' }, '导出')),
         open ? h('section', { className: 'ah-root ah-pop ah-btw ah-export', role: 'region', 'aria-label': '导出会话',
           onKeyDown: event => {
@@ -10013,7 +10043,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
             !preview ? h('p', { className: 'ah-export-meta', role: 'status' }, '正在准备 Markdown…') :
               h(React.Fragment, null,
                 h('p', { className: 'ah-export-meta' }, preview.filename, ' · ', preview.messages, ' 条消息'),
-                h('textarea', { className: 'ah-export-preview', 'aria-label': '会话 Markdown', readOnly: true, spellCheck: false, value: preview.markdown }),
+                h('textarea', { className: 'ah-export-preview', 'aria-label': '会话 Markdown', autoFocus: true, readOnly: true, spellCheck: false, value: preview.markdown }),
                 h('div', { className: 'ah-btw-actions' },
                   h('button', { type: 'button', className: 'ah-btn', onClick: copy }, '复制 Markdown'),
                   h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: save }, '保存 Markdown')),
@@ -10897,6 +10927,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
 
     function apply(ctx) {
       installStyle();
+      ctx.on?.('command/executed', onExportCommandExecuted);
       ctx.inject?.(['shortcuts', 'sessions', 'layout'], scope => {
         const key = { code: 'KeyF', modifiers: ['primary'] };
         if (typeof scope.shortcuts?.register !== 'function') return;

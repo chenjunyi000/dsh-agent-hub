@@ -4,6 +4,8 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_TITLE_LENGTH = 200;
 const MAX_FILENAME_BYTES = 160;
 const FALLBACK_TITLE = '会话';
+const OPEN_PREVIEW = '导出预览已准备。';
+const SUGGEST_FILENAME = '建议文件名：';
 const invalid = message => Object.assign(new Error(message), { code: 'AGENT_HUB_INVALID' });
 const missing = () => Object.assign(new Error('找不到该会话。'), { code: 'AGENT_HUB_NOT_FOUND' });
 
@@ -31,6 +33,21 @@ function filenameFor(title) {
   return basename + '.md';
 }
 
+function suggestedFilename(value) {
+  if (value == null) return null;
+  if (typeof value !== 'string') throw invalid('请输入 Markdown 或文本文件名。');
+  const input = value.trim();
+  if (!input) return null;
+  const name = input.startsWith('"') && input.endsWith('"') && input.length > 2 ? input.slice(1, -1).trim() : input;
+  const extension = /\.[^. ]+$/.exec(name)?.[0];
+  if (!name || /^[.]|[. ]$|[\p{Cc}<>:"/\\|?*\u202a-\u202e\u2066-\u2069]/u.test(name) ||
+      /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name) ||
+      Buffer.byteLength(name) > MAX_FILENAME_BYTES || extension && !/^\.(?:md|txt)$/i.test(extension)) {
+    throw invalid('请输入文件名，扩展名可用 .md 或 .txt。请选择保存文档的位置。');
+  }
+  return extension ? name : name + '.md';
+}
+
 function visibleMessage(event) {
   const message = event.type === 'user/message' ? event.data : event.data?.message;
   if (!Array.isArray(message?.content)) return null;
@@ -54,9 +71,13 @@ function visibleMessage(event) {
 }
 
 export function createSessionExport({ ctx }) {
-  async function exportSession(sessionId, signal) {
+  function checkSessionScope(sessionId) {
     if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)) throw invalid('请选择一个会话。');
     if (ctx.get?.('remoteAccess')?.allows?.({ kind: 'session', id: sessionId }) === false) throw missing();
+  }
+  async function exportSession(sessionId, signal, name) {
+    checkSessionScope(sessionId);
+    const suggested = suggestedFilename(name);
     const controller = ctx.get?.('sessionController');
     if (typeof controller?.inspect !== 'function') throw invalid('当前宿主无法读取会话。');
 
@@ -83,8 +104,20 @@ export function createSessionExport({ ctx }) {
       if (size > MAX_BYTES) throw invalid('会话超过 8 MiB 导出上限。');
       lines.push(section);
     }
-    return { filename: filenameFor(title), markdown: lines.join(''), messages: lines.length - 1 };
+    return { filename: suggested ?? filenameFor(title), markdown: lines.join(''), messages: lines.length - 1 };
   }
 
-  return { exportSession };
+  const command = {
+    name: 'export-md', description: '预览并导出当前会话 Markdown', input: { hint: '可选文件名，如 会话.md' }, recordInput: false,
+    handler({ agent, rawInput }) {
+      try {
+        checkSessionScope(agent?.id);
+        const filename = suggestedFilename(rawInput);
+        return { kind: 'success', text: OPEN_PREVIEW + (filename ? SUGGEST_FILENAME + filename : '') };
+      } catch (error) {
+        return { kind: 'error', text: error.message };
+      }
+    },
+  };
+  return { exportSession, command };
 }

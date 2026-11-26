@@ -1196,7 +1196,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { SessionExportAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -5815,6 +5815,28 @@ test('usage breakdown respects local date ranges and keeps model totals separate
   set('智能体框架', 'claude');
   assert.match(tableText(dateLabel), /2026-11-27 100 10 110/);
   assert.equal(calls.length, 1);
+});
+
+test('only a successful export command opens the preview for its own conversation', () => {
+  const runtime = hookRuntime();
+  const { probe, api, calls } = probeClient(runtime.hooks);
+  const events = new Map();
+  api.apply({ on: (name, listener) => events.set(name, listener) });
+  runtime.mount(probe.SessionExportAction, { sessionId: 'main' });
+  const read = () => walkTree(runtime.tree, runtime.run).nodes.find(([tag, props]) =>
+    tag === 'button' && props?.['aria-label'] === '导出会话')[1]['aria-expanded'];
+  const command = events.get('command/executed');
+  const success = { kind: 'success', text: '导出预览已准备。建议文件名：项目摘要.md' };
+  assert.equal(read(), false);
+  command('other', 'export-md', success);
+  command('main', 'search', success);
+  command('main', 'export', success);
+  command('main', 'export-md', { kind: 'error', text: success.text });
+  command('main', 'export-md', { kind: 'success', text: '无关结果' });
+  assert.equal(read(), false);
+  command('main', 'export-md', success);
+  assert.equal(read(), true);
+  assert.equal(calls.length, 0, 'the event only schedules the scoped preview');
 });
 
 test('conversation search scopes requests, ignores stale results and appends more matches', async () => {

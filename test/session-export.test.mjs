@@ -73,3 +73,23 @@ test('filenames remain safe and the byte cap includes Markdown separators and mu
   const oversized = fixture([user([text(payload + 'x')])]);
   await assert.rejects(oversized.exportSession('one'), { code: 'AGENT_HUB_INVALID', message: /8 MiB/ });
 });
+
+test('export command only proposes a safe filename and leaves the document unopened until requested', async () => {
+  const { command, exportSession, requests } = fixture([user([text('my message')])]);
+  const run = (rawInput, id = 'one') => command.handler({ agent: { id }, rawInput });
+  assert.equal(command.name, 'export-md');
+  assert.equal(command.recordInput, false);
+  assert.deepEqual(run(''), { kind: 'success', text: '导出预览已准备。' });
+  assert.deepEqual(run('"项目 摘要"'), { kind: 'success', text: '导出预览已准备。建议文件名：项目 摘要.md' });
+  assert.deepEqual(run('记录.txt'), { kind: 'success', text: '导出预览已准备。建议文件名：记录.txt' });
+  for (const name of ['../escape.md', 'C:\\root\\escape.md', 'CON.txt', '.secret', 'report.html', '行\n末.md', '"   "']) {
+    assert.equal(run(name).kind, 'error', name);
+  }
+  assert.equal(run('ok.md', 'other').kind, 'error');
+  assert.equal(requests.length, 0);
+  await assert.rejects(exportSession('one', undefined, '../escape.md'), { code: 'AGENT_HUB_INVALID' });
+  assert.equal(requests.length, 0);
+  assert.deepEqual(await exportSession('one', undefined, '记录.txt'), {
+    filename: '记录.txt', markdown: '# 会话\n\n## user\n\nmy message\n\n', messages: 1,
+  });
+});
