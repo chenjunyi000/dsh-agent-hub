@@ -135,6 +135,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
     'conversation.session.header.utilities',
     'conversation.session.header.utilities',
     'conversation.session.header.utilities',
+    'conversation.session.header.utilities',
     'settings.section',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
@@ -796,7 +797,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 8, 'eight slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 9, 'nine slot registrations through the official slots');
   assert.equal(apply.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
 });
 
@@ -1200,7 +1201,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { CodexAccountQuota, TurnChangesAction, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { MoodboardsAction, CodexAccountQuota, TurnChangesAction, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -1234,6 +1235,7 @@ function probeClient(react, { respond } = {}) {
       // `respond(url, init)` lets a test answer one route (the subagent roster);
       // every other call keeps the empty success every test already expects.
       const body = respond?.(String(url), init) ?? '{"ok":true}';
+      if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'status')) return body;
       return { ok: true, status: 200, text: async () => body };
     },
     setInterval: () => 0,
@@ -3287,7 +3289,7 @@ test('p7 live: a catalog whose latest read failed keeps its rows on screen, out 
   const text = view.texts.join(' | ');
   assert.ok(text.includes('读取失败：Codex model discovery timed out'), 'the cached reason is shown');
   assert.match(text, /以下为 \d\d:\d\d 的结果/, 'and when the kept list was read');
-  assert.ok(view.nodes.some((node) => classesOfNode(node).includes('ah-link-btn') && node[2] === '重试'), 'the button is 重试');
+  assert.ok(view.nodes.some((node) => classesOfNode(node).includes('ah-link-btn') && node.includes('重试')), 'the button is 重试');
   const rows = view.nodes.filter((node) => classesOfNode(node).includes('ah-picker-model'));
   assert.equal(rows.length, 3);
   assert.ok(rows.every((node) => node[1].disabled === true), 'a failed catalog is out of reach (model-picker.ts: unavailable)');
@@ -3576,6 +3578,8 @@ test('p15 model seat: the directory snapshot normalizes into the host order, nam
 
 test('p15 model seat: the anchored panel takes the room above its trigger (model-picker.ts position)', () => {
   const { probe } = probeClient(fakeReact());
+  assert.deepEqual(plain(probe.pickerPlacement({ left: 900, top: 700 }, 1280, 800, 350)),
+    { width: 592, height: 350, left: 676, top: 342 }, 'a short CLI catalog remains attached to the trigger');
   // A trigger low in a wide window: 592x500, its bottom one gap above the trigger, its left edge clamped.
   assert.deepEqual(plain(probe.pickerPlacement({ left: 900, top: 700 }, 1280, 800)), { width: 592, height: 500, left: 676, top: 192 });
   // A trigger near the top-left corner: clamped to the 12px viewport padding.
@@ -3944,6 +3948,47 @@ test('the session picker uses named Pi models on both tabs and keeps global mode
   }
 });
 
+test('Pi picker on older hosts refreshes the default CLI and verifies the connection again on selection', async () => {
+  const data = pickerFixture();
+  data.agents.push({ ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' });
+  data.models.agents.pi = { ok: true, models: [{ id: 'stale', name: 'Old global entry' }] };
+  const missing = status => ({ ok: false, status, text: async () => JSON.stringify({ ok: false, error: { message: 'unknown route /models/session' } }) });
+  for (const mode of ['default', 'named', 'unknown', 'reassigned', 'server-error', 'other-404']) {
+    let connections = 0;
+    const seat = seatClient(hookRuntime(), { face: { sessionId: 'session' }, answer: url => {
+      if (url.endsWith('/overview')) return JSON.stringify(data);
+      if (url.includes('/models/session?')) return mode === 'other-404'
+        ? { ok: false, status: 404, text: async () => '{"ok":false,"error":{"message":"unknown session"}}' }
+        : missing(mode === 'server-error' ? 500 : 404);
+      if (url.endsWith('/connections')) {
+        ++connections;
+        if (mode === 'unknown') return '{"ok":true}';
+        const assigned = mode === 'named' || (mode === 'reassigned' && connections > 2);
+        return JSON.stringify({ ok: true, tasks: assigned ? { session: 'c' } : {}, connections: [{ id: 'c', provider: 'pi' }] });
+      }
+      if (url.endsWith('/models/discover')) return JSON.stringify({ ok: true, result: { ok: true, models: [{ id: 'local', name: 'Fresh local Pi' }, { id: 'anthropic/relay', name: 'Unverified Anthropic' }, { id: 'proxy/claude', name: 'Configured proxy Claude' }] } });
+    } });
+    let view = await seat.open();
+    seat.byClass(view, 'ah-picker-harness').find(node => node[1]['data-stop'] === 'pi')[1].onClick();
+    view = seat.snapshotOf();
+    const useLocal = ['default', 'reassigned'].includes(mode);
+    const discovered = seat.calls.filter(call => call.url.endsWith('/models/discover'));
+    assert.equal(discovered.length, Number(useLocal), mode);
+    assert.equal(view.texts.includes('Old global entry'), false, mode);
+    assert.equal(view.texts.includes('Fresh local Pi'), useLocal, mode);
+    assert.equal(view.texts.includes('Unverified Anthropic'), false, mode);
+    assert.equal(view.texts.includes('Configured proxy Claude'), useLocal, mode);
+    if (useLocal) {
+      assert.ok(view.texts.some(line => line.includes('旧版宿主无法核验 Anthropic')));
+      assert.deepEqual(JSON.parse(discovered[0].init.body), { agent_id: 'pi', force: true });
+      seat.byClass(view, 'ah-picker-model').find(node => node[1]['data-option-key'] === 'pi:local')[1].onClick();
+      await flushAsync();
+      assert.equal(seat.selections.length, mode === 'default' ? 1 : 0, mode);
+      assert.equal(seat.calls.some(call => call.url.endsWith('/models/session') && call.init.method === 'PUT'), false);
+    }
+  }
+});
+
 test('p7 picker: a query that is no listed model becomes a custom id row, except for a harness that takes only advertised ids', async () => {
   const runtime = hookRuntime();
   const { probe, window: pickerWindow } = probeClient(runtime.hooks);
@@ -4137,7 +4182,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   // told their session: the team dialog shows and changes that conversation.
   assert.deepEqual(
     taken.registered.map((entry) => entry.options.name).filter((name) => name !== 'conversation.input.model'),
-    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
+    ['settings.section', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.session.header.utilities', 'conversation.input.right', 'conversation.input.dock'],
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
@@ -4152,11 +4197,11 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(kept.registered.some((entry) => entry.options.name === 'conversation.input.model'), false);
   assert.equal(kept.probe.seatStore.getSnapshot(), false);
   assert.equal(kept.probe.hostServices.conversationFor, null, 'no service, nothing to resolve');
-  assert.equal(kept.registered.length, 8);
+  assert.equal(kept.registered.length, 9);
   const noRemoteSession = run(['slots', 'modelDirectories', 'sessions']);
   assert.equal(noRemoteSession.probe.seatStore.getSnapshot(), false);
   const older = run(false);
-  assert.equal(older.registered.length, 8);
+  assert.equal(older.registered.length, 9);
   assert.equal(older.probe.seatStore.getSnapshot(), false);
 
   // An occupant already shadowing at the same priority makes the host throw: the plugin absorbs it.
@@ -5327,6 +5372,13 @@ test('Codex account quota confirms the specific account, prevents duplicate use 
   assert.match(b.calls[0].url, /quota\?id=second%2Bb$/);
   assert.equal(b.button('使用重置卡'), undefined);
   assert.ok(a.view().texts.includes('剩余 12%'));
+  const meters = () => a.view().nodes.filter(([tag, props]) => tag === 'svg' && props.role === 'meter');
+  const fills = () => a.view().nodes.filter(([tag, props]) => tag === 'rect' && props.className === 'ah-quota-meter-fill');
+  assert.equal(meters().length, 1, 'the unknown weekly allowance has no numeric meter');
+  assert.equal(meters()[0][1]['aria-valuenow'], 12);
+  assert.equal(fills()[0][1].width, 12);
+  assert.equal(a.view().nodes.filter(node => classesOfNode(node).includes('ah-quota-unknown')).length, 1);
+  assert.equal(a.view().nodes.find(([tag]) => tag === 'time')[1].dateTime, new Date(1987654321000).toISOString());
   assert.ok(a.view().texts.includes('重置时间未知'));
   a.button('使用重置卡')[1].onClick();
   assert.ok(a.view().texts.includes('为「甲账号」使用 1 张重置卡？'));
@@ -5343,6 +5395,7 @@ test('Codex account quota confirms the specific account, prevents duplicate use 
   await flushAsync();
   assert.ok(a.view().texts.includes('重置卡 1 张'));
   assert.ok(a.view().texts.includes('剩余 100%'));
+  assert.equal(fills()[0][1].width, 100);
   assert.equal(a.button('使用重置卡'), undefined);
   assert.ok(b.view().texts.includes('重置卡 0 张'));
 });
@@ -5395,4 +5448,55 @@ test('Codex reset outcomes retain the authoritative message when the post-reset 
     assert.equal(button('使用重置卡'), undefined);
     assert.equal(button('刷新额度')[1].disabled, false);
   }
+});
+
+
+test('project moodboards scopes requests to the session, keeps newer selections and confirms deletion', async () => {
+  const runtime = hookRuntime(), late = Promise.withResolvers();
+  const one = { id: 'first', name: 'A', imageCount: 0, images: [] };
+  const two = { id: 'second', name: 'B', imageCount: 1, images: [{ id: 'img', name: 'shot.png', caption: '' }] };
+  let delay = false, removed = false;
+  const { calls, probe } = probeClient(runtime.hooks, { respond(url, init) {
+    const query = new URL(url, 'https://local.invalid').searchParams;
+    if (init.method === 'POST') {
+      const body = JSON.parse(init.body);
+      if (body.action === 'delete') removed = true;
+      return JSON.stringify({ boards: body.action === 'attach' ? [two] : [] });
+    }
+    if (query.get('action') === 'attachments') return '{"boards":[]}';
+    if (query.get('action') === 'list') return JSON.stringify({ boards: removed ? [one] : [one, two] });
+    if (query.get('action') === 'image') return '{"dataUrl":"data:image/png;base64,eA=="}';
+    if (delay && query.get('boardId') === 'first') return late.promise;
+    return JSON.stringify({ board: query.get('boardId') === 'first' ? one : two });
+  } });
+  runtime.mount(probe.MoodboardsAction, { sessionId: 'project/chat' });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(([tag, props, text]) => tag === 'button' && (text === label || props['aria-label'] === label));
+  button('参考图板')[1].onClick();
+  await flushAsync();
+  delay = true;
+  button('A')[1].onClick();
+  button('B')[1].onClick();
+  await flushAsync();
+  late.resolve(JSON.stringify({ board: one }));
+  await flushAsync();
+  assert.ok(button('预览 shot.png'));
+  const canvas = view().nodes.find(node => node[1]?.['aria-label'] === '参考图片');
+  canvas[1].onDrop({ preventDefault() {}, stopPropagation() {}, dataTransfer: { files: [{ name: 'x.gif', type: 'image/gif', size: 3 }] } });
+  assert.ok(view().texts.some(text => text.includes('每次最多添加 8 张')));
+  button('附加到下一条消息')[1].onClick();
+  await flushAsync();
+  assert.ok(button('取消附加 B'));
+  button('取消附加 B')[1].onClick();
+  await flushAsync();
+  button('删除图板')[1].onClick();
+  button('保留图板')[1].onClick();
+  assert.equal(removed, false);
+  button('删除图板')[1].onClick();
+  button('确认删除')[1].onClick();
+  await flushAsync();
+  assert.equal(removed, true);
+  const mutations = calls.filter(call => call.init.method === 'POST').map(call => JSON.parse(call.init.body));
+  assert.deepEqual(mutations.map(m => m.action), ['attach', 'detach', 'delete']);
+  assert.ok(mutations.every(m => m.sessionId === 'project/chat' && m.boardId === 'second'));
 });

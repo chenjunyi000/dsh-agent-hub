@@ -128,6 +128,24 @@ test('Codex account quota and confirmed resets are scoped to the selected login'
   assert.equal(result.body.quota.confirmation, null);
 });
 
+test('moodboards resolve the project on the host and enforce session ownership for previews and attachments', async t => {
+  const { dir, store, detector, runner } = fixture();
+  const { createMoodboards } = await import('../src/moodboards.js');
+  const moodboards = createMoodboards({ directory: dir });
+  t.after(async () => { await moodboards.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const other = path.join(dir, 'other');
+  fs.mkdirSync(other);
+  const handle = createRouteHandler({ store, detector, runner, moodboards,
+    boardSession: async id => ({ id, cwd: id === 'other' ? other : dir, busy: id === 'busy' }) });
+  const post = body => handle(request('POST', '/moodboards', body));
+  const get = params => handle(request('GET', '/moodboards', {}, new URLSearchParams(params)));
+  const { id } = (await post({ sessionId: 'lead', action: 'create', name: 'Panel' })).body.board;
+  assert.equal((await get({ sessionId: 'peer', action: 'detail', boardId: id })).body.board.name, 'Panel');
+  assert.equal((await get({ sessionId: 'other', action: 'detail', boardId: id, cwd: dir })).status, 404);
+  assert.equal((await post({ sessionId: 'busy', action: 'attach', boardId: id })).status, 409);
+  assert.equal((await get({ action: 'list' })).status, 400);
+});
+
 test('turn changes only expose patch bodies on demand within their stored session', async (t) => {
   const { store, detector, runner, dir } = fixture();
   const { createTurnChanges } = await import('../src/turn-changes.js');

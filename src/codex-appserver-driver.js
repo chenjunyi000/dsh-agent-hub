@@ -27,6 +27,7 @@
  *  - Requests Codex sends (approvals, user input, client-side tools) wait for
  *    the window in PandaCode; here they go to `options.handleRequest`.
  */
+import { moodboardImage } from './moodboard-tools.js';
 import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1498,6 +1499,12 @@ export function createCodexProtocol(config = {}, out = {}) {
 
   /** `host_tools.rs` `reply`: a client-side tool answers with text content and a success flag, never a JSON-RPC error. */
   function hostReply(rpcId, value, error) {
+    if (error === null && value?._pandacodeImage) {
+      const photo = moodboardImage(value);
+      return { id: rpcId, result: { success: true, contentItems: [
+        { type: 'inputText', text: photo.text }, { type: 'inputImage', imageUrl: 'data:' + photo.mimeType + ';base64,' + photo.data },
+      ] } };
+    }
     const text = error === null ? JSON.stringify(value) : null;
     const oversized = text !== null && byteLength(text) > HOST_RESULT_LIMIT;
     return {

@@ -130,7 +130,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, recipes, turnChanges, accountQuota, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -351,6 +351,41 @@ export function createRouteHandler({
     const query = request.query ?? new URLSearchParams();
 
     try {
+      if (pathname === '/moodboards') {
+        if (method !== 'GET' && method !== 'POST') return methodNotAllowed(method);
+        if (!moodboards || !boardSession) return missing('moodboards');
+        const reading = method === 'GET';
+        const args = reading ? Object.fromEntries(query) : body;
+        const { sessionId, action, boardId, imageId } = args;
+        if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 300) return fail(400, 'INVALID_BODY', 'Choose a project session.');
+        const session = await boardSession(sessionId);
+        const cwd = session.cwd;
+        let payload;
+        if (reading) {
+          switch (action ?? 'list') {
+            case 'list': payload = { boards: await moodboards.list(cwd) }; break;
+            case 'detail': payload = { board: await moodboards.detail(cwd, boardId) }; break;
+            case 'image': payload = await moodboards.image(cwd, boardId, imageId, !['0','false'].includes(args.thumbnail)); break;
+            case 'attachments': payload = await boardAttachments.list(session); break;
+            default: return fail(400, 'INVALID_BODY', 'Unknown moodboard query.');
+          }
+        } else {
+          switch (action) {
+            case 'create': payload = { board: await moodboards.create(cwd, args.name) }; break;
+            case 'rename': payload = { board: await moodboards.rename(cwd, boardId, args.name) }; break;
+            case 'delete': await moodboards.remove(cwd, boardId); break;
+            case 'add': payload = { board: await moodboards.addImages(cwd, boardId, args.images ?? [{ name: args.name, dataUrl: args.dataUrl }]) }; break;
+            case 'caption': await moodboards.caption(cwd, boardId, imageId, args.caption); break;
+            case 'remove': await moodboards.removeImage(cwd, boardId, imageId); break;
+            case 'attach':
+              if (session.busy) return fail(409, 'BUSY', '请在会话空闲时附加图板。');
+              payload = await boardAttachments.attach(session, boardId); break;
+            case 'detach': payload = await boardAttachments.detach(session, boardId); break;
+            default: return fail(400, 'INVALID_BODY', 'Unknown moodboard action.');
+          }
+        }
+        return result(200, { ok: true, ...payload });
+      }
       if (pathname === '/accounts/codex/quota' || pathname === '/accounts/codex/reset-card') {
         const reading = pathname.endsWith('/quota');
         if (method !== (reading ? 'GET' : 'POST')) return methodNotAllowed(method);
@@ -1382,6 +1417,7 @@ export function createRouteHandler({
 
       return fail(404, 'NOT_FOUND', `unknown route ${pathname}`);
     } catch (error) {
+      if (error?.code === 'AGENT_HUB_NOT_FOUND') return fail(404, 'NOT_FOUND', messageOf(error));
       if (error?.code === 'AGENT_HUB_CONFLICT') return fail(409, 'CONFLICT', messageOf(error));
       const code = typeof error?.code === 'string' && error.code.startsWith('AGENT_HUB')
         ? 'INVALID_BODY'
@@ -1392,7 +1428,7 @@ export function createRouteHandler({
 }
 
 /** Read at most JSON_LIMIT bytes and parse one JSON object. */
-export function readJsonBody(req) {
+export function readJsonBody(req, limit = JSON_LIMIT) {
   return new Promise((resolve, reject) => {
     let size = 0;
     let settled = false;
@@ -1406,7 +1442,7 @@ export function readJsonBody(req) {
       if (settled) return;
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       size += buffer.length;
-      if (size > JSON_LIMIT) {
+      if (size > limit) {
         const error = new Error('request body is too large');
         error.status = 413;
         error.code = 'BODY_TOO_LARGE';
@@ -1480,7 +1516,8 @@ export async function serveHttp(req, res, handler) {
   let body = {};
   if (method !== 'GET' && method !== 'HEAD') {
     try {
-      body = await readJsonBody(req);
+      const uploading = method === 'POST' && url.pathname === ROUTE_PREFIX + '/moodboards' && url.searchParams.get('action') === 'add';
+      body = await readJsonBody(req, uploading ? 128 * 1024 * 1024 + JSON_LIMIT : JSON_LIMIT);
     } catch (error) {
       sendJson(res, error?.status === 413 ? 413 : 400, {
         ok: false,

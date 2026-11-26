@@ -1456,12 +1456,12 @@ test('Claude workers are bound to their live run and only dispatch within their 
       childRan = true;
       assert.equal(cwd, dir);
       assert.equal(approval, 'plan');
-      assert.deepEqual(tools, ['agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
+      assert.deepEqual(tools, ['pandacode_list_moodboards', 'pandacode_read_moodboard', 'pandacode_read_moodboard_image', 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
       assert.match((await call('agent_hub_subagents', { action: 'roster' })).message, /not allowed/);
       return { ok: true, output: 'Child checked', sessionId: 'child-native' };
     }
     endpoint = post;
-    assert.deepEqual(tools, ['agent_hub_subagents', 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
+    assert.deepEqual(tools, ['agent_hub_subagents', 'pandacode_list_moodboards', 'pandacode_read_moodboard', 'pandacode_read_moodboard_image', 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
     const own = (args) => call('agent_hub_subagents', args);
     assert.deepEqual((await own({ action: 'roster' })).subagents, []);
     assert.match((await own({ action: 'roster', parent_id: 'another-worker' })).error, /different worker/);

@@ -72,6 +72,7 @@ import { cancelledPromise, startStdoutTurn } from './engine-driver.js';
 import { startClaudeTurn } from './claude-driver.js';
 import { codexCommandError, codexSlashCommand } from './codex-appserver-driver.js';
 import { attachClaudeTurnMcp } from './hub-mcp.js';
+import { moodboardToolNames } from './moodboard-tools.js';
 import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file-tools.js';
 import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
 import { cardQuestions, formAnswers, needsLocalQuestionForm } from './host-questions.js';
@@ -1616,10 +1617,10 @@ export function createEngine({
       let hub = { extraArgs: [], tools: [] };
       // Every team turn loads only the host tools attached to this invocation.
       const team = teamState();
-      if (team || tracking) {
+      if (team || tracking || (cwd && mcp?.tools?.has(moodboardToolNames[0]))) {
         turnAgent = sessionId ? hostAgent(sessionId) : null;
         if (scopedClaude || (typeof protocolDrivers[harness] === 'function' && supportsTurnMcp(harness))) {
-          mcpServer = await openTurnMcp({ mcp, cwd, sandbox, turnAgent, tracking, allowedTools: team ? undefined : [], dynamic: harness === 'codex' });
+          mcpServer = await openTurnMcp({ mcp, cwd, sandbox, turnAgent, tracking, allowedTools: team ? undefined : moodboardToolNames, dynamic: harness === 'codex' });
           if (scopedClaude && mcpServer) {
             const bearer = mcpServer.headers.find(({ name }) => name === 'Authorization')?.value.slice(7);
             if (bearer) secretsToRedact.push(bearer);

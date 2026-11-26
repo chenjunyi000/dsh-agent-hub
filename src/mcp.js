@@ -12,6 +12,7 @@
  * per caller scope keeps the refusals honest: a worker's bridge cannot even list
  * the architect/routing/update tools it must not call.
  */
+import { moodboardImage, moodboardToolNames } from './moodboard-tools.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -110,6 +111,9 @@ async function callTool(tools, name, args, cwd, context) {
       ...(context?.architectScope ? { architectScope: context.architectScope } : {}),
     };
     const value = await tool.execute(args, exec);
+    const photo = name === 'pandacode_read_moodboard_image' ? moodboardImage(value) : null;
+    if (photo) return { isError: false, text: photo.text, content: [{ type: 'text', text: photo.text },
+      { type: 'image', mimeType: photo.mimeType, data: photo.data }] };
     const text = typeof value === 'string' ? value : JSON.stringify(value ?? null);
     let isError = false;
     try {
@@ -152,12 +156,12 @@ async function dispatch(message, tools, exclude, calls, allowed = null, context 
     };
   }
   if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
-  if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: toolList(tools, exclude, allowed) } };
+  if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: toolList(tools, context?.cwd ? exclude : [...exclude, ...moodboardToolNames], allowed) } };
   if (method === 'tools/call') {
     if (typeof params?.name !== 'string') return error(id, -32602, 'tool name is required');
     // A scoped caller asking for a tool outside its list gets a short JSON-RPC
     // error; the server keeps serving the tools it does expose.
-    if (allowed && !allowed.has(params.name)) {
+    if ((allowed && !allowed.has(params.name)) || (!context?.cwd && moodboardToolNames.includes(params.name))) {
       return error(id, -32602, `tool not allowed: ${params.name}`);
     }
     if (context?.signal.aborted) return error(id, -32603, 'The tool connection has closed');
@@ -177,7 +181,7 @@ async function dispatch(message, tools, exclude, calls, allowed = null, context 
     return {
       jsonrpc: '2.0',
       id,
-      result: { content: [{ type: 'text', text: result.text }], isError: result.isError },
+      result: { content: result.content ?? [{ type: 'text', text: result.text }], isError: result.isError },
     };
   }
   if (method === 'resources/list') return { jsonrpc: '2.0', id, result: { resources: [] } };

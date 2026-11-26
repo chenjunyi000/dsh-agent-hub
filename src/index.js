@@ -34,6 +34,9 @@ import { createConnectionPool } from './connection-pool.js';
 import { createArchitect } from './architect.js';
 import { createSubagents } from './subagents.js';
 import { createSubagentScheduler } from './subagent-scheduler.js';
+import { createMoodboards } from './moodboards.js';
+import { createMoodboardAttachments } from './moodboard-attachments.js';
+import { moodboardToolNames } from './moodboard-tools.js';
 import { createTurnChanges } from './turn-changes.js';
 import { createEngine } from './engine.js';
 import { createHarnessDrivers } from './harness-drivers.js';
@@ -114,6 +117,14 @@ export function apply(ctx, _config = {}, overrides = {}) {
   // Beside state.json, like architects/workers.js do (an injected store may sit
   // in another directory than DSH_AGENT_HUB_STATE names).
   const stateDir = path.dirname(typeof store.file === 'string' && store.file.length > 0 ? store.file : stateFile);
+  const moodboards = overrides.moodboards ?? createMoodboards({ directory: stateDir });
+  const boardAttachments = createMoodboardAttachments({ moodboards, directory: stateDir });
+  async function boardSession(id) {
+    const agent = ctx.get('agents')?.get(id) ?? (await ctx.get('sessionController')?.resolveAgent(id))?.agent;
+    const cwd = agent?.session?.header?.cwd;
+    if (!cwd || !path.isAbsolute(cwd)) throw Object.assign(new Error('请选择有项目目录的会话。'), { code: 'AGENT_HUB_INVALID' });
+    return { id, cwd, busy: agent.status === 'running' };
+  }
   const turnChanges = overrides.turnChanges ?? createTurnChanges({ directory: stateDir });
   const workerBridgeFile = path.join(stateDir, 'mcp-worker.json');
   const workerConfigFile = path.join(stateDir, 'mcp-worker-claude.json');
@@ -138,7 +149,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       if (record?.configPath !== workerConfigFile) return undefined;
       if (entry.adapter !== 'claude' && entry.aliasOf !== 'claude' && !supportsTurnMcp(entry.id)) return null;
       const shared = workerMcpHolder.current;
-      const catalog = ['agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker'];
+      const catalog = [...moodboardToolNames, 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker'];
       const subWorker = worker.taskId && store.getSection?.('subagents')?.some((row) => row.id === worker.taskId);
       if (!subWorker) catalog.unshift('agent_hub_subagents');
       const tools = new Map();
@@ -472,7 +483,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const workerReviews = createWorkerReviews({ store, workers: toolWorkers,
     onError: (error) => warn(ctx, `worker review could not start: ${error?.message ?? error}`) });
   const toolRegistry = registerTools(ctx, {
-    store, turnChanges,
+    store, turnChanges, moodboards,
     detector,
     runner,
     executableOverride,
@@ -543,7 +554,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
 
   ctx.inject(['webServer'], (webCtx) => {
     const handler = createRouteHandler({
-      store, accountQuota,
+      store, accountQuota, moodboards, boardSession, boardAttachments,
       detector,
       runner,
       secrets,
@@ -598,6 +609,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     onError: (error) => warn(ctx, `project check failed to run: ${error?.message ?? error}`),
   });
   ctx.on('session/event', (session, event) => {
+    boardAttachments.event(session, event);
     taskLimits.event(session, event);
     turnChecks.event(session, event);
     workerReviews.event(session, event);
@@ -611,6 +623,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       coordination.markRead?.(id.slice(urgentMessagePrefix.length), 'architect', `session:${session.id}`);
     }
   });
+  ctx.on('agent/pre-step', boardAttachments.preStep);
   ctx.on('agent/request', engine.trackModelRequest);
   ctx.on('agent/created', workerReviews.created);
   ctx.on('agent/status', (event) => { turnChecks.status(event); workerReviews.status(event); });
@@ -641,6 +654,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
     if (disposed) return;
     disposed = true;
     void turnChanges.close?.().catch(error => warn(ctx, String(error)));
+    void moodboards.close();
+    boardAttachments.close?.();
     taskLimits.dispose();
     turnChecks.dispose();
     workerReviews.dispose();

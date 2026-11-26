@@ -7,6 +7,7 @@
  * teammates; these tools are for external CLI harnesses.
  */
 import path from 'node:path';
+import { registerMoodboardTools } from './moodboard-tools.js';
 import { activeStep } from './engine.js';
 import { reportFiles, trackingTool } from './turn-file-tools.js';
 import { randomUUID } from 'node:crypto';
@@ -793,7 +794,7 @@ async function runDispatchWaves(units, records, limit, runOne) {
 export function registerTools(ctx, {
   store, detector, runner, secrets, accounts, pooled, workers, architect, mcp,
   tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, updates,
-  executableOverride, workerReviews, turnChanges,
+  executableOverride, workerReviews, turnChanges, moodboards,
   health = null, repoLanguages = null,
   now = Date.now,
 } = {}) {
@@ -805,6 +806,7 @@ export function registerTools(ctx, {
     registry.set(definition.name, definition);
     ctx.tools.register(definition);
   };
+  if (moodboards) registerMoodboardTools(ctx, registry, moodboards);
   if (turnChanges) {
     const definition = trackingTool(async (args, exec) => {
       const agent = exec?.agent;

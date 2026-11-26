@@ -51,5 +51,8 @@
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
     "check": "node tools/check-syntax.mjs && node tools/check-hooks.mjs"
+  },
+  "dependencies": {
+    "sharp": "0.35.5"
   }
 }

@@ -1,9 +1,11 @@
+import { moodboardToolNames } from './moodboard-tools.js';
 import { trackFiles, trackingTool } from './turn-file-tools.js';
 import { createMcp } from './mcp.js';
 import { ACP_LAUNCH } from './acp-harnesses.js';
 
 const SERVER_NAME = 'agent-hub';
 const READ_TOOLS = new Set([
+  ...moodboardToolNames,
   'agent_hub_agents',
   'agent_hub_models',
   'agent_hub_worker_list',
@@ -29,7 +31,7 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
     allowed?.add(trackFiles);
   }
   const catalog = [...registry.keys()].filter((name) => name !== 'agent_hub_architect_start'
-    && (!allowed || allowed.has(name)));
+    && (cwd || !moodboardToolNames.includes(name)) && (!allowed || allowed.has(name)));
   const readable = new Set(readTools);
   const tools = writable ? catalog : catalog.filter((name) => readable.has(name));
   if (tools.length === 0) return null;
@@ -50,7 +52,8 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
       dynamicTools: catalog.map((name) => {
         const definition = registry.get(name);
         return {
-          type: 'function', name, description: definition.description ?? '',
+          type: 'function', name, description: (definition.description ?? '') + (name === 'pandacode_read_moodboard_image'
+            ? ' In Codex code mode, pass the final data:image/jpeg URL line of the returned value to image() for visual inspection.' : ''),
           inputSchema: definition.parameters ?? { type: 'object', properties: {} },
         };
       }),
@@ -68,6 +71,8 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
           if (reply.error) throw new Error(reply.error.message);
           const output = reply.result.content[0].text;
           if (reply.result.isError) throw new Error(output);
+          const photo = reply.result.content.find(item => item.type === 'image');
+          if (photo) return { _pandacodeImage: { text: output, mimeType: photo.mimeType, data: photo.data } };
           try {
             return JSON.parse(output);
           } catch {
