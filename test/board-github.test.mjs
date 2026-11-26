@@ -23,6 +23,11 @@ function issue(number, extra = {}) {
     labels: [{ name: 'Bug' }], assignees: [{ login: 'maintainer' }], updatedAt: '2026-11-27T00:00:00Z', ...extra };
 }
 
+function pull(number, extra = {}) {
+  return { number, title: `Pull request ${number}`, state: 'OPEN', isDraft: false, url: `${repo.url}/pull/${number}`,
+    author: { login: 'maintainer' }, updatedAt: '2026-11-27T00:00:00Z', ...extra };
+}
+
 test('GitHub status probes only the existing CLI with a noninteractive environment', async () => {
   const { github, calls } = fixture(args => {
     if (args[0] === '--version') return 'gh version 2.77.0 (2026-11-27)';
@@ -103,4 +108,49 @@ test('GitHub reader keeps raw process errors and credentials out of returned sta
   assert.match(status.error, /登录不可用/);
   assert.doesNotMatch(JSON.stringify(status), /synthetic-secret/);
   await assert.rejects(signedOut.github.list(cwd), error => !error.message.includes('synthetic-secret') && error.code === 'AGENT_HUB_INVALID');
+});
+
+test('GitHub pull listing offers open and draft links from the same repository only', async () => {
+  const { github, calls } = fixture(args => args[0] === 'repo' ? repo : [
+    pull(11), pull(11), pull(12, { isDraft: true }), pull(13, { state: 'CLOSED' }),
+    pull(14, { url: `${repo.url}/issues/14` }), pull(15, { url: 'https://example.invalid/Tools/Workspace/pull/15' }),
+  ]);
+  assert.deepEqual(await github.listPullRequests(cwd, { repoUrl: repo.url }), [
+    { number: 11, title: 'Pull request 11', state: 'open', url: `${repo.url}/pull/11`, author: 'maintainer', updatedAt: '2026-11-27T00:00:00Z' },
+    { number: 12, title: 'Pull request 12', state: 'draft', url: `${repo.url}/pull/12`, author: 'maintainer', updatedAt: '2026-11-27T00:00:00Z' },
+  ]);
+  assert.deepEqual(calls[1].args, ['pr', 'list', '--repo=github.com/Tools/Workspace', '--state', 'open', '--limit', '10', '--json', 'number,title,state,isDraft,url,author,updatedAt']);
+  await assert.rejects(github.listPullRequests(cwd, { repoUrl: 'https://github.com/other/repo' }), /仓库已更改/);
+  assert.deepEqual(calls.at(-1).args.slice(0, 2), ['repo', 'view']);
+});
+
+test('GitHub pull lookup validates pasted references, resolved ownership and returned numbers', async () => {
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    assert.deepEqual(args.slice(0, 2), ['pr', 'view']);
+    assert.equal(args[3], '--repo=github.com/Tools/Workspace');
+    const number = Number(args[2]);
+    if (number === 11) return pull(number, { state: 'MERGED' });
+    if (number === 12) return pull(number, { state: 'CLOSED' });
+    if (number === 14) return pull(number, { url: 'https://github.com/other/repo/pull/14' });
+    return pull(17);
+  });
+  const merged = await github.readPullRequest(cwd, '  #11  ', { repoUrl: repo.url });
+  assert.equal(merged.state, 'merged');
+  const closed = await github.readPullRequest(cwd, 'https://github.com/tools/workspace/pull/12/files?diff=split#diff-note');
+  assert.equal(closed.state, 'closed');
+  assert.equal(closed.url, `${repo.url}/pull/12`);
+  assert.deepEqual(calls.map(({ args }) => args.slice(0, 3)), [
+    ['repo', 'view', '--json'], ['pr', 'view', '11'], ['repo', 'view', '--json'], ['pr', 'view', '12'],
+  ]);
+  for (const invalid of ['--help', '0', `https://user:password@github.com/Tools/Workspace/pull/12`, `${repo.url}/issues/12`]) {
+    await assert.rejects(github.readPullRequest(cwd, invalid), /请输入有效/);
+  }
+  assert.equal(calls.length, 4, 'invalid arguments never start the CLI');
+  for (const foreign of ['https://github.com/other/repo/pull/12', 'https://example.invalid/Tools/Workspace/pull/12']) {
+    await assert.rejects(github.readPullRequest(cwd, foreign), /不属于当前项目/);
+    assert.deepEqual(calls.at(-1).args.slice(0, 2), ['repo', 'view']);
+  }
+  await assert.rejects(github.readPullRequest(cwd, 14), /无法确认.*#14/);
+  await assert.rejects(github.readPullRequest(cwd, 15), /无法确认.*#15/);
 });

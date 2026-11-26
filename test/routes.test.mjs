@@ -157,6 +157,51 @@ test('GitHub issues import atomically into an approved workspace and refresh onl
   assert.equal(reopened.list().length, 2);
 });
 
+test('board PR linking follows the bound worktree and rejects a checkout change during lookup', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'project');
+  const checkout = path.join(dir, 'checkout');
+  const orphan = path.join(dir, 'orphan');
+  const repoUrl = 'https://github.com/fixture-labs/board-issues';
+  const pull = { number: 71, title: 'Open change', url: `${repoUrl}/pull/71`, state: 'open', updatedAt: '' };
+  const tasks = createTasks({ store });
+  const [task] = tasks.importGithubIssues(project, [{ number: 55, title: 'Fixture', body: 'Original issue',
+    state: 'open', url: `${repoUrl}/issues/55` }]).created;
+  tasks.update(task.id, { worktreeId: 'tree' });
+  const { id } = task;
+  const calls = [];
+  let delayed;
+  const worktrees = { get: key => key === 'tree' ? { repo: project, path: checkout, status: 'active' } : null };
+  const boardGithub = {
+    status: cwd => { calls.push(['status', cwd]); return { repo: { url: repoUrl } }; },
+    listPullRequests: (cwd, options) => { calls.push(['list', cwd, options]); return [pull]; },
+    readPullRequest: (cwd, reference, options) => {
+      calls.push(['read', cwd, reference, options]);
+      return delayed?.promise ?? pull;
+    },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardGithub, workspaceRoots: () => [project] });
+  const list = taskId => handle(request('GET', '/tasks/github/pulls', {}, new URLSearchParams({ taskId })));
+  const link = reference => handle(request('PUT', '/tasks/github/pull', { id, reference, repoUrl }));
+  assert.equal((await list(tasks.create({ title: 'Other', cwd: orphan }).id)).status, 404);
+  assert.deepEqual(calls, []);
+  assert.deepEqual((await list(id)).body.pulls, [pull]);
+  assert.deepEqual(calls, [['status', checkout], ['list', checkout, { repoUrl }]]);
+  const attached = (await link('#71')).body.task;
+  assert.deepEqual(attached.githubPullRequest, pull);
+  assert.equal(attached.githubIssue.url, `${repoUrl}/issues/55`);
+  assert.equal(attached.stage, 'pending');
+  delayed = Promise.withResolvers();
+  const requested = link('#72');
+  assert.deepEqual(calls.at(-1), ['read', checkout, '#72', { repoUrl }]);
+  tasks.update(id, { worktreeId: null });
+  delayed.resolve({ ...pull, number: 72, url: `${repoUrl}/pull/72` });
+  assert.equal((await requested).status, 409);
+  assert.equal(createTasks({ store }).get(id).githubPullRequest.number, 71);
+});
+
 test('Codex account quota and confirmed resets are scoped to the selected login', async (t) => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

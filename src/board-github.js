@@ -3,6 +3,7 @@ import { createRunCommand } from './detect.js';
 import { findInDirectories, searchDirectories } from './launch.js';
 
 const ISSUE_LIMIT = 50;
+const PULL_LIMIT = 10;
 const ISSUE_BODY_LIMIT = 16 * 1024;
 const TIMEOUT_MS = 30_000;
 const NO_REPOSITORY = '此项目没有可读取的 GitHub 远程仓库。';
@@ -11,6 +12,7 @@ const NO_CLI = '未找到 GitHub CLI（gh）。';
 const UNEXPECTED = 'GitHub CLI 返回了无法读取的数据。';
 const REMOTE_FAILURE = '无法读取此项目的 GitHub 数据。';
 const ISSUE_FIELDS = 'number,title,state,url,labels,assignees,updatedAt';
+const PULL_FIELDS = 'number,title,state,isDraft,url,author,updatedAt';
 // Preserve the original's 50-issue list without overflowing the shared runner's
 // output buffer. Issue bodies and full titles are read individually on import.
 const ISSUE_LIST_JQ = 'if (tojson | utf8bytelength) < 60000 then . else map({number, title:(.title[:140]), state, url:(.url[:350]), updatedAt, labels:(.labels[:3] | map({name:(.name[:14])})), assignees:(.assignees[:2] | map({login:(.login[:30])}))}) end';
@@ -54,6 +56,36 @@ function asIssue(value, repo, withBody = false) {
   const names = (rows, key) => Array.isArray(rows) ? rows.slice(0, 20).map(item => field(item?.[key], 100)).filter(Boolean) : [];
   return { number, title, body: withBody ? issueBody(value.body) : '', state, url: link.href,
     labels: names(value.labels, 'name'), assignees: names(value.assignees, 'login'), updatedAt: field(value.updatedAt, 50) };
+}
+
+function pullReference(reference) {
+  const invalid = () => failure('请输入有效的 Pull Request 编号或 GitHub 链接。');
+  const input = typeof reference === 'number' ? String(reference) : textOf(reference);
+  if (!input || Buffer.byteLength(input, 'utf8') > 512 || /[\u0000-\u001f\u007f\\]/.test(input)) throw invalid();
+  if (/^#?\d+$/.test(input)) {
+    const number = Number(input.replace(/^#/, ''));
+    if (Number.isSafeInteger(number) && number > 0) return { number, repositoryUrl: null };
+    throw invalid();
+  }
+  let url;
+  try { url = new URL(input); }
+  catch { throw invalid(); }
+  const match = /^(\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/.*)?$/i.exec(url.pathname);
+  const number = Number(match?.[2]);
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || !Number.isSafeInteger(number) || number <= 0) throw invalid();
+  return { number, repositoryUrl: new URL(match[1], url.origin) };
+}
+
+function asPullRequest(value, repo) {
+  const number = value?.number;
+  const title = field(value?.title, 200);
+  const state = textOf(value?.state).toLowerCase();
+  const link = secureUrl(value?.url);
+  if (!Number.isSafeInteger(number) || number <= 0 || !title || !['open', 'closed', 'merged'].includes(state) || !link) return null;
+  const base = new URL(repo.url);
+  if (link.origin !== base.origin || link.pathname.toLowerCase() !== `${base.pathname}/pull/${number}`.toLowerCase()) return null;
+  return { number, title, state: state === 'open' && value.isDraft === true ? 'draft' : state, url: link.href,
+    author: field(value.author?.login, 100), updatedAt: field(value.updatedAt, 50) };
 }
 
 function checkedFilter(value, limit, message) {
@@ -168,6 +200,34 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
         result.push(...await Promise.all(selected.slice(index, index + 5).map(readIssue)));
       }
       return result;
+    },
+
+    async listPullRequests(cwd, { repoUrl } = {}) {
+      const repo = await repository(cwd);
+      if (repoUrl !== undefined && repoUrl !== repo.url) throw failure('项目的 GitHub 仓库已更改，请重新打开关联面板。');
+      const args = ['pr', 'list', repoArgument(repo), '--state', 'open', '--limit', String(PULL_LIMIT), '--json', PULL_FIELDS];
+      const values = readJson(await gh(cwd, args));
+      if (!Array.isArray(values)) throw failure(UNEXPECTED);
+      const pulls = new Map();
+      for (const value of values.slice(0, PULL_LIMIT)) {
+        const pull = asPullRequest(value, repo);
+        if (pull && ['open', 'draft'].includes(pull.state) && !pulls.has(pull.number)) pulls.set(pull.number, pull);
+      }
+      return [...pulls.values()];
+    },
+
+    async readPullRequest(cwd, reference, { repoUrl } = {}) {
+      const { number, repositoryUrl } = pullReference(reference);
+      const repo = await repository(cwd);
+      if (repoUrl !== undefined && repoUrl !== repo.url) throw failure('项目的 GitHub 仓库已更改，请重新打开关联面板。');
+      const base = new URL(repo.url);
+      if (repositoryUrl && (repositoryUrl.origin !== base.origin || repositoryUrl.pathname.toLowerCase() !== base.pathname.toLowerCase())) {
+        throw failure('这个 Pull Request 不属于当前项目的 GitHub 仓库。');
+      }
+      const args = ['pr', 'view', String(number), repoArgument(repo), '--json', PULL_FIELDS];
+      const pull = asPullRequest(readJson(await gh(cwd, args)), repo);
+      if (!pull || pull.number !== number) throw failure(`无法确认 Pull Request #${number} 属于当前项目。`);
+      return pull;
     },
   };
 }

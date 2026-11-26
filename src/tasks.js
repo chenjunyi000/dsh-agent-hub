@@ -227,16 +227,17 @@ function queuedReplies(task) {
   return queue.filter(entry => typeof entry?.id === 'string' && typeof entry?.prompt === 'string').slice(0, MAX_QUEUED_REPLIES);
 }
 
-function githubIssueOf(value) {
+function githubLinkOf(value, pull = false) {
   const number = value?.number;
   const title = storedText(value?.title, MAX_TITLE_CHARS);
-  if (!Number.isSafeInteger(number) || number < 1 || !title || value.state !== 'open' || typeof value.url !== 'string' || value.url.length > 1024) return null;
+  const states = pull ? ['open', 'draft', 'closed', 'merged'] : ['open'];
+  if (!Number.isSafeInteger(number) || number < 1 || !title || !states.includes(value.state) || typeof value.url !== 'string' || value.url.length > 1024) return null;
   try {
     const url = new URL(value.url);
     if (url.protocol !== 'https:' || url.username || url.password || url.port || url.search || url.hash
-      || !/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+$/.test(url.pathname)
-      || !url.pathname.endsWith(`/issues/${number}`)) return null;
-    return { number, title, url: url.href, state: 'open', updatedAt: storedText(value.updatedAt, 50) ?? '' };
+      || !/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:issues|pull)\/\d+$/.test(url.pathname)
+      || !url.pathname.endsWith(`/${pull ? 'pull' : 'issues'}/${number}`)) return null;
+    return { number, title, url: url.href, state: value.state, updatedAt: storedText(value.updatedAt, 50) ?? '' };
   } catch { return null; }
 }
 
@@ -263,7 +264,8 @@ function queuedPriority(value) {
 export function normalizeTask(input, now = Date.now()) {
   if (!isObject(input)) throw fail('task must be an object');
   const fields = resolveFields(input, { agent: DEFAULT_AGENT, model: DEFAULT_MODEL });
-  const githubIssue = githubIssueOf(input.githubIssue);
+  const githubIssue = githubLinkOf(input.githubIssue);
+  const githubPullRequest = githubLinkOf(input.githubPullRequest, true);
   const at = Number.isFinite(now) ? now : Date.now();
   const createdAt = Number.isFinite(input.createdAt) ? input.createdAt : at;
   return {
@@ -293,6 +295,7 @@ export function normalizeTask(input, now = Date.now()) {
     queueEditing: storedText(input.queueEditing, MAX_ID_CHARS),
     queuePriority: queuedPriority(input.queuePriority),
     ...(githubIssue ? { githubIssue } : {}),
+    ...(githubPullRequest ? { githubPullRequest } : {}),
   };
 }
 
@@ -456,7 +459,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     const at = clock();
     const created = [], updated = [], skipped = [];
     for (const issue of issues) {
-      const source = githubIssueOf(issue);
+      const source = githubLinkOf(issue);
       if (!source) throw fail('GitHub 问题信息不可用。');
       const key = source.url.toLowerCase();
       const previous = linked.get(key);
@@ -483,6 +486,18 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     if (list.length > MAX_TASKS) throw fail('看板已达到任务数量上限，请腾出空间后再导入。');
     if (created.length || updated.length) writeAll(list);
     return clone({ created, updated, skipped });
+  }
+
+  function linkGithubPull(id, value) {
+    const source = githubLinkOf(value, true);
+    if (!source) throw fail('Pull Request 信息不可用。');
+    const list = readAll();
+    const index = indexOf(list, id);
+    if (index < 0) return null;
+    const task = { ...list[index], githubPullRequest: source, updatedAt: clock() };
+    list[index] = task;
+    writeAll(list);
+    return clone(task);
   }
 
   function update(id, patch) {
@@ -1120,7 +1135,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(next);
   }
 
-  return { create, importGithubIssues, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
+  return { create, importGithubIssues, linkGithubPull, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
     updateQueuedReply, reorderQueue, steerReply, sendQueuedReply, sendQueuedNow, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

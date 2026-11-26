@@ -155,6 +155,12 @@ export function createRouteHandler({
     const key = taskProjectPathKey(value);
     return key ? attempt(workspaceRoots, []).find(root => taskProjectPathKey(root) === key) : null;
   };
+  const githubTaskCheckout = task => {
+    if (!task) return null;
+    if (!task.worktreeId) return registeredProject(task.cwd);
+    const tree = worktrees?.get?.(task.worktreeId);
+    return tree?.status === 'active' && registeredProject(tree.repo) && taskProjectPathKey(tree.path) ? tree.path : null;
+  };
   const codexPreferenceWrites = new Map();
   const resumingArchitectRuns = new Set();
   const startingArchitectDrafts = new Set();
@@ -795,6 +801,18 @@ export function createRouteHandler({
           if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
           return result(200, { ok: true, tasks: tasks.list(options) });
         }
+        if (pathname === '/tasks/github/pulls') {
+          if (!boardGithub || !tasks) return missing('GitHub pull request linking', false);
+          const cwd = githubTaskCheckout(tasks.get(query.get('taskId')));
+          if (!cwd) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+          const status = await boardGithub.status(cwd);
+          let pulls = [], listError = '';
+          if (status.repo) {
+            try { pulls = await boardGithub.listPullRequests(cwd, { repoUrl: status.repo.url }); }
+            catch (error) { listError = messageOf(error); }
+          }
+          return result(200, { ok: true, status, pulls, listError });
+        }
         if (pathname === '/tasks/github/status' || pathname === '/tasks/github/issues') {
           if (!boardGithub || !tasks) return missing('GitHub issue import', false);
           const cwd = registeredProject(query.get('projectPath'));
@@ -1221,6 +1239,24 @@ export function createRouteHandler({
         if (method !== 'POST') return methodNotAllowed(method);
         const task = tasks.create(pickFields(body, TASK_FIELDS));
         return result(200, { ok: true, task });
+      }
+
+      if (pathname === '/tasks/github/pull') {
+        if (!boardGithub || !tasks) return missing('GitHub pull request linking', false);
+        if (method !== 'PUT') return methodNotAllowed(method);
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        const previous = tasks.get(id);
+        const cwd = githubTaskCheckout(previous);
+        if (!cwd) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+        if (typeof body.repoUrl !== 'string' || !body.repoUrl || body.repoUrl.length > 1024) return fail(400, 'INVALID_BODY', '请先读取任务的 GitHub 仓库。');
+        const pull = await boardGithub.readPullRequest(cwd, body.reference, { repoUrl: body.repoUrl });
+        const current = tasks.get(id);
+        if (!current || current.worktreeId !== previous.worktreeId || taskProjectPathKey(githubTaskCheckout(current)) !== taskProjectPathKey(cwd)) {
+          return fail(409, 'CONFLICT', '任务目录已变更，请重新打开关联面板。');
+        }
+        const task = tasks.linkGithubPull(id, pull);
+        return task ? result(200, { ok: true, task }) : fail(404, 'NOT_FOUND', 'unknown task');
       }
 
       if (pathname === '/tasks/github/import') {
