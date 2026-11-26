@@ -29,6 +29,7 @@ PandaCode 风格的 **CLI 智能体中枢**，把 PandaCode 的设置页、Team 
 - 更新检查：有 npm 发布源的条目（Claude/Codex/OpenCode/Grok/Pi/DeepSeek/Cline/Copilot）查询 registry；其余显示「手动更新」。
 - 默认智能体 / 默认模型：`agent_hub_run` 省略参数时使用。
 - 「每轮结束后检查项目」默认关闭。开启后，普通会话完成时按当前权限执行项目声明的 `npm test`，或在 Cargo 项目中执行 `cargo check`。失败时修复消息会进入原生队列，五秒内可以编辑或删除。一次手动发送最多触发一次自动修复。
+- 在项目会话中输入 `/recipes` 查看可用任务流程，输入 `/recipes 名称` 预览步骤。项目配置位于 `.pandacode/recipes/*.json`，全局配置位于插件状态目录的 `recipes/`；同名时优先使用项目版本。
 - 在项目会话中输入 `/btw 问题` 或点「旁路提问」，可用同一工作目录、模型和权限在独立会话中提问。第一次带入最近的主会话文字，追问只发送新增的文字。正在生成的主会话也能提供实时文字。
 - 会话头部「编辑提示」可以从某条已发送提示之前创建分支，并把原输入预填为文字草稿。修改后发送会启动新的 CLI 会话，由分支保留的前文提供上下文。
 
@@ -525,7 +526,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-26 本机实测：1478 项，1475 通过，0 失败，3 跳过（64 个测试文件）
+npm test          # 2026-11-26 本机实测：1479 项，1476 通过，0 失败，3 跳过（65 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -648,7 +649,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1478 项，1475 通过，0 失败，3 跳过**（64 个测试文件，2026-11-26 本机实测）
+- `npm test` **1479 项，1476 通过，0 失败，3 跳过**（65 个测试文件，2026-11-26 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 
