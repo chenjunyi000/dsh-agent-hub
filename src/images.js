@@ -31,6 +31,7 @@
  * `buildInvocation` refuses one).
  */
 
+import { imageCodec } from './image-codec.js';
 import { ACP_LAUNCH } from './acp-harnesses.js';
 
 export const MAX_IMAGES = 4;
@@ -109,6 +110,16 @@ export async function loadImages(harness, images) {
     total += data.byteLength;
     if (total > MAX_TOTAL_BYTES) throw new Error('Images in one message must total less than 12 MB');
     if (!isImage(data, mediaType)) throw new Error('An attached image is not an image file. Attach it again.');
+    if (harness === 'grok') {
+      // Grok Build drops undersized images before the model request, then completes the
+      // text-only turn. Inspect metadata without re-encoding the attachment.
+      const sharp = imageCodec();
+      const { width, height, pageHeight } = await sharp(data).metadata();
+      const frameHeight = pageHeight ?? height;
+      if (width < 8 || frameHeight < 8 || width * frameHeight < 512) {
+        throw new Error('Grok Build 要求图片宽和高均至少为 8 像素，且总像素至少为 512。请放大图片后重试。');
+      }
+    }
     if (CLAUDE_HARNESSES.has(harness)) {
       blocks.push({ type: 'image', source: { type: 'base64', media_type: mediaType, data: Buffer.from(data).toString('base64') } });
     } else if (harness === 'codex') blocks.push({ type: 'localImage', path: image.path });

@@ -1230,15 +1230,13 @@ export function createEngine({
     };
   }
 
-  /**
-   * A private copy of a stored image, for a harness that names an image by a
-   * file of it (Codex, Cline) where the host keeps none. `scratch` collects
-   * the copies of a turn, removed when it is over.
-   */
-  async function copyImage(data, mediaType, scratch) {
+  /** Write a private image with a usable suffix and register it for end-of-turn cleanup. */
+  async function copyImage(data, mediaType, scratch, signal) {
     const file = path.join(os.tmpdir(), `agent-hub-image-${randomBytes(9).toString('hex')}.${imageExtension(mediaType)}`);
-    await fs.promises.writeFile(file, data, { mode: 0o600 });
+    const handle = await fs.promises.open(file, 'wx', 0o600);
     scratch.push(file);
+    try { await handle.writeFile(data, { signal: signal ?? undefined }); }
+    finally { await handle.close(); }
     return file;
   }
 
@@ -1262,7 +1260,12 @@ export function createEngine({
         } catch {
           file = undefined;
         }
-        if (typeof file !== 'string' || file.length === 0) file = await copyImage(data, ref.mediaType, scratch);
+        // Cline's read_files chooses the image decoder by file extension.
+        // DSH's local object store normally exposes a bare SHA-256 filename.
+        const ext = typeof file === 'string' ? path.extname(file).toLowerCase() : '';
+        const clineNeedsSuffix = harness === 'cline' && ext !== '.' + imageExtension(ref.mediaType)
+          && !(ref.mediaType === 'image/jpeg' && ['.jpeg', '.jpg'].includes(ext));
+        if (!file || typeof file !== 'string' || clineNeedsSuffix) file = await copyImage(data, ref.mediaType, scratch, signal);
       }
       images.push({ data: data instanceof Uint8Array ? data : null, mediaType: text(ref.mediaType), path: file });
     }

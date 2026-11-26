@@ -34,7 +34,7 @@ test('stored images are real image blocks for every harness that takes them', as
   // MSP `TurnInputPart`: an inline base64 image part.
   assert.deepEqual(await loadImages('muse', [stored()]), [{ type: 'image', mediaType: 'image/png', base64Data: PNG }]);
   // ACP `ContentBlock::Image`, which Pi's RPC prompt takes as well.
-  for (const harness of [...ACP_HARNESSES.filter((id) => id !== 'cline'), 'pi', 'omp']) {
+  for (const harness of [...ACP_HARNESSES.filter((id) => id !== 'cline' && id !== 'grok'), 'pi', 'omp']) {
     const blocks = await loadImages(harness, [stored()]);
     assert.deepEqual(blocks, [{ type: 'image', mimeType: 'image/png', data: PNG }], harness);
     assert.ok(takesImages(harness), `${harness} is given images`);
@@ -114,4 +114,16 @@ test('the count of images and their total size are bounded', async () => {
   const three = Buffer.concat([png, Buffer.alloc(3 * 1024 * 1024 - png.length)]);
   assert.equal((await loadImages('opencode', [stored(three), stored(three), stored(three), stored(three)])).length, 4);
   assert.equal(MAX_TOTAL_BYTES, 12 * 1024 * 1024);
+});
+
+
+test('Grok enforces the native edge and total-pixel minimums without changing valid attachments', async () => {
+  const { default: sharp } = await import('sharp');
+  for (const [width, height] of [[7, 100], [100, 7], [8, 8], [16, 31], [8, 64], [32, 16]]) {
+    const bytes = await sharp({ create: { width, height, channels: 3, background: '#307bad' } }).png().toBuffer();
+    const image = { mediaType: 'image/png', data: bytes };
+    if (width < 8 || height < 8 || width * height < 512) await assert.rejects(loadImages('grok', [image]), /Grok Build.*8/);
+    else assert.deepEqual(Buffer.from((await loadImages('grok', [image]))[0].data, 'base64'), bytes);
+    assert.deepEqual(Buffer.from((await loadImages('opencode', [image]))[0].data, 'base64'), bytes);
+  }
 });

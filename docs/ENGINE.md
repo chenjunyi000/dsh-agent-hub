@@ -222,7 +222,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
    - 提问：普通问题走 DSH 卡片。含 `isSecret` 或原生卡片无法限制选择数的一组问题走独立表单。私密字段隐藏选项，多选显示最少和最多选择数，混合请求须答完整组或取消。该表单的答复直接交给正在等待的 CLI，插件不把提交内容记为会话消息。Claude 的 `AskUserQuestion` 依原版谢绝并让它把问题写进回复。
    - 图片：图片来源是 DSH 的附件库，不是原版窗口截的截图，所以图片保留自己的种类（PNG / JPEG / WebP / GIF），原版只收 PNG；上限照原版（4 张、每张 5 MB、共 12 MB）。
    - Claude 这一支（含 GLM / MiMo）的对话回合走流式输入，开场那条 user 消息带图片块，所以这些路由现在声明图片输入。持久 worker 工具目前仍未接入图片附件（`adapters.js` `buildInvocation` 照旧拒绝）。ZCode、Harbor 不收图。
-   - Codex 和 Cline 要的是文件路径：宿主把图片存成文件就用宿主那份；没有文件时写一份私有副本到系统临时目录，回合结束就删。
+   - Codex 和 Cline 要的是文件路径：Codex 可以直接使用无扩展名的宿主对象。Cline 的 read_files 按后缀选择解码器，已有正确后缀时复用原路径，其余情况写带对应后缀的私有副本。取消、启动失败和正常结束都会清理副本。
    - 真实 DSH 已通过 Codex 问题卡片、Muse 多选表单和 Claude Code 的桌面图片测试。其余 CLI 附件见 §8.1。
 3. **对话中途插话**。发送规则按原版协议实现：ACP（`acp.rs:1211-1327`）、Codex（`turn/steer`）、Pi（`steer` 命令）、Muse（`turn/steer`）、ZCode（同一原生会话的下一条提示）、Claude 系列（`steering.rs` 的流式输入状态机）。宿主的插话先进入 inbox。驱动能确认消费位置时，在同一宿主回合分步写入插话，再从原生流继续读回复。其余情况下，宿主在原生流结束后为已交付的输入开一步，绑定用最近 32 个 id 防止重复发送。OpenCode 和 Devin 的即时 ACP 插话按原版的提交时间分步。具体边界和验证范围见第 7 条与 §9。
 4. **宿主工具**。团队会话、架构师和使用内置桥的 worker 已接入 ACP、Muse、Codex、Pi / omp。OpenCode、Pi、Codex 已通过实机测试，Kilo、omp、Cline、Kimi、GitHub Copilot CLI、Hermes、Grok、Antigravity 和 Muse 已用真实程序与本地模型服务通过测试。ACP 按 HTTP MCP 能力决定是否注册。Hermes v0.23.4 的原生回包省略整个 MCP 能力字段，但支持 HTTP MCP，已验证其会话启动和恢复使用的注册路径。明确声明 HTTP 不可用时仍拒绝注册。Muse 1.4.25 需要显式申请接入会话 MCP。新建和恢复会话都核对原生确认，然后发送提示。旧版沿用原版的 MSP 配置。Cline 读临时设置文件。用 `agy acp` 启动 Antigravity 时，附带宿主工具的回合加 `--process-per-session`，真实 CLI 才声明并接收 HTTP MCP。ZCode 的 `session/create` 不接此桥，和参考实现一致。Codex 的动态工具随原生线程创建，启用团队之前建立的 Codex 线程需新建才能获得这份目录。
@@ -318,10 +318,10 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 |---|---|
 | **GLM / MiMo 上游账号推理** | 真实 Claude Code 的本地链路已验证。使用厂商端点进行推理仍缺两家的账号密钥。 |
 | **Devin 登录后的模型目录、推理及桌面** | 无登录的真实 CLI 只返回默认项，并在发送提示时要求登录。 |
-| **Command Code 1.93.3 的真实账号、续接及宿主工具** | 官方 npm CLI 已在临时目录启动。正式桌面曾用隔离的合成凭据读取原生 ACP 目录并完成本地模型回合。无密钥的官方本地模式在创建 ACP 会话时要求登录，真实账号的推理、续接及宿主工具待验。 |
+| **Command Code 1.93.3 的商业账号** | 官方 npm CLI 已在临时目录启动。正式桌面曾用隔离的合成凭据读取原生 ACP 目录并完成本地模型回合。无密钥的官方本地模式在创建 ACP 会话时要求登录，商业账号和上游推理仍待验。隔离桌面中的真实 CLI 两轮使用同一原生会话，第二轮保留首轮用户文字、图片及助手回复；单次批准只读宿主工具后，模型收到的图板 ID 和名称与项目记录一致（`dsh-command-code-host-resume-desktop-0207YD`）。 |
 | Kilo Code / Oh My Pi / Cline / Kimi Code / GitHub Copilot CLI / Hermes / Grok / Muse / Antigravity 的真实模型供应商 | 已用官方 Windows CLI 和本地模拟模型验证协议、续接与桌面交互。各 CLI 的宿主工具覆盖见上表。上游供应商的推理仍需各自账号。 |
 | `ds` 这个提供方的 DeepSeek 模型 | 该配置档里 `ds` 的卡密过期了（`403 卡密已过期`）；同一配置档里的 glm 模型能跑 |
-| **图片在其余 ACP CLI 上** | 使用模拟进程验证发送帧。OpenCode、Claude Code、Codex、Pi 已验收图片输入，Kilo、Kimi、GitHub Copilot、Muse 和 Antigravity 的真实 CLI 已向本地模型服务转交 PNG。 |
+| **图像的上游验收边界** | OpenCode、Claude Code、Codex、Pi 已验收图片输入。Kilo、Kimi、GitHub Copilot、Muse、Antigravity、Oh My Pi、Cline、Grok、Hermes 和 Command Code 的真实 CLI 已将 PNG 送至本地模型服务。Devin 登录后的具体模型是否能接收图片仍待验证。 |
 | 其他未安装 CLI 上的宿主工具和桌面测试 | 已接入可测的协议路径。各 CLI 的实际能力与本机可用性仍需按 §8 验证 |
 
 ### 8.2 桌面验收记录
@@ -499,7 +499,9 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **桌面带图插话**。隔离正式安装版 Electron 通过真实编辑器文件输入附加 PNG，Ctrl+Enter 提交图文插话，Enter 将后续文字排队。宿主记录两个回合、三步和一份持久附件，真实 Claude 的本地端点只在图文请求中收到逐字节相同的图片。见 `dsh-image-steer-desktop-sUORqj/proof.json`。
 - **Codex 账号额度与重置卡**。提供方账号行使用该账号的原生 app-server 读取额度窗口、重置时间和卡库存。已用本机订阅账号做只读验证。隔离正式 Electron 验证普通账号和独立命名连接，仅目标账号收到一次模拟消费，重复点击、同目录别名和刷新后额度均已核对（`dsh-account-cards-desktop-3pkzTL/proof.json`、`dsh-named-cards-desktop-PG0gfl/proof.json`）。
 - **Pi 会话目录和桌面视觉**。正式桌面正常退出并由 Recovery 入口重开后，会话目录返回 200，Pi 选择器仅列出默认项和两个已配置模型。旧宿主缺少该接口时，默认连接可重新发现模型，命名连接提示重载。已在隔离 Electron 核对深浅两套玻璃面板、降低透明度和 SVG 额度图。
-- 本轮全量测试 1556 项，1553 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 154 个文件。
+- **2026-11-27 桌面附件**。Cline 3.0.75 经 read_files 转交的 69 字节 PNG 与上传字节相同。Grok Build 1.0.92 原样转交 48×32 及 8×64 PNG；宽高小于 8 或面积小于 512 像素时，插件在模型请求前提示尺寸要求。Oh My Pi 19.2.0 原样转交 26,042 字节的 480×320 PNG；极小图会由 CLI 自身上采样。均使用本地模型服务。验收记录为 `dsh-cline-image-desktop-pEe1jI`、`dsh-grok-png-desktop-UviPAo`、`dsh-grok-png-desktop-b5z9Vs`、`dsh-omp-png-desktop-DwMiqw`。
+- **Hermes 与 Command Code 的图像路径**。真实 Hermes 0.23.4 的自定义模型在 auto 模式下用辅助视觉请求接收原图，主请求同时收到图像描述和用户文字（`hermes-desktop-cold-E2heVh`）。配置 `agent.image_input_mode: native` 且模型声明 `model.supports_vision: true` 时，同一主请求直接收到用户文字和 282 字节原图（`hermes-desktop-cold-ZodP6U`）。Command Code 1.93.3 在独立桌面配置中以合成凭据向本地端点完整转交 26,042 字节 PNG（`dsh-command-code-png-desktop-Yhw6id`）。
+- 本轮全量测试 1558 项，1555 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 155 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。

@@ -92,7 +92,7 @@
 
 本轮已在正式桌面核对 Pi 侧栏所列的两项本机模型。Codex 项目技能已走通流程预检及实际执行，原生输入包含技能文件和调用参数。详见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证) 和 [Pi 桌面截图](picker-pi-dark.png)。
 
-当前工作区实测 1556 项测试，1553 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 154 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse 和 OpenCode 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+当前工作区实测 1558 项测试，1555 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 155 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse 和 OpenCode 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 
@@ -109,7 +109,7 @@ Kilo、Kimi、GitHub Copilot、Grok、Cline、Antigravity、Command Code、GLM�
 | 原项 | 当前交付及验收依据 | 剩余边界 |
 | --- | --- | --- |
 | 1 桌面验收 | [ENGINE §8.2](ENGINE.md#82-桌面验收记录) 按 17 个场景列出使用的宿主、CLI 和测试条件。§9 保留原生绑定、会话重启、附件及模型端点的证据。 | 各提供方的真实账号要求见 §9。Harbor 在此机仅做程序检测。 |
-| 2 宿主工具 | `src/turn-mcp.js`、各协议驱动和 `test/turn-mcp.test.mjs` 涵盖会话归属、工具注册、调用及释放。各真实 CLI 的覆盖见 §8.1。 | Command Code 已验证本地模型回合，真实登录后的宿主工具调用仍待验。 |
+| 2 宿主工具 | `src/turn-mcp.js`、各协议驱动和 `test/turn-mcp.test.mjs` 涵盖会话归属、工具注册、调用及释放。各真实 CLI 的覆盖见 §8.1。 | Command Code 1.93.3 已在本地端点完成两轮原生续接及经宿主批准的图板查询。商业账号登录与上游推理仍待验。 |
 | 3 Pi 工具桥 | `bin/agent-hub-pi-bridge.mjs` 使用扩展 API 注册工具并回调宿主。定向回归同时核对计划模式权限。真实 Pi、Oh My Pi 的记录见 §8.1。 | 工具桥使用会话私有配置。 |
 | 4 命名连接 | `src/connections.js` 和设置面板支持独立配置及按会话分配。真实 Codex 在本地 429 后自动换到备用连接，两轮成功并保留原生线程。 | 商业账号的真实额度触发尚无证据。 |
 | 5 Codex 控制 | 已核对 `/compact`、`/review`、目标、每任务协作与速度选项、子线程详情。真实桌面同一会话已复验普通、快速、再切回普通，只有中间请求携带 priority 档。带预算目标的创建、暂停、继续、清除已与同一原生线程的数据库记录逐步核对。真实 Codex 在本地端点驱动下已创建子线程，已核对子线程回复、逐次工具审批、桌面工具轨迹及持久化父子关系。详见 ENGINE §9。 | 查验具体模式时应按安装的 Codex 版本和模型公布的能力判断。 |
@@ -458,4 +458,4 @@ node tools/preview/serve.mjs        # http://127.0.0.1:4173/
 
 正式桌面已验证 Claude、OpenCode ACP、Pi RPC 和 Codex app-server 命令审批的拒绝与允许一次。Claude 快照重放去重及各 CLI 的审批日志与文件核对，见 [ENGINE.md §8.2](./ENGINE.md#82-桌面验收记录) 第 9 项和 §9。
 
-最近一次全量结果为 `npm test` **1556 项，1553 通过，0 失败，3 跳过**，`npm run check` **154 个文件**通过。
+最近一次全量结果为 `npm test` **1558 项，1555 通过，0 失败，3 跳过**，`npm run check` **155 个文件**通过。

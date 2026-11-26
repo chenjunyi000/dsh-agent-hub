@@ -1,3 +1,4 @@
+import { imageCodec } from './image-codec.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -27,20 +28,6 @@ function label(value, limit) {
   const clean = typeof value === 'string' ? value.trim() : '';
   if (!clean || Buffer.byteLength(clean) > limit || /\p{Cc}/u.test(clean)) throw invalid(`Use a nonempty name up to ${limit} UTF-8 bytes without control characters.`);
   return clean;
-}
-
-let codec;
-function imageCodec() {
-  if (!codec) {
-    try { codec = require('sharp'); }
-    catch (error) {
-      // Desktop also ships sharp alongside DSH. Link-installed profiles can
-      // use this copy when the plugin's own native dependency is unavailable.
-      if (!process.resourcesPath) throw error;
-      codec = require(path.join(process.resourcesPath, 'app.asar', 'dsh', 'node_modules', 'sharp'));
-    }
-  }
-  return codec;
 }
 
 function sourceOf(dataUrl) {

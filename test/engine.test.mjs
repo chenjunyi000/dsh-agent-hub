@@ -2024,6 +2024,13 @@ test('New images are delivered to supported harnesses and fail before startup ot
   await collect(make('cline', {}, { harnesses: ['cline'] }).stream(call('cline', [withImage('u1', 'look')])));
   assert.deepEqual(started.at(-1).images, [{ type: 'text', text: 'Attached image: C:/store/9f/img-1.png (open it with read_files to see it).\n\n' }]);
 
+  hostPath = 'C:/store/9f/hash-without-a-suffix';
+  await collect(make('cline', {}, { harnesses: ['cline'] }).stream(call('cline', [withImage('u2', 'look again')])));
+  const clineCopy = /^Attached image: (.+\.png) \(open it with read_files/.exec(started.at(-1).images[0].text)?.[1];
+  assert.ok(clineCopy && path.dirname(clineCopy) === os.tmpdir(), 'read_files receives a PNG filename even for a content-addressed host object');
+  assert.equal(fs.existsSync(clineCopy), false, 'the private copy is removed after the turn');
+  hostPath = 'C:/store/9f/img-1.png';
+
   // The Claude family takes them too: a conversation turn runs on Claude's stream input, where the
   // opening user message carries the images ahead of its text (`claude-driver.js`), and names no note.
   const claudeLines = [];
@@ -2060,7 +2067,7 @@ test('New images are delivered to supported harnesses and fail before startup ot
     parent_tool_use_id: null,
     session_id: '',
   });
-  assert.equal(reads.length, 9, 'the image was read for the Claude family');
+  assert.equal(reads.length, 10, 'the image was read for the Claude family');
 
   // Over the reference's bounds (`attachments.rs`): the turn fails with its words, the count before anything is read.
   const before = started.length;
@@ -2068,11 +2075,11 @@ test('New images are delivered to supported harnesses and fail before startup ot
     failed(await collect(make(harness).stream(call(harness, [withImage('u1', 'look')]))), 'This provider does not support image attachments');
     failed(await collect(make(harness).stream(call(harness, [withImage('u1', null)]))), 'This provider does not support image attachments');
   }
-  assert.equal(reads.length, 9, 'unsupported images are not read');
+  assert.equal(reads.length, 10, 'unsupported images are not read');
   assert.equal(started.length, before, 'unsupported images do not launch a CLI');
   const five = message('u1', 'user', [{ type: 'text', text: 'five' }, ...new Array(5).fill({ type: 'image', attachment: REF })], { kind: 'user' });
   failed(await collect(make('opencode').stream(call('opencode', [five]))), 'Attach up to 4 images per message');
-  assert.equal(reads.length, 9, 'the count is checked before anything is read');
+  assert.equal(reads.length, 10, 'the count is checked before anything is read');
   // A stored image the host cannot hand over fails the turn too: it never quietly becomes text.
   for (const [store, expected] of [
     [undefined, GONE],
@@ -2097,6 +2104,30 @@ test('New images are delivered to supported harnesses and fail before startup ot
   // The prompt on its own: images travel beside it.
   const only = [withImage('u1', null)];
   assert.equal(enginePrompt({ fresh: only, transcript: '', needsTranscript: false }), '', 'a message of images alone is not an empty turn');
+});
+
+test('Cline releases private suffixed attachments on cancellation and failed or successful retries', async () => {
+  const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
+  const attachment = { attachmentId: 'hash', mediaType: 'image/png', bytes: data.length, width: 1, height: 1 };
+  const files = [], controller = new AbortController();
+  const { engine } = makeEngine({ installed: ['cline'], session: fakeSession(), services: { attachments: {
+    readImage: async () => ({ data }), imageHostPath: () => '/storage/content-hash',
+  } }, drivers: { cline({ images }) {
+    const file = /^Attached image: (.+\.png) \(open it with read_files/.exec(images[0].text)[1];
+    assert.deepEqual(fs.readFileSync(file), data);
+    files.push(file);
+    if (files.length === 2) throw new Error('failed to open the test session');
+    if (files.length === 1) setImmediate(() => controller.abort());
+    return { state: { decoded: 1 }, stdout: () => '', cancel() {},
+      events: { next: () => files.length === 1 ? new Promise(() => {}) : Promise.resolve({ done: true, value: { result: { ok: true } } }) } };
+  } } });
+  const request = { provider: engineProviderId('cline'), model: 'test', sessionId: 'sess-1',
+    messages: [message('image-user', 'user', [{ type: 'image', attachment }], { kind: 'user' })] };
+  for (const [i, expected] of ['aborted', 'error', 'stop'].entries()) {
+    assert.equal(finishOf(await collect(engine.stream(i ? request : { ...request, signal: controller.signal }))).kind, expected);
+    assert.equal(fs.existsSync(files[i]), false);
+  }
+  assert.equal(new Set(files).size, 3);
 });
 
 test('a delivered steer opens the next host step after the final outstanding tool settles', async (t) => {
