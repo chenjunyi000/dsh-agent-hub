@@ -77,3 +77,30 @@ test('usage activity supplies configured CLI homes and merges concurrent refresh
   assert.deepEqual([...options[0].claudeHomes], [nativeHomes.CLAUDE_CONFIG_DIR, home('claude-configured'), home('claude-connection')]);
   assert.equal(new Date(options[0].since).getDay(), 0);
 });
+
+test('conversation usage scopes native links to the requested session and keeps the active settings window', async () => {
+  const checked = [];
+  const range = { inputTokens: 30, outputTokens: 12, totalTokens: 42, reportedTurns: 1, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const service = createUsageActivity({
+    ctx: { get: name => name === 'remoteAccess' ? { allows: ({ id }) => id !== 'hidden' } : null },
+    store: { get: () => ({}) },
+    connections: { list: () => ({ connections: [] }) },
+    engine: {
+      usageLinksOf: sessionId => sessionId === 'main' ? [{ provider: 'codex', id: 'owned' }] : [],
+      usageHistoryLimited: sessionId => sessionId === 'main',
+    },
+    tokenSaverSince: sessionId => sessionId === 'main' ? time - 100 : null,
+    now: () => time,
+    async readSessionNative(options) {
+      checked.push(options);
+      return { usage: range, measured: range };
+    },
+  });
+  assert.deepEqual(await service.readSession('main'),
+    { usage: { ...range, historyLimited: true }, measured: range, changedAt: time - 100, historyLimited: true });
+  assert.deepEqual(await service.readSession('branch'), { usage: null, measured: null, changedAt: null, historyLimited: false });
+  await assert.rejects(service.readSession('hidden'), { code: 'AGENT_HUB_INVALID' });
+  assert.equal(checked.length, 1);
+  assert.equal(checked[0].measureSince, time - 100);
+  assert.deepEqual(checked[0].links, [{ provider: 'codex', id: 'owned' }]);
+});

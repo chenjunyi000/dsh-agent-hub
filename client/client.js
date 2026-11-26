@@ -501,6 +501,11 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-token-saver.ah-pop{width:min(424px,calc(100vw - 36px));gap:12px;padding:15px}
 .ah-token-saver .ah-pop-head{margin:0;padding:0 1px 3px}
 .ah-token-saver .ah-pop-title>svg{color:var(--ah-accent)}
+.ah-token-measured{display:grid;gap:5px;padding:9px 10px;border:1px solid var(--ah-line);border-radius:11px;background:var(--ah-card)}
+.ah-token-measured-head{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.ah-token-measured-head strong{display:flex;align-items:center;gap:5px}.ah-token-measured-head svg{color:var(--ah-accent)}
+.ah-token-measured p{margin:0;color:var(--ah-muted);font-size:12px;line-height:1.45}
+.ah-token-measured p strong{color:var(--ah-text)}
 .ah-token-packs{display:grid;gap:4px;margin:0;padding:0;border:0}
 .ah-token-pack{display:grid;grid-template-columns:18px minmax(0,1fr);align-items:start;gap:9px;padding:8px 10px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card);cursor:pointer}
 .ah-token-pack:has(input:checked){background:var(--ah-accent-soft);border-color:var(--ah-line-2)}
@@ -9234,6 +9239,48 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
       return usage.usedTokens / usage.contextWindow;
     }
 
+    function SessionUsage({ sessionId, settingsKey }) {
+      const [data, setData] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [failed, setFailed] = useState(false);
+      const [revision, setRevision] = useState(0);
+      useEffect(() => {
+        const controller = new AbortController();
+        setLoading(true);
+        setFailed(false);
+        setData(null);
+        void api('/usage/session?sessionId=' + encodeURIComponent(sessionId), { signal: controller.signal }).then(result => {
+          if (!controller.signal.aborted) setData(result);
+        }).catch(() => {
+          if (!controller.signal.aborted) setFailed(true);
+        }).finally(() => {
+          if (!controller.signal.aborted) setLoading(false);
+        });
+        return () => controller.abort();
+      }, [sessionId, settingsKey, revision]);
+
+      const number = value => activityNumber.format(value ?? 0);
+      function amounts(usage, label) {
+        return h('p', null, label ? h('span', null, label, ' · ') : null,
+          h('strong', null, number(usage.totalTokens) + ' Token'), ' · 输入 ' + number(usage.inputTokens) +
+          ' · 输出 ' + number(usage.outputTokens),
+          usage.cacheReadTokens || usage.cacheWriteTokens
+            ? h('span', null, usage.cacheReadTokens ? ' · 缓存读 ' + number(usage.cacheReadTokens) : '',
+              usage.cacheWriteTokens ? ' · 缓存写 ' + number(usage.cacheWriteTokens) : '') : null);
+      }
+      return h('section', { className: 'ah-token-measured', 'aria-label': '当前会话用量' },
+        h('div', { className: 'ah-token-measured-head' },
+          h('strong', null, activityGlyph, '本会话 Token 用量'),
+          h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新会话用量', disabled: loading,
+            onClick: () => setRevision(value => value + 1) }, icons.refresh)),
+        h('div', { role: 'status' },
+          loading ? h('p', null, '正在读取本机会话日志…') :
+            failed ? h('p', null, '会话用量暂时不可读取。') :
+              data?.usage ? amounts(data.usage) : h('p', null, '本机会话暂无可读的 Token 记录。'),
+          data?.measured ? amounts(data.measured, '本次设置生效后') : null,
+          data?.historyLimited ? h('p', null, '早期原生会话绑定可能不完整。') : null));
+    }
+
     function TokenSaverAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [loading, setLoading] = useState(false);
@@ -9376,6 +9423,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         loading ? h('p', { className: 'ah-token-feedback', role: 'status' }, '正在读取会话设置…') :
           !draft ? h('button', { type: 'button', className: 'ah-btn', onClick: read }, '重新读取') :
             h(React.Fragment, null,
+              h(SessionUsage, { key: sessionId, sessionId, settingsKey: (saved?.packs ?? []).join(',') + ':' + (saved?.level ?? '') }),
               recommended ? h('div', { className: 'ah-token-tighten' },
                 h('span', null, '上下文已用 ', h('strong', null, Math.round(fill * 100) + '%')),
                 h('button', { type: 'button', className: 'ah-btn', disabled: busy,

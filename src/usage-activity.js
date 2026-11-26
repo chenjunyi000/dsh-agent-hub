@@ -1,7 +1,7 @@
 import { ACCOUNT_ENV, defaultHome } from './accounts.js';
 import { getAgent } from './catalog.js';
 import { ENGINE_PROVIDER_PREFIX } from './engine.js';
-import { localActivityDate, readNativeActivity } from './usage-native-activity.js';
+import { localActivityDate, readNativeActivity, readNativeSessionUsage } from './usage-native-activity.js';
 
 const PROVIDERS = ['codex', 'claude'];
 const REFRESH_MS = 15_000;
@@ -79,10 +79,16 @@ async function readPromptActivity(ctx, since, now) {
 
 export function createUsageActivity({
   ctx, store, connections, environmentFor = () => ({}), env = process.env, now = Date.now,
-  readNative = readNativeActivity, prices,
+  readNative = readNativeActivity, readSessionNative = readNativeSessionUsage, prices, engine, tokenSaverSince,
 }) {
   let cached;
   let active;
+
+  function homes() {
+    const options = { environmentFor, env, accounts: store.get().accounts ?? [], connections: connections.list().connections };
+    const [codexHomes, claudeHomes] = PROVIDERS.map(provider => activityHomeSet(provider, options));
+    return { codexHomes, claudeHomes };
+  }
 
   async function read({ refresh = false } = {}) {
     const time = now();
@@ -92,13 +98,12 @@ export function createUsageActivity({
     const date = new Date(time);
     const start = new Date(date.getFullYear(), date.getMonth(), date.getDate() - date.getDay() - 52 * 7);
     const today = localActivityDate(time);
-    const options = { environmentFor, env, accounts: store.get().accounts ?? [], connections: connections.list().connections };
-    const [codexHomes, claudeHomes] = PROVIDERS.map(provider => activityHomeSet(provider, options));
+    const locations = homes();
     const since = start.getTime();
     active = (async () => {
       const book = prices?.load();
       const [native, prompts, pricing] = await Promise.all([
-        Promise.resolve(book).then(pricing => readNative({ codexHomes, claudeHomes, since, now: time, pricing })),
+        Promise.resolve(book).then(pricing => readNative({ ...locations, since, now: time, pricing })),
         readPromptActivity(ctx, since, time),
         book,
       ]);
@@ -118,5 +123,22 @@ export function createUsageActivity({
     finally { active = null; }
   }
 
-  return { read };
+  async function readSession(sessionId) {
+    if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId) ||
+        ctx.get?.('remoteAccess')?.allows?.({ kind: 'session', id: sessionId }) === false) {
+      throw Object.assign(new Error('请选择一个会话。'), { code: 'AGENT_HUB_INVALID' });
+    }
+    const links = engine?.usageLinksOf?.(sessionId) ?? [];
+    const changedAt = tokenSaverSince?.(sessionId) ?? null;
+    const historyLimited = engine?.usageHistoryLimited?.(sessionId) === true;
+    if (!links.length) return { usage: null, measured: null, changedAt, historyLimited };
+    const options = { ...homes(), links, now: now() };
+    const result = changedAt === null
+      ? { usage: await readSessionNative(options), measured: null }
+      : await readSessionNative({ ...options, measureSince: changedAt });
+    return { usage: result.usage ? { ...result.usage, historyLimited } : null,
+      measured: result.measured, changedAt, historyLimited };
+  }
+
+  return { read, readSession };
 }

@@ -121,7 +121,6 @@ export function apply(ctx, _config = {}, overrides = {}) {
   });
   const accounts = overrides.accounts ?? createAccounts({ store, environmentFor: harnessEnvironment, argumentsFor });
   const prices = createUsagePrices({ file: path.join(path.dirname(stateFile), 'usage-prices.json') });
-  const usageActivity = createUsageActivity({ ctx, store, connections, prices, environmentFor: harnessEnvironment });
   // ---- worker-side MCP -----------------------------------------------------
   // Beside state.json, like architects/workers.js do (an injected store may sit
   // in another directory than DSH_AGENT_HUB_STATE names).
@@ -503,6 +502,10 @@ export function apply(ctx, _config = {}, overrides = {}) {
     harnesses: harnessDrivers.harnesses,
     drivers: harnessDrivers.drivers,
     environmentFor: harnessEnvironment,
+  });
+  const usageActivity = createUsageActivity({
+    ctx, store, connections, prices, engine, environmentFor: harnessEnvironment,
+    tokenSaverSince: sessionId => tokenSaver.measurementSince(sessionId, { rtkAvailable: rtk.cached().available }),
   });
   const workerReviews = createWorkerReviews({ store, workers: toolWorkers,
     onError: (error) => warn(ctx, `worker review could not start: ${error?.message ?? error}`) });

@@ -1303,6 +1303,61 @@ test('a harness switch keeps recovery pending until the new native thread accept
   assert.equal(engine.bindingOf('sess-1').cliSessionId, 'codex-2');
 });
 
+test('native usage links persist across failed recovery, connection changes and reload without seeding a fork', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-usage-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createStore({ file: path.join(dir, 'state.json') });
+  const connections = createConnections({ store, secrets: createSecrets({ file: path.join(dir, 'secrets.json') }) });
+  const home = path.join(dir, 'native-default');
+  const oldHome = path.join(dir, 'native-discarded');
+  const [oldConnection] = connections.save({ provider: 'codex', name: 'Discard later', configDir: oldHome }).connections;
+  const sessionFile = path.join(dir, 'engine-sessions.json');
+  fs.writeFileSync(sessionFile, JSON.stringify({ version: 1, sessions: {
+    'sess-1': { adapter: 'glm', cliSessionId: 'former-claude', lastMessageId: 'u1' },
+  } }));
+  let attempts = 0;
+  const build = () => createEngine({
+    store, connections, sessionFile, detector: fakeDetector(), runner: fakeRunner(async () => []), models: fakeModels(),
+    environmentFor: () => ({ CODEX_HOME: home }),
+    drivers: { codex() {
+      const attempt = ++attempts;
+      const id = attempt === 1 ? 'failed-native' : 'continued-native';
+      const events = [{ value: { type: 'session', id }, done: false }];
+      return {
+        state: { decoded: 1, sessionId: id },
+        events: { next: async () => events.shift() ?? { done: true, value: { result: { ok: attempt !== 1 } } } },
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  const engine = build();
+  const sessionId = 'sess-1';
+  assert.deepEqual(engine.usageLinksOf(sessionId), [{ provider: 'claude', id: 'former-claude' }]);
+  assert.equal(engine.usageHistoryLimited(sessionId), true);
+  connections.assign(sessionId, oldConnection.id);
+  const selected = messages => request(messages, { provider: 'agent-hub:codex', model: 'gpt' });
+  assert.equal(finishOf(await collect(engine.stream(selected([user('u2', 'first attempt')])))).kind, 'error');
+  assert.equal(engine.bindingOf(sessionId).cliSessionId, 'former-claude');
+  assert.deepEqual(engine.usageLinksOf(sessionId), [
+    { provider: 'codex', id: 'failed-native', home: oldHome }, { provider: 'claude', id: 'former-claude' },
+  ]);
+  connections.remove(oldConnection.id);
+  assert.equal(finishOf(await collect(engine.stream(selected([user('u2', 'first attempt'), user('u3', 'continue')])))).kind, 'stop');
+  assert.equal(finishOf(await collect(engine.stream(selected([user('u4', 'resume same native')])))).kind, 'stop');
+  const reloaded = build();
+  const links = reloaded.usageLinksOf(sessionId);
+  assert.deepEqual(links, [
+    { provider: 'codex', id: 'failed-native', home: oldHome },
+    { provider: 'codex', id: 'continued-native', home },
+    { provider: 'claude', id: 'former-claude' },
+  ]);
+  links[0].id = 'changed by reader';
+  assert.equal(reloaded.usageLinksOf(sessionId)[0].id, 'failed-native');
+  assert.equal(reloaded.usageHistoryLimited(sessionId), true);
+  assert.deepEqual(reloaded.usageLinksOf('sess-fork'), []);
+  assert.equal(reloaded.usageHistoryLimited('sess-fork'), false);
+});
+
 test('recovery applies the JSON byte limit to escaped Unicode and keeps the latest entries', () => {
   const long = '"😊\\\n'.repeat(30_000);
   const log = [user('old', 'Older message'), assistant('large', long), user('recent', 'Recent message'), user('new', 'Next')];

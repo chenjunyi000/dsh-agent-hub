@@ -79,6 +79,7 @@ import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
 import { cardQuestions, formAnswers, needsLocalQuestionForm } from './host-questions.js';
 import { createPrivateQuestions } from './private-questions.js';
 import { imageExtension, loadImages, takesImages, validateImageRequest } from './images.js';
+import { homeDirectory } from './launch.js';
 import { LEAD_CLOSING, leadBriefing } from './lead-prompt.js';
 import { resolveLeadGuidance } from './lead-guidance.js';
 import { ownModelOf, teamOf } from './team.js';
@@ -144,6 +145,8 @@ const STEER_POLL_MS = 200;
 const MAX_STEERED = 32;
 /** How many session bindings the sidecar keeps, newest last. */
 const MAX_SESSIONS = 200;
+const MAX_USAGE_SESSIONS = 1_000;
+const MAX_USAGE_LINKS = 32;
 
 /** Bounds on what a tool card and a context transcript carry into the session log. */
 const MAX_TOOL_FIELD_CHARS = 32 * 1024;
@@ -832,42 +835,106 @@ export function createEngine({
 
   /* ------------------------------------------------------------- bindings */
 
+  const bindings = new Map();
+  const usageLinks = new Map();
+  const usageLimited = new Set();
+
   function loadBindings() {
-    const map = new Map();
-    if (!bookFile) return map;
+    if (!bookFile) return;
     try {
       const parsed = JSON.parse(fs.readFileSync(bookFile, 'utf8'));
       const rows = isRecord(parsed?.sessions) ? parsed.sessions : {};
       for (const [sessionId, row] of Object.entries(rows)) {
-        if (cleanId(sessionId) && isRecord(row) && cleanId(row.adapter)) map.set(sessionId, { ...row });
+        if (cleanId(sessionId) && isRecord(row) && cleanId(row.adapter)) bindings.set(sessionId, { ...row });
+      }
+      // Old sidecars kept only the current native session. An older switch
+      // may have discarded a link even when today's binding can be restored.
+      const limited = Array.isArray(parsed?.usageLimited) ? parsed.usageLimited : [...bindings.keys()];
+      for (const sessionId of limited) if (validUsageId(sessionId)) usageLimited.add(sessionId);
+      const histories = isRecord(parsed?.usageLinks) ? parsed.usageLinks : {};
+      for (const [sessionId, links] of Object.entries(histories).slice(-MAX_USAGE_SESSIONS)) {
+        if (!validUsageId(sessionId) || !Array.isArray(links)) continue;
+        for (const row of links.slice(-MAX_USAGE_LINKS)) {
+          appendUsageLink(sessionId, usageLink(row?.provider, row?.id, row?.home));
+        }
       }
     } catch {
       // An unreadable sidecar starts empty: continuity is a convenience.
     }
-    return map;
   }
 
-  const bindings = loadBindings();
+  loadBindings();
+
+  function appendUsageLink(sessionId, link) {
+    if (!validUsageId(sessionId) || !link) return false;
+    const links = usageLinks.get(sessionId) ?? [];
+    const homeKey = home => process.platform === 'win32' ? home?.toLowerCase() : home;
+    if (links.some(item => item.provider === link.provider && item.id === link.id &&
+        (!link.home || homeKey(item.home) === homeKey(link.home)))) return false;
+    if (links.length >= MAX_USAGE_LINKS) usageLimited.add(sessionId);
+    usageLinks.delete(sessionId);
+    usageLinks.set(sessionId, [...links, link].slice(-MAX_USAGE_LINKS));
+    while (usageLinks.size > MAX_USAGE_SESSIONS) {
+      const removed = usageLinks.keys().next().value;
+      usageLinks.delete(removed);
+      usageLimited.delete(removed);
+      usageLimited.add(removed);
+    }
+    return true;
+  }
+
+  function rememberUsageLink(sessionId, link) {
+    if (appendUsageLink(sessionId, link)) persistBindings();
+  }
+
+  function usageLinksOf(sessionId) {
+    const links = usageLinks.get(sessionId) ?? [];
+    const current = bindings.get(sessionId);
+    const latest = usageLink(current?.adapter, current?.cliSessionId);
+    return (latest && !links.some(link => link.provider === latest.provider && link.id === latest.id)
+      ? [...links, latest] : links).map(link => ({ ...link }));
+  }
 
   function setBinding(sessionId, row) {
     if (!sessionId) return;
+    const previous = bindings.get(sessionId);
+    appendUsageLink(sessionId, usageLink(previous?.adapter, previous?.cliSessionId));
+    const links = usageLinks.get(sessionId);
+    if (links) {
+      usageLinks.delete(sessionId);
+      usageLinks.set(sessionId, links);
+    }
     bindings.set(sessionId, { ...row, updatedAt: now() });
+    persistBindings();
+  }
+
+  function persistBindings() {
     if (!bookFile) return;
     const newest = [...bindings.entries()]
       .sort(([, left], [, right]) => (Number(right?.updatedAt) || 0) - (Number(left?.updatedAt) || 0))
       .slice(0, MAX_SESSIONS);
     bindings.clear();
     for (const [id, value] of newest.reverse()) bindings.set(id, value);
+    // Keep a bounded set of recent evictions alongside all currently retained
+    // sessions that have incomplete history.
+    const inactive = [...usageLimited].filter(id => !bindings.has(id) && !usageLinks.has(id));
+    for (const id of inactive.slice(0, Math.max(0, inactive.length - MAX_USAGE_SESSIONS))) usageLimited.delete(id);
+    const temporary = bookFile + '.' + randomUUID() + '.tmp';
     try {
       fs.mkdirSync(path.dirname(bookFile), { recursive: true });
-      fs.writeFileSync(bookFile, JSON.stringify({ version: 1, sessions: Object.fromEntries(bindings) }, null, 2), { mode: 0o600 });
+      fs.writeFileSync(temporary, JSON.stringify({
+        version: 1, sessions: Object.fromEntries(bindings), usageLinks: Object.fromEntries(usageLinks),
+        usageLimited: [...usageLimited],
+      }, null, 2), { mode: 0o600, flag: 'wx' });
+      fs.renameSync(temporary, bookFile);
       try {
         fs.chmodSync(bookFile, 0o600);
       } catch {
         // Windows keeps the file inheritable; the directory is the user's own.
       }
     } catch {
-      // Continuity is a convenience: an unwritable sidecar starts fresh next time.
+      // An unwritable sidecar leaves the preceding valid snapshot in place.
+      try { fs.unlinkSync(temporary); } catch { /* best effort */ }
     }
   }
 
@@ -1638,6 +1705,7 @@ export function createEngine({
     let turnAgent;
     const tracking = nativeCommand ? null : createTurnTracking(turnChanges, { sessionId, cwd, turn: activeStep(hostSession(sessionId))?.turn });
     let claudeTurnBriefing = known?.claudeTurnBriefing === true;
+    let cliHome;
     try {
       if (signal?.aborted) {
         if (sessionId) active.delete(sessionId);
@@ -1645,6 +1713,8 @@ export function createEngine({
         yield* turn.finish({ kind: 'aborted', failure: failureOf('the turn was cancelled', 'ABORTED') });
         return;
       }
+      const savedEnvironment = harnessEnvironment(harness);
+      cliHome = usageHome(harness, { ...process.env, ...savedEnvironment.env, ...connection?.env }, connection?.secrets);
       let hub = { extraArgs: [], tools: [] };
       // Every team turn loads only the host tools attached to this invocation.
       const team = teamState();
@@ -1703,7 +1773,7 @@ export function createEngine({
         // The stored images of the new messages, as the harness takes them.
         images,
         // The environment saved for this harness, which the driver's own additions follow.
-        ...(harnessEnvironment(harness)),
+        ...savedEnvironment,
         ...(connection ? { connection } : {}),
         ...(codexSettings ? { codexSettings } : {}),
         ...(skill ? { skill } : {}),
@@ -1808,6 +1878,8 @@ export function createEngine({
               yield* flushSteerReply();
             }
           }
+        } else if (event.type === 'session') {
+          rememberUsageLink(sessionId, usageLink(harness, event.id, cliHome));
         } else if (event.type === 'usage') {
           recordUsage(event.usage);
         } else if (event.type === 'error') {
@@ -1831,6 +1903,9 @@ export function createEngine({
         }
       }
     } finally {
+      // An accepted CLI session can incur usage even when its DSH turn fails
+      // before the conversation promotes it to the active resume binding.
+      rememberUsageLink(sessionId, usageLink(harness, driver.state.sessionId, cliHome));
       if (sessionId) active.delete(sessionId);
       if (sessionId && harness === 'codex') activeCodex.delete(sessionId);
       if (sessionId) privateQuestions.clear(sessionId);
@@ -2286,7 +2361,37 @@ export function createEngine({
       return saved.contextPressure;
     },
     bindingOf: (sessionId) => bindings.get(cleanId(sessionId)) ?? null,
+    usageLinksOf,
+    usageHistoryLimited: (sessionId) => usageLimited.has(sessionId),
   };
+}
+
+function validUsageId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_:-]{1,160}$/.test(value);
+}
+
+function usageHomePath(value) {
+  return typeof value === 'string' && value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(value) && path.isAbsolute(value)
+    ? path.normalize(value) : null;
+}
+
+function usageLink(harness, id, home) {
+  const provider = baseOf(harness);
+  if ((provider !== 'codex' && provider !== 'claude') || !validUsageId(id)) return null;
+  const directory = usageHomePath(home);
+  return { provider, id, ...(directory ? { home: directory } : {}) };
+}
+
+function usageHome(harness, env, secrets) {
+  const provider = baseOf(harness);
+  if (provider !== 'codex' && provider !== 'claude') return null;
+  const variable = provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
+  const envKey = process.platform === 'win32'
+    ? Object.keys(env).sort().find(key => key.toUpperCase() === variable) : variable;
+  const configured = env[envKey];
+  if (configured) return secrets?.includes(configured) ? null : usageHomePath(configured);
+  const home = homeDirectory({ env }) ?? os.homedir();
+  return usageHomePath(path.join(home, provider === 'codex' ? '.codex' : '.claude'));
 }
 
 /** The harness whose form a family shares: GLM and MiMo are Claude Code. */

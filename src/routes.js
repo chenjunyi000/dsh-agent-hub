@@ -722,6 +722,10 @@ export function createRouteHandler({
             pool: attempt(() => accounts?.snapshot?.(), null),
           });
         }
+        if (pathname === '/usage/session') {
+          if (!usageActivity) return missing('conversation usage', false);
+          return result(200, { ok: true, ...await usageActivity.readSession(query.get('sessionId')) });
+        }
         if (pathname === '/usage/activity') {
           if (!usageActivity) return missing('usage activity', false);
           return result(200, { ok: true, activity: await usageActivity.read({ refresh: query.get('refresh') === '1' }) });

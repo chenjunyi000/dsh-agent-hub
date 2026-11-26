@@ -6,6 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 const DAY_MS = 86_400_000;
 const MAX_DEPTH = 8;
 const SESSION_ID = /[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.jsonl$/i;
+const NATIVE_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
 
 function tokens(value) {
@@ -32,13 +33,13 @@ function timestamp(value) {
   return typeof value === 'string' && RFC3339.test(value) ? Date.parse(value) : NaN;
 }
 
-async function* nativeLogs(homes, childDirs, since) {
-  const roots = new Set();
+async function* nativeLogs(homes, childDirs, since, ownerFor) {
+  const roots = new Map();
   for (const home of homes ?? []) {
     if (typeof home !== 'string' || !path.isAbsolute(home)) continue;
-    for (const name of childDirs) roots.add(path.join(home, name));
+    for (const name of childDirs) roots.set(path.join(home, name), home);
   }
-  async function* scan(directory, depth) {
+  async function* scan(directory, depth, home) {
     let entries;
     try {
       entries = await readdir(directory, { withFileTypes: true });
@@ -47,14 +48,16 @@ async function* nativeLogs(homes, childDirs, since) {
     }
     for (const entry of entries) {
       const file = path.join(directory, entry.name);
-      if (entry.isDirectory() && depth < MAX_DEPTH) yield* scan(file, depth + 1);
+      if (entry.isDirectory() && depth < MAX_DEPTH) yield* scan(file, depth + 1, home);
       else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+        const owner = ownerFor?.(home, entry.name);
+        if (ownerFor && !owner) continue;
         const metadata = await stat(file).catch(() => null);
-        if (metadata?.isFile() && metadata.mtimeMs >= since) yield file;
+        if (metadata?.isFile() && metadata.mtimeMs >= since) yield { file, owner };
       }
     }
   }
-  for (const root of roots) yield* scan(root, 0);
+  for (const [root, home] of roots) yield* scan(root, 0, home);
 }
 
 /** Ignore incomplete trailing records while a CLI is still writing the log. */
@@ -115,12 +118,22 @@ function dailyRows(days) {
   }));
 }
 
-async function codexActivity(homes, since, now, pricing) {
-  const days = new Map();
+function mergeCodexRequest(requests, key, record) {
+  const previous = requests.get(key);
+  const usage = !previous || (record.explicit && !previous.explicit) ? record : previous;
+  // Copies may omit the turn context. Keep the most specific attribution
+  // independently of which usage record wins.
+  const attribution = previous?.rank >= record.rank ? previous : record;
+  requests.set(key, { ...usage, model: attribution.model, rank: attribution.rank });
+}
+
+async function codexRequests(homes, since, now, ownerFor) {
   const requests = new Map();
-  for await (const file of nativeLogs(homes, ['sessions', 'archived_sessions'], since)) {
-    let session = path.basename(file).match(SESSION_ID)?.[0].toLowerCase().slice(0, -6) ?? file;
+  for await (const { file, owner } of nativeLogs(homes, ['sessions', 'archived_sessions'], since, ownerFor)) {
+    let session = owner ? null : path.basename(file).match(SESSION_ID)?.[0].toLowerCase().slice(0, -6) ?? file;
     const explicitTotals = new Set();
+    const scopedRecords = owner ? [] : null;
+    let conflictingOwner = false;
     const turnModels = new Map();
     let activeModel = null;
     await readLines(file, line => {
@@ -129,9 +142,11 @@ async function codexActivity(homes, since, now, pricing) {
       const row = json(line);
       const payload = row?.payload;
       if (row?.type === 'session_meta' && typeof payload?.id === 'string' && payload.id) {
-        session = payload.id;
+        session = owner ? payload.id.toLowerCase() : payload.id;
+        if (owner && session !== owner.id) conflictingOwner = true;
         return;
       }
+      if (owner && session !== owner.id) return;
       if (row?.type === 'turn_context') {
         activeModel = modelName(payload?.model);
         if (typeof payload?.turn_id === 'string' && payload.turn_id) turnModels.set(payload.turn_id, activeModel);
@@ -146,40 +161,45 @@ async function codexActivity(homes, since, now, pricing) {
       const cacheWrite = Math.min(input - cacheRead, tokens(usage?.cache_write_input_tokens));
       const buckets = { uncachedInput: input - cacheRead - cacheWrite, cacheRead, cacheWrite, cacheWriteLong: 0 };
       const output = tokens(usage?.output_tokens);
-      if (!(time >= since && time <= now) || !add(input, output)) return;
       const total = tokens(explicit ? payload.thread_token_usage?.total_tokens : payload.info?.total_token_usage?.total_tokens);
+      if (owner && explicit && total) explicitTotals.add(total);
+      if (!(time >= Math.max(since, owner?.startedAt ?? 0) && time <= now) || !add(input, output)) return;
       // Modern rollouts write the explicit API record and then a legacy
       // cumulative notification. A fork can copy both with the original thread
       // ID on the explicit record. Ignore the copied notification too.
-      if (!explicit && explicitTotals.has(total)) return;
+      if (!owner && !explicit && explicitTotals.has(total)) return;
       if (explicit && total) explicitTotals.add(total);
-      const thread = explicit && typeof payload.thread_id === 'string' && payload.thread_id ? payload.thread_id : session;
+      const explicitThread = explicit && typeof payload.thread_id === 'string' ? payload.thread_id : '';
+      const thread = explicitThread ? (owner ? explicitThread.toLowerCase() : explicitThread) : session;
+      if (owner && thread !== owner.id) return;
       const response = explicit && typeof payload.response_id === 'string' && payload.response_id;
       const key = JSON.stringify([thread, total || response || `${time}:${input}:${output}`]);
       const namedModel = modelName(payload.model);
       const turnId = typeof payload.turn_id === 'string' && payload.turn_id;
       const model = namedModel ?? (turnId ? turnModels.get(turnId) ?? null : activeModel);
       const rank = model === null ? 0 : namedModel ? 3 : turnId ? 2 : 1;
-      const previous = requests.get(key);
-      const usageRecord = !previous || (explicit && !previous.explicit) ? { time, input, output, buckets, explicit } : previous;
-      // Copies may omit the turn context. The most specific model attribution
-      // survives deduplication independently of which usage record wins.
-      const attribution = previous?.rank >= rank ? previous : { model, rank };
-      requests.set(key, { ...usageRecord, model: attribution.model, rank: attribution.rank });
+      const record = { time, input, output, buckets, explicit, model, rank };
+      if (scopedRecords) scopedRecords.push({ key, record, total });
+      else mergeCodexRequest(requests, key, record);
     }).catch(() => {});
+    // A copied explicit record may appear after its legacy partner. Read the
+    // complete rollout before admitting scoped legacy events.
+    if (scopedRecords && !conflictingOwner) for (const { key, record, total } of scopedRecords) {
+      if (record.explicit || !explicitTotals.has(total)) mergeCodexRequest(requests, key, record);
+    }
   }
-  for (const request of requests.values()) accumulate(days, 'codex', request, pricing);
-  return dailyRows(days);
+  return requests.values();
 }
 
-async function claudeActivity(homes, since, now, pricing) {
-  const days = new Map();
+async function claudeRequests(homes, since, now, ownerFor) {
   const replies = new Map();
-  for await (const file of nativeLogs(homes, ['projects'], since)) {
+  const unidentified = [];
+  for await (const { file, owner } of nativeLogs(homes, ['projects'], since, ownerFor)) {
     await readLines(file, line => {
       if (!line.includes('"assistant"') || !line.includes('"usage"')) return;
       const row = json(line);
       if (row?.type !== 'assistant') return;
+      if (owner && row.sessionId != null && (typeof row.sessionId !== 'string' || row.sessionId.toLowerCase() !== owner.id)) return;
       const time = timestamp(row.timestamp);
       const usage = row.message?.usage;
       // Claude reports uncached input, cache reads, and writes separately.
@@ -190,12 +210,12 @@ async function claudeActivity(homes, since, now, pricing) {
       const buckets = { uncachedInput, cacheRead, cacheWrite: totalCacheWrite - cacheWriteLong, cacheWriteLong };
       const input = add(add(uncachedInput, cacheRead), totalCacheWrite);
       const output = tokens(usage?.output_tokens);
-      if (!(time >= since && time <= now) || !add(input, output)) return;
+      if (!(time >= Math.max(since, owner?.startedAt ?? 0) && time <= now) || !add(input, output)) return;
       const request = row.requestId;
       const message = row.message?.id;
       const model = modelName(row.message?.model);
       if (typeof request !== 'string' || !request || typeof message !== 'string' || !message) {
-        accumulate(days, 'claude', { time, input, output, model, buckets }, pricing);
+        unidentified.push({ time, input, output, model, buckets });
         return;
       }
       const key = JSON.stringify([request, message]);
@@ -207,8 +227,7 @@ async function claudeActivity(homes, since, now, pricing) {
         time: Math.min(time, previous?.time ?? time) });
     }).catch(() => {});
   }
-  for (const reply of replies.values()) accumulate(days, 'claude', reply, pricing);
-  return dailyRows(days);
+  return (function* () { yield* unidentified; yield* replies.values(); })();
 }
 
 /**
@@ -219,8 +238,76 @@ async function claudeActivity(homes, since, now, pricing) {
  */
 export async function readNativeActivity({ codexHomes, claudeHomes, pricing, now = Date.now(), since = now - 371 * DAY_MS } = {}) {
   const [codex, claude] = await Promise.all([
-    codexActivity(codexHomes, since, now, pricing),
-    claudeActivity(claudeHomes, since, now, pricing),
+    codexRequests(codexHomes, since, now),
+    claudeRequests(claudeHomes, since, now),
   ]);
-  return [...codex, ...claude].sort((a, b) => a.date.localeCompare(b.date) || a.provider.localeCompare(b.provider));
+  const daily = (records, provider) => {
+    const days = new Map();
+    for (const record of records) accumulate(days, provider, record, pricing);
+    return dailyRows(days);
+  };
+  return [...daily(codex, 'codex'), ...daily(claude, 'claude')]
+    .sort((a, b) => a.date.localeCompare(b.date) || a.provider.localeCompare(b.provider));
+}
+
+function homeKey(home) {
+  if (typeof home !== 'string' || !path.isAbsolute(home)) return null;
+  const key = path.resolve(home);
+  return process.platform === 'win32' ? key.toLowerCase() : key;
+}
+
+function usageScope(provider, homes, links) {
+  const known = new Map();
+  const roots = new Set(homes ?? []);
+  for (const link of links ?? []) {
+    if (link?.provider !== provider || typeof link.id !== 'string' || !NATIVE_ID.test(link.id)) continue;
+    const id = link.id.toLowerCase();
+    const home = homeKey(link.home);
+    if (link.home != null && !home) continue;
+    if (home) roots.add(link.home);
+    const entries = known.get(id) ?? new Map();
+    const startedAt = tokens(link.startedAt);
+    entries.set(home, Math.min(entries.get(home) ?? startedAt, startedAt));
+    known.set(id, entries);
+  }
+  const defaults = new Set(Array.from(homes ?? [], homeKey));
+  const ownerFor = (home, name) => {
+    if (provider === 'codex' && !/^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-/i.test(name)) return null;
+    const id = name.match(SESSION_ID)?.[0].toLowerCase().slice(0, -6);
+    if (!id || (provider === 'claude' && name.toLowerCase() !== id + '.jsonl')) return null;
+    const entries = known.get(id);
+    if (!entries) return null;
+    const key = homeKey(home);
+    const direct = entries.get(key);
+    const inherited = defaults.has(key) ? entries.get(null) : undefined;
+    if (direct === undefined && inherited === undefined) return null;
+    return { id, startedAt: Math.min(direct ?? Infinity, inherited ?? Infinity) };
+  };
+  return { roots: known.size ? roots : [], ownerFor };
+}
+
+/** Measured counts from the exact native sessions linked to one DSH conversation. */
+export async function readNativeSessionUsage({ codexHomes, claudeHomes, links, since = 0, measureSince, now = Date.now() } = {}) {
+  const codex = usageScope('codex', codexHomes, links);
+  const claude = usageScope('claude', claudeHomes, links);
+  const records = await Promise.all([
+    codexRequests(codex.roots, since, now, codex.ownerFor),
+    claudeRequests(claude.roots, since, now, claude.ownerFor),
+  ]);
+  const empty = () => ({ ...emptyUsage(), cacheReadTokens: 0, cacheWriteTokens: 0, firstUsed: Infinity, lastUsed: -Infinity });
+  const usage = empty();
+  const measured = measureSince === undefined ? null : empty();
+  function include(target, { time, input, output, buckets }) {
+    addUsage(target, input, output);
+    target.cacheReadTokens = add(target.cacheReadTokens, buckets.cacheRead);
+    target.cacheWriteTokens = add(target.cacheWriteTokens, add(buckets.cacheWrite, buckets.cacheWriteLong));
+    target.firstUsed = Math.min(target.firstUsed, time);
+    target.lastUsed = Math.max(target.lastUsed, time);
+  }
+  for (const source of records) for (const record of source) {
+    include(usage, record);
+    if (measured && record.time >= measureSince) include(measured, record);
+  }
+  const total = usage.reportedTurns ? usage : null;
+  return measured ? { usage: total, measured: measured.reportedTurns ? measured : null } : total;
 }

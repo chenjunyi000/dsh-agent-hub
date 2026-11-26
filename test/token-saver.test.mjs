@@ -65,10 +65,14 @@ test('guidance repeats every eight admitted messages and retries preserve output
 test('changing verbosity can be sent immediately without changing a replayed admission', () => {
   const saver = fixture().open();
   saver.update('one', { packs: ['caveman'] });
+  assert.equal(saver.measurementSince('one'), null);
   const original = saver.context('one', { turn: 1 });
+  assert.equal(saver.measurementSince('one'), 123);
   saver.update('one', { level: 'ultra' });
+  assert.equal(saver.measurementSince('one'), null);
   assert.equal(saver.context('one', { turn: 1 }), original);
   assert.match(saver.context('one', { turn: 2 }), /telegraphic style/);
+  assert.equal(saver.measurementSince('one'), 123);
   assert.equal(saver.context('one', {}), '');
 });
 

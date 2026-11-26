@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { readNativeActivity } from '../src/usage-native-activity.js';
+import { readNativeActivity, readNativeSessionUsage } from '../src/usage-native-activity.js';
 
 const midnight = new Date();
 midnight.setHours(0, 0, 0, 0);
@@ -140,5 +140,59 @@ test('native price estimates use winning request cache buckets and omit unpriced
   assert.deepEqual([codex.totalTokens, codex.reportedTurns, codex.pricedRequests, codex.estimatedUsd], [25, 2, 1, 0.001]);
   assert.deepEqual(codex.models.find(row => row.model === null), {
     model: null, inputTokens: 8, outputTokens: 1, totalTokens: 9, reportedTurns: 1, pricedRequests: 0, estimatedUsd: null,
+  });
+});
+
+test('scoped native Codex usage follows owning rollouts and excludes titles and copied requests', async t => {
+  const { root, write } = await fixture(t);
+  const first = '00000000-0000-4000-a000-000000000001';
+  const other = '00000000-0000-4000-a000-000000000002';
+  const filename = id => 'rollout-2026-11-27T03-00-00-' + id + '.jsonl';
+  const home = path.join(root, 'chosen');
+  const current = codexRequest(30, first, 'own', 40, 4, 150);
+  Object.assign(current.payload.usage, { cached_input_tokens: 8, cache_write_input_tokens: 2 });
+  const rows = [
+    codexMeta(first), codexTokens(-200, 90, 10, 100), codexTokens(15, 95, 5, 120),
+    codexRequest(-200, other, 'copied', 95, 5, 120),
+    current, codexTokens(40, 40, 4, 150), codexTokens(50, 7, 2, 159),
+  ];
+  await write('chosen/sessions/2026/11/27/' + filename(first), rows);
+  await write('chosen/archived_sessions/' + filename(first), rows);
+  await write('chosen/archived_sessions/rollout-2026-11-28T03-00-00-' + first + '.jsonl', [
+    codexMeta(other), codexTokens(70, 800, 4, 804),
+  ]);
+  await write('chosen/sessions/2026/11/27/' + filename(other), [
+    codexMeta(other), codexRequest(80, other, 'auto-title', 1000, 40, 1040),
+  ]);
+  await write('unused/sessions/2026/11/27/' + filename(first), [
+    codexMeta(first), codexRequest(60, first, 'foreign-home', 900, 2, 902),
+  ]);
+  const links = [{ provider: 'codex', id: first, home, startedAt: +midnight }];
+  const result = await readNativeSessionUsage({ links, codexHomes: [path.join(root, 'unused')], now, measureSince: +midnight + 45 });
+  assert.deepEqual(result.usage, {
+    inputTokens: 47, outputTokens: 6, totalTokens: 53, reportedTurns: 2, cacheReadTokens: 10, cacheWriteTokens: 2,
+    firstUsed: +midnight + 30, lastUsed: +midnight + 50,
+  });
+  assert.deepEqual(result.measured, {
+    inputTokens: 7, outputTokens: 2, totalTokens: 9, reportedTurns: 1, cacheReadTokens: 2, cacheWriteTokens: 0,
+    firstUsed: +midnight + 50, lastUsed: +midnight + 50,
+  });
+  assert.equal(await readNativeSessionUsage({ links, since: +midnight + 70, now }), null);
+});
+
+test('scoped native Claude usage reads linked logs, verifies record ownership and deduplicates copied snapshots', async t => {
+  const { root, write } = await fixture(t);
+  const first = '00000000-0000-4000-a000-000000000001';
+  const second = '00000000-0000-4000-a000-000000000002';
+  const own = claudeTokens(20, 'first', 'one', 4);
+  const foreign = { ...claudeTokens(40, 'foreign', 'two', 104), sessionId: second };
+  await write('projects/a/' + first + '.jsonl', [{ ...own, sessionId: first }, foreign]);
+  await write('projects/deep/a/' + first + '.jsonl', [own, { ...claudeTokens(50, 'first', 'one', 7), sessionId: first }]);
+  await write('projects/a/' + second + '.jsonl', [{ ...claudeTokens(60, 'title', 'one', 50), sessionId: second }]);
+  await write('projects/a/subagents/agent-' + first + '.jsonl', [claudeTokens(70, 'agent', 'one', 220)]);
+  const result = await readNativeSessionUsage({ claudeHomes: [root], links: [{ provider: 'claude', id: first }], now });
+  assert.deepEqual(result, {
+    inputTokens: 13, outputTokens: 7, totalTokens: 20, reportedTurns: 1, cacheReadTokens: 4, cacheWriteTokens: 2,
+    firstUsed: +midnight + 20, lastUsed: +midnight + 20,
   });
 });

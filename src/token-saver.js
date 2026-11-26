@@ -150,5 +150,14 @@ export function createTokenSaver({ store, now = Date.now }) {
     return render(delivery);
   }
 
-  return { get, update, defaults, setDefaults, context };
+  function measurementSince(id, { rtkAvailable = false } = {}) {
+    if (!validId(id)) throw invalid('Choose a session.');
+    const row = load().sessions.get(id);
+    const saved = preferences(row);
+    const effective = saved.packs.filter(pack => pack !== 'rtk' || rtkAvailable);
+    const key = effective.join(',') + ':' + saved.level;
+    return effective.length && row?.sentKey === key && Number.isSafeInteger(row.changedAt) ? row.changedAt : null;
+  }
+
+  return { get, update, defaults, setDefaults, context, measurementSince };
 }
