@@ -274,6 +274,27 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-activity-breakdown summary{width:fit-content;padding:4px 2px;color:var(--ah-text);font-weight:600;cursor:pointer}
 .ah-activity-breakdown-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin:8px 0}
 .ah-activity-breakdown-head h5{margin:0;font-size:13px}
+.ah-activity-trend{margin:8px 0 12px;padding:10px 12px;border:1px solid var(--ah-line);border-radius:11px;background:var(--ah-card)}
+.ah-activity-trend figcaption{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:0;font-size:12px}
+.ah-activity-trend figcaption span,.ah-activity-trend-readout,.ah-activity-plot-legend{color:var(--ah-muted)}
+.ah-activity-plot-legend{display:flex;gap:5px 12px;flex-wrap:wrap;margin:5px 0 0;font-size:11px}
+.ah-activity-plot-legend span{display:inline-flex;align-items:center;gap:4px}
+.ah-activity-plot-legend i{box-sizing:border-box;width:8px;height:8px;border-radius:2px;background:var(--ah-accent)}
+.ah-activity-plot-legend i[data-provider=claude]{background:var(--ah-warning,#c17a44)}
+.ah-activity-plot-legend i.ah-plot-legend-gap{border:1.5px solid currentColor;border-radius:50%;background:transparent}
+.ah-activity-trend svg{display:block;width:100%;height:auto;margin:4px 0 0;border-radius:6px;touch-action:pan-y}
+.ah-activity-trend svg:focus-visible{outline:2px solid var(--ah-accent);outline-offset:1px}
+.ah-activity-plot-axis{fill:var(--ah-muted);font:11px system-ui,sans-serif}
+.ah-activity-plot-grid{stroke:var(--ah-line-2);stroke-width:1}
+.ah-activity-plot-bucket{cursor:pointer}
+.ah-activity-plot-active{fill:var(--ah-accent-soft)}
+.ah-activity-plot-bar{fill:var(--ah-accent)}
+.ah-activity-plot-bar[data-provider=claude]{fill:var(--ah-warning,#c17a44)}
+.ah-activity-plot-gap{stroke:var(--ah-muted);stroke-width:1.5;fill:none}
+.ah-activity-plot-priced-zero{fill:var(--ah-accent)}
+.ah-activity-trend-readout{display:flex;gap:4px 8px;flex-wrap:wrap;align-items:baseline;margin:1px 0 0;min-height:18px;font-size:12px}
+.ah-activity-trend-readout strong{color:var(--ah-text)}
+@media(forced-colors:active){.ah-activity-plot-bar,.ah-activity-plot-priced-zero{fill:Highlight}.ah-activity-plot-gap,.ah-activity-plot-grid{stroke:CanvasText}.ah-activity-plot-active{fill:none;stroke:Highlight}}
 .ah-activity-breakdown-table{max-height:260px;overflow:auto;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card)}
 .ah-activity-breakdown-table table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
 .ah-activity-breakdown-table :is(th,td){padding:7px 10px;text-align:end;white-space:nowrap}
@@ -4181,10 +4202,140 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         : b.totalTokens - a.totalTokens || a.label.localeCompare(b.label));
     }
 
+    function activityCostTrend(rows, today, length) {
+      const todayDate = activityDay(today);
+      if (!todayDate || ![7, 30, 365].includes(length)) return [];
+      const width = length === 365 ? 7 : 1;
+      const count = Math.ceil(length / width);
+      const dateKey = offset => new Date(todayDate.getTime() - offset * activityDayMs).toISOString().slice(0, 10);
+      const buckets = Array.from({ length: count }, (_, index) => {
+        const offset = (count - index - 1) * width;
+        return {
+          start: dateKey(Math.min(length - 1, offset + width - 1)),
+          end: dateKey(offset),
+          estimatedUsd: null,
+          pricedRequests: 0,
+          reportedTurns: 0,
+          segments: new Map(),
+        };
+      });
+
+      for (const row of rows) {
+        const date = activityDay(row.date);
+        if (!date || typeof row.provider !== 'string' || !row.provider ||
+            !Number.isSafeInteger(row.reportedTurns) || row.reportedTurns <= 0) continue;
+        const daysAgo = (todayDate - date) / activityDayMs;
+        if (daysAgo < 0 || daysAgo >= length) continue;
+        const bucket = buckets[count - 1 - Math.floor(daysAgo / width)];
+        bucket.reportedTurns += row.reportedTurns;
+        if (!Number.isFinite(row.estimatedUsd) || row.estimatedUsd < 0 ||
+            !Number.isSafeInteger(row.pricedRequests) || row.pricedRequests <= 0 || row.pricedRequests > row.reportedTurns) continue;
+        bucket.estimatedUsd = (bucket.estimatedUsd ?? 0) + row.estimatedUsd;
+        bucket.pricedRequests += row.pricedRequests;
+        bucket.segments.set(row.provider, (bucket.segments.get(row.provider) ?? 0) + row.estimatedUsd);
+      }
+
+      return buckets.map(bucket => ({
+        ...bucket,
+        segments: [...bucket.segments].map(([provider, estimatedUsd]) => ({ provider, estimatedUsd }))
+          .sort((a, b) => a.provider.localeCompare(b.provider)),
+      }));
+    }
+
+    function UsageCostTrend({ buckets, providerName }) {
+      const [position, setPosition] = useState(null);
+      const [hover, setHover] = useState(null);
+      const plot = useRef(null);
+      const instance = useRef(null);
+      if (instance.current === null) instance.current = 'ah-activity-trend-' + (++activityInstance) + '-';
+
+      const latest = buckets.findLastIndex(bucket => bucket.reportedTurns > 0);
+      const selected = Math.min(position ?? (latest >= 0 ? latest : buckets.length - 1), buckets.length - 1);
+      const active = hover ?? selected;
+      const bucket = buckets[active];
+      if (!bucket) return null;
+
+      const labels = result => {
+        const { start, end, reportedTurns, pricedRequests, estimatedUsd } = result;
+        return {
+          date: start === end ? end : start + ' 至 ' + end,
+          amount: reportedTurns ? estimatedUsageLabel(estimatedUsd) : '无用量记录',
+          counts: reportedTurns ? activityNumber.format(pricedRequests) + ' / ' + activityNumber.format(reportedTurns) + ' 次已定价' : '',
+          coverage: !reportedTurns ? 'none' : !pricedRequests ? 'unpriced' : pricedRequests < reportedTurns ? 'partial' : 'priced',
+        };
+      };
+      const choose = index => {
+        setHover(null);
+        setPosition(Math.min(buckets.length - 1, Math.max(0, index)));
+      };
+      const handleKey = event => {
+        if (event.ctrlKey || event.metaKey || event.altKey || isImeKey(event.nativeEvent ?? event)) return;
+        const next = { ArrowLeft: selected - 1, ArrowRight: selected + 1, Home: 0, End: buckets.length - 1 }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        event.stopPropagation();
+        choose(next);
+      };
+      const highest = Math.max(...buckets.map(result => result.estimatedUsd ?? 0));
+      const left = 83, right = 628, top = 15, baseline = 103;
+      const width = (right - left) / buckets.length;
+      const barWidth = Math.min(width * .72, 34);
+      const tickIndices = [0, Math.floor((buckets.length - 1) / 2), buckets.length - 1];
+      const providers = [...new Set(buckets.flatMap(result => result.segments.map(segment => segment.provider)))].sort();
+      const hasPricingGaps = buckets.some(result => result.pricedRequests < result.reportedTurns);
+      const readout = labels(bucket);
+      return h('figure', { className: 'ah-activity-trend' },
+        h('figcaption', null, h('strong', null, '费用趋势'), h('span', null, buckets.length > 30 ? '每周估算 · USD' : '每日估算 · USD')),
+        h('svg', { ref: plot, viewBox: '0 0 640 127', role: 'listbox', tabIndex: 0,
+          'aria-label': '费用趋势', 'aria-activedescendant': instance.current + selected,
+          onKeyDown: handleKey, onPointerLeave: () => setHover(null) },
+          h('g', { 'aria-hidden': true },
+            h('line', { className: 'ah-activity-plot-grid', x1: left, x2: right, y1: baseline, y2: baseline }),
+            highest > 0 ? h(React.Fragment, null,
+              h('line', { className: 'ah-activity-plot-grid', x1: left, x2: right, y1: top, y2: top }),
+              h('text', { className: 'ah-activity-plot-axis', x: left - 8, y: top + 4, textAnchor: 'end' }, estimatedUsageLabel(highest)),
+              h('text', { className: 'ah-activity-plot-axis', x: left - 8, y: baseline, textAnchor: 'end' }, 'US$0')) : null,
+            tickIndices.map(index => h('text', { key: index, className: 'ah-activity-plot-axis',
+              x: left + (index + .5) * width, y: 121, textAnchor: 'middle' }, buckets[index].end.slice(5).replace('-', '/')))),
+          buckets.map((result, index) => {
+            const label = labels(result);
+            const x = left + width * index;
+            const center = x + width / 2;
+            let bottom = baseline;
+            const bars = result.segments.map(segment => {
+              const height = highest > 0 ? segment.estimatedUsd / highest * (baseline - top) : 0;
+              bottom -= height;
+              return height > 0 ? h('rect', { key: segment.provider, className: 'ah-activity-plot-bar',
+                'data-provider': segment.provider, x: center - barWidth / 2, width: barWidth, y: bottom, height }) : null;
+            });
+            return h('g', { key: result.end, id: instance.current + index, role: 'option', className: 'ah-activity-plot-bucket',
+              'data-start': result.start, 'data-end': result.end, 'data-coverage': label.coverage,
+              'aria-selected': index === selected, 'aria-label': [label.date, label.amount, label.counts].filter(Boolean).join('，'),
+              onPointerEnter: () => setHover(index),
+              onClick: () => { choose(index); plot.current?.focus({ preventScroll: true }); },
+            }, h('rect', { x, y: top, width, height: baseline - top + 2, fill: 'transparent' }),
+            index === active ? h('rect', { className: 'ah-activity-plot-active', x, y: top, width, height: baseline - top + 2 }) : null,
+            bars,
+            label.coverage === 'partial' || label.coverage === 'unpriced'
+              ? h('circle', { className: 'ah-activity-plot-gap', cx: center, cy: Math.max(6, bottom - 6), r: Math.min(3, width * .26) })
+              : result.pricedRequests > 0 && result.estimatedUsd === 0
+                ? h('circle', { className: 'ah-activity-plot-priced-zero', cx: center, cy: baseline - 3, r: Math.min(3, width * .26) }) : null);
+          })),
+        providers.length > 1 || hasPricingGaps ? h('div', { className: 'ah-activity-plot-legend' },
+          providers.length > 1 ? providers.map(provider => h('span', { key: provider },
+            h('i', { 'data-provider': provider, 'aria-hidden': true }), providerName(provider))) : null,
+          hasPricingGaps ? h('span', null, h('i', { className: 'ah-plot-legend-gap', 'aria-hidden': true }), '含未定价请求') : null) : null,
+        h('p', { className: 'ah-activity-trend-readout', role: 'status' },
+          h('span', null, readout.date), h('strong', null, readout.amount), readout.counts ? h('span', null, readout.counts) : null,
+          bucket.segments.length > 1 ? bucket.segments.map(segment => h('span', { key: segment.provider },
+            providerName(segment.provider), ' ', estimatedUsageLabel(segment.estimatedUsd))) : null));
+    }
+
     function UsageBreakdown({ rows, today, providerName, pricing }) {
       const [length, setLength] = useState(30);
       const [by, setBy] = useState('model');
       const entries = useMemo(() => activityBreakdown(rows, today, length, by), [rows, today, length, by]);
+      const buckets = useMemo(() => activityCostTrend(rows, today, length), [rows, today, length]);
       const tableLabel = by === 'model' ? '按模型的 Token 用量' : '按日期的 Token 用量';
       const source = pricing ? pricingSourceLabel(pricing) : null;
       const total = Object.fromEntries(activityColumns.map(([key]) => [key, entries.reduce((sum, row) => sum + row[key], 0)]));
@@ -4212,6 +4363,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{--ah-picker-ice:#242932;border-c
         pricing ? h('p', { className: 'ah-activity-meta' }, '标准 API 费率估算',
           source ? ' · ' + source : '',
           '。订阅额度、代理费率和工具费用请以实际账单为准。') : null,
+        pricing ? h(UsageCostTrend, { key: length, buckets, providerName }) : null,
         entries.length ? h('div', { className: 'ah-activity-breakdown-table', tabIndex: 0, role: 'region', 'aria-label': '用量明细表格' },
           h('table', { 'aria-label': tableLabel },
             h('thead', null, h('tr', null, h('th', { scope: 'col' }, by === 'model' ? '模型' : '日期'),

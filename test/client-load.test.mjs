@@ -1196,7 +1196,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { UsageActivity, usageCalendarDays, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -5741,6 +5741,16 @@ test('usage breakdown respects local date ranges and keeps model totals separate
   assert.match(tableText(modelLabel), /US\$0\.015665/);
   assert.match(tableText(modelLabel), /未定价/);
   assert.match(textOfNode(runtime.tree, runtime.run), /已保存的 LiteLLM 价目表/);
+  const chart = () => find(([tag, props]) => tag === 'svg' && props?.['aria-label'] === '费用趋势')[1];
+  const mark = date => find(([tag, props]) => tag === 'g' && props?.['data-end'] === date)[1];
+  assert.equal(chart().tabIndex, 0);
+  assert.equal(chart()['aria-activedescendant'], mark('2026-11-27').id);
+  assert.equal(mark('2026-11-27')['data-coverage'], 'partial');
+  assert.equal(mark('2026-11-21')['data-coverage'], 'unpriced');
+  assert.match(textOfNode(runtime.tree, runtime.run), /含未定价请求/);
+  chart().onKeyDown({ key: 'ArrowLeft', preventDefault() {}, stopPropagation() {} });
+  assert.equal(chart()['aria-activedescendant'], mark('2026-11-26').id);
+  assert.equal(mark('2026-11-26')['data-coverage'], 'none');
   set('明细时间范围', '7');
   assert.doesNotMatch(tableText(modelLabel), /archived-model/);
   assert.match(tableText(modelLabel), /未知模型/);
@@ -6094,4 +6104,52 @@ test('project moodboards scopes requests to the session, keeps newer selections 
   const mutations = calls.filter(call => call.init.method === 'POST').map(call => JSON.parse(call.init.body));
   assert.deepEqual(mutations.map(m => m.action), ['attach', 'detach', 'delete']);
   assert.ok(mutations.every(m => m.sessionId === 'project/chat' && m.boardId === 'second'));
+});
+
+test('usage cost trend preserves price coverage and stacks frameworks in day and week buckets', () => {
+  const { probe } = probeClient(hookRuntime().hooks);
+  const today = '2026-11-27';
+  const row = (date, provider, estimatedUsd, pricedRequests, reportedTurns) => ({
+    date, provider, estimatedUsd, pricedRequests, reportedTurns,
+  });
+  const rows = [
+    row('2025-11-27', 'codex', 20, 1, 1),
+    row('2025-11-28', 'codex', 5, 1, 1),
+    row('2026-11-20', 'codex', 1, 1, 1),
+    row('2026-11-21', 'claude', 0, 1, 1),
+    row('2026-11-23', 'codex', null, 0, 2),
+    { date: '2026-11-24', provider: 'pi', turns: 3 },
+    row(today, 'codex', 0.75, 1, 2),
+    row(today, 'claude', 0.25, 1, 1),
+    row(today, 'codex', 0.5, 1, 1),
+    row('2026-11-28', 'codex', 20, 1, 1),
+    row('2026-11-31', 'codex', 20, 1, 1),
+  ];
+  const weekly = plain(probe.activityCostTrend(rows, today, 7));
+  assert.equal(weekly.length, 7);
+  assert.deepEqual(weekly[0], {
+    start: '2026-11-21', end: '2026-11-21', estimatedUsd: 0, pricedRequests: 1, reportedTurns: 1,
+    segments: [{ provider: 'claude', estimatedUsd: 0 }],
+  });
+  assert.equal(weekly[2].estimatedUsd, null);
+  assert.equal(weekly[2].reportedTurns, 2);
+  assert.equal(weekly[3].estimatedUsd, null);
+  assert.equal(weekly[3].reportedTurns, 0);
+  assert.deepEqual(weekly.at(-1), {
+    start: today, end: today, estimatedUsd: 1.5, pricedRequests: 3, reportedTurns: 4,
+    segments: [{ provider: 'claude', estimatedUsd: 0.25 }, { provider: 'codex', estimatedUsd: 1.25 }],
+  });
+  const monthly = probe.activityCostTrend(rows, today, 30);
+  assert.equal(monthly.length, 30);
+  assert.equal(monthly[0].start, '2026-10-29');
+  assert.equal(monthly.find(bucket => bucket.start === '2026-11-20').estimatedUsd, 1);
+  const yearly = probe.activityCostTrend(rows, today, 365);
+  assert.equal(yearly.length, 53);
+  assert.equal(yearly[0].start, '2025-11-28');
+  assert.equal(yearly[0].end, '2025-11-28');
+  assert.equal(yearly[0].estimatedUsd, 5);
+  assert.equal(yearly.at(-1).start, '2026-11-21');
+  assert.equal(yearly.at(-1).end, today);
+  assert.deepEqual([yearly.at(-1).estimatedUsd, yearly.at(-1).pricedRequests, yearly.at(-1).reportedTurns], [1.5, 4, 7]);
+  assert.equal(probe.activityCostTrend(rows, '2026-11-31', 7).length, 0);
 });
