@@ -46,3 +46,36 @@ test('recipe catalog prefers valid project entries and previews steps without ru
   assert.match(report.text, /4\. \[支持\] Run tests/);
   assert.match(report.text, /5\. \[阻断\].*\/unknown/);
 });
+test('recipe execution preflights every step and resumes a partially submitted command without duplicating steps', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'hub-recipe-run-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const directory = path.join(root, 'recipes');
+  await fs.mkdir(directory);
+  const steps = [{ kind: 'prompt', text: 'start' }, { kind: 'slash', command: '/missing', text: 'fallback' },
+    { kind: 'approval', text: 'Confirm changes' }, { kind: 'check', text: 'Run tests' }];
+  const write = (steps) => fs.writeFile(path.join(directory, 'test.json'), JSON.stringify({ name: 'test', steps }));
+  const messages = [];
+  let fail = true;
+  const agent = {
+    session: { snapshotEvents: () => [{ type: 'agent/inbox/spliced', data: { inserted: messages } }] },
+    options: { provider: 'agent-hub:codex' },
+    followup(message) {
+      if (messages.length === 1 && fail) throw new Error('inbox unavailable');
+      messages.push(message);
+    },
+  };
+  const run = () => recipeCommand(root).handler({ agent, rawInput: 'run test', commandId: 'same-command' });
+  await write([...steps, { kind: 'slash', command: '/missing' }]);
+  assert.equal((await run()).kind, 'error');
+  assert.equal(messages.length, 0);
+  await write(steps);
+  assert.match((await run()).text, /第 2 步提交中断/);
+  fail = false;
+  assert.equal((await run()).kind, 'success');
+  assert.equal((await run()).kind, 'success');
+  assert.deepEqual(messages.map(m => m.content[0].text), [
+    'start', 'fallback', 'Stop here and ask me to confirm before doing anything else. Do not continue until I reply.\nConfirm changes',
+    'Run this check and report the result, including any failures:\nRun tests',
+  ]);
+  assert.equal(new Set(messages.map(m => m.id)).size, 4);
+});

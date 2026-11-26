@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { engineHarnessOf } from './engine.js';
 import { codexSlashCommand } from './codex-appserver-driver.js';
 
@@ -71,10 +72,38 @@ function preflight(step, harness, commands) {
   return ['支持', (step.kind === 'slash' ? step.command : step.text).trim()];
 }
 
+function queueRecipe(agent, recipe, reports, commandId, signal) {
+  const runId = `agent-hub-recipe-${commandId || randomUUID()}-`;
+  // The durable insertion also survives claiming or cancellation. Replaying the
+  // same command must never resurrect an already accepted step.
+  const accepted = new Set();
+  for (const event of agent.session.snapshotEvents()) {
+    if (event.type !== 'agent/inbox/spliced') continue;
+    for (const message of event.data.inserted ?? []) {
+      if (message.id.startsWith(runId)) accepted.add(message.id);
+    }
+  }
+  for (const [index, step] of recipe.steps.entries()) {
+    const id = runId + index;
+    if (accepted.has(id)) continue;
+    let text = step.text?.trim() ?? '';
+    if (step.kind === 'slash' && reports[index][0] !== '替代') text = step.command.trim();
+    if (step.kind === 'check') text = `Run this check and report the result, including any failures:\n${text}`;
+    if (step.kind === 'approval') text = 'Stop here and ask me to confirm before doing anything else. Do not continue until I reply.' + (text ? '\n' + text : '');
+    try {
+      signal?.throwIfAborted();
+      agent.followup({ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } });
+    } catch (error) {
+      return { kind: 'error', text: `第 ${index + 1} 步提交中断。此前 ${index} 步已提交。\n${error.message}` };
+    }
+  }
+  return { kind: 'success', text: `${recipe.name} 已提交 ${recipe.steps.length} 步。` };
+}
+
 export function recipeCommand(stateDir, ctx, engine) {
   return {
-    name: 'recipes', description: '查看项目和全局任务流程', input: { hint: '流程名称，或 check 流程名称' }, recordInput: false,
-    async handler({ agent, rawInput = '' }) {
+    name: 'recipes', description: '查看、预检和运行任务流程', input: { hint: '流程名称、check 名称或 run 名称' }, recordInput: false,
+    async handler({ agent, rawInput = '', commandId, signal }) {
       const root = agent?.session?.header?.cwd;
       const [project, global] = await Promise.all([
         root ? readDirectory(path.join(root, '.pandacode', 'recipes'), '项目') : [],
@@ -83,12 +112,12 @@ export function recipeCommand(stateDir, ctx, engine) {
       const names = new Set(project.map((row) => row.name));
       const recipes = [...project, ...global.filter((row) => !names.has(row.name))];
       const input = rawInput.trim();
-      const check = /^check\s+(.+)$/.exec(input);
-      const name = check ? check[1].trim() : input;
+      const action = /^(check|run)\s+(.+)$/.exec(input);
+      const name = action ? action[2].trim() : input;
       if (name) {
         const recipe = recipes.find((row) => row.name === name);
         if (!recipe) return { kind: 'error', text: '未找到该流程。使用 /recipes 查看可用流程。' };
-        if (check) {
+        if (action) {
           const projection = ctx?.get?.('sessionProjections')?.stateOf?.(agent.session, 'modelSelection');
           const selection = projection?.pending ?? agent.session.requestHeader?.()?.config ?? agent.options;
           const harness = engineHarnessOf(selection?.provider);
@@ -99,7 +128,10 @@ export function recipeCommand(stateDir, ctx, engine) {
           const heading = reports.some(([status]) => status === '阻断') ? '流程受阻'
             : reports.some(([status]) => status === '待发现') ? '待核对命令' : '可执行';
           const rows = reports.map(([status, reason], i) => `${i + 1}. [${status}] ${reason}`);
-          return { kind: 'success', text: [`${recipe.name}（${harness} · ${heading}）`, ...rows].join('\n') };
+          const report = [`${recipe.name}（${harness} · ${heading}）`, ...rows].join('\n');
+          if (action[1] === 'check') return { kind: 'success', text: report };
+          if (heading !== '可执行') return { kind: 'error', text: report };
+          return queueRecipe(agent, recipe, reports, commandId, signal);
         }
         const steps = recipe.steps.map((step, index) => {
           const value = step.kind === 'slash' ? step.command : step.text;
