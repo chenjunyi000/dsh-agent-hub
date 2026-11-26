@@ -25,6 +25,7 @@ const RUN_STATUSES = ['running', 'done', 'failed', 'cancelled'];
 
 const MAX_TASKS = 200;
 const MAX_RUNS = 20;
+const MAX_QUEUED_REPLIES = 20;
 const MAX_FILES = 32;
 const MAX_TITLE_CHARS = 200;
 const MAX_DESCRIPTION_CHARS = 20_000;
@@ -219,6 +220,11 @@ function runsOf(value) {
   return value.slice(-MAX_RUNS).map((run) => normalizeRun(run)).filter(Boolean);
 }
 
+function queuedReplies(task) {
+  const queue = Array.isArray(task?.queue) ? task.queue : [];
+  return queue.filter(entry => typeof entry?.id === 'string' && typeof entry?.prompt === 'string').slice(0, MAX_QUEUED_REPLIES);
+}
+
 /**
  * Normalize a task record so persisted data always has the documented shape.
  * This is the persistence-side normalizer: it clamps instead of rejecting so a
@@ -250,6 +256,9 @@ export function normalizeTask(input, now = Date.now()) {
     startedAt: Number.isFinite(input.startedAt) ? input.startedAt : null,
     completedAt: Number.isFinite(input.completedAt) ? input.completedAt : null,
     runs: runsOf(input.runs),
+    queue: queuedReplies(input),
+    queueHold: storedText(input.queueHold, MAX_ERROR_CHARS),
+    queueClaim: storedText(input.queueClaim, MAX_ID_CHARS),
   };
 }
 
@@ -292,6 +301,14 @@ function promptOf(task) {
 export function createTasks({ store, workers, worktrees, now = () => Date.now() } = {}) {
   if (!store || typeof store !== 'object') throw new Error('createTasks requires a store');
   const inflight = new Set();
+
+  // Retained replies from an earlier host process require an explicit resume.
+  // A reply claimed before a crash might already be in the worker transcript.
+  const stored = readAll();
+  const recovery = stored.map(task => queuedReplies(task).length
+    ? { ...task, queueHold: task.queueClaim ? 'uncertain' : 'restart' }
+    : task);
+  if (recovery.some((task, index) => task !== stored[index])) writeAll(recovery);
 
   function clock() {
     const value = typeof now === 'function' ? now() : Date.now();
@@ -378,6 +395,9 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       startedAt: null,
       completedAt: null,
       runs: [],
+      queue: [],
+      queueHold: null,
+      queueClaim: null,
     };
     const list = readAll();
     list.push(task);
@@ -427,6 +447,59 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
   function get(id) {
     const task = readAll().find((item) => item.id === id);
     return task ? clone(task) : null;
+  }
+
+  function updateQueue(id, change) {
+    const list = readAll();
+    const index = indexOf(list, id);
+    if (index < 0) throw fail('unknown task');
+    const task = list[index];
+    const next = change(task);
+    if (next !== task) {
+      list[index] = next;
+      writeAll(list);
+    }
+    return clone(next);
+  }
+
+  function hasResumableWorker(worker) {
+    return typeof worker?.sessionId === 'string' && worker.sessionId.length > 0;
+  }
+
+  function queuedReplyRequiresApproval(id) {
+    const task = get(id);
+    return requiresFullApproval(task, readWorker(task?.workerId));
+  }
+
+  function requiresFullApproval(task, worker) {
+    return task?.approval === 'full' || worker?.approval === 'full';
+  }
+
+  function queueReply(id, prompt) {
+    const value = textOf(prompt, 'prompt', MAX_PROMPT_CHARS, true);
+    return updateQueue(id, (task) => {
+      if (task.stage === 'completed') throw fail('Reopen the task before queuing a reply.');
+      const worker = readWorker(task.workerId);
+      if (!inflight.has(id) && task.runs?.at?.(-1)?.status !== 'running' && !hasResumableWorker(worker)) {
+        throw fail('This task has no worker available for queued replies.');
+      }
+      const queue = queuedReplies(task);
+      if (queue.length >= MAX_QUEUED_REPLIES) throw fail(`At most ${MAX_QUEUED_REPLIES} replies can be queued.`);
+      return { ...task, queue: [...queue, { id: randomUUID(), prompt: value }],
+        queueHold: task.queueHold ?? (requiresFullApproval(task, worker) ? 'approval' : null) };
+    });
+  }
+
+  function removeQueuedReply(id, entryId) {
+    return updateQueue(id, (task) => {
+      const queue = queuedReplies(task);
+      if (!queue.some(entry => entry.id === entryId)) throw fail('Unknown queued reply.');
+      const claimed = entryId === task.queueClaim;
+      if (claimed && inflight.has(id)) throw fail('This queued reply is being sent.');
+      const remaining = queue.filter(entry => entry.id !== entryId);
+      return { ...task, queue: remaining, queueClaim: claimed ? null : task.queueClaim ?? null,
+        queueHold: claimed ? (remaining.length ? 'restart' : null) : task.queueHold ?? null };
+    });
   }
 
   function remove(id) {
@@ -491,6 +564,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     } else {
       next.stage = 'in_progress';
       next.error = error;
+      next.queueHold = task.queueHold === 'uncertain' ? task.queueHold : (status === 'cancelled' ? 'stopped' : 'failed');
     }
 
     runs[runIndex] = {
@@ -510,7 +584,12 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
   const start = (id, options) => run(id, options, null);
   const followup = (id, prompt, options) => run(id, options, textOf(prompt, 'prompt', MAX_PROMPT_CHARS, true));
 
-  async function run(id, options = {}, reply) {
+  function sendQueuedReply(id, entryId, options = {}) {
+    return run(id, { wait: false, ...options }, null,
+      { id: textOf(entryId, 'entryId', MAX_ID_CHARS, true), approved: options?.approved === true });
+  }
+
+  async function run(id, options = {}, reply, queued) {
     const { wait = true, timeoutSeconds, signal, exec } = isObject(options) ? options : {};
     if (!workers || typeof workers.start !== 'function') throw fail('workers are not available');
     const list = readAll();
@@ -520,13 +599,21 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     if (inflight.has(task.id)) throw fail('task is already running');
     const linked = readWorker(task.workerId);
     if (linked && ['running', 'parked'].includes(linked.status)) throw fail('task is already running');
-    const isReply = reply !== null;
-    const resumable = Boolean(task.workerId && typeof linked?.sessionId === 'string' && linked.sessionId
-      && (isReply || linked.status === 'idle'));
+    const queue = queuedReplies(task);
+    const isReply = reply !== null || Boolean(queued);
+    const resumable = Boolean(task.workerId && hasResumableWorker(linked) && (isReply || linked.status === 'idle'));
     if (isReply) {
       if (task.stage === 'completed') throw fail('Reopen the task before sending a reply.');
       if (task.runs?.at?.(-1)?.status === 'running') throw fail('task is already running');
       if (!resumable && task.stage !== 'pending') throw fail('This task has no resumable worker session.');
+      if (!queued && queue.length) throw fail('Send or remove the queued replies first.');
+      if (queued) {
+        if (!resumable) throw fail('This task has no resumable worker session.');
+        if (task.queueClaim || task.queueHold === 'uncertain') throw fail('Resolve the uncertain delivery before sending more replies.');
+        if (queue[0]?.id !== queued.id) throw fail('Only the first queued reply can be sent.');
+        if (requiresFullApproval(task, linked) && !queued.approved) throw fail('Full access requires approval.');
+        reply = queue[0].prompt;
+      }
     } else if (typeof task.description !== 'string' || !task.description.trim()) throw fail('task description is required to start');
     const agentEntry = getAgent(task.agent);
     const adapter = agentEntry?.adapter ?? task.agent;
@@ -553,6 +640,8 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       completedAt: null,
       updatedAt: at,
       runs: [...runList(task), run].slice(-MAX_RUNS),
+      ...(!queued && !queue.length ? { queueHold: null } : {}),
+      ...(queued ? { queueClaim: queued.id } : {}),
     };
     list[index] = started;
     // Persist the running state before any worker turn is awaited.
@@ -589,6 +678,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       }
     } catch (error) {
       inflight.delete(task.id);
+      if (queued) finishQueueClaim(task.id, queued.id, false);
       applyOutcome(task.id, {
         settled: true,
         status: 'failed',
@@ -601,6 +691,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       throw error;
     }
     inflight.delete(task.id);
+    if (queued) finishQueueClaim(task.id, queued.id, true);
 
     return applyOutcome(task.id, {
       settled: wait !== false,
@@ -613,6 +704,68 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     });
   }
 
+  function finishQueueClaim(id, entryId, accepted) {
+    updateQueue(id, (task) => {
+      if (task.queueClaim !== entryId) return task;
+      if (accepted && task.queueHold === 'stopped' && task.runs?.at?.(-1)?.status === 'cancelled') {
+        // Stop may have happened while the existing worker resumed through its
+        // async admission wrapper. Stop the newly admitted turn too.
+        try { workers.cancel?.(task.workerId); } catch { /* the board stays held */ }
+      }
+      const queue = queuedReplies(task);
+      const remaining = accepted ? queue.filter(entry => entry.id !== entryId) : queue;
+      return { ...task, queue: remaining, queueClaim: null,
+        queueHold: !remaining.length && task.queueHold === 'approval' ? null : task.queueHold ?? null };
+    });
+  }
+
+  async function resumeQueue(id) {
+    sync(id);
+    const task = updateQueue(id, (current) => {
+      if (!queuedReplies(current).length) return current;
+      if (current.stage === 'completed') throw fail('Reopen the task before resuming replies.');
+      if (current.queueClaim || current.queueHold === 'uncertain') throw fail('Resolve the uncertain delivery before sending more replies.');
+      const worker = readWorker(current.workerId);
+      const queueHold = requiresFullApproval(current, worker) ? 'approval' : null;
+      return current.queueHold === queueHold ? current : { ...current, queueHold };
+    });
+    if (!queuedReplies(task).length || task.queueHold || inflight.has(id)) return task;
+    const worker = readWorker(task.workerId);
+    if (['running', 'parked'].includes(worker?.status)) return task;
+    if (!hasResumableWorker(worker)) return holdQueue(id, 'unavailable');
+    if (task.runs?.at?.(-1)?.status === 'running') return task;
+    return dispatchQueuedReply(task);
+  }
+
+  function holdQueue(id, reason) {
+    return updateQueue(id, task => task.queueHold || task.stage === 'completed' || !queuedReplies(task).length
+      ? task : { ...task, queueHold: reason });
+  }
+
+  async function dispatchQueuedReply(task) {
+    try {
+      return await sendQueuedReply(task.id, queuedReplies(task)[0].id, { wait: false });
+    } catch {
+      return holdQueue(task.id, 'failed');
+    }
+  }
+
+  async function drainQueuedReplies() {
+    for (const candidate of readAll()) {
+      const running = candidate.stage === 'in_progress' && candidate.runs?.at?.(-1)?.status === 'running';
+      if (candidate.stage === 'completed' || (!running && !queuedReplies(candidate).length) || inflight.has(candidate.id)) continue;
+      const task = sync(candidate.id);
+      if (!task || !queuedReplies(task).length || task.queueHold || task.queueClaim) continue;
+      const worker = readWorker(task.workerId);
+      if (requiresFullApproval(task, worker)) holdQueue(task.id, 'approval');
+      else if (['running', 'parked'].includes(worker?.status)) continue;
+      else if (!hasResumableWorker(worker)) holdQueue(task.id, 'unavailable');
+      else if (task.runs?.at?.(-1)?.status === 'running') continue;
+      else if (worker.status !== 'idle') holdQueue(task.id, 'failed');
+      else await dispatchQueuedReply(task);
+    }
+  }
+
   /** Poll a linked worker and apply its outcome once; safe to call repeatedly. */
   function sync(id) {
     const list = readAll();
@@ -620,11 +773,10 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     if (index < 0) return null;
     const task = list[index];
     const unchanged = clone(task);
-    if (task.stage !== 'in_progress' || !task.workerId || inflight.has(task.id)) return unchanged;
+    if (task.stage !== 'in_progress' || !task.workerId || inflight.has(task.id) || task.runs?.at?.(-1)?.status !== 'running') return unchanged;
     const worker = readWorker(task.workerId);
     if (!worker) return unchanged;
-    if (!['idle', 'failed', 'cancelled'].includes(worker.status)) return unchanged;
-    if (lastRunningIndex(runList(task)) < 0) return unchanged;
+    if (!['idle', 'failed', 'cancelled', 'interrupted'].includes(worker.status)) return unchanged;
     return applyOutcome(task.id, {
       settled: true,
       status: worker.status,
@@ -641,7 +793,9 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     const index = indexOf(list, id);
     if (index < 0) throw fail('unknown task');
     const at = clock();
-    const next = { ...list[index], stage: 'completed', completedAt: at, updatedAt: at };
+    const task = list[index];
+    const next = { ...task, stage: 'completed', completedAt: at, updatedAt: at,
+      ...(queuedReplies(task).length && !task.queueHold ? { queueHold: 'settled' } : {}) };
     list[index] = next;
     writeAll(list);
     return clone(next);
@@ -671,7 +825,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
         // The worker may already be gone; the board state still has to settle.
       }
     }
-    inflight.delete(task.id);
+    if (!task.queueClaim) inflight.delete(task.id);
     const runs = runList(task);
     const runIndex = lastRunningIndex(runs);
     if (runIndex >= 0) {
@@ -683,11 +837,13 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
         error: 'stopped',
       };
     }
-    const next = { ...task, stage: 'in_progress', error: 'stopped', updatedAt: at, runs };
+    const next = { ...task, stage: 'in_progress', error: 'stopped', updatedAt: at, runs,
+      queueHold: task.queueHold === 'uncertain' ? task.queueHold : 'stopped' };
     list[index] = next;
     writeAll(list);
     return clone(next);
   }
 
-  return { create, update, list, get, remove, start, followup, sync, settle, reopen, stop };
+  return { create, update, list, get, remove, start, followup, queueReply, removeQueuedReply, sendQueuedReply, queuedReplyRequiresApproval,
+    resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

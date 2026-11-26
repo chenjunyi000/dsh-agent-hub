@@ -938,6 +938,13 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-reply{display:grid;gap:7px;margin-top:8px;padding:9px;border:1px solid var(--ah-line-2);border-radius:10px;background:var(--ah-card-inner)}
 .ah-board-reply .ah-textarea{min-height:66px}
 .ah-board-reply>.ah-btn{justify-self:end}
+.ah-board-queue{display:grid;gap:6px;margin-top:8px;padding:8px;border:1px solid var(--ah-line-2);border-radius:10px;background:var(--ah-card)}
+.ah-board-queue-head{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--ah-muted);font-size:12px}
+.ah-board-queue-list{display:grid;gap:3px;max-height:180px;overflow:auto;padding:0;margin:0;list-style:none}
+.ah-board-queue-entry{display:flex;align-items:flex-start;gap:6px;padding:4px 5px;border-radius:6px;background:var(--ah-hover)}
+.ah-board-queue-entry>span{flex:1;overflow-wrap:anywhere;white-space:pre-wrap;font-size:12px}
+.ah-board-queue-note{margin:0;color:var(--ah-muted);font-size:12px}
+.ah-board-queue>.ah-btn{justify-self:end}
 .ah-board-dialog-wrap{position:fixed;inset:0;z-index:1320;display:flex;align-items:center;justify-content:center;padding:22px;background:color-mix(in srgb,var(--ah-page) 60%,transparent);backdrop-filter:blur(2px)}
 .ah-board-dialog{display:flex;flex-direction:column;gap:10px;width:min(520px,100%);max-height:min(88vh,760px);overflow:auto;padding:16px 18px 14px;border:1px solid var(--ah-line-2);border-radius:14px;background:var(--ah-glass);box-shadow:var(--ah-shadow-pop);backdrop-filter:blur(18px)}
 .ah-board-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -6251,7 +6258,31 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : null);
     }
 
-    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply }) {
+    function BoardReplyQueue({ task, busy, working, onQueue }) {
+      const queue = Array.isArray(task.queue) ? task.queue : [];
+      if (!queue.length || !onQueue) return null;
+      const hold = task.queueHold;
+      const note = {
+        stopped: '任务已停止，队列已暂停。', failed: '上次运行失败，队列已暂停。', restart: '应用已重启，继续后将发送待处理回复。',
+        approval: '完全访问任务的回复需逐条审批。', unsettled: '任务结束后将继续发送。', settled: '重新打开任务后可继续队列。',
+        unavailable: '当前工作智能体不可用。', uncertain: '无法确认首条是否已送达。请先核对对话，再移除该条。',
+      }[hold];
+      const canResume = hold && !working && task.stage !== 'completed' && hold !== 'uncertain';
+      const approval = hold === 'approval' || task.approval === 'full';
+      return h('div', { className: 'ah-board-queue', role: 'group', 'aria-label': '回复队列' },
+        h('div', { className: 'ah-board-queue-head' }, h('span', null, '回复队列'), h('span', null, `${queue.length} 条`)),
+        h('ol', { className: 'ah-board-queue-list' }, queue.map(entry => h('li', { className: 'ah-board-queue-entry', key: entry.id },
+          h('span', { title: entry.prompt }, clip(entry.prompt, 320)),
+          h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '移除排队回复', title: '移除排队回复',
+            disabled: busy || (task.queueClaim === entry.id && hold !== 'uncertain'),
+            onClick: () => onQueue(task, 'remove', entry.id) }, icons.close)))),
+        note ? h('p', { className: 'ah-board-queue-note' }, note) : null,
+        canResume ? h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+          onClick: () => onQueue(task, approval ? 'send' : 'resume', queue[0].id),
+        }, approval ? '发送下一条' : '继续队列') : null);
+    }
+
+    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue }) {
       const [storedWorker, setStoredWorker] = useState(null);
       useEffect(() => {
         if (overviewWorker || !task.workerId) return undefined;
@@ -6265,8 +6296,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const runs = Array.isArray(task.runs) ? task.runs : [];
       const live = boardLiveRun(task);
       const workerBusy = ['running', 'parked'].includes(worker?.status);
-      const replyAvailable = task.stage !== 'completed' && (task.stage === 'pending' || Boolean(worker?.sessionId));
-      const replyLocked = busy || live || workerBusy;
+      const working = live || workerBusy;
+      const replyAvailable = task.stage !== 'completed' && (task.stage === 'pending' || working || Boolean(worker?.sessionId));
+      const enqueue = working || Boolean(task.queue?.length);
       const stage = BOARD_STAGES.find((item) => item.id === task.stage);
       const primary = task.stage === 'completed'
         ? h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => onReopen(task) }, '重新打开')
@@ -6283,7 +6315,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             h('span', { className: 'ah-board-stage-dot' }),
             stage?.label ?? task.stage),
           h('span', { className: 'ah-board-detail-tools' },
-            h('button', { type: 'button', className: 'ah-icon-btn', ref: editRef, disabled: replyLocked,
+            h('button', { type: 'button', className: 'ah-icon-btn', ref: editRef, disabled: busy || working,
               onClick: () => onEdit?.(task), 'aria-label': '编辑任务详情', title: '编辑任务详情' }, icons.editPrompt),
             h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务详情' }, icons.close))),
         h('h2', { className: 'ah-board-detail-title' }, task.title || '（未命名任务）'),
@@ -6336,17 +6368,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               h('p', null, clip(turn.text, 1200)))),
               worker.liveOutput ? h('pre', { className: 'ah-board-live' }, clip(worker.liveOutput, 800)) : null)
             : h('div', { className: 'ah-board-detail-empty' }, '还没有常驻工作智能体 · 启动任务后会创建'),
+          h(BoardReplyQueue, { task, busy, working, onQueue }),
           replyAvailable && onReply ? h('form', {
             className: 'ah-board-reply', onSubmit: event => {
               event.preventDefault();
-              if (!replyLocked && draft.trim()) onReply(task, draft.trim());
+              if (!busy && draft.trim()) onReply(task, draft.trim(), enqueue);
             },
           }, h(BoardDescription, {
             label: '任务回复', value: draft, onChange: value => onDraft(task.id, value),
             source: `/tasks/files?taskId=${encodeURIComponent(task.id)}`,
-            placeholder: task.stage === 'pending' ? '发送回复将启动任务' : '继续向工作智能体提问…',
-            readOnly: replyLocked, maxLength: 20000,
-          }), h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: replyLocked || !draft.trim() }, '发送回复')) : null));
+            placeholder: enqueue ? '任务空闲后依序发送…' : task.stage === 'pending' ? '发送回复将启动任务' : '继续向工作智能体提问…',
+            readOnly: busy, maxLength: 20000,
+          }), h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: busy || !draft.trim() }, enqueue ? '加入队列' : '发送回复')) : null));
     }
 
     let boardMentionId = 0;
@@ -6926,6 +6959,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         });
       };
       const start = task => startOrReply(task);
+      const reply = (task, prompt, enqueue) => {
+        if (!enqueue) return startOrReply(task, prompt);
+        return act(`queue:${task.id}`, async () => {
+          await api('/tasks/queue', { method: 'POST', body: { id: task.id, prompt } });
+          changeReply(task.id, '');
+          await reload();
+        });
+      };
+      const updateQueue = (task, action, entryId) => act(`queue:${task.id}`, async () => {
+        const endpoint = action === 'remove' ? '/tasks/queue' : `/tasks/queue/${action}`;
+        const answer = await api(endpoint, { method: action === 'remove' ? 'DELETE' : 'POST', body: { id: task.id, entryId } });
+        if (answer?.pendingApproval) {
+          setNotice({ taskId: task.id, title: '队列回复需要审批', detail: '批准后，点击「发送下一条」。' });
+        } else setNotice(null);
+        await reload();
+      });
 
       const stop = (task) => act(`stop:${task.id}`, async () => {
         await api('/tasks/stop', { method: 'POST', body: { id: task.id } });
@@ -7094,7 +7143,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onEdit: openEdit,
             draft: replyDrafts[selected.id] ?? '',
             onDraft: changeReply,
-            onReply: startOrReply,
+            onReply: reply,
+            onQueue: updateQueue,
             onClose: () => setSelectedId(null),
             onStart: start,
             onStop: stop,

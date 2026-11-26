@@ -521,6 +521,124 @@ test('task replies preserve the worker and wait for admission before settling', 
   assert.equal(calls.followup.length, 1);
 });
 
+test('queued replies wait for worker binding and drain FIFO once across simultaneous polls', async () => {
+  const { tasks, calls, state } = fixture();
+  const task = tasks.create({ title: 'Queue', description: 'Initial turn' });
+  const startGate = Promise.withResolvers();
+  state.gate = startGate.promise;
+  const starting = tasks.start(task.id, { wait: false });
+  tasks.queueReply(task.id, 'First queued reply');
+  const enqueued = tasks.queueReply(task.id, 'Second queued reply');
+  assert.equal(enqueued.workerId, null, 'a reply can wait for first-worker admission');
+  await tasks.drainQueuedReplies();
+  assert.deepEqual(calls.followup, []);
+  startGate.resolve();
+  const started = await starting;
+
+  const worker = state.records.get(started.workerId);
+  worker.status = 'idle';
+  tasks.sync(task.id);
+  await assert.rejects(tasks.followup(task.id, 'Do not overtake'), /queued replies first/);
+  const followupGate = Promise.withResolvers();
+  state.gate = followupGate.promise;
+  const draining = tasks.drainQueuedReplies();
+  try {
+    assert.equal(tasks.get(task.id).queueClaim, enqueued.queue[0].id);
+    assert.throws(() => tasks.removeQueuedReply(task.id, enqueued.queue[0].id), /being sent/);
+    await tasks.drainQueuedReplies();
+    assert.deepEqual(calls.followup.map(call => call.prompt), ['First queued reply']);
+  } finally { followupGate.resolve(); }
+  await draining;
+  assert.deepEqual(tasks.get(task.id).queue, [enqueued.queue[1]]);
+  await tasks.drainQueuedReplies();
+  assert.equal(calls.followup.length, 1);
+
+  state.gate = null;
+  state.records.get(started.workerId).status = 'idle';
+  await tasks.drainQueuedReplies();
+  assert.deepEqual(calls.followup.map(({ id, prompt }) => [id, prompt]), [
+    [started.workerId, 'First queued reply'], [started.workerId, 'Second queued reply'],
+  ]);
+  assert.deepEqual(tasks.get(task.id).queue, []);
+  assert.equal(tasks.get(task.id).runs.length, 3);
+  Object.assign(state.records.get(started.workerId), { status: 'idle', lastOutput: 'Last queued reply completed' });
+  await tasks.drainQueuedReplies();
+  const completed = tasks.get(task.id);
+  assert.equal(completed.stage, 'review');
+  assert.equal(completed.runs.at(-1).outputPreview, 'Last queued reply completed');
+  assert.equal(calls.followup.length, 2);
+});
+
+test('stop, failure and restart hold queued replies until resume, while uncertain delivery is never replayed', async () => {
+  const { tasks, store, workers, calls, state } = fixture();
+  const task = tasks.create({ title: 'Queue recovery', description: 'Initial turn' });
+  const started = await tasks.start(task.id, { wait: false });
+  tasks.queueReply(task.id, 'Do this after resuming');
+  tasks.stop(task.id);
+  assert.equal(tasks.get(task.id).queueHold, 'stopped');
+  await tasks.drainQueuedReplies();
+  assert.equal(calls.followup.length, 0);
+  await tasks.resumeQueue(task.id);
+  assert.equal(calls.followup[0].prompt, 'Do this after resuming');
+
+  tasks.queueReply(task.id, 'Survive failure');
+  state.records.get(started.workerId).status = 'failed';
+  await tasks.drainQueuedReplies();
+  assert.equal(tasks.get(task.id).queueHold, 'failed');
+  assert.equal(calls.followup.length, 1);
+
+  const recovered = createTasks({ store, workers });
+  assert.equal(recovered.get(task.id).queueHold, 'restart');
+  await recovered.drainQueuedReplies();
+  assert.equal(calls.followup.length, 1);
+  const held = recovered.get(task.id);
+  store.setSection('tasks', [{ ...held, queueClaim: held.queue[0].id }]);
+  const uncertain = createTasks({ store, workers });
+  assert.equal(uncertain.get(task.id).queueHold, 'uncertain');
+  await assert.rejects(uncertain.resumeQueue(task.id), /uncertain delivery/);
+  await assert.rejects(uncertain.sendQueuedReply(task.id, held.queue[0].id), /uncertain delivery/);
+  assert.deepEqual(uncertain.removeQueuedReply(task.id, held.queue[0].id).queue, []);
+  assert.equal(calls.followup.length, 1);
+
+  // Stop can land while worker admission is still awaiting its MCP wrapper.
+  // A late admission must remain stopped and its accepted message must not replay.
+  state.records.get(started.workerId).status = 'idle';
+  uncertain.queueReply(task.id, 'Stop during admission');
+  uncertain.queueReply(task.id, 'Keep waiting');
+  const gate = Promise.withResolvers();
+  state.gate = gate.promise;
+  const resume = uncertain.resumeQueue(task.id);
+  try {
+    assert.ok(uncertain.get(task.id).queueClaim);
+    uncertain.stop(task.id);
+  } finally { gate.resolve(); }
+  await resume;
+  assert.equal(uncertain.get(task.id).runs.at(-1).status, 'cancelled');
+  assert.equal(uncertain.get(task.id).queueHold, 'stopped');
+  assert.deepEqual(uncertain.get(task.id).queue.map(entry => entry.prompt), ['Keep waiting']);
+  assert.equal(state.records.get(started.workerId).status, 'cancelled');
+  assert.equal(calls.followup.filter(call => call.prompt === 'Stop during admission').length, 1);
+});
+
+test('queued full-access replies require approval even when the task setting differs from the bound worker', async () => {
+  const { tasks, calls, state } = fixture();
+  const task = tasks.create({ title: 'Approval', description: 'Initial turn' });
+  const started = await tasks.start(task.id);
+  state.records.get(started.workerId).approval = 'full';
+  const queued = tasks.queueReply(task.id, 'Full-access reply');
+  tasks.queueReply(task.id, 'Still gated');
+  assert.equal(queued.queueHold, 'approval');
+  assert.equal(tasks.queuedReplyRequiresApproval(task.id), true);
+  await tasks.drainQueuedReplies();
+  assert.equal((await tasks.resumeQueue(task.id)).queueHold, 'approval');
+  await assert.rejects(tasks.sendQueuedReply(task.id, queued.queue[0].id), /requires approval/);
+  assert.equal(calls.followup.length, 0);
+  const sent = await tasks.sendQueuedReply(task.id, queued.queue[0].id, { approved: true });
+  assert.deepEqual(calls.followup.map(call => call.prompt), ['Full-access reply']);
+  assert.equal(sent.queueHold, 'approval');
+  assert.deepEqual(sent.queue.map(entry => entry.prompt), ['Still gated']);
+});
+
 test('start refuses empty descriptions and concurrent runs', async () => {
   const { tasks, calls, state } = fixture();
   const blank = tasks.create({ title: 'Blank' });

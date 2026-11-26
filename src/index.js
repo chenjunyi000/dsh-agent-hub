@@ -717,9 +717,18 @@ export function apply(ctx, _config = {}, overrides = {}) {
   });
 
   let disposed = false;
+  let drainingTaskReplies = false;
+  const taskReplyTimer = typeof tasks.drainQueuedReplies === 'function' ? setInterval(async () => {
+    if (disposed || drainingTaskReplies) return;
+    drainingTaskReplies = true;
+    try { await tasks.drainQueuedReplies(); }
+    catch (error) { warn(ctx, `task reply queue: ${error?.message ?? error}`); }
+    finally { drainingTaskReplies = false; }
+  }, 1000).unref() : null;
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    if (taskReplyTimer) clearInterval(taskReplyTimer);
     void turnChanges.close?.().catch(error => warn(ctx, String(error)));
     architectDrafts.close();
     void moodboards.close();

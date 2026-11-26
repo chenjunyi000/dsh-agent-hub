@@ -1207,10 +1207,24 @@ export function createRouteHandler({
         return result(200, { ok: true, task });
       }
 
-      if (pathname === '/tasks/start' || pathname === '/tasks/followup') {
+      if (pathname === '/tasks/queue' || pathname === '/tasks/queue/resume') {
+        if (!tasks) return missing('tasks');
+        const resume = pathname.endsWith('/resume');
+        if (method !== 'POST' && (resume || method !== 'DELETE')) return methodNotAllowed(method);
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        if (!tasks.get(id)) return fail(404, 'NOT_FOUND', 'unknown task');
+        const task = resume ? await tasks.resumeQueue(id)
+          : method === 'DELETE' ? await tasks.removeQueuedReply(id, body.entryId)
+            : await tasks.queueReply(id, body.prompt);
+        return result(200, { ok: true, task });
+      }
+
+      if (pathname === '/tasks/start' || pathname === '/tasks/followup' || pathname === '/tasks/queue/send') {
         if (!tasks) return missing('tasks');
         const reply = pathname === '/tasks/followup';
-        if (reply && method !== 'POST') return methodNotAllowed(method);
+        const queued = pathname === '/tasks/queue/send';
+        if ((reply || queued) && method !== 'POST') return methodNotAllowed(method);
         const id = idIn(body);
         if (!id) return fail(400, 'INVALID_BODY', 'id is required');
         const task = tasks.get(id);
@@ -1218,10 +1232,18 @@ export function createRouteHandler({
         if (reply && (typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.trim().length > MAX_PROMPT_CHARS)) {
           return fail(400, 'INVALID_BODY', '任务回复为空或超出长度限制。');
         }
-        if (reply && task.stage === 'completed') return fail(409, 'CONFLICT', '请先重新打开任务。');
+        if ((reply || queued) && task.stage === 'completed') return fail(409, 'CONFLICT', '请先重新打开任务。');
+        if (queued && (!task.queue?.length || body.entryId !== task.queue[0].id)) {
+          return fail(409, 'CONFLICT', '队列已更新，请重新选择。');
+        }
+        if (queued && (task.queueClaim || task.runs?.at?.(-1)?.status === 'running')) {
+          return fail(409, 'CONFLICT', '此任务已有回复正在处理。');
+        }
+        if (reply && task.queue?.length) return fail(409, 'CONFLICT', '请先处理已排队的回复。');
         // A full-access task is a real gate: nothing starts until a user has
         // approved (and the approval is redeemed exactly once).
-        if (task.approval === 'full') {
+        const full = task.approval === 'full' || (queued && tasks.queuedReplyRequiresApproval?.(task.id));
+        if (full) {
           if (!approvals) return missing('approvals');
           const dedupeKey = `task:${task.id}:full`;
           const approved = approvedFor(dedupeKey);
@@ -1239,7 +1261,8 @@ export function createRouteHandler({
         const options = {};
         if (typeof body.wait === 'boolean') options.wait = body.wait;
         if (body.timeout_seconds !== undefined) options.timeoutSeconds = body.timeout_seconds;
-        const started = reply ? await tasks.followup(task.id, body.prompt, { wait: false, ...options }) : await tasks.start(task.id, options);
+        const started = queued ? await tasks.sendQueuedReply(task.id, body.entryId, { ...options, wait: false, approved: Boolean(full) })
+          : reply ? await tasks.followup(task.id, body.prompt, { wait: false, ...options }) : await tasks.start(task.id, options);
         return result(200, { ok: true, task: started });
       }
 

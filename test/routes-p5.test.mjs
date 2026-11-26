@@ -541,6 +541,34 @@ test('a full-access start is gated until an approval is approved and consumed', 
   assert.ok(f.approvals.get(pendingReply.body.pendingApproval.id).usedAt > 0);
 });
 
+test('queued full-access replies consume approval only when admitting the current head', async () => {
+  const f = fixture();
+  const id = 'task-queue-approval';
+  const queue = [{ id: 'first', prompt: 'First note' }, { id: 'next', prompt: 'Next note' }];
+  const task = { id, title: 'Queued review', stage: 'review', approval: 'ask', queue };
+  f.tasks.seed(task);
+  f.tasks.queuedReplyRequiresApproval = () => true;
+  const sent = [];
+  f.tasks.sendQueuedReply = (taskId, entryId, options) => {
+    sent.push({ taskId, entryId, options });
+    return f.tasks.get(taskId);
+  };
+  const send = entryId => f.handler(request('POST', '/tasks/queue/send', { id, entryId }));
+  assert.equal((await send('next')).status, 409);
+  const queued = await send('first');
+  assert.equal(queued.body.pendingApproval.kind, 'task.full');
+  assert.deepEqual(sent, []);
+  const approval = queued.body.pendingApproval.id;
+  await f.handler(request('POST', '/approvals/decide', { id: approval, decision: 'approved' }));
+  f.tasks.seed({ ...task, queueClaim: 'first' });
+  assert.equal((await send('first')).status, 409);
+  assert.equal(f.approvals.get(approval).usedAt, null);
+  f.tasks.seed(task);
+  assert.equal((await send('first')).status, 200);
+  assert.deepEqual(sent, [{ taskId: id, entryId: 'first', options: { wait: false, approved: true } }]);
+  assert.ok(f.approvals.get(approval).usedAt > 0);
+});
+
 test('task sync/settle/reopen/stop hit the board and reject unknown ids', async () => {
   const f = fixture();
   f.tasks.seed({ id: 'task-1', description: 'do work', stage: 'in_progress' });
