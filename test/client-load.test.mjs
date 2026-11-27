@@ -4583,6 +4583,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.deepEqual(plain(taken.scopes), [
     ['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['sidebarRight'],
     ['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
+    ['sidebarRight', 'sidebarRightTabs'],
     ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'],
     ['slots', 'modelDirectories', 'sessions', 'remote.session'],
   ]);
@@ -7194,4 +7195,82 @@ test('CLI skill inventory groups sources, filters locally and follows the Files 
   assert.equal(filterFocused, true);
   assert.equal(retryAttempts, 2);
   assert.ok(view().texts.includes('review'));
+});
+
+test('design review reuses the native resource preview and appends comment text without submitting', async () => {
+  const runtime = hookRuntime();
+  const board = { name: 'release.html', path: '.pandacode/design/release.html', size: 48 };
+  const comment = { id: 'comment-1', artboard: board.name, selector: '#intro', text: '补上标题',
+    line: 18, createdAt: 1, status: 'open' };
+  const { api, calls } = probeClient(runtime.hooks, { respond(_url, init) {
+    if (init.method === 'POST') return JSON.stringify({ comment });
+    if (init.method === 'PUT') return JSON.stringify({ comment: { ...comment, status: 'resolved' } });
+    if (init.method === 'DELETE') return JSON.stringify({ removed: true });
+    return JSON.stringify({ artboards: [board], comments: [] });
+  } });
+  const slots = [];
+  const openedTabs = [];
+  const previews = [];
+  const draft = [];
+  const sessionId = 'design:current';
+  api.apply({
+    inject(services, setup) {
+      if (services.join(',') !== 'sidebarRight,sidebarRightTabs') return;
+      setup({
+        sidebarRight: { openTab: kind => openedTabs.push(kind), mounted: { getSnapshot: () => sessionId } },
+        sidebarRightTabs: { register: () => () => {} },
+        effect: callback => callback(),
+      });
+    },
+    slots: {
+      inject(_name, register) { return register(); },
+      register(definition, component) { slots.push({ definition, component }); return () => {}; },
+    },
+  });
+  const toolbar = slots.find(({ definition }) => definition.id === 'agent-hub-design-review');
+  assert.equal(toolbar.definition.name, 'sidebar.right.tab.files.actions');
+  toolbar.definition.inject('previous-session').open();
+  toolbar.definition.inject(sessionId).open();
+  assert.deepEqual(openedTabs, ['agent-hub-design-review']);
+  const tab = slots.find(({ definition }) => definition.key === openedTabs[0]);
+  runtime.mount(tab.component, {
+    ...tab.definition.inject(sessionId),
+    useTabInfo: () => ({ tab: { visible: true, actions: { openResource: (...args) => previews.push(args) } } }),
+    inputActions: { captureInsertion: () => ({ start: 1, end: 3, revision: 4 }),
+      insertText: (...args) => { draft.push(args); return true; } },
+  });
+  await flushAsync();
+  assert.match(calls[0].url, /\/design-review\?sessionId=design%3Acurrent$/);
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const node = (tag, label) => view().nodes.find(row => row[0] === tag
+    && (row[1]['aria-label'] === label || textOfNode(row, runtime.run) === label))?.[1];
+  node('button', '预览画板').onClick();
+  assert.deepEqual(plain(previews[0]), [
+    `dsh-resource://file/session/design%3Acurrent/${board.path}`, { preferNewPane: true },
+  ]);
+  node('input', 'CSS 选择器').onChange({ target: { value: '#intro' } });
+  node('input', '源码行号（选填）').onChange({ target: { value: '18' } });
+  node('textarea', '批注内容').onChange({ target: { value: '补上标题' } });
+  node('form', '新增批注').onSubmit({ preventDefault() {} });
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    sessionId, artboard: board.name, selector: '#intro', text: '补上标题', line: 18,
+  });
+  await flushAsync();
+  assert.ok(view().texts.includes('补上标题'));
+  node('button', '打开画板').onClick();
+  assert.deepEqual(plain(previews[1][1]), { preferNewPane: true, params: { line: 18 } });
+  node('button', '加入会话草稿').onClick();
+  assert.match(draft[0][0], /release\.html.*#intro.*源码第 18 行/);
+  assert.deepEqual(plain(draft[0][1]), { start: 3, end: 3, revision: 4 });
+  assert.equal(calls.length, 2);
+  node('button', '标记为解决').onClick();
+  await flushAsync();
+  assert.equal(calls[2].init.method, 'PUT');
+  assert.equal(node('button', '加入会话草稿'), undefined);
+  node('button', '删除批注').onClick();
+  assert.equal(calls.length, 3);
+  node('button', '确认删除').onClick();
+  await flushAsync();
+  assert.equal(calls[3].init.method, 'DELETE');
+  assert.equal(view().texts.includes('补上标题'), false);
 });

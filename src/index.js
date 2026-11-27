@@ -46,6 +46,7 @@ import { createMoodboards } from './moodboards.js';
 import { createVisualProgress } from './visual-progress.js';
 import { searchProjectContent } from './project-content-search.js';
 import { scanSkillInventory } from './skill-inventory.js';
+import { createDesignReview } from './design-review.js';
 import { createMoodboardAttachments } from './moodboard-attachments.js';
 import { moodboardToolNames } from './moodboard-tools.js';
 import { createChangeReview } from './change-review.js';
@@ -161,6 +162,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   }
   const turnChanges = overrides.turnChanges ?? createTurnChanges({ directory: stateDir });
   const changeReview = createChangeReview({ turnChanges });
+  const designReview = createDesignReview();
   const workerBridgeFile = path.join(stateDir, 'mcp-worker.json');
   const workerConfigFile = path.join(stateDir, 'mcp-worker-claude.json');
   const workerMcpHolder = { current: null };
@@ -553,7 +555,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const workerReviews = createWorkerReviews({ store, workers: toolWorkers,
     onError: (error) => warn(ctx, `worker review could not start: ${error?.message ?? error}`) });
   const toolRegistry = registerTools(ctx, {
-    store, turnChanges, moodboards, visualProgress,
+    store, turnChanges, moodboards, visualProgress, designReview,
     detector,
     runner,
     executableOverride,
@@ -641,6 +643,11 @@ export function apply(ctx, _config = {}, overrides = {}) {
           connectionFor: harness => connections.find(id, harness),
           signal,
         });
+      },
+      designReview,
+      async designReviewRoot(id, signal) {
+        const session = await readLocalSession(id, signal);
+        return session?.cwd && path.isAbsolute(session.cwd) ? session.cwd : null;
       },
       detector,
       runner,

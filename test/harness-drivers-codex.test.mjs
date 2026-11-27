@@ -197,7 +197,7 @@ test('An approval goes to the host and is answered with its decision', async () 
   assert.equal(hostless.fake.child.written.find((frame) => frame.id === APPROVAL_ID).result.decision, 'decline');
 });
 
-test('Codex asks the host to approve progress only for its bound server and thread', async () => {
+test('Codex asks the host to approve tools only for its bound session MCP server and thread', async () => {
   const reason = 'Allow the progress MCP tool to run?';
   const params = { threadId: THREAD, turnId: TURN, serverName: progressMcpServer, mode: 'form',
     message: reason, requestedSchema: { type: 'object', properties: {} } };
@@ -215,7 +215,14 @@ test('Codex asks the host to approve progress only for its bound server and thre
   const unrelated = turn(options, { ...request, params: { ...params, serverName: 'different-server' } });
   await collect(unrelated.driver);
   assert.equal(unrelated.fake.child.written.find(frame => frame.id === 99).error.code, -32601);
-  assert.deepEqual(asked, [{ toolName: progressSnapshotTool, reason }]);
+  const designReason = `Allow the ${progressMcpServer} MCP server to run tool "pandacode_design_resolve"?`;
+  const design = turn(options, { ...request, params: { ...params, message: designReason } });
+  await collect(design.driver);
+  assert.equal(design.fake.child.written.find(frame => frame.id === 99).result.action, 'accept');
+  assert.deepEqual(asked, [
+    { toolName: progressSnapshotTool, reason },
+    { toolName: 'pandacode_design_resolve', reason: designReason },
+  ]);
 });
 
 /**

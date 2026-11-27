@@ -4,6 +4,7 @@ import extension from '../bin/agent-hub-pi-bridge.mjs';
 import { createMcp } from '../src/mcp.js';
 import { openTurnMcp } from '../src/turn-mcp.js';
 import { progressSnapshotTool, registerVisualProgressTool } from '../src/visual-progress-tool.js';
+import { designReviewReadTools, designReviewToolNames, registerDesignReviewTools } from '../src/design-review-tools.js';
 
 function fixture() {
   const tool = (name) => ({
@@ -85,6 +86,46 @@ test('progress publishing uses the bound session and a turn-limited MCP beside C
   codex.close();
   assert.equal(publishSignal.aborted, true);
   await assert.rejects(post(codex, 'tools/list'));
+});
+
+test('the design tool catalog isolates project feedback and enforces read-only turns', async t => {
+  const mcp = fixture();
+  const session = { id: 'design', header: { cwd: process.cwd() } };
+  const root = session.header.cwd;
+  let writes = 0;
+  let mode = 'workspace-write';
+  const hostTools = new Map();
+  registerDesignReviewTools({
+    tools: { register: tool => hostTools.set(tool.name, tool) },
+    get: name => name === 'sandboxPolicy' && mode ? { resolve: () => ({ mode }) } : null,
+  }, mcp.tools, {
+    async list(cwd) {
+      assert.equal(cwd, root);
+      return { artboards: [], comments: [{ id: 'a', status: 'open' }, { id: 'b', status: 'resolved' }] };
+    },
+    async resolve(cwd, id) { assert.equal(cwd, root); writes++; return { id, status: 'resolved' }; },
+  });
+  const common = { mcp, cwd: root, turnAgent: { session }, dynamic: true, allowedTools: designReviewToolNames };
+  const readOnly = await openTurnMcp({ ...common, sandbox: 'read-only' });
+  t.after(readOnly.close);
+  const writable = await openTurnMcp({ ...common, sandbox: 'workspace-write' });
+  t.after(writable.close);
+  const resolve = { name: 'pandacode_design_resolve', arguments: { id: 'a' }, cwd: 'other' };
+  const listing = await post(readOnly, 'tools/list');
+  assert.deepEqual(listing.body.result.tools.map(({ name }) => name), designReviewReadTools);
+  assert.ok(listing.body.result.tools.every(tool => tool.annotations?.readOnlyHint === true));
+  const writableTools = (await post(writable, 'tools/list')).body.result.tools;
+  assert.ok(writableTools.filter(tool => !designReviewReadTools.includes(tool.name)).every(tool => tool.annotations === undefined));
+  assert.match((await post(readOnly, 'tools/call', resolve)).body.error.message, /not allowed/);
+  for (const unavailable of [null, 'read-only']) {
+    mode = unavailable;
+    await assert.rejects(hostTools.get(resolve.name).execute(resolve.arguments, { agent: { session } }), /writable/);
+    assert.equal((await post(writable, 'tools/call', resolve)).body.result.isError, true);
+  }
+  mode = 'workspace-write';
+  const response = await post(writable, 'tools/call', resolve);
+  assert.deepEqual(JSON.parse(response.body.result.content[0].text), { resolved: { id: 'a', status: 'resolved' } });
+  assert.equal(writes, 1);
 });
 
 test('Pi registers the scoped tool, calls the host, and keeps its normal Plan gate', async (t) => {

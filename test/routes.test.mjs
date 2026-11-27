@@ -1605,3 +1605,33 @@ test('skill inventory reads only an authorized session from a loopback request',
   assert.equal((await serve({ address: '192.0.2.1' })).status, 403);
   assert.deepEqual(calls, ['mine', 'theirs']);
 });
+
+test('design review anchors comment writes to the authorized session checkout', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const payload = { id: 'comment-a', status: 'resolved' };
+  const handler = createRouteHandler({
+    store, detector, runner,
+    async designReviewRoot(id) { return id === 'mine' ? dir : null; },
+    designReview: {
+      async resolve(cwd, id, note) { calls.push({ cwd, id, note }); return payload; },
+    },
+  });
+  async function update(sessionId, { origin, contentType = 'application/json' } = {}) {
+    const req = Readable.from([Buffer.from(JSON.stringify({ sessionId, cwd: '/untrusted', id: 'comment-a', note: '已处理' }))]);
+    Object.assign(req, {
+      url: ROUTE_PREFIX + '/design-review/comment', method: 'PUT',
+      socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:3000', origin, 'content-type': contentType },
+    });
+    let status;
+    let body;
+    await serveHttp(req, { writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); } }, handler);
+    return { status, body };
+  }
+  assert.equal((await update('elsewhere')).status, 404);
+  assert.equal((await update('mine', { origin: 'http://untrusted.example' })).status, 403);
+  assert.equal((await update('mine', { contentType: 'text/plain' })).status, 415);
+  assert.deepEqual(await update('mine'), { status: 200, body: { ok: true, comment: payload } });
+  assert.deepEqual(calls, [{ cwd: dir, id: 'comment-a', note: '已处理' }]);
+});

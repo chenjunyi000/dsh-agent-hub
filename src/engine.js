@@ -78,6 +78,7 @@ import { codexCommandError, codexSlashCommand } from './codex-appserver-driver.j
 import { attachClaudeTurnMcp } from './hub-mcp.js';
 import { openCodePickerModels, savedOpenCodeModelIds } from './harness-settings.js';
 import { moodboardToolNames } from './moodboard-tools.js';
+import { designReviewToolNames } from './design-review-tools.js';
 import { progressSnapshotInstruction, progressSnapshotTool } from './visual-progress-tool.js';
 import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file-tools.js';
 import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
@@ -2104,7 +2105,7 @@ export function createEngine({
         turnAgent = sessionId ? hostAgent(sessionId) : null;
         if (scopedClaude || (typeof protocolDrivers[harness] === 'function' && supportsTurnMcp(harness))) {
           mcpServer = await openTurnMcp({ mcp, cwd, sandbox, turnAgent, tracking,
-            allowedTools: team ? undefined : [...moodboardToolNames, progressSnapshotTool], dynamic: harness === 'codex' });
+            allowedTools: team ? undefined : [...moodboardToolNames, ...designReviewToolNames, progressSnapshotTool], dynamic: harness === 'codex' });
           const bearer = mcpServer?.headers?.find(({ name }) => name === 'Authorization')?.value.slice(7);
           if (bearer) secretsToRedact.push(bearer);
           if (scopedClaude && mcpServer) {

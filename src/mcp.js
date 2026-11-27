@@ -14,6 +14,7 @@
  */
 import { moodboardImage, moodboardToolNames } from './moodboard-tools.js';
 import { progressSnapshotTool } from './visual-progress-tool.js';
+import { designReviewToolNames } from './design-review-tools.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -95,6 +96,7 @@ function toolList(tools, exclude = [], allowed = null) {
       name: tool.name,
       description: tool.description ?? '',
       inputSchema: tool.parameters ?? { type: 'object', properties: {} },
+      ...(tool.annotations ? { annotations: tool.annotations } : {}),
     }));
 }
 
@@ -159,13 +161,15 @@ async function dispatch(message, tools, exclude, calls, allowed = null, context 
   }
   if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
   const hidden = context?.cwd ? [...exclude] : [...exclude, ...moodboardToolNames];
-  if (!context?.agent?.session?.id) hidden.push(progressSnapshotTool);
+  const sessionTools = [progressSnapshotTool, ...designReviewToolNames];
+  if (!context?.agent?.session?.id) hidden.push(...sessionTools);
   if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: toolList(tools, hidden, allowed) } };
   if (method === 'tools/call') {
     if (typeof params?.name !== 'string') return error(id, -32602, 'tool name is required');
     // A scoped caller asking for a tool outside its list gets a short JSON-RPC
     // error; the server keeps serving the tools it does expose.
-    if ((allowed && !allowed.has(params.name)) || (params.name === progressSnapshotTool && !context?.agent?.session?.id)
+    if ((allowed && !allowed.has(params.name))
+      || (sessionTools.includes(params.name) && !context?.agent?.session?.id)
       || (!context?.cwd && moodboardToolNames.includes(params.name))) {
       return error(id, -32602, `tool not allowed: ${params.name}`);
     }

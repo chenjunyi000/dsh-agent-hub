@@ -37,6 +37,7 @@ import { startCodexAppServerTurn } from './codex-appserver-driver.js';
 import { startMuseTurn } from './muse-driver.js';
 import { telemetryArguments } from './harness-privacy.js';
 import { progressMcpServer, progressSnapshotTool } from './visual-progress-tool.js';
+import { designReviewToolNames } from './design-review-tools.js';
 
 /** Harnesses whose headless stdout is plain text and that have no driver yet. None today. */
 export const TEXT_HARNESSES = Object.freeze([]);
@@ -253,7 +254,9 @@ function codexDriver(telemetryOff) {
         }
         if (call?.type === 'input' && call.data?.kind === 'form' && call.data.serverName === progressMcpServer
           && !Object.keys(call.data.schema.properties).length) {
-          return Promise.resolve(approve?.({ toolName: progressSnapshotTool, reason: call.data.message }))
+          const reason = call.data.message;
+          const designTool = designReviewToolNames.find(name => reason.includes(`"${name}"`));
+          return Promise.resolve(approve?.({ toolName: designTool ?? progressSnapshotTool, reason }))
             .then(allowed => allowed === true ? { action: 'accept', content: {} } : { action: 'decline' });
         }
         if (call?.type !== 'approval') return undefined;

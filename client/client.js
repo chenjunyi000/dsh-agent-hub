@@ -616,9 +616,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-thread-find-status{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-thread-find-more{justify-self:end}
 .ah-thread-find :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
-:is(.ah-project-search-trigger,.ah-skill-inventory-trigger).ah-root{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);cursor:pointer}
-:is(.ah-project-search-trigger,.ah-skill-inventory-trigger):is(:hover,[aria-expanded=true]){color:var(--ah-text);background:var(--ah-hover)}
-:is(.ah-project-search-trigger,.ah-skill-inventory-trigger) svg,.ah-project-search .ah-pop-title svg,.ah-skill-inventory .ah-pop-title svg{width:16px;height:16px}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger).ah-root{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);cursor:pointer}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger):is(:hover,[aria-expanded=true]){color:var(--ah-text);background:var(--ah-hover)}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger) svg,.ah-project-search .ah-pop-title svg,.ah-skill-inventory .ah-pop-title svg{width:16px;height:16px}
 .ah-project-search.ah-pop{inset:66px 22px auto auto;margin:0;width:min(530px,calc(100vw - 44px));max-height:calc(100dvh - 86px);box-sizing:border-box;padding:0;overflow:hidden;border-radius:20px;background:linear-gradient(145deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 48%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%)}
 .ah-project-search-inner{display:flex;flex-direction:column;max-height:inherit}
 .ah-project-search .ah-pop-head{margin:0;padding:11px 13px 10px 16px}.ah-project-search .ah-pop-title svg{color:var(--ah-accent)}
@@ -671,6 +671,22 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-skill-inventory-error>.ah-error{flex:1 1 180px;margin:0}
 .ah-skill-inventory :focus-visible,.ah-skill-inventory-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
 @media(prefers-reduced-transparency:reduce){.ah-skill-inventory.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-design-review.ah-root{box-sizing:border-box;display:grid;align-content:start;gap:11px;height:100%;min-height:0;overflow:auto;padding:14px;background:radial-gradient(ellipse at 14% 0%,var(--ah-accent-soft),transparent 68%),var(--ah-page)}
+.ah-design-review-bar,.ah-design-review-card{padding:12px;border:1px solid var(--ah-line-2);border-radius:15px;background:var(--ah-glass);backdrop-filter:blur(24px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .22),var(--ah-shadow-card)}
+.ah-design-review-bar>.ah-pop-head{margin:0 0 10px}.ah-design-review-bar .ah-pop-title svg{color:var(--ah-accent)}
+.ah-design-review-selection,.ah-design-review-actions,.ah-design-review-location{display:flex;flex-wrap:wrap;align-items:center;gap:7px}
+.ah-design-review-selection>select,.ah-design-review-location>input:first-child{flex:1 1 130px;min-width:0}
+.ah-design-review-location>input[type=number]{width:90px}
+.ah-design-review-form{display:grid;gap:8px}
+.ah-design-review-form>textarea{min-height:64px;resize:vertical}
+.ah-design-review-form>.ah-btn{justify-self:start}
+.ah-design-review-card p{margin:7px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+.ah-design-review-card code{color:var(--ah-accent);overflow-wrap:anywhere}
+.ah-design-review-card>.ah-design-review-actions>.ah-btn{min-height:27px;padding-inline:8px;font-size:11px}
+.ah-design-review-card small,.ah-design-review-status{color:var(--ah-muted);font-size:12px}
+.ah-design-review-status{margin:1px 0}
+.ah-design-review :focus-visible,.ah-design-review-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+@media(prefers-reduced-transparency:reduce){.ah-design-review-bar,.ah-design-review-card{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-compare-menu.ah-root{display:flex;align-items:center;gap:9px;padding:7px 10px;width:100%;border:0;border-radius:8px;background:transparent;text-align:start;color:var(--ah-text);cursor:pointer;font-size:13px}
 .ah-compare-menu:hover,.ah-compare-menu:focus-visible{background:var(--ah-hover)}
 .ah-compare-menu[aria-disabled=true]{color:var(--ah-muted);cursor:default}
@@ -1850,6 +1866,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       terminal: icon([h('rect', { key: 'frame', x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
         h('path', { key: 'prompt', d: 'm4.5 6 2 2-2 2M8.5 10h3' })]),
       skillInventory: icon(h('path', { d: 'M2.5 3h4.2L8 4.2 9.3 3h4.2v9.2H9.8L8 13.5l-1.8-1.3H2.5zM8 4.4v8.8M4.4 6.1h1.7m-1.7 2.6h1.7m3.8-2.6h1.7m-1.7 2.6h1.7' })),
+      designReview: icon(h('path', { d: 'M6 2.5h7.5v7H9l-2.5 2v-2H6zM8.25 5h3m-3 2h2M3 5v8.5h7.5' })),
       compare: icon(h('path', { d: 'M3.25 3.25h9.5a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1v-7.5a1 1 0 0 1 1-1zM8 3.5v9M4.25 6h1.5m-1.5 2.5h1.5M10.25 6h1.5m-1.5 2.5h1.5' })),
       external: icon(h('path', { d: 'M8.5 3H13v4.5M13 3 7 9M6.5 4H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V9.5' })),
       alert: icon([h('path', { d: 'M8 2.5l6 10.5H2L8 2.5z', key: 'a' }), h('path', { d: 'M8 6v3.2M8 11.4v.1', key: 'b' })]),
@@ -13453,6 +13470,183 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           contents)) : null);
     }
 
+    const DESIGN_REVIEW_KIND = 'agent-hub-design-review';
+    const DESIGN_REVIEW_TITLE = '设计批注';
+
+    function DesignReviewTab({ sessionId, useTabInfo, inputActions }) {
+      const { tab } = useTabInfo();
+      const [data, setData] = useState(null);
+      const [selected, setSelected] = useState('');
+      const [selector, setSelector] = useState('');
+      const [line, setLine] = useState('');
+      const [text, setText] = useState('');
+      const [error, setError] = useState('');
+      const [status, setStatus] = useState('');
+      const [busy, setBusy] = useState(false);
+      const [confirmDelete, setConfirmDelete] = useState('');
+      const readRequest = useRef(null);
+      const writeRequest = useRef(null);
+      const load = useCallback(async () => {
+        if (writeRequest.current) return;
+        readRequest.current?.abort();
+        const request = new AbortController();
+        readRequest.current = request;
+        setError('');
+        try {
+          const shows = await api(`/design-review?sessionId=${encodeURIComponent(sessionId)}`, {
+            signal: request.signal,
+          });
+          if (!request.signal.aborted) setData(shows);
+        } catch (failure) {
+          if (!request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (readRequest.current === request) readRequest.current = null;
+        }
+      }, [sessionId]);
+      useEffect(() => {
+        if (!tab.visible) return;
+        void load();
+        return () => readRequest.current?.abort();
+      }, [tab.visible, load]);
+      useEffect(() => () => writeRequest.current?.abort(), [sessionId]);
+
+      const artboards = data?.artboards ?? [];
+      const artboard = artboards.find(board => board.name === selected) ?? artboards[0];
+      const comments = artboard ? data.comments.filter(comment => comment.artboard === artboard.name) : [];
+      const canDraft = Boolean(inputActions?.captureInsertion && inputActions.insertText);
+      const lineNumber = line ? Number(line) : undefined;
+      const validLine = lineNumber === undefined || Number.isSafeInteger(lineNumber) && lineNumber > 0;
+
+      async function change(method, fields) {
+        if (writeRequest.current) return;
+        const request = new AbortController();
+        writeRequest.current = request;
+        setBusy(true);
+        setStatus('');
+        setError('');
+        readRequest.current?.abort();
+        try {
+          const answer = await api('/design-review/comment', {
+            method, body: { sessionId, ...fields }, signal: request.signal,
+          });
+          if (request.signal.aborted) return;
+          setData(previous => {
+            const next = previous.comments.filter(comment => comment.id !== (fields.id ?? answer.comment?.id));
+            if (answer.comment) next.push(answer.comment);
+            next.sort((a, b) => a.createdAt - b.createdAt);
+            return { ...previous, comments: next };
+          });
+          if (method === 'POST') {
+            setSelector('');
+            setLine('');
+            setText('');
+          }
+          setConfirmDelete('');
+          setStatus(method === 'POST' ? '已保存批注。' : method === 'PUT' ? '已标记为解决。' : '已删除批注。');
+        } catch (failure) {
+          if (!request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (writeRequest.current === request) writeRequest.current = null;
+          if (!request.signal.aborted) setBusy(false);
+        }
+      }
+
+      function openArtboard(targetLine) {
+        if (!tab.visible || !artboard) return;
+        const name = artboard.name;
+        if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}\.html$/.test(name) || name.includes('..')) return;
+        const address = `dsh-resource://file/session/${encodeURIComponent(sessionId)}/.pandacode/design/${encodeURIComponent(name)}`;
+        tab.actions.openResource(address, {
+          preferNewPane: true, ...(targetLine ? { params: { line: targetLine } } : {}),
+        });
+      }
+
+      function addToDraft(comment) {
+        if (!canDraft) return;
+        const span = inputActions.captureInsertion();
+        const location = comment.line ? `（源码第 ${comment.line} 行）` : '';
+        const draft = `请处理画板 \`${artboard.path}\` 中元素 \`${comment.selector}\`${location} 的设计批注。\n\n${comment.text}\n\n批注 ID：${comment.id}`;
+        if (inputActions.insertText(`\n\n${draft}\n\n`, { ...span, start: span.end })) setStatus('已加入会话草稿。');
+        else setError('输入框当前无法插入，请稍后重试。');
+      }
+
+      const disabled = busy || !artboard;
+      return h('section', { className: 'ah-root ah-design-review', 'aria-label': DESIGN_REVIEW_TITLE },
+        h('div', { className: 'ah-design-review-bar' },
+          h('div', { className: 'ah-pop-head' },
+            h('div', { className: 'ah-pop-title' }, icons.designReview, h('strong', null, DESIGN_REVIEW_TITLE)),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新设计批注',
+              disabled: busy, onClick: () => void load() }, icons.refresh)),
+          artboard ? h('div', { className: 'ah-design-review-selection' },
+            h('select', { className: 'ah-input', 'aria-label': '选择画板', value: artboard.name, disabled: busy,
+              onChange: event => {
+                setSelected(event.target.value);
+                setSelector('');
+                setLine('');
+                setText('');
+                setConfirmDelete('');
+              },
+            }, artboards.map(board => h('option', { key: board.name, value: board.name }, board.name))),
+            h('button', { type: 'button', className: 'ah-btn', onClick: () => openArtboard() }, '预览画板')) :
+            h('p', { className: 'ah-design-review-status', role: 'status' },
+              data ? '将 HTML 画板放入 .pandacode/design 后刷新。' : error ? null : '正在读取项目画板…')),
+        errorBox(error),
+        status ? h('p', { className: 'ah-design-review-status', role: 'status' }, status) : null,
+        artboard ? h('form', { className: 'ah-design-review-card ah-design-review-form', 'aria-label': '新增批注',
+          onSubmit: event => {
+            event.preventDefault();
+            if (disabled || !selector.trim() || !text.trim() || !validLine) return;
+            void change('POST', { artboard: artboard.name, selector: selector.trim(), text: text.trim(),
+              ...(lineNumber === undefined ? {} : { line: lineNumber }) });
+          },
+        },
+        h('div', { className: 'ah-design-review-location' },
+          h('input', { className: 'ah-input', 'aria-label': 'CSS 选择器', placeholder: 'CSS 选择器，如 #header',
+            value: selector, disabled, required: true, maxLength: 1024, onChange: event => setSelector(event.target.value) }),
+          h('input', { className: 'ah-input', type: 'number', min: 1, step: 1, 'aria-label': '源码行号（选填）',
+            placeholder: '行号（选填）', value: line, disabled, onChange: event => setLine(event.target.value) })),
+        h('textarea', { className: 'ah-input', 'aria-label': '批注内容', placeholder: '说明需要调整的内容…',
+          value: text, disabled, required: true, maxLength: 4000, onChange: event => setText(event.target.value) }),
+        h('button', { type: 'submit', className: 'ah-btn', disabled: disabled || !selector.trim() || !text.trim() || !validLine }, '保存批注')) : null,
+        comments.map(comment => h('article', { key: comment.id, className: 'ah-design-review-card' },
+          h('code', null, comment.selector),
+          h('small', null, `${comment.line ? ` · 第 ${comment.line} 行` : ''} · ${comment.status === 'resolved' ? '已解决' : '待处理'}`),
+          h('p', null, comment.text),
+          comment.note ? h('small', null, comment.note) : null,
+          h('div', { className: 'ah-design-review-actions' },
+            comment.line ? h('button', { type: 'button', className: 'ah-btn',
+              onClick: () => openArtboard(comment.line) }, '打开画板') : null,
+            comment.status === 'open' ? h(React.Fragment, null,
+              canDraft ? h('button', { type: 'button', className: 'ah-btn', onClick: () => addToDraft(comment) }, '加入会话草稿') : null,
+              h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+                onClick: () => void change('PUT', { id: comment.id }) }, '标记为解决')) : null,
+            confirmDelete === comment.id ? h(React.Fragment, null,
+              h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+                onClick: () => void change('DELETE', { id: comment.id }) }, '确认删除'),
+              h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => setConfirmDelete('') }, '取消')) :
+              h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => setConfirmDelete(comment.id) }, '删除批注')))));
+    }
+
+    function registerDesignReview(ctx, scope) {
+      const { sidebarRight, sidebarRightTabs } = scope;
+      if (typeof sidebarRight?.openTab !== 'function' || typeof sidebarRightTabs?.register !== 'function') return;
+      scope.effect(() => sidebarRightTabs.register({
+        id: DESIGN_REVIEW_KIND, kind: DESIGN_REVIEW_KIND, title: () => DESIGN_REVIEW_TITLE,
+      }), 'dsh-agent-hub: design review tab type');
+      scope.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+        name: 'sidebar.right.pane.tab', key: DESIGN_REVIEW_KIND,
+        inject: sessionId => ({ sessionId, key: sessionId }),
+      }, DesignReviewTab)), 'dsh-agent-hub: design review tab');
+      scope.effect(() => ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
+        name: 'sidebar.right.tab.files.actions', id: DESIGN_REVIEW_KIND, order: 22, label: DESIGN_REVIEW_TITLE,
+        inject: sessionId => ({ open: () => {
+          if (sidebarRight.mounted?.getSnapshot() === sessionId) sidebarRight.openTab(DESIGN_REVIEW_KIND);
+        } }),
+      }, ({ open }) => h('button', { type: 'button', className: 'ah-root ah-design-review-trigger',
+        'aria-label': DESIGN_REVIEW_TITLE, title: DESIGN_REVIEW_TITLE, onClick: open }, icons.designReview))),
+      'dsh-agent-hub: design review toolbar');
+    }
+
     function ThreadFindAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [query, setQuery] = useState('');
@@ -15306,6 +15500,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       });
       ctx.inject?.(['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
         scope => registerSessionComparison(ctx, scope));
+      ctx.inject?.(['sidebarRight', 'sidebarRightTabs'], scope => registerDesignReview(ctx, scope));
       try {
         const dispose = ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
           name: 'sidebar.right.tab.files.actions', id: 'agent-hub-skill-inventory', order: 21,

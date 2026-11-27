@@ -29,6 +29,8 @@ const LOCAL_SURFACES = new Map([
   ['/progress', '进度快照'],
   ['/project-content-search', '项目内搜索'],
   ['/skill-inventory', 'CLI 技能总览'],
+  ['/design-review', '设计批注'],
+  ['/design-review/comment', '设计批注'],
 ]);
 
 function routePath(value) {
@@ -196,6 +198,8 @@ export function createRouteHandler({
   searchProjectContent,
   contentSearchRoot,
   skillInventory,
+  designReview,
+  designReviewRoot,
   githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -606,6 +610,27 @@ export function createRouteHandler({
         return methodNotAllowed(method);
       }
 
+      if (pathname === '/design-review' || pathname === '/design-review/comment') {
+        const list = pathname === '/design-review';
+        if (!(list ? method === 'GET' : ['POST', 'PUT', 'DELETE'].includes(method))) return methodNotAllowed(method);
+        if (!designReview || !designReviewRoot) return missing('design review', false);
+        const sessionId = list ? query.get('sessionId') : body.sessionId;
+        if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)) {
+          return fail(400, 'INVALID_BODY', '请选择一个会话。');
+        }
+        const cwd = await designReviewRoot(sessionId, request.signal);
+        if (!cwd) return fail(404, 'NOT_FOUND', '找不到此会话的项目目录。');
+        try {
+          if (list) return result(200, { ok: true, ...await designReview.list(cwd) });
+          if (method === 'POST') return result(201, { ok: true, comment: await designReview.comment(cwd, body) });
+          if (method === 'PUT') return result(200, { ok: true, comment: await designReview.resolve(cwd, body.id, body.note) });
+          return result(200, { ok: true, removed: await designReview.remove(cwd, body.id) });
+        } catch (error) {
+          if (error?.code === 'AGENT_HUB_DESIGN_NOT_FOUND') return fail(404, 'NOT_FOUND', messageOf(error));
+          if (error?.code === 'AGENT_HUB_INVALID_DESIGN') return fail(400, 'INVALID_BODY', messageOf(error));
+          return fail(500, 'INTERNAL', '无法读取或保存项目设计批注。');
+        }
+      }
       if (pathname === '/skill-inventory') {
         if (method !== 'GET') return methodNotAllowed(method);
         if (!skillInventory) return missing('CLI skill inventory', false);
@@ -2357,7 +2382,7 @@ export async function serveHttp(req, res, handler) {
       sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: `${label}只在本机开放。` } });
       return;
     }
-    if ((method === 'POST' || method === 'DELETE') && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+    if (['POST', 'PUT', 'DELETE'].includes(method) && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
       sendJson(res, 415, { ok: false, error: { code: 'INVALID_BODY', message: `${label}需要 JSON 请求。` } });
       return;
     }
