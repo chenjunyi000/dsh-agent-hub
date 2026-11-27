@@ -628,6 +628,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 **其他原生额度**。按 `agent_usage_providers.rs` 接入 Kimi Coding Plan 和 Antigravity 独立 CLI。Kimi 从默认模型定位账号，固定官方额度端点。Antigravity 验证独立 `agy` 版本并读取原生 `/usage` JSON，拒收报告中包含推理用量的结果。Windows 安装版搭配模拟响应验证 Kimi 剩余 66% 和 38%、Antigravity 剩余 75%、GLM 5 小时和月度 MCP 窗口，以及 DeepSeek 四个币种的完整余额拆分。安装版验收零模型请求。真实 `agy` 1.5.17 在隔离 API 密钥配置里返回原生不可用状态及零推理用量。真实订阅额度仍待账号验收。见 `dsh-expanded-quota-desktop-5tLMFo/proof.json` 和 `dsh-agy-usage-tqAyAi/proof.json`。
 
+Windows 安装版从 npm 包加载插件，在「提供方 → CLI 程序与环境变量」验证两张额度卡。模拟 Kimi 接口只收到默认模型对应账号的一次查询，显示 5 小时、7 天、月度总量和月度编程额度。Windows 替身 `agy.exe` 通过版本检查后收到一次原生 `/usage`，显示 Gemini 的 5 小时和 7 天额度。两个入口均核对了重置时间、SVG 进度表和玻璃材质。展开行只读缓存，显式刷新发出各自的查询，期间模型请求为零。见 `dsh-provider-quota-desktop-Jl5zg8/proof.json`。
+
 **CLI 集成配置总览**。按 PandaCode `src-tauri/src/capabilities.rs::scan_harness_configs`，右侧文件栏原有技能总览可以切换到「集成配置」，查看 MCP 服务器、Claude Hook 事件和已启用插件。列表标注项目、默认用户配置及当前会话的命名连接来源。配置读取仅返回名称与脱敏位置。隔离 Windows 安装版用两个工作区和真实 Codex 验证，默认服务器均可见，两个项目的 `.mcp.json` 独立显示，独立 Codex 配置只出现在绑定的会话。两个会话均未因查询和浏览追加模型请求。证据见 `dsh-cli-config-inventory-desktop-4B5sxL/report.json`。[桌面截图](cli-configuration-inventory.png)
 
 **资源用量快照**。对照 `src/resource-usage-settings.ts` 与 `src-tauri/src/lib.rs::get_metrics`，「设置 → 智能体 → 资源用量」按需采集 DSH 后端常驻内存、运行中的 DSH 会话、活动的插件工作智能体、看板终端和插件数据文件的占用总量。路由只返回合计和采集时间。Windows 安装版验证了刷新时间、真实看板终端打开和关闭时计数变化，以及隔离 Codex 回合运行和完成时的会话计数。查看资源面板及刷新均无模型请求。减少透明度设置会关闭模糊。见 `dsh-resource-usage-desktop-1Xj1Hi/report.json`。[桌面截图](resource-usage.png)
