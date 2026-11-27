@@ -202,6 +202,61 @@ test('board PR linking follows the bound worktree and rejects a checkout change 
   assert.equal(createTasks({ store }).get(id).githubPullRequest.number, 71);
 });
 
+test('board GitHub refresh coalesces per project and retains task fields and newer associations', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'project');
+  const repo = 'https://github.com/fixture-labs/board-issues';
+  const issue = { number: 41, title: 'Initial issue title', state: 'open', url: `${repo}/issues/41`, body: 'Initial issue body', updatedAt: 'issue-revision-one' };
+  const pull = { number: 71, title: 'Open pull', state: 'open', url: `${repo}/pull/71`, updatedAt: 'pull-revision-one' };
+  let now = 1_000;
+  const tasks = createTasks({ store, now: () => now });
+  const { id } = tasks.importGithubIssues(project, [issue]).created[0];
+  const before = tasks.linkGithubPull(id, pull);
+  const calls = [];
+  let remote = Promise.withResolvers();
+  const boardGithub = {
+    readLinkStates: (cwd, links) => { calls.push([cwd, links]); return remote.promise; },
+    list: () => [issue],
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, boardGithub, now: () => now, workspaceRoots: () => [project] });
+  const refresh = (options = {}) => handle(request('POST', '/tasks/github/refresh-links', { projectPath: project, ...options }));
+  assert.equal((await refresh({ projectPath: dir })).status, 404);
+  const first = refresh();
+  const second = refresh();
+  assert.deepEqual(calls, [[project, [{ kind: 'issue', number: issue.number, url: issue.url }, { kind: 'pull', number: pull.number, url: pull.url }]]]);
+  remote.resolve([{ ...issue, kind: 'issue', title: 'Renamed issue', state: 'closed', updatedAt: 'issue-revision-two' },
+    { ...pull, kind: 'pull', state: 'merged', updatedAt: 'pull-revision-two' }]);
+  assert.equal((await first).body.updated, 2);
+  assert.equal((await second).body.updated, 2);
+  const changed = tasks.get(id);
+  assert.equal(changed.githubIssue.state, 'closed');
+  assert.equal(changed.githubIssue.title, 'Renamed issue');
+  assert.equal(changed.githubPullRequest.state, 'merged');
+  for (const key of ['stage', 'title', 'description', 'workerId', 'updatedAt']) assert.deepEqual(changed[key], before[key]);
+  const listed = await handle(request('GET', '/tasks/github/issues', {}, new URLSearchParams({ projectPath: project })));
+  assert.equal(listed.body.linked[0].updatedAt, issue.updatedAt);
+  assert.equal(listed.body.linked[0].title, issue.title);
+  assert.equal((await refresh()).body.skipped, 'recent');
+  now += 5 * 60 * 1000;
+  remote = Promise.withResolvers();
+  const failed = refresh();
+  remote.reject(Object.assign(new Error('Remote unavailable'), { code: 'AGENT_HUB_INVALID' }));
+  assert.equal((await failed).status, 400);
+  assert.deepEqual(tasks.get(id), changed);
+
+  remote = Promise.withResolvers();
+  const pending = refresh({ force: true });
+  const replacement = { number: 72, title: 'New pull', state: 'open', url: `${repo}/pull/72` };
+  tasks.linkGithubPull(id, replacement);
+  remote.resolve([{ ...pull, kind: 'pull', state: 'closed' }]);
+  assert.equal((await pending).body.updated, 0);
+  const reloaded = createTasks({ store }).get(id);
+  assert.equal(reloaded.githubPullRequest.url, replacement.url);
+  assert.equal(reloaded.githubIssue.state, 'closed');
+});
+
 test('Codex account quota and confirmed resets are scoped to the selected login', async (t) => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

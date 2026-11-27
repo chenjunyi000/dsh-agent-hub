@@ -4,6 +4,8 @@ import { findInDirectories, searchDirectories } from './launch.js';
 
 const ISSUE_LIMIT = 50;
 const PULL_LIMIT = 10;
+const LINK_LIMIT = 100;
+const LINK_BATCH_SIZE = 25;
 const ISSUE_BODY_LIMIT = 16 * 1024;
 const TIMEOUT_MS = 30_000;
 const NO_REPOSITORY = '此项目没有可读取的 GitHub 远程仓库。';
@@ -44,18 +46,30 @@ function readJson(output) {
   catch { throw failure(UNEXPECTED); }
 }
 
-function asIssue(value, repo, withBody = false) {
+function repositoryLink(value, repo, kind, number) {
+  const link = secureUrl(value);
+  if (!link) return null;
+  const base = new URL(repo.url);
+  const expectedPath = `${base.pathname}/${kind === 'issue' ? 'issues' : 'pull'}/${number}`;
+  return link.origin === base.origin && link.pathname.toLowerCase() === expectedPath.toLowerCase() ? link : null;
+}
+
+function asLinkState(value, repo, kind) {
   const number = value?.number;
   const title = field(value?.title, 200);
   const state = textOf(value?.state).toLowerCase();
-  const link = secureUrl(value?.url);
-  if (!Number.isSafeInteger(number) || number <= 0 || !title || state !== 'open' || !link) return null;
-  const base = new URL(repo.url);
-  const expectedPath = `${base.pathname}/issues/${number}`;
-  if (link.origin !== base.origin || link.pathname.toLowerCase() !== expectedPath.toLowerCase()) return null;
+  if (!Number.isSafeInteger(number) || number <= 0 || !title || !['open', 'closed', ...(kind === 'pull' ? ['merged'] : [])].includes(state)) return null;
+  const link = repositoryLink(value?.url, repo, kind, number);
+  if (!link) return null;
+  return { number, title, state: kind === 'pull' && state === 'open' && value.isDraft === true ? 'draft' : state,
+    url: link.href, updatedAt: field(value.updatedAt, 50) };
+}
+
+function asIssue(value, repo, withBody = false) {
+  const state = asLinkState(value, repo, 'issue');
+  if (state?.state !== 'open') return null;
   const names = (rows, key) => Array.isArray(rows) ? rows.slice(0, 20).map(item => field(item?.[key], 100)).filter(Boolean) : [];
-  return { number, title, body: withBody ? issueBody(value.body) : '', state, url: link.href,
-    labels: names(value.labels, 'name'), assignees: names(value.assignees, 'login'), updatedAt: field(value.updatedAt, 50) };
+  return { ...state, body: withBody ? issueBody(value.body) : '', labels: names(value.labels, 'name'), assignees: names(value.assignees, 'login') };
 }
 
 function pullReference(reference) {
@@ -77,15 +91,15 @@ function pullReference(reference) {
 }
 
 function asPullRequest(value, repo) {
-  const number = value?.number;
-  const title = field(value?.title, 200);
-  const state = textOf(value?.state).toLowerCase();
-  const link = secureUrl(value?.url);
-  if (!Number.isSafeInteger(number) || number <= 0 || !title || !['open', 'closed', 'merged'].includes(state) || !link) return null;
-  const base = new URL(repo.url);
-  if (link.origin !== base.origin || link.pathname.toLowerCase() !== `${base.pathname}/pull/${number}`.toLowerCase()) return null;
-  return { number, title, state: state === 'open' && value.isDraft === true ? 'draft' : state, url: link.href,
-    author: field(value.author?.login, 100), updatedAt: field(value.updatedAt, 50) };
+  const state = asLinkState(value, repo, 'pull');
+  return state ? { ...state, author: field(value.author?.login, 100) } : null;
+}
+
+function graphqlRepository(output) {
+  try {
+    const repository = JSON.parse(output)?.data?.repository;
+    return repository && typeof repository === 'object' && !Array.isArray(repository) ? repository : null;
+  } catch { return null; }
 }
 
 function checkedFilter(value, limit, message) {
@@ -115,7 +129,7 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
   Object.assign(hostEnv, { PATH: dirs.join(path.delimiter), GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1',
     GH_NO_EXTENSION_UPDATE_NOTIFIER: '1', GH_PAGER: 'cat', NO_COLOR: '1', CLICOLOR: '0' });
 
-  async function gh(cwd, args, timeoutMs = TIMEOUT_MS) {
+  async function gh(cwd, args, timeoutMs = TIMEOUT_MS, acceptPartial) {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.includes('\0')) throw failure(NO_REPOSITORY);
     const executable = program();
     if (!executable || !path.isAbsolute(executable)) throw failure(NO_CLI);
@@ -124,6 +138,9 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     catch { throw failure(REMOTE_FAILURE); }
     if (outcome?.code === 0 && !outcome.timedOut) return outcome.stdout ?? '';
     if (outcome?.timedOut) throw failure('读取 GitHub 数据超时。');
+    // A deleted or transferred issue can make gh exit nonzero while data for
+    // the other aliases is still available. Only the GraphQL reader opts in.
+    if (acceptPartial?.(outcome?.stdout)) return outcome.stdout;
     // stderr may contain a private remote URL or account details. Recognize
     // known errors locally and never pass the original process output on.
     const stderr = String(outcome?.stderr ?? '');
@@ -228,6 +245,44 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
       const pull = asPullRequest(readJson(await gh(cwd, args)), repo);
       if (!pull || pull.number !== number) throw failure(`无法确认 Pull Request #${number} 属于当前项目。`);
       return pull;
+    },
+
+    async readLinkStates(cwd, links) {
+      const candidates = Array.isArray(links) ? links.filter(link => ['issue', 'pull'].includes(link?.kind)
+        && Number.isSafeInteger(link.number) && link.number > 0 && secureUrl(link.url)) : [];
+      if (!candidates.length) return [];
+      const repo = await repository(cwd);
+      const kinds = new Map();
+      for (const { kind, number, url } of candidates) {
+        if (!repositoryLink(url, repo, kind, number)) continue;
+        if (!kinds.has(number) && kinds.size >= LINK_LIMIT) continue;
+        if (!kinds.has(number)) kinds.set(number, new Set());
+        kinds.get(number).add(kind);
+      }
+      if (!kinds.size) return [];
+
+      const [owner, name] = repo.nameWithOwner.split('/');
+      const hostname = new URL(repo.url).hostname;
+      const numbers = [...kinds.keys()];
+      const batches = [];
+      for (let index = 0; index < numbers.length; index += LINK_BATCH_SIZE) batches.push(numbers.slice(index, index + LINK_BATCH_SIZE));
+      const reads = await Promise.allSettled(batches.map(async batch => {
+        const fields = batch.map(number => `n${number}: issueOrPullRequest(number: ${number}) { __typename ... on Issue { number title state url updatedAt } ... on PullRequest { number title state url isDraft updatedAt } }`).join(' ');
+        const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`;
+        const args = ['api', 'graphql', `--hostname=${hostname}`, `--raw-field=owner=${owner}`, `--raw-field=name=${name}`, `--raw-field=query=${query}`];
+        const result = graphqlRepository(await gh(cwd, args, TIMEOUT_MS, graphqlRepository));
+        if (!result) throw failure(UNEXPECTED);
+        return batch.flatMap(number => {
+          const value = result[`n${number}`];
+          const kind = value?.__typename === 'Issue' ? 'issue' : value?.__typename === 'PullRequest' ? 'pull' : null;
+          if (!kind || !kinds.get(number).has(kind) || value.number !== number) return [];
+          const state = asLinkState(value, repo, kind);
+          return state ? [{ kind, ...state }] : [];
+        });
+      }));
+      const successful = reads.filter(read => read.status === 'fulfilled');
+      if (!successful.length) throw reads[0].reason;
+      return successful.flatMap(read => read.value);
     },
   };
 }

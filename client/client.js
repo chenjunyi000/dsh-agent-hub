@@ -6263,7 +6263,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return h('a', { className: 'ah-board-issue-link', href: source.url, target: '_blank', rel: 'noopener noreferrer',
         title: source.title, 'aria-label': `GitHub ${pull ? 'PR' : 'Issue'} #${source.number}` },
         pull ? icons.pullRequest : icons.issue, `${pull ? 'PR ' : ''}#${source.number}`,
-        pull && githubPullStates[source.state] ? h('span', { className: 'ah-board-pull-state' }, githubPullStates[source.state]) : null);
+        (pull || source.state === 'closed') && Object.hasOwn(githubPullStates, source.state)
+          ? h('span', { className: 'ah-board-pull-state' }, githubPullStates[source.state]) : null);
     }
 
     function BoardGithubLinks({ task }) {
@@ -7349,6 +7350,37 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       const selected = visibleTasks.find((task) => task.id === selectedId) ?? null;
       const projectName = task => projectsByPath.get(projectKey(taskProject(task)))?.name || workspace;
+      const linkProject = selectedProject ?? (selected ? projectsByPath.get(projectKey(taskProject(selected))) : null) ?? defaultProject;
+      const refreshProjectPath = linkProject && hostProjects.some(item => projectKey(item.path) === linkProject.key)
+        && visibleTasks.some(task => (task.githubIssue || task.githubPullRequest) && projectKey(taskProject(task)) === linkProject.key)
+        ? linkProject.path : '';
+      const reloadOverview = overview?.reload;
+      const refreshGithubOnPoll = useRef(null);
+      useEffect(() => {
+        if (!refreshProjectPath) return undefined;
+        const controller = new AbortController();
+        let pending = false;
+        let nextPoll = 0;
+        const refresh = async (focus = false) => {
+          const at = Date.now();
+          if (pending || document.visibilityState === 'hidden' || (!focus && at < nextPoll)) return;
+          if (at >= nextPoll) nextPoll = at + 5 * 60 * 1000;
+          pending = true;
+          try {
+            const answer = await api('/tasks/github/refresh-links', { method: 'POST', signal: controller.signal,
+              body: { projectPath: refreshProjectPath } });
+            if (!controller.signal.aborted && answer.updated) await reloadOverview?.();
+          } catch { /* Offline and partial failure leave the last known links visible. */ }
+          finally { pending = false; }
+        };
+        refreshGithubOnPoll.current = refresh;
+        void refresh();
+        const onFocus = () => void refresh(true);
+        window.addEventListener('focus', onFocus);
+        return () => { controller.abort(); refreshGithubOnPoll.current = null; window.removeEventListener('focus', onFocus); };
+      }, [refreshProjectPath, reloadOverview]);
+      // Use the existing overview polling heartbeat for five-minute checks.
+      useEffect(() => { void refreshGithubOnPoll.current?.(); }, [data?.host?.now]);
       const openEdit = (task) => {
         setError('');
         setEdit({ id: task.id, title: task.title ?? '', description: task.description ?? '',

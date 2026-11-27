@@ -154,3 +154,49 @@ test('GitHub pull lookup validates pasted references, resolved ownership and ret
   await assert.rejects(github.readPullRequest(cwd, 14), /无法确认.*#14/);
   await assert.rejects(github.readPullRequest(cwd, 15), /无法确认.*#15/);
 });
+
+test('linked GitHub states read valid peers from partial responses and reject mismatched links', async () => {
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    assert.deepEqual(args.slice(0, 5), ['api', 'graphql', '--hostname=github.com', '--raw-field=owner=Tools', '--raw-field=name=Workspace']);
+    assert.match(args[5], /^--raw-field=query=query\(/);
+    return { code: 1, stdout: JSON.stringify({ data: { repository: {
+      n2: { ...issue(2, { title: 'Resolved issue', state: 'CLOSED' }), __typename: 'Issue' },
+      n3: { ...pull(3, { state: 'MERGED' }), __typename: 'PullRequest' },
+      n4: { ...pull(4, { isDraft: true }), __typename: 'PullRequest' },
+      n5: null,
+      n6: { ...issue(6), __typename: 'Issue' },
+      n7: { ...issue(7, { url: 'https://github.com/other/repo/issues/7' }), __typename: 'Issue' },
+      n8: { ...issue(80), __typename: 'Issue' },
+    } }, errors: [{ message: 'synthetic-failure' }] }) };
+  });
+  const links = [
+    { kind: 'issue', ...issue(2) }, { kind: 'issue', ...issue(2) }, { kind: 'pull', ...pull(3) }, { kind: 'pull', ...pull(4) },
+    { kind: 'issue', ...issue(5) }, { kind: 'pull', ...pull(6) }, { kind: 'issue', ...issue(7) }, { kind: 'issue', ...issue(8) },
+    { kind: 'issue', ...issue(9, { url: 'https://github.com/other/repo/issues/9' }) },
+    { kind: 'pull', ...pull(10, { url: `${repo.url}/issues/10` }) },
+  ];
+  assert.deepEqual(await github.readLinkStates(cwd, links), [
+    { kind: 'issue', number: 2, title: 'Resolved issue', state: 'closed', url: `${repo.url}/issues/2`, updatedAt: '2026-11-27T00:00:00Z' },
+    { kind: 'pull', number: 3, title: 'Pull request 3', state: 'merged', url: `${repo.url}/pull/3`, updatedAt: '2026-11-27T00:00:00Z' },
+    { kind: 'pull', number: 4, title: 'Pull request 4', state: 'draft', url: `${repo.url}/pull/4`, updatedAt: '2026-11-27T00:00:00Z' },
+  ]);
+  assert.deepEqual([...calls[1].args[5].matchAll(/n(\d+): issueOrPullRequest/g)].map(match => Number(match[1])), [2, 3, 4, 5, 6, 7, 8]);
+  assert.deepEqual(await github.readLinkStates(cwd, [{ kind: 'pull', number: 'not-a-number', url: repo.url }]), []);
+  assert.equal(calls.length, 2, 'invalid candidates do not start a process');
+});
+
+test('linked GitHub state queries cap batches and isolate failed batches', async () => {
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    const numbers = [...args[5].matchAll(/n(\d+): issueOrPullRequest/g)].map(match => Number(match[1]));
+    if (numbers[0] === 26) return { code: 1, stderr: 'synthetic-failure' };
+    return { data: { repository: Object.fromEntries(numbers.map(number => [`n${number}`, { ...issue(number), __typename: 'Issue' }])) } };
+  });
+  const links = Array.from({ length: 101 }, (_, index) => ({ kind: 'issue', ...issue(index + 1) }));
+  const states = await github.readLinkStates(cwd, links);
+  assert.equal(calls.length, 5, 'one repository check and four bounded batches');
+  assert.equal(states.length, 75);
+  assert.deepEqual(states.map(state => state.number), links.filter(({ number }) => number <= 100 && (number < 26 || number > 50)).map(link => link.number));
+  await assert.rejects(github.readLinkStates(cwd, [links[25]]), error => error.code === 'AGENT_HUB_INVALID' && !error.message.includes('synthetic-failure'));
+});

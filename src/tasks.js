@@ -230,7 +230,7 @@ function queuedReplies(task) {
 function githubLinkOf(value, pull = false) {
   const number = value?.number;
   const title = storedText(value?.title, MAX_TITLE_CHARS);
-  const states = pull ? ['open', 'draft', 'closed', 'merged'] : ['open'];
+  const states = pull ? ['open', 'draft', 'closed', 'merged'] : ['open', 'closed'];
   if (!Number.isSafeInteger(number) || number < 1 || !title || !states.includes(value.state) || typeof value.url !== 'string' || value.url.length > 1024) return null;
   try {
     const url = new URL(value.url);
@@ -460,7 +460,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     const created = [], updated = [], skipped = [];
     for (const issue of issues) {
       const source = githubLinkOf(issue);
-      if (!source) throw fail('GitHub 问题信息不可用。');
+      if (!source || source.state !== 'open') throw fail('GitHub 问题信息不可用。');
       const key = source.url.toLowerCase();
       const previous = linked.get(key);
       const suffix = `GitHub issue: ${source.url}`;
@@ -498,6 +498,31 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     list[index] = task;
     writeAll(list);
     return clone(task);
+  }
+
+  function updateGithubLinkStates(updates) {
+    const list = readAll();
+    const indices = new Map(list.map((task, index) => [task.id, index]));
+    let changed = 0;
+    for (const { id, kind, previous, value } of updates) {
+      const index = indices.get(id);
+      if (index === undefined) continue;
+      const pull = kind === 'pull';
+      const field = pull ? 'githubPullRequest' : 'githubIssue';
+      const task = list[index];
+      const current = task[field];
+      const next = githubLinkOf(value, pull);
+      if (!next || !current || next.url.toLowerCase() !== current.url.toLowerCase()
+        || current.url !== previous.url || current.title !== previous.title
+        || current.state !== previous.state || current.updatedAt !== previous.updatedAt) continue;
+      if (current.title === next.title && current.state === next.state) continue;
+      // Import uses the saved revision to detect a changed issue body. Reading
+      // link status does not sync the task's imported title or description.
+      list[index] = { ...task, [field]: { ...current, title: next.title, state: next.state } };
+      changed += 1;
+    }
+    if (changed) writeAll(list);
+    return changed;
   }
 
   function update(id, patch) {
@@ -1135,7 +1160,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(next);
   }
 
-  return { create, importGithubIssues, linkGithubPull, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
+  return { create, importGithubIssues, linkGithubPull, updateGithubLinkStates, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
     updateQueuedReply, reorderQueue, steerReply, sendQueuedReply, sendQueuedNow, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

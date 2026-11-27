@@ -19,6 +19,7 @@ export { ROUTE_PREFIX };
 
 const JSON_LIMIT = 64 * 1024;
 const VERSION = '0.1.0';
+const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
 
 function result(status, body) {
   return { status, body };
@@ -161,6 +162,41 @@ export function createRouteHandler({
     const tree = worktrees?.get?.(task.worktreeId);
     return tree?.status === 'active' && registeredProject(tree.repo) && taskProjectPathKey(tree.path) ? tree.path : null;
   };
+  const githubLinkRefresh = new Map();
+  const linkKey = (kind, url) => `${kind}:${url.toLowerCase()}`;
+  const tasksInProject = key => tasks.list({ limit: 200 }).filter(task => {
+    const worktree = task.worktreeId ? worktrees?.get?.(task.worktreeId) : null;
+    return taskProjectPathKey(worktree?.repo ?? task.cwd) === key;
+  });
+
+  async function refreshGithubLinks(cwd, force) {
+    const key = taskProjectPathKey(cwd);
+    const previous = githubLinkRefresh.get(key);
+    if (previous?.pending) return previous.pending;
+    const currentTime = now();
+    if (!force && previous && currentTime - previous.at < GITHUB_LINK_REFRESH_MS) return { updated: 0, skipped: 'recent' };
+    for (const [project, entry] of githubLinkRefresh) {
+      if (!entry.pending && currentTime - entry.at >= GITHUB_LINK_REFRESH_MS) githubLinkRefresh.delete(project);
+    }
+    const targets = tasksInProject(key).flatMap(task => [
+      { id: task.id, kind: 'issue', previous: task.githubIssue }, { id: task.id, kind: 'pull', previous: task.githubPullRequest },
+    ].filter(target => typeof target.previous?.url === 'string'));
+    if (!targets.length) return { updated: 0 };
+    const links = new Map(targets.map(({ kind, previous: source }) => [linkKey(kind, source.url), { kind, number: source.number, url: source.url }]));
+    const pending = (async () => {
+      const found = await boardGithub.readLinkStates(cwd, [...links.values()]);
+      if (!registeredProject(cwd) || !found.length) return { updated: 0 };
+      const results = new Map(found.map(value => [linkKey(value.kind, value.url), value]));
+      const currentIds = new Set(tasksInProject(key).map(task => task.id));
+      const updates = targets.filter(target => currentIds.has(target.id)).map(target => ({
+        ...target, value: results.get(linkKey(target.kind, target.previous.url)),
+      })).filter(target => target.value);
+      return { updated: tasks.updateGithubLinkStates(updates) };
+    })();
+    githubLinkRefresh.set(key, { at: currentTime, pending });
+    try { return await pending; }
+    finally { githubLinkRefresh.set(key, { at: now() }); }
+  }
   const codexPreferenceWrites = new Map();
   const resumingArchitectRuns = new Set();
   const startingArchitectDrafts = new Set();
@@ -820,7 +856,7 @@ export function createRouteHandler({
           if (pathname.endsWith('/status')) return result(200, { ok: true, status: await boardGithub.status(cwd) });
           const issues = await boardGithub.list(cwd, { mine: query.get('mine') === '1', label: query.get('label'), query: query.get('query'), repoUrl: query.get('repoUrl') ?? undefined });
           const linked = tasks.list({ limit: 200 }).filter(task => task.githubIssue && taskProjectPathKey(task.cwd) === taskProjectPathKey(cwd))
-            .map(task => ({ url: task.githubIssue.url, title: task.githubIssue.title, updatedAt: task.githubIssue.updatedAt,
+            .map(task => ({ url: task.githubIssue.url, title: task.title, updatedAt: task.githubIssue.updatedAt,
               canRefresh: task.stage === 'pending' && !task.workerId && !task.startedAt && !task.runs?.length }));
           return result(200, { ok: true, issues, linked });
         }
@@ -1239,6 +1275,14 @@ export function createRouteHandler({
         if (method !== 'POST') return methodNotAllowed(method);
         const task = tasks.create(pickFields(body, TASK_FIELDS));
         return result(200, { ok: true, task });
+      }
+
+      if (pathname === '/tasks/github/refresh-links') {
+        if (!boardGithub || !tasks) return missing('GitHub link refresh', false);
+        if (method !== 'POST') return methodNotAllowed(method);
+        const cwd = registeredProject(body.projectPath);
+        if (!cwd) return fail(404, 'NOT_FOUND', '请选择已登记的项目。');
+        return result(200, { ok: true, ...await refreshGithubLinks(cwd, body.force === true) });
       }
 
       if (pathname === '/tasks/github/pull') {
