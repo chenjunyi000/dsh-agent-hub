@@ -196,6 +196,71 @@ test('GitHub issues import atomically into an approved workspace and refresh onl
   assert.equal(reopened.list().length, 2);
 });
 
+test('GitHub issue task creation keeps custom settings and deduplicates concurrent submissions', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'project');
+  const other = path.join(dir, 'other');
+  const checkout = path.join(dir, 'checkout');
+  const repoUrl = 'https://github.com/fixture-labs/project';
+  const issue = number => ({ number, title: 'Remote title', body: 'Remote body', state: 'open',
+    url: repoUrl + '/issues/' + number, updatedAt: '2026-11-27T01:00:00Z' });
+  const tree = { repo: project, path: checkout, status: 'active' };
+  const worktrees = { get: id => id === 'active' ? tree : id === 'foreign' ? { ...tree, repo: other } : null };
+  const tasks = createTasks({ store, worktrees });
+  const reads = [];
+  let gate = Promise.withResolvers();
+  const boardGithub = {
+    list: () => [issue(21)],
+    async read(cwd, numbers, options) {
+      reads.push([cwd, numbers, options]);
+      await gate.promise;
+      return numbers.map(issue);
+    },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardGithub, workspaceRoots: () => [project, other] });
+  const send = (patch = {}) => handle(request('POST', '/tasks/github/issue/task', {
+    projectPath: project, repoUrl, number: 21, title: 'My task title', description: 'Keep this draft',
+    agent: 'codex', model: 'gpt-fixture', effort: 'medium', approval: 'plan', worktreeId: 'active', cwd: other,
+    ...patch,
+  }));
+  assert.equal((await send({ projectPath: dir })).status, 404);
+  assert.equal((await send({ number: '21' })).status, 400);
+  assert.equal((await send({ worktreeId: 'foreign' })).status, 404);
+  assert.deepEqual(reads, []);
+
+  const first = send();
+  const second = send({ title: 'Do not overwrite' });
+  gate.resolve();
+  const [, created, reused] = await Promise.all([gate.promise, first, second]);
+  assert.equal(created.status, 200);
+  assert.equal(created.body.existing, false);
+  assert.equal(reused.body.existing, true);
+  assert.deepEqual(created.body.task, reused.body.task);
+  assert.deepEqual(reads, [[project, [21], { repoUrl }], [project, [21], { repoUrl }]]);
+  const { task } = created.body;
+  assert.equal(task.title, 'My task title');
+  assert.equal(task.description, 'Keep this draft');
+  assert.equal(task.cwd, project);
+  assert.equal(task.worktreeId, 'active');
+  assert.deepEqual([task.agent, task.model, task.effort, task.approval], ['codex', 'gpt-fixture', 'medium', 'plan']);
+  assert.equal(task.githubIssue.url, issue(21).url);
+  assert.equal(task.githubIssue.title, 'Remote title');
+  const listed = await handle(request('GET', '/tasks/github/issues', {}, new URLSearchParams({ projectPath: project })));
+  assert.deepEqual(listed.body.linked.map(item => [item.id, item.url, item.canRefresh]), [[task.id, issue(21).url, false]]);
+  const refresh = await handle(request('POST', '/tasks/github/import', { projectPath: project, repoUrl, refresh: true, numbers: [21] }));
+  assert.equal(refresh.status, 400);
+  assert.equal(createTasks({ store }).get(task.id).description, 'Keep this draft');
+
+  gate = Promise.withResolvers();
+  const stale = send({ number: 22 });
+  tree.path = path.join(dir, 'replacement');
+  gate.resolve();
+  assert.equal((await stale).status, 409);
+  assert.equal(tasks.list().length, 1);
+});
+
 test('board PR linking follows the bound worktree and rejects a checkout change during lookup', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

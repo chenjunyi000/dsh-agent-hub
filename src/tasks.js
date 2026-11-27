@@ -247,6 +247,11 @@ export function taskProjectPathKey(value) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+export function canRefreshGithubIssue(task) {
+  return Boolean(task?.githubIssue && !task.githubIssueDraft && task.stage === 'pending'
+    && !task.workerId && !task.startedAt && !task.runs?.length);
+}
+
 function queuedPriority(value) {
   const id = storedText(value?.id, MAX_ID_CHARS);
   const workerId = storedText(value?.workerId, MAX_ID_CHARS);
@@ -294,7 +299,7 @@ export function normalizeTask(input, now = Date.now()) {
     queueClaim: storedText(input.queueClaim, MAX_ID_CHARS),
     queueEditing: storedText(input.queueEditing, MAX_ID_CHARS),
     queuePriority: queuedPriority(input.queuePriority),
-    ...(githubIssue ? { githubIssue } : {}),
+    ...(githubIssue ? { githubIssue, ...(input.githubIssueDraft === true ? { githubIssueDraft: true } : {}) } : {}),
     ...(githubPullRequest ? { githubPullRequest } : {}),
   };
 }
@@ -468,7 +473,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
       const body = typeof issue.body === 'string' ? issue.body.replace(/\0/g, '').trim() : '';
       const description = body ? `${body.slice(0, MAX_DESCRIPTION_CHARS - suffix.length - 2).trimEnd()}\n\n${suffix}` : suffix;
       if (refresh) {
-        if (!previous || previous.stage !== 'pending' || previous.workerId || previous.startedAt || previous.runs?.length) {
+        if (!canRefreshGithubIssue(previous)) {
           throw fail('只有尚未启动的已导入任务可以同步。');
         }
         const next = { ...previous, title: source.title, description, githubIssue: source, updatedAt: at };
@@ -487,6 +492,22 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     if (list.length > MAX_TASKS) throw fail('看板已达到任务数量上限，请腾出空间后再导入。');
     if (created.length || updated.length) writeAll(list);
     return clone({ created, updated, skipped });
+  }
+
+  function createGithubIssueTask(cwd, issue, input) {
+    const project = taskProjectPathKey(cwd);
+    const source = githubLinkOf(issue);
+    if (!project || !source || source.state !== 'open') throw fail('GitHub 问题信息不可用。');
+    const fields = resolveFields({ ...input, cwd }, defaultsOf());
+    const list = readAll();
+    const issueUrl = source.url.toLowerCase();
+    const existing = list.find(task => taskProjectPathKey(task.cwd) === project && task.githubIssue?.url?.toLowerCase() === issueUrl);
+    if (existing) return { task: clone(existing), existing: true };
+    if (list.length >= MAX_TASKS) throw fail('看板已达到任务数量上限，请腾出空间后再添加。');
+    const task = { ...newPendingTask(fields, clock()), githubIssue: source, githubIssueDraft: true };
+    list.push(task);
+    writeAll(list);
+    return { task: clone(task), existing: false };
   }
 
   function linkGithubPull(id, value) {
@@ -1206,7 +1227,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     return clone(next);
   }
 
-  return { create, importGithubIssues, linkGithubPull, unlinkGithubPull, updateGithubLinkStates, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
+  return { create, importGithubIssues, createGithubIssueTask, linkGithubPull, unlinkGithubPull, updateGithubLinkStates, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
     updateQueuedReply, reorderQueue, steerReply, sendQueuedReply, sendQueuedNow, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

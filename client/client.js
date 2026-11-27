@@ -981,6 +981,8 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-github-row label>span{min-width:0;overflow-wrap:anywhere}
 .ah-board-github-row small{display:block;color:var(--ah-muted);font-size:11px}
 .ah-board-github-row>small,.ah-board-github-row>.ah-btn{flex:none}
+.ah-board-issue-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:4px;flex:none}
+.ah-board-issue-actions .ah-btn{min-height:26px;padding:0 6px}
 .ah-board-github-count{margin-inline-end:auto;align-self:center}
 .ah-board-issue-link{display:inline-flex;align-items:center;gap:4px;width:fit-content;margin-top:4px;padding:2px 5px;border-radius:6px;background:var(--ah-card-inner);color:var(--ah-info);font-size:11px;text-decoration:none}
 .ah-board-issue-link:hover{text-decoration:underline}
@@ -6723,7 +6725,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           !files.length ? h('p', { className: 'ah-board-mention-status', role: 'status' }, !ready ? '正在搜索…' : lookup.error || '没有匹配的项目文件。') : null) : null);
     }
 
-    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, descriptionSource, onChange, onCreate, onClose, onPicker, onRefresh, editing = false, createAndStart = false }) {
+    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, descriptionSource, onChange, onCreate, onClose, onPicker, onRefresh, editing = false, fromGithub = false, createAndStart = false }) {
       // One shared picker (spec §3.4): agent + model + effort in one row.
       const [picker, setPicker] = useState(null);
       const agents = Array.isArray(catalogData?.agents)
@@ -6746,7 +6748,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const showPicker = (seed) => { setPicker(seed); onPicker?.(true); };
       const hidePicker = () => { setPicker(null); onPicker?.(false); };
       const title = editing ? '编辑任务详情' : '添加任务';
-      const canClose = (!editing && !createAndStart) || !busy;
+      const canClose = (!editing && !fromGithub) || !busy;
       const submitLabel = editing ? (busy ? '保存中…' : '保存详情') : (busy ? '添加中…' : createAndStart ? '添加并启动' : '添加任务');
 
       return h('div', {
@@ -6769,7 +6771,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('input', {
           className: 'ah-input',
           value: draft.title,
-          autoFocus: editing || createAndStart,
+          autoFocus: editing || fromGithub,
           readOnly: !canClose,
           maxLength: 200,
           placeholder: '让智能体做什么？',
@@ -6824,7 +6826,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('button', {
           type: 'submit',
           className: 'ah-btn ah-btn-primary',
-          disabled: busy || !String(draft.title ?? '').trim() || (createAndStart && !String(draft.description ?? '').trim()),
+          disabled: busy || !String(draft.title ?? '').trim() || (fromGithub && !String(draft.description ?? '').trim()),
         }, submitLabel))),
       picker ? h(ModelPicker, {
         data: pickerData,
@@ -7639,7 +7641,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           })) : null));
     }
 
-    function BoardGithubImport({ project, onClose, onImported, busyRef }) {
+    function BoardGithubImport({ project, onClose, onImported, onTask, onOpenTask, busyRef, suspended }) {
       const [status, setStatus] = useState(null);
       const [mine, setMine] = useState(false);
       const [label, setLabel] = useState('');
@@ -7650,6 +7652,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [statusRevision, setStatusRevision] = useState(0);
       const [saving, setSaving] = useState(false);
       const [saveError, setSaveError] = useState('');
+      const taskTrigger = useRef(null);
+      useEffect(() => {
+        if (!suspended) taskTrigger.current?.focus({ preventScroll: true });
+      }, [suspended]);
       const projectQuery = `projectPath=${encodeURIComponent(project.path)}`;
       const repo = status?.repo;
       const issueQuery = repo ? `${projectQuery}&repoUrl=${encodeURIComponent(repo.url)}&mine=${mine ? '1' : '0'}&label=${encodeURIComponent(label)}&query=${encodeURIComponent(query)}` : '';
@@ -7705,7 +7711,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         finally { busyRef.current = false; setSaving(false); }
       };
       const close = () => { if (!busyRef.current) onClose(); };
-      return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => { if (event.target === event.currentTarget) close(); } },
+      const issueAction = (event, issue, existing, start) => {
+        if (busyRef.current) return;
+        if (existing) { onOpenTask(existing.id); return; }
+        taskTrigger.current = event.currentTarget;
+        onTask({ repo, issue, start });
+      };
+      return h('div', { className: 'ah-board-dialog-wrap', style: suspended ? { display: 'none' } : undefined,
+        onMouseDown: event => { if (event.target === event.currentTarget) close(); } },
         h('form', { className: 'ah-board-dialog ah-board-github', role: 'dialog', 'aria-modal': true, 'aria-label': '从 GitHub 导入',
           onSubmit: event => { event.preventDefault(); void save(picked.map(issue => issue.number), false); } },
         h('div', { className: 'ah-board-dialog-head' }, h('h2', null, '从 GitHub 导入'),
@@ -7727,8 +7740,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 h('label', null, h('input', { type: 'checkbox', 'aria-label': `导入 #${issue.number} ${issue.title}`, disabled: saving || Boolean(item),
                   checked: Boolean(item) || selected.has(issue.number), onChange: event => toggle(issue.number, event.target.checked) }),
                 h('span', null, `#${issue.number} ${issue.title}`, issue.labels?.length ? h('small', null, issue.labels.join(' · ')) : null)),
-                item?.canRefresh && changed ? h('button', { type: 'button', className: 'ah-btn', disabled: saving, onClick: () => void save([issue.number], true) }, '同步任务')
-                  : item ? h('small', null, '已导入') : null);
+                h('div', { className: 'ah-board-issue-actions' },
+                  item?.canRefresh && changed ? h('button', { type: 'button', className: 'ah-btn', disabled: saving, onClick: () => void save([issue.number], true) }, '同步任务')
+                    : item ? h('small', null, '已导入') : null,
+                  h('button', { type: 'button', className: 'ah-btn', disabled: saving, 'aria-label': '打开问题 #' + issue.number,
+                    onClick: event => issueAction(event, issue, item?.id ? item : null, false) }, item ? '打开任务' : '打开'),
+                  !item ? h('button', { type: 'button', className: 'ah-btn', disabled: saving, 'aria-label': '解决问题 #' + issue.number,
+                    onClick: event => issueAction(event, issue, null, true) }, icons.editPrompt, '解决') : null));
             })) : null,
         errorBox(saveError),
         h('div', { className: 'ah-board-dialog-foot' },
@@ -7794,8 +7812,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [dialogPickerOpen, setDialogPickerOpen] = useState(false);
       const [githubProject, setGithubProject] = useState(null);
       const [actionsProject, setActionsProject] = useState(null);
-      const [actionsDraft, setActionsDraft] = useState(null);
-      const submittingActionsDraft = useRef(false);
+      const [githubDraft, setGithubDraft] = useState(null);
+      const submittingGithubDraft = useRef(false);
       const [pullTask, setPullTask] = useState(null);
       const [createPullTask, setCreatePullTask] = useState(null);
       const [viewPullTask, setViewPullTask] = useState(null);
@@ -7819,9 +7837,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         approval: 'ask',
         worktreeId: '',
       });
-      const draftProject = actionsDraft?.project ?? targetProject;
+      const draftProject = githubDraft?.project ?? targetProject;
       const draftCwd = draftProject?.path ?? targetCwd;
-      const draftWorktrees = actionsDraft ? activeWorktrees.filter(item => projectKey(item.repo) === draftProject.key) : targetWorktrees;
+      const draftWorktrees = githubDraft ? activeWorktrees.filter(item => projectKey(item.repo) === draftProject.key) : targetWorktrees;
       const draftTree = draftWorktrees.find(item => item.id === draft.worktreeId);
       const draftDirectory = draftTree?.repo || draftCwd;
       const draftSource = draftDirectory ? `/tasks/files?projectPath=${encodeURIComponent(draftDirectory)}`
@@ -7874,17 +7892,27 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setActionsProject(null);
         actionsTrigger.current?.focus?.({ preventScroll: true });
       };
-      const openActionsDraft = fields => {
+      const openGithubDraft = (project, fields, options) => {
         setError('');
-        setActionsDraft({ project: actionsProject, previous: draft });
+        setGithubDraft({ project, previous: draft, ...options });
         setDraft({ ...fields, agent: data?.defaults?.agent ?? '', providerId: data?.defaults?.providerId ?? null,
           model: data?.defaults?.model ?? 'default', effort: data?.defaults?.effort ?? null, approval: 'ask', worktreeId: '' });
       };
-      const closeActionsDraft = () => {
-        if (submittingActionsDraft.current) return;
+      const openGithubIssueDraft = ({ repo, issue, start }) => {
+        const reference = '#' + issue.number;
+        const context = 'GitHub Issue ' + reference + '：' + issue.title + '\n' + issue.url;
+        const instruction = start ? '\n\n先阅读问题并确认预期行为，在新分支上修复，补充或更新测试并运行。总结改动，并在完成后询问是否打开一个关闭此问题的 PR。'
+          : '\n\n围绕该问题讨论需求、复现条件和可选方案。';
+        openGithubDraft(githubProject, {
+          title: clip((start ? '解决 ' : '讨论 ') + reference + ' ' + issue.title, 120),
+          description: context + instruction,
+        }, { start, issue: { number: issue.number, repoUrl: repo.url } });
+      };
+      const closeGithubDraft = () => {
+        if (submittingGithubDraft.current) return;
         setDialogPickerOpen(false);
-        setDraft(actionsDraft.previous);
-        setActionsDraft(null);
+        setDraft(githubDraft.previous);
+        setGithubDraft(null);
         setError('');
       };
       const closePull = () => {
@@ -7926,12 +7954,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const onKey = (event) => {
           if (event.key !== 'Escape' || event.defaultPrevented) return;
           // An open model picker consumes Escape on its own.
-          if ((dialogOpen || actionsDraft) && dialogPickerOpen) return;
+          if ((dialogOpen || githubDraft) && dialogPickerOpen) return;
           if (viewPullTask) closeViewPull();
           else if (createPullTask) { if (!githubBusy.current) closeCreatePull(); }
           else if (pullTask) { if (!githubBusy.current) closePull(); }
+          else if (githubDraft) closeGithubDraft();
           else if (githubProject) { if (!githubBusy.current) closeGithub(); }
-          else if (actionsDraft) closeActionsDraft();
           else if (actionsProject) closeGithubActions();
           else if (edit) { if (!busy) closeEdit(); }
           else if (filterOpen) { setFilterOpen(false); filterRef.current?.focus?.(); }
@@ -7941,7 +7969,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [viewPullTask, createPullTask, pullTask, githubProject, actionsProject, actionsDraft, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [viewPullTask, createPullTask, pullTask, githubProject, actionsProject, githubDraft, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -8049,10 +8077,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       };
 
       const create = async () => {
-        if (busy === 'create' || submittingActionsDraft.current) return;
+        if (busy === 'create' || submittingGithubDraft.current) return;
         const title = draft.title.trim();
         const description = draft.description.trim();
-        if (!title || (actionsDraft && !description)) return;
+        if (!title || (githubDraft && !description)) return;
         const body = { title, approval: draft.approval };
         if (description) body.description = description;
         if (draft.agent) body.agent = draft.agent;
@@ -8062,30 +8090,36 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         // mismatch is sent as null so a stale id can never leak into a task.
         body.providerId = providerIdForSend(buildModelCatalog(data), draft.agent || data?.defaults?.agent, draft.providerId);
         if (draftTree) body.worktreeId = draftTree.id;
-        if (draftCwd && (!body.worktreeId || draftProject)) body.cwd = draftCwd;
-        if (actionsDraft) submittingActionsDraft.current = true;
+        if (!githubDraft?.issue && draftCwd && (!body.worktreeId || draftProject)) body.cwd = draftCwd;
+        if (githubDraft) submittingGithubDraft.current = true;
         try {
           await act('create', async () => {
-            if (actionsDraft && !hostProjects.some(item => projectKey(item.path) === draftProject.key)) {
-              throw new Error('项目已变更，请重新打开 GitHub Actions。');
+            if (githubDraft && !hostProjects.some(item => projectKey(item.path) === draftProject.key)) {
+              throw new Error('项目已变更，请重新打开 GitHub 面板。');
             }
-            if (actionsDraft && draft.worktreeId && !draftTree) throw new Error('所选工作树已不可用，请重新选择。');
-            const answer = await api('/tasks', { method: 'POST', body });
+            if (githubDraft && draft.worktreeId && !draftTree) throw new Error('所选工作树已不可用，请重新选择。');
+            const answer = githubDraft?.issue
+              ? await api('/tasks/github/issue/task', { method: 'POST', body: {
+                ...body, projectPath: draftCwd, ...githubDraft.issue,
+              } })
+              : await api('/tasks', { method: 'POST', body });
             setDialogPickerOpen(false);
-            if (actionsDraft) {
-              setDraft(actionsDraft.previous);
-              setActionsDraft(null);
+            if (githubDraft) {
+              setDraft(githubDraft.previous);
+              setGithubDraft(null);
               setActionsProject(null);
+              setGithubProject(null);
             } else {
               setDraft({ title: '', description: '', agent: '', providerId: null, model: '', effort: null, approval: 'ask', worktreeId: '' });
               setDialogOpen(false);
             }
             if (answer?.task?.id) selectTask(answer.task.id);
-            if (actionsDraft && answer?.task?.id) await start(answer.task);
+            if (answer.existing && answer.task?.id) setNotice({ taskId: answer.task.id, title: '此问题已有任务', detail: '已打开关联任务。' });
+            if (githubDraft?.start && answer?.task?.id && !answer.existing) await start(answer.task);
             else await reload();
           });
         } finally {
-          if (actionsDraft) submittingActionsDraft.current = false;
+          if (githubDraft) submittingGithubDraft.current = false;
         }
       };
 
@@ -8259,7 +8293,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           }) : null),
       actionsProject ? h(BoardGithubActionsDialog, {
         key: actionsProject.key, project: actionsProject, onClose: closeGithubActions,
-        onTask: openActionsDraft, suspended: Boolean(actionsDraft),
+        onTask: fields => openGithubDraft(actionsProject, fields, { start: true }), suspended: Boolean(githubDraft),
+      }) : null,
+      githubProject ? h(BoardGithubImport, {
+        key: githubProject.key, project: githubProject, onClose: closeGithub, busyRef: githubBusy,
+        onTask: openGithubIssueDraft, onOpenTask: id => { closeGithub(); selectTask(id); },
+        suspended: Boolean(githubDraft),
+        onImported: async close => { await reload(); if (close) closeGithub(); },
       }) : null,
       viewPullTask ? h(BoardGithubPullDetail, {
         key: viewPullTask.id + ':' + viewPullTask.githubPullRequest.url, task: viewPullTask, onClose: closeViewPull,
@@ -8270,9 +8310,6 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }) : pullTask ? h(BoardGithubPullDialog, {
         key: pullTask.id, task: pullTask, onClose: closePull, busyRef: githubBusy,
         onLinked: openLinkedPull,
-      }) : githubProject ? h(BoardGithubImport, {
-        key: githubProject.key, project: githubProject, onClose: closeGithub, busyRef: githubBusy,
-        onImported: async close => { await reload(); if (close) closeGithub(); },
       }) : edit ? h(BoardDialog, {
         editing: true,
         draft: edit,
@@ -8283,7 +8320,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         onChange: patch => setEdit(previous => previous ? { ...previous, ...patch } : null),
         onCreate: saveEdit,
         onClose: closeEdit,
-      }) : dialogOpen || actionsDraft
+      }) : dialogOpen || githubDraft
         ? h(BoardDialog, {
           draft,
           busy: busy === 'create',
@@ -8298,8 +8335,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           onChange: (patch) => setDraft((previous) => ({ ...previous, ...patch })),
           onPicker: setDialogPickerOpen,
           onCreate: () => void create(),
-          createAndStart: Boolean(actionsDraft),
-          onClose: actionsDraft ? closeActionsDraft : () => setDialogOpen(false),
+          fromGithub: Boolean(githubDraft),
+          createAndStart: githubDraft?.start === true,
+          onClose: githubDraft ? closeGithubDraft : () => setDialogOpen(false),
         })
         : null);
     }

@@ -13,7 +13,7 @@ import { MAX_PROMPT_CHARS, PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
 import { providerRows } from './providers.js';
 import { modelHealthClear } from './model-health.js';
 import { searchTaskFiles } from './task-file-search.js';
-import { taskProjectPathKey } from './tasks.js';
+import { canRefreshGithubIssue, taskProjectPathKey } from './tasks.js';
 import { ROUTING_MODES, availablePool, modelRoutingTierModels, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
 
 export { ROUTE_PREFIX };
@@ -904,8 +904,8 @@ export function createRouteHandler({
           if (pathname.endsWith('/status')) return result(200, { ok: true, status: await boardGithub.status(cwd) });
           const issues = await boardGithub.list(cwd, { mine: query.get('mine') === '1', label: query.get('label'), query: query.get('query'), repoUrl: query.get('repoUrl') ?? undefined });
           const linked = tasks.list({ limit: 200 }).filter(task => task.githubIssue && taskProjectPathKey(task.cwd) === taskProjectPathKey(cwd))
-            .map(task => ({ url: task.githubIssue.url, title: task.title, updatedAt: task.githubIssue.updatedAt,
-              canRefresh: task.stage === 'pending' && !task.workerId && !task.startedAt && !task.runs?.length }));
+            .map(task => ({ id: task.id, url: task.githubIssue.url, title: task.title, updatedAt: task.githubIssue.updatedAt,
+              canRefresh: canRefreshGithubIssue(task) }));
           return result(200, { ok: true, issues, linked });
         }
         if (pathname === '/tasks/files') {
@@ -1430,6 +1430,33 @@ export function createRouteHandler({
           const task = tasks.linkGithubPull(id, pull);
           return task ? result(200, { ok: true, task }) : fail(404, 'NOT_FOUND', 'unknown task');
         } finally { githubPullWrites.delete(id); }
+      }
+
+      if (pathname === '/tasks/github/issue/task') {
+        if (!boardGithub || !tasks) return missing('GitHub issue task creation', false);
+        if (method !== 'POST') return methodNotAllowed(method);
+        const cwd = registeredProject(body.projectPath);
+        if (!cwd) return fail(404, 'NOT_FOUND', '请选择已登记的项目。');
+        const { number, repoUrl } = body;
+        const worktreeId = body.worktreeId;
+        if (!Number.isSafeInteger(number) || number <= 0 || typeof repoUrl !== 'string' || !repoUrl || repoUrl.length > 1024
+          || (worktreeId != null && (typeof worktreeId !== 'string' || worktreeId.length > 200
+            || worktreeId !== worktreeId.trim() || worktreeId.includes('\0')))) {
+          return fail(400, 'INVALID_BODY', '请选择有效的仓库、问题和工作树。');
+        }
+        const projectKey = taskProjectPathKey(cwd);
+        const checkoutKey = () => {
+          if (!registeredProject(cwd)) return '';
+          if (!worktreeId) return projectKey;
+          const tree = worktrees?.get?.(worktreeId);
+          return tree?.status === 'active' && taskProjectPathKey(tree.repo) === projectKey ? taskProjectPathKey(tree.path) : '';
+        };
+        const checkout = checkoutKey();
+        if (!checkout) return fail(404, 'NOT_FOUND', '工作树不可用。');
+        const [issue] = await boardGithub.read(cwd, [number], { repoUrl });
+        if (checkoutKey() !== checkout) return fail(409, 'CONFLICT', '项目或工作树已变更，请重新打开任务草稿。');
+        if (issue?.number !== number) return fail(400, 'INVALID_BODY', 'GitHub 问题信息不可用。');
+        return result(200, { ok: true, ...tasks.createGithubIssueTask(cwd, issue, pickFields(body, TASK_FIELDS)) });
       }
 
       if (pathname === '/tasks/github/import') {
