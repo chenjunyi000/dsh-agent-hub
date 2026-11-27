@@ -1474,3 +1474,21 @@ test('serveHttp strips the route prefix, sends JSON and enforces write origin', 
   }, makeRes(), handler);
   assert.equal(sent.at(-1).status, 403);
 });
+
+test('native conversation import accepts only same-origin loopback requests and JSON writes', async () => {
+  let handled = 0;
+  const handler = async () => { handled++; return { status: 200, body: { ok: true } }; };
+  const serve = async ({ method = 'GET', host = '127.0.0.1:3000', address = '127.0.0.1', ...headers } = {}) => {
+    let status;
+    await serveHttp({ url: ROUTE_PREFIX + '/conversation-import?provider=codex', method,
+      socket: { remoteAddress: address }, headers: { host, ...headers } },
+    { writeHead(value) { status = value; }, end() {} }, handler);
+    return status;
+  };
+  assert.equal(await serve(), 200);
+  assert.equal(await serve({ host: 'untrusted.example' }), 403);
+  assert.equal(await serve({ address: '192.0.2.1' }), 403);
+  assert.equal(await serve({ origin: 'http://untrusted.example' }), 403);
+  assert.equal(await serve({ method: 'POST', 'content-type': 'application/x-www-form-urlencoded' }), 415);
+  assert.equal(handled, 1);
+});

@@ -130,7 +130,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
   assert.equal(injected.sort().join(','), [
     'conversation.input.dock',
     'conversation.input.right',
-    ...Array(9).fill('conversation.session.header.utilities'),
+    ...Array(10).fill('conversation.session.header.utilities'),
     'settings.section',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
@@ -876,7 +876,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 12, 'slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 13, 'slot registrations through the official slots');
   const slotSetup = apply.slice(apply.indexOf("ctx.inject?.(['shortcuts'"));
   assert.equal(slotSetup.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
 });
@@ -1281,7 +1281,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { SessionExportAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { SessionExportAction, SessionImportAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -4505,7 +4505,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   // told their session: the team dialog shows and changes that conversation.
   assert.deepEqual(
     taken.registered.map((entry) => entry.options.name).filter((name) => name !== 'conversation.input.model'),
-    ['settings.section', ...Array(9).fill('conversation.session.header.utilities'), 'conversation.input.right', 'conversation.input.dock'],
+    ['settings.section', ...Array(10).fill('conversation.session.header.utilities'), 'conversation.input.right', 'conversation.input.dock'],
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
@@ -4514,6 +4514,9 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   const search = taken.registered.find((item) => item.options.id === 'agent-hub-thread-find');
   assert.equal(search.component, taken.probe.ThreadFindAction);
   assert.deepEqual(plain(search.options.inject('sess-9')), { sessionId: 'sess-9', key: 'sess-9' });
+  const importer = taken.registered.find((item) => item.options.id === 'agent-hub-session-import');
+  assert.equal(importer.component, taken.probe.SessionImportAction);
+  assert.deepEqual(plain(importer.options.inject('sess-9')), { sessionId: 'sess-9', key: 'sess-9' });
   // The session model directory is resolvable for any surface opened in a session.
   assert.equal(typeof taken.probe.hostServices.conversationFor, 'function');
   assert.equal(taken.probe.hostServices.conversationFor('s1').available, false, 'it fails soft too');
@@ -4523,11 +4526,11 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(kept.registered.some((entry) => entry.options.name === 'conversation.input.model'), false);
   assert.equal(kept.probe.seatStore.getSnapshot(), false);
   assert.equal(kept.probe.hostServices.conversationFor, null, 'no service, nothing to resolve');
-  assert.equal(kept.registered.length, 12);
+  assert.equal(kept.registered.length, 13);
   const noRemoteSession = run(['slots', 'modelDirectories', 'sessions']);
   assert.equal(noRemoteSession.probe.seatStore.getSnapshot(), false);
   const older = run(false);
-  assert.equal(older.registered.length, 12);
+  assert.equal(older.registered.length, 13);
   assert.equal(older.probe.seatStore.getSnapshot(), false);
 
   // An occupant already shadowing at the same priority makes the host throw: the plugin absorbs it.
@@ -6259,6 +6262,93 @@ test('only a successful export command opens the preview for its own conversatio
   command('main', 'export-md', success);
   assert.equal(read(), true);
   assert.equal(calls.length, 0, 'the event only schedules the scoped preview');
+});
+
+test('conversation import aborts stale source searches and returns keyboard focus on close', async () => {
+  const runtime = hookRuntime();
+  const stale = Promise.withResolvers();
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    const params = new URL(url, 'http://fixture').searchParams;
+    if (params.get('provider') === 'codex') return stale.promise;
+    assert.equal(params.get('provider'), 'claude');
+    return JSON.stringify({ items: [], cursor: null, note: params.has('search') ? null : '找不到 Claude Code 会话目录。' });
+  } });
+  runtime.mount(probe.SessionImportAction, { sessionId: 'main' });
+  const snapshot = () => walkTree(runtime.tree, runtime.run);
+  const button = name => snapshot().nodes.find(node => node[0] === 'button'
+    && (node[1]['aria-label'] === name || textOfNode(node, runtime.run) === name))[1];
+  let focused = false;
+  button('导入会话').ref.current = { focus: () => { focused = true; } };
+  button('导入会话').onClick();
+  assert.match(calls[0].url, /\/conversation-import\?provider=codex$/);
+  const searchField = () => snapshot().nodes.find(([tag, props]) => tag === 'input' && props['aria-label'] === '搜索本机会话')[1];
+  assert.equal(searchField().placeholder, '搜索会话标题');
+  button('Claude Code').onClick();
+  assert.equal(calls[0].init.signal.aborted, true);
+  await flushAsync();
+  stale.resolve(JSON.stringify({ items: [{ id: 'wrong', title: '不应显示的来源' }] }));
+  await flushAsync();
+  assert.match(snapshot().texts.join(' '), /找不到 Claude Code 会话目录/);
+  assert.doesNotMatch(snapshot().texts.join(' '), /不应显示的来源/);
+
+  const field = searchField();
+  assert.equal(field.placeholder, '搜索标题或项目路径');
+  assert.equal(field.autoFocus, true);
+  assert.equal(field.maxLength, 200);
+  field.onChange({ target: { value: '  项目 A  ' } });
+  snapshot().nodes.find(([tag]) => tag === 'form')[1].onSubmit({ preventDefault() {} });
+  assert.match(calls[2].url, /\?provider=claude&search=%E9%A1%B9%E7%9B%AE%20A$/);
+  const dialog = snapshot().nodes.find(([, props]) => props?.role === 'dialog');
+  dialog[1].onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(calls[2].init.signal.aborted, true);
+  assert.equal(focused, true);
+  assert.equal(button('导入会话')['aria-expanded'], false);
+});
+
+test('conversation import limits a multi-page batch and opens the existing native session', async () => {
+  const runtime = hookRuntime();
+  const first = Array.from({ length: 49 }, (_, index) => ({ id: `row-${index}`, title: `项目 ${index}` }));
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (init.method === 'POST') return JSON.stringify({
+      existing: [{ id: 'row-0', title: '项目 0', sessionId: 'native-session-0' }],
+      imported: [{ id: 'b', title: '追加', sessionId: 'new-session-b' }],
+      failed: [{ id: 'row-1', message: '无法读取该会话。' }],
+    });
+    if (url.includes('cursor=')) return JSON.stringify({ items: [{ id: 'b', title: '追加' }, { id: 'c', title: '超出上限' }], cursor: null });
+    return JSON.stringify({ items: [...first, { id: 'skip', title: '不可导入', unavailable: '缺少消息记录。' }], cursor: 'page/2', note: null });
+  } });
+  const opened = [];
+  probe.hostServices.openSession = async sessionId => { opened.push(sessionId); };
+  runtime.mount(probe.SessionImportAction, { sessionId: 'main' });
+  const snapshot = () => walkTree(runtime.tree, runtime.run);
+  const button = name => snapshot().nodes.find(node => node[0] === 'button'
+    && (node[1]['aria-label'] === name || textOfNode(node, runtime.run) === name))[1];
+  const checkbox = title => snapshot().nodes.find(([tag, props]) => tag === 'input' && props['aria-label'] === `选择 ${title}`)?.[1];
+  const choose = title => checkbox(title).onChange({ target: { checked: true } });
+  button('导入会话').onClick();
+  await flushAsync();
+  assert.equal(checkbox('不可导入'), undefined);
+  assert.match(snapshot().texts.join(' '), /缺少消息记录/);
+  for (const item of first) choose(item.title);
+  button('更多会话').onClick();
+  assert.match(calls[1].url, /provider=codex&cursor=page%2F2$/);
+  await flushAsync();
+  assert.equal(checkbox('项目 0').checked, true);
+  choose('追加');
+  assert.equal(checkbox('超出上限').disabled, true);
+  assert.match(snapshot().texts.join(' '), /已选择 50 个会话/);
+  button('导入所选').onClick();
+  assert.equal(calls[2].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[2].init.body), { provider: 'codex', ids: [...first.map(item => item.id), 'b'] });
+  await flushAsync();
+  assert.match(snapshot().texts.join(' '), /已导入 1 个会话，1 个已导入，1 个未导入/);
+  assert.match(snapshot().texts.join(' '), /项目 1 ， 无法读取该会话/);
+  assert.equal(checkbox('项目 1').checked, true);
+  assert.equal(checkbox('追加'), undefined);
+  button('打开 项目 0').onClick();
+  await flushAsync();
+  assert.deepEqual(opened, ['native-session-0']);
+  assert.equal(button('导入会话')['aria-expanded'], false);
 });
 
 test('conversation search scopes requests, ignores stale results and appends more matches', async () => {

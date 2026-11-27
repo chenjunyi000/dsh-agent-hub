@@ -130,6 +130,20 @@ test('codex launches without its thread limit unless the user set one', () => {
   assert.deepEqual([windows.args, windows.reads[0]], [PLAIN, dotCodex], 'USERPROFILE is the home on Windows');
 });
 
+test('Codex auxiliary threads are ephemeral without changing ordinary or resumed thread requests', () => {
+  const auxiliary = createCodexProtocol({ ephemeral: true, prompt: 'Title only' });
+  const started = auxiliary.receive({ id: 1, result: {} }).write[1];
+  assert.equal(started.method, 'thread/start');
+  assert.equal(started.params.ephemeral, true);
+  const ordinary = createCodexProtocol({ prompt: 'A conversation' }).receive({ id: 1, result: {} }).write[1];
+  assert.equal(ordinary.params.ephemeral, undefined);
+  const resumed = createCodexProtocol({ ephemeral: true, resumeSessionId: THREAD, prompt: 'Keep going' });
+  const goal = resumed.receive({ id: 1, result: {} }).write[1];
+  const load = resumed.receive({ id: goal.id, result: { goal: null } }).write[0];
+  assert.equal(load.method, 'thread/resume');
+  assert.equal(load.params.ephemeral, undefined);
+});
+
 test('each PandaCode mode applies to the thread and again to every turn', () => {
   // providers.rs `codex_modes_apply_to_start_resume_and_every_turn`
   const cases = [

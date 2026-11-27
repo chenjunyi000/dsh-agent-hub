@@ -591,6 +591,35 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-export-meta{margin:0;color:var(--ah-muted);font-size:12px;overflow-wrap:anywhere}
 .ah-export-preview{box-sizing:border-box;width:100%;min-width:0;height:min(350px,45vh);padding:10px;resize:vertical;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner);color:var(--ah-text);font:12px/1.65 var(--dsh-font-family-code-default,Consolas,monospace)}
 .ah-export :focus-visible{outline:2px solid var(--ah-accent);outline-offset:1px}
+.ah-import.ah-pop{box-sizing:border-box;width:min(590px,calc(100vw - 36px));padding:16px;gap:10px;border-radius:20px;overflow:hidden}
+.ah-import .ah-pop-title svg{color:var(--ah-accent);width:17px;height:17px}
+.ah-import-source{display:flex;align-items:center;gap:4px;align-self:flex-start;padding:3px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card)}
+.ah-import-source button{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 9px;border:0;border-radius:7px;background:transparent;color:var(--ah-muted);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer}
+.ah-import-source button:hover{color:var(--ah-text);background:var(--ah-hover)}
+.ah-import-source button[aria-pressed=true]{color:var(--ah-text);background:var(--ah-glass-solid);box-shadow:var(--ah-shadow-thumb);font-weight:600}
+.ah-import-source .ah-logo{width:15px;height:15px;flex:none}
+.ah-import-search{display:flex;align-items:center;gap:6px}
+.ah-import-search-field{position:relative;display:flex;align-items:center;flex:1;min-width:0}
+.ah-import-search-field>svg{position:absolute;left:10px;pointer-events:none;color:var(--ah-muted)}
+.ah-import-search-field .ah-input{width:100%;min-width:0;padding-left:31px}
+.ah-import-list{display:flex;flex-direction:column;min-height:0;max-height:min(370px,46vh);margin:0;padding:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;list-style:none;border:1px solid var(--ah-line);border-radius:11px;background:var(--ah-glass-solid)}
+.ah-import-row{display:grid;grid-template-columns:21px minmax(0,1fr) auto;align-items:center;gap:8px;min-height:54px;padding:7px 10px;border-bottom:1px solid var(--ah-line)}
+.ah-import-row:last-child{border-bottom:0}
+.ah-import-row:has(input:checked){background:var(--ah-accent-soft)}
+.ah-import-row input{width:15px;height:15px;margin:0;accent-color:var(--ah-accent);cursor:pointer}
+.ah-import-row input:disabled{cursor:default}
+.ah-import-row:has(input:enabled) label{cursor:pointer}
+.ah-import-title,.ah-import-detail{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ah-import-title{color:var(--ah-text);font-size:13px;font-weight:600;line-height:1.5}
+.ah-import-detail,.ah-import-meta,.ah-import-status{color:var(--ah-muted);font-size:12px}
+.ah-import-meta{display:grid;gap:3px;justify-items:end;text-align:right;font-variant-numeric:tabular-nums}
+.ah-import-meta .ah-btn{min-height:24px;padding:0 8px;font-size:12px}
+.ah-import-status{margin:0;line-height:1.45;overflow-wrap:anywhere}
+.ah-import-errors{max-height:90px;margin:0;padding:0 0 0 18px;overflow:auto;color:var(--ah-danger);font-size:12px;overflow-wrap:anywhere}
+.ah-import-footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;border-top:1px solid var(--ah-line);padding-top:10px}
+.ah-import-footer .ah-btw-actions{margin-left:auto}
+.ah-import :focus-visible{outline:2px solid var(--ah-accent);outline-offset:1px}
+@media(prefers-reduced-transparency:reduce){.ah-import.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-rewind-list{min-height:0;max-height:54vh;overflow:auto;display:grid;gap:7px}
 .ah-rewind-item{width:100%;padding:9px 10px;text-align:left;white-space:normal;overflow-wrap:anywhere;justify-content:flex-start}
 .ah-pop-title{display:flex;align-items:center;gap:8px;min-width:0}
@@ -12851,6 +12880,226 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 feedback ? h('p', { className: 'ah-export-meta', role: 'status' }, feedback) : null)) : null);
     }
 
+    const importGlyph = icon(h('path', { d: 'M8 2.5v7m-2.5-2.5L8 9.5 10.5 7M3 10v2.5A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V10' }));
+    const importSources = [['codex', 'Codex'], ['claude', 'Claude Code']];
+    const importLimit = 50;
+    const importDate = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' });
+    const importEmptyPage = { items: [], cursor: null, note: '', search: '', loading: false, error: '', retry: null };
+
+    function SessionImportAction({ sessionId }) {
+      const [open, setOpen] = useState(false);
+      const [source, setSource] = useState('codex');
+      const [query, setQuery] = useState('');
+      const [page, setPage] = useState(importEmptyPage);
+      const [selected, setSelected] = useState(new Map());
+      const [posting, setPosting] = useState(false);
+      const [outcome, setOutcome] = useState(null);
+      const [error, setError] = useState('');
+      const trigger = useRef(null);
+      const pending = useRef(null);
+      const importing = useRef(null);
+
+      useEffect(() => () => {
+        pending.current?.abort();
+        importing.current?.abort();
+      }, []);
+
+      async function browse(provider, search, cursor = null) {
+        if (importing.current) return;
+        pending.current?.abort();
+        const request = new AbortController();
+        pending.current = request;
+        setPage(previous => ({ ...(cursor ? previous : importEmptyPage), search, loading: true, error: '' }));
+        const params = '?provider=' + provider + (search ? '&search=' + encodeURIComponent(search) : '')
+          + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '');
+        try {
+          const data = await api('/conversation-import' + params, { signal: request.signal });
+          if (request.signal.aborted) return;
+          setPage(previous => {
+            const items = new Map((cursor ? previous.items : []).map(item => [item.id, item]));
+            for (const item of data.items ?? []) items.set(item.id, item);
+            return { ...importEmptyPage, search, items: [...items.values()], cursor: data.cursor, note: data.note };
+          });
+          setSelected(previous => {
+            const next = new Map(previous);
+            for (const item of data.items ?? []) if (item.importedSessionId || item.unavailable) next.delete(item.id);
+            return next;
+          });
+        } catch (failure) {
+          if (!request.signal.aborted) setPage(previous => ({ ...previous, loading: false, error: messageOf(failure), retry: cursor }));
+        } finally {
+          if (pending.current === request) pending.current = null;
+        }
+      }
+
+      function show() {
+        setOpen(true);
+        void browse(source, query.trim());
+      }
+
+      function close() {
+        if (importing.current) return;
+        pending.current?.abort();
+        pending.current = null;
+        setOpen(false);
+        setQuery('');
+        setPage(importEmptyPage);
+        setSelected(new Map());
+        setOutcome(null);
+        setError('');
+        trigger.current?.focus();
+      }
+
+      function switchSource(provider) {
+        if (provider === source || importing.current) return;
+        setSource(provider);
+        setSelected(new Map());
+        setOutcome(null);
+        setError('');
+        void browse(provider, query.trim());
+      }
+
+      function search(event) {
+        event.preventDefault();
+        void browse(source, query.trim());
+      }
+
+      function select(item, title, checked) {
+        setSelected(previous => {
+          const next = new Map(previous);
+          if (checked && next.size < importLimit) next.set(item.id, title);
+          if (!checked) next.delete(item.id);
+          return next;
+        });
+      }
+
+      async function submitImport() {
+        if (!selected.size || importing.current || pending.current) return;
+        const request = new AbortController();
+        importing.current = request;
+        setPosting(true);
+        setError('');
+        setOutcome(null);
+        try {
+          const data = await api('/conversation-import', {
+            method: 'POST', body: { provider: source, ids: [...selected.keys()] }, signal: request.signal,
+          });
+          if (request.signal.aborted) return;
+          const imported = data.imported ?? [];
+          const existing = data.existing ?? [];
+          const completed = [...imported, ...existing];
+          const sessions = new Map(completed.map(item => [item.id, item.sessionId]));
+          setPage(previous => ({ ...previous, items: previous.items.map(item => {
+            const importedSessionId = sessions.get(item.id);
+            return importedSessionId ? { ...item, importedSessionId } : item;
+          }) }));
+          setSelected(previous => {
+            const remaining = new Map(previous);
+            for (const id of sessions.keys()) remaining.delete(id);
+            return remaining;
+          });
+          setOutcome({ imported: imported.length, existing: existing.length, first: completed[0], failed: (data.failed ?? []).map(item => ({
+            ...item, title: selected.get(item.id) || '会话',
+          })) });
+        } catch (failure) {
+          if (!request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (importing.current === request) importing.current = null;
+          if (!request.signal.aborted) setPosting(false);
+        }
+      }
+
+      async function openImported(id) {
+        if (!hostServices.openSession || importing.current) return;
+        try {
+          await hostServices.openSession(id);
+          close();
+        } catch (failure) {
+          setError('打开失败，' + messageOf(failure));
+        }
+      }
+
+      if (!sessionId) return null;
+      const status = page.loading ? '正在查找本机会话…' : page.note || (!page.error && page.items.length === 0
+        ? page.search ? '没有匹配的本机会话。' : '找不到此来源的本机会话。' : '');
+      const summary = outcome ? [outcome.imported && `已导入 ${outcome.imported} 个会话`, outcome.existing && `${outcome.existing} 个已导入`,
+        outcome.failed.length && `${outcome.failed.length} 个未导入`].filter(Boolean).join('，') : '';
+
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-trigger ah-tool-trigger', title: '导入会话',
+          'aria-label': '导入会话', 'aria-haspopup': 'dialog', 'aria-expanded': open, onClick: () => open ? close() : show(),
+        }, importGlyph, h('span', { className: 'ah-tool-label' }, '导入')),
+        open ? h('section', { className: 'ah-root ah-pop ah-btw ah-import', role: 'dialog', 'aria-label': '导入会话',
+          onKeyDown: event => {
+            if (event.key !== 'Escape' || isImeKey(event.nativeEvent ?? event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          },
+        },
+          h('div', { className: 'ah-pop-head' },
+            h('div', { className: 'ah-pop-title' }, importGlyph, h('strong', null, '导入会话')),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭导入', onClick: close, disabled: posting }, icons.close)),
+          h('div', { className: 'ah-import-source', role: 'group', 'aria-label': '会话来源' }, importSources.map(([id, name]) =>
+            h('button', { key: id, type: 'button', 'aria-pressed': source === id, disabled: posting, onClick: () => switchSource(id) }, providerLogo(id), name))),
+          h('form', { className: 'ah-import-search', onSubmit: search },
+            h('div', { className: 'ah-import-search-field' }, icons.search,
+              h('input', { type: 'search', className: 'ah-input', 'aria-label': '搜索本机会话',
+                placeholder: source === 'codex' ? '搜索会话标题' : '搜索标题或项目路径',
+                autoFocus: true, autoComplete: 'off', spellCheck: false, maxLength: 200, value: query, disabled: posting,
+                onChange: event => setQuery(event.target.value.slice(0, 200)),
+                onKeyDown: event => {
+                  if (event.key !== 'Enter' || isImeKey(event.nativeEvent ?? event)) return;
+                  event.stopPropagation();
+                  search(event);
+                },
+              })),
+            h('button', { type: 'submit', className: 'ah-btn', disabled: posting }, '搜索')),
+          status ? h('p', { className: 'ah-import-status', role: 'status' }, status) : null,
+          page.items.length ? h('ul', { className: 'ah-import-list', 'aria-label': '本机会话', 'aria-busy': page.loading },
+            page.items.map((item, index) => {
+              const title = item.title || '未命名会话';
+              const checked = selected.has(item.id);
+              const selectable = !item.unavailable && !item.importedSessionId;
+              const labelId = `ah-import-check-${sessionId}-${index}`;
+              const date = item.updatedAt ? new Date(item.updatedAt) : null;
+              const details = [item.cwd, item.model].filter(Boolean).join(' · ');
+              return h('li', { className: 'ah-import-row', key: item.id },
+                selectable ? h('input', { type: 'checkbox', id: labelId, checked, 'aria-label': '选择 ' + title,
+                  disabled: posting || (!checked && selected.size >= importLimit), onChange: event => select(item, title, event.target.checked),
+                }) : h('span', { 'aria-hidden': true }, item.importedSessionId ? icons.check : null),
+                h(selectable ? 'label' : 'div', selectable ? { htmlFor: labelId } : null,
+                  h('span', { className: 'ah-import-title', title }, title),
+                  details ? h('span', { className: 'ah-import-detail', title: details }, details) : null,
+                  item.unavailable && !item.importedSessionId ? h('span', { className: 'ah-import-detail' },
+                    typeof item.unavailable === 'string' ? item.unavailable : '此会话无法导入。') : null),
+                h('div', { className: 'ah-import-meta' },
+                  date && Number.isFinite(date.getTime()) ? h('time', { dateTime: date.toISOString() }, importDate.format(date)) : null,
+                  item.importedSessionId && hostServices.openSession ? h('button', { type: 'button', className: 'ah-btn',
+                    'aria-label': '打开 ' + title, disabled: posting, onClick: () => void openImported(item.importedSessionId),
+                  }, '打开') : h('span', null, item.importedSessionId ? '已导入' : Number.isSafeInteger(item.messages) ? item.messages + ' 条消息' : '')));
+            })) : null,
+          errorBox(page.error || error),
+          summary ? h('p', { className: 'ah-import-status', role: 'status' }, summary) : null,
+          outcome?.failed.length ? h('ul', { className: 'ah-import-errors', 'aria-label': '未导入的会话' }, outcome.failed.map(item =>
+            h('li', { key: item.id }, item.title, '，', item.message))) : null,
+          h('div', { className: 'ah-import-footer' },
+            h('p', { className: 'ah-import-status', role: 'status' }, selected.size ? '已选择 ' + selected.size + ' 个会话' : '选择要导入的会话',
+              selected.size === importLimit ? '，已达单次上限' : ''),
+            h('div', { className: 'ah-btw-actions' },
+              page.error ? h('button', { className: 'ah-btn', type: 'button', disabled: posting,
+                onClick: () => void browse(source, page.search, page.retry),
+              }, '重试') : page.cursor ? h('button', { className: 'ah-btn', type: 'button', disabled: page.loading || posting,
+                onClick: () => void browse(source, page.search, page.cursor),
+              }, '更多会话') : null,
+              outcome?.first && hostServices.openSession ? h('button', { className: 'ah-btn', type: 'button',
+                onClick: () => void openImported(outcome.first.sessionId),
+              }, '打开已导入会话') : null,
+              h('button', { className: 'ah-btn ah-btn-primary', type: 'button', disabled: !selected.size || page.loading || posting,
+                onClick: () => void submitImport(),
+              }, posting ? '正在导入…' : '导入所选')))) : null);
+    }
+
     function RewindAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [rows, setRows] = useState([]);
@@ -13974,6 +14223,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           label: '导出会话', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, SessionExportAction));
         ctx.effect?.(() => disposeExport, 'dsh-agent-hub: conversation export');
+        const disposeImport = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities', id: 'agent-hub-session-import', order: -1,
+          label: '导入会话', inject: (sessionId) => ({ sessionId, key: sessionId }),
+        }, SessionImportAction));
+        ctx.effect?.(() => disposeImport, 'dsh-agent-hub: conversation import');
         const disposeThreadFind = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-thread-find', order: -3,
           label: '在当前会话中查找', inject: (sessionId) => ({ sessionId, key: sessionId }),

@@ -68,6 +68,7 @@ import { createBtw } from './btw.js';
 import { createPromptRewind } from './rewind.js';
 import { createThreadFind } from './thread-find.js';
 import { createSessionExport } from './session-export.js';
+import { createConversationImport } from './conversation-import.js';
 import { createWorkerReviews } from './worker-reviews.js';
 
 export const name = PLUGIN_ID;
@@ -524,6 +525,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     ctx, store, connections, prices, engine, environmentFor: harnessEnvironment,
     tokenSaverSince: sessionId => tokenSaver.measurementSince(sessionId, { rtkAvailable: rtk.cached().available }),
   });
+  const conversationImport = createConversationImport({ ctx, engine, detector, environmentFor: harnessEnvironment, argumentsFor });
   const workerReviews = createWorkerReviews({ store, workers: toolWorkers,
     onError: (error) => warn(ctx, `worker review could not start: ${error?.message ?? error}`) });
   const toolRegistry = registerTools(ctx, {
@@ -627,7 +629,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       connections,
       connectionPool,
       btw,
-      rewind, threadFind, sessionExport,
+      rewind, threadFind, sessionExport, conversationImport,
       turnChanges, changeReview,
       recipes: recipeEditor(stateDir, ctx, engine),
       taskLimits, tokenSaver, rtk,

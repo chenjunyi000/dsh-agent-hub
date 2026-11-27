@@ -1629,6 +1629,7 @@ export function createCodexProtocol(config = {}, out = {}) {
     }
     if (model && model !== 'default') params.model = model;
     const known = p.remoteId.length > 0;
+    if (!known && config.ephemeral === true) params.ephemeral = true;
     if (typeof settings.fast === 'boolean') params.serviceTier = null;
     if (known) {
       params.threadId = p.remoteId;
@@ -2666,7 +2667,8 @@ export function startCodexAppServerTurn(options = {}) {
   });
 
   protocol = createCodexProtocol(
-    { mode, cwd, model, effort, prompt, images, skill: options.skill, resumeSessionId: resume, now, mcpServer: options.mcpServer, codexSettings: options.codexSettings },
+    { mode, cwd, model, effort, prompt, images, skill: options.skill, resumeSessionId: resume, now,
+      mcpServer: options.mcpServer, codexSettings: options.codexSettings, ephemeral: options.ephemeral },
     {
       contextUsage: (usage) => { state.contextUsage = usage; },
       event: sink, approval: answerApproval, input: answerInput, tool: answerTool,

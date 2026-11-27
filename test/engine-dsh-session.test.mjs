@@ -17,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createEngine, turnInput } from '../src/engine.js';
+import { importedConversationSeed } from '../src/conversation-import.js';
 
 function dshRoot() {
   const candidates = [
@@ -36,6 +37,24 @@ function dshRoot() {
 }
 
 const root = dshRoot();
+
+test('native import seeds historical text and completed tool summaries in installed DSH', { skip: root ? false : 'DSH is not installed here' }, async () => {
+  const { Session } = await import(pathToFileURL(path.join(root, 'dsh-session', 'lib', 'index.js')).href);
+  const id = 'session-native-import-fixture';
+  const selection = { provider: 'agent-hub:codex', model: 'default' };
+  const { seed, lastMessageId } = importedConversationSeed({ title: 'Imported fixture', messages: [
+    { role: 'user', text: 'Existing question' }, { role: 'tool', text: 'Tool summary' }, { role: 'assistant', text: 'Existing answer' },
+  ] }, selection);
+  const session = Session.create(id, seed, { version: 4, id, createdAt: Date.now(), isSeeded: false });
+  session.append('turn/start', { turn: 2 });
+  session.append('user/message', { id: 'new', role: 'user', content: [{ type: 'text', text: 'New question' }],
+    source: { kind: 'user' } }, { surfaceOp: 'append' });
+  assert.equal(session.snapshotEvents()[session.surface.nodes[0]].type, 'system/message');
+  const messages = session.deriveMessages();
+  assert.deepEqual(messages.map(message => message.role), ['user', 'assistant', 'tool', 'assistant', 'user']);
+  assert.equal(messages[2].content[0].text, 'Tool summary');
+  assert.deepEqual(turnInput(messages, { lastMessageId }).fresh.map(message => message.id), ['new']);
+});
 
 /** A Claude stream with an edit and a failing command, as `claude -p` prints it. */
 const TURN = [

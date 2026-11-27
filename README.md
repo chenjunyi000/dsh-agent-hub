@@ -80,6 +80,7 @@ PandaCode 的 composer 只有一个模型选择器，选中即 `configure_sessio
 - 机制是 DSH 自己的 provider 接缝：插件把每个能跑的 CLI 注册成一条 provider 路由（`agent-hub:<cli>`），所以它们和别的模型并列出现在目录里；请求落在这些路由上时，插件在宿主的 `llm/stream` 钩子里运行 CLI 并把回复流式交回去。回合、步骤、取消、持久化仍由 DSH 的 agent 循环掌管，没选 CLI 的会话完全不走这条路。
 - CLI 在自己进程里执行的工具，以 DSH 自己的工具卡片显示在对话里；思考过程照常流式显示。
 - 同一会话的后续消息用 CLI 自己的会话续接（不重发历史）；中途从别的模型切到 CLI 时，第一轮会带上之前的对话作为背景。
+- **导入本机会话**。在对话标题栏点「导入」，从当前默认 CLI 配置中选择 Codex 或 Claude Code 会话。历史文字和工具摘要会显示在原工作目录对应的 DSH 工作区。重复导入可直接打开同一个 DSH 会话，继续发送时沿用原生线程。
 - **权限跟随 DSH 会话的沙箱**，宁严不松：只读会话下 CLI 以只读 / 计划模式运行；workspace-write 下允许改文件；完全访问才放开。Pi / omp 和 ACP 类 CLI 的权限确认会弹 DSH 自己的审批卡片。一个没法被限制成只读的 CLI（例如 ZCode 的纯文本形式）在只读会话里会被拒绝，而不是放开运行。
 - 原版的 19 个 CLI 都能这样跑：Claude Code、GLM / MiMo（经 Claude Code）、Codex（app-server）、OpenCode、Grok Build、Pi、Oh My Pi（RPC）、ZCode、Muse Code，以及十一个走 ACP 的（OpenCode、Antigravity、Grok Build、DeepSeek、Command Code、Cline、Kilo Code、GitHub Copilot CLI、Devin、Hermes、Kimi）。每个 CLI 用和原版一样的协议（`docs/ENGINE.md` §4）。
 - **图片和提问**：收图的 CLI（走 ACP 的那些、Codex、Muse、Pi / Oh My Pi，以及 Claude Code / GLM / MiMo 的对话回合）会收到对话里贴的图片——DSH 附件库里的图片经插件变成该 CLI 协议里的图片块，随提示词一起发；Claude 这一支的图片放在流式输入的开场 user 消息里。Codex 和 Muse 的提问显示在 DSH 自己的问题卡片上，关掉卡片等于“取消”，CLI 不会干等。
@@ -577,7 +578,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1772 项，1769 通过，0 失败，3 跳过（87 个测试文件）
+npm test          # 2026-11-27 本机实测：1792 项，1789 通过，0 失败，3 跳过（90 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -709,7 +710,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1772 项，1769 通过，0 失败，3 跳过**（87 个测试文件，2026-11-27 本机实测）
+- `npm test` **1792 项，1789 通过，0 失败，3 跳过**（90 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

@@ -178,7 +178,7 @@ function subagentParent(value) {
  */
 export function createRouteHandler({
   store, detector, runner, secrets, accounts, workers, architect,
-  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, usageActivity, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, sessionExport, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
+  tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, usageActivity, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, sessionExport, conversationImport, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   workspaceRoots = () => [],
   boardGithub,
@@ -682,6 +682,14 @@ export function createRouteHandler({
         if (method !== 'GET') return methodNotAllowed(method);
         if (!sessionExport) return missing('conversation export', false);
         return result(200, { ok: true, ...await sessionExport.exportSession(query.get('sessionId'), undefined, query.get('filename')) });
+      }
+      if (pathname === '/conversation-import') {
+        if (!conversationImport) return missing('native conversation import', false);
+        if (method === 'GET') return result(200, { ok: true, ...await conversationImport.list(query.get('provider'), {
+          search: query.get('search') ?? '', cursor: query.get('cursor'),
+        }) });
+        if (method === 'POST') return result(200, { ok: true, ...await conversationImport.importSessions(body.provider, body.ids) });
+        return methodNotAllowed(method);
       }
       if (pathname === '/thread-find') {
         if (method !== 'POST') return methodNotAllowed(method);
@@ -2279,6 +2287,20 @@ export async function serveHttp(req, res, handler) {
 
   const method = String(req.method ?? 'GET').toUpperCase();
   const subpath = url.pathname.slice(ROUTE_PREFIX.length) || '/';
+  if (routePath(subpath) === '/conversation-import') {
+    const { origin, host } = req.headers;
+    const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
+    const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host ?? '');
+    if (!loopback || !localHost || origin === 'null' || origin?.startsWith('file:') || isCrossSite({ origin, host })
+      || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) {
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: '会话导入只在本机开放。' } });
+      return;
+    }
+    if (method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+      sendJson(res, 415, { ok: false, error: { code: 'INVALID_BODY', message: '会话导入需要 JSON 请求。' } });
+      return;
+    }
+  }
   if (TERMINAL_ROUTES.has(routePath(subpath))) {
     const { origin, host } = req.headers;
     if (origin === 'null' || origin?.startsWith('file:') || isCrossSite({ origin, host })

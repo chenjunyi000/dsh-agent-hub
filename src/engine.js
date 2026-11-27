@@ -615,7 +615,7 @@ export function turnInput(messages, binding = null, recovering = false, session 
       ? contextRecoveryHistory(savedRecoveryHistory(session, firstFresh) ?? list.slice(0, cut).map(recoveryRow))
       : transcriptOf(list.slice(0, cut)),
     // The transcript is sent when the CLI has no history of its own yet, or lost sight of the log.
-    needsTranscript: recovering || first || knownIndex === -1,
+    needsTranscript: recovering || ((first || knownIndex === -1) && !(first && binding?.importedHistoryWithoutUser)),
     first,
     lastMessageId: cleanId(pool[pool.length - 1]?.id) || known,
   };
@@ -916,11 +916,11 @@ export function createEngine({
       usageLinks.set(sessionId, links);
     }
     bindings.set(sessionId, { ...row, updatedAt: now() });
-    persistBindings();
+    return persistBindings();
   }
 
   function persistBindings() {
-    if (!bookFile) return;
+    if (!bookFile) return true;
     const newest = [...bindings.entries()]
       .sort(([, left], [, right]) => (Number(right?.updatedAt) || 0) - (Number(left?.updatedAt) || 0))
       .slice(0, MAX_SESSIONS);
@@ -943,9 +943,11 @@ export function createEngine({
       } catch {
         // Windows keeps the file inheritable; the directory is the user's own.
       }
+      return true;
     } catch {
       // An unwritable sidecar leaves the preceding valid snapshot in place.
       try { fs.unlinkSync(temporary); } catch { /* best effort */ }
+      return false;
     }
   }
 
@@ -1289,7 +1291,7 @@ export function createEngine({
   }
 
   function pickerRows(harness) {
-    if (harness === 'codex') {
+    if (harness === 'codex' || harness === 'claude') {
       const models = discovered(harness);
       const detection = detector?.get?.(harness);
       // The native default can run without model/list. DSH also requires
@@ -1353,7 +1355,7 @@ export function createEngine({
       if (catalog && (!catalog.ok || !catalog.models.some((item) => item.id === model))) {
         throw new Error(catalog.error || 'The selected model is unavailable in this Pi connection.');
       }
-      const rows = harness === 'codex' ? pickerRows(harness) : modelRows(harness, catalog?.models);
+      const rows = harness === 'codex' || harness === 'claude' ? pickerRows(harness) : modelRows(harness, catalog?.models);
       const row = rows.find((candidate) => candidate.id === model);
       const reasoning = row ? reasoningOf(harness, row) : undefined;
       return {
@@ -2324,6 +2326,7 @@ export function createEngine({
       cwd: sessionId ? sessionCwd(sessionId) : null,
       approval: permission.approval,
       extraArgs: [...new Set([...(ENGINE_ARGS[baseOf(harness)] ?? []), ...permission.extraArgs, ...noToolArgs(harness)])],
+      ephemeral: harness === 'codex',
       signal,
       sandbox,
       timeoutMs: MAX_TIMEOUT_MS,
@@ -2701,6 +2704,26 @@ export function createEngine({
       return saved.contextPressure;
     },
     bindingOf: (sessionId) => bindings.get(cleanId(sessionId)) ?? null,
+    nativeConversationOf(harness, cliSessionId) {
+      const entry = [...bindings].reverse().find(([id, row]) => row.adapter === harness && row.cliSessionId === cliSessionId
+        && (row.connectionEpoch ?? null) === (connections?.contextEpoch?.(id) ?? null));
+      return entry?.[0] ?? null;
+    },
+    adoptImportedConversation(sessionId, { harness, cliSessionId, model, lastMessageId, restore = false }) {
+      const previous = bindings.get(sessionId);
+      const connectionEpoch = connections?.contextEpoch?.(sessionId) ?? null;
+      if (restore && (previous || connectionEpoch !== null || connections?.find?.(sessionId, harness))) return;
+      const saved = setBinding(sessionId, {
+        adapter: harness, cliSessionId, model, lastMessageId, connectionKey: null,
+        connectionEpoch,
+        ...(lastMessageId === null ? { importedHistoryWithoutUser: true } : {}),
+        ...(harness === 'claude' ? { claudeTurnBriefing: false } : {}),
+      });
+      if (saved) return;
+      if (previous) bindings.set(sessionId, previous);
+      else bindings.delete(sessionId);
+      throw Object.assign(new Error('无法保存导入会话的续接信息。'), { code: 'AGENT_HUB_INVALID' });
+    },
     usageLinksOf,
     usageHistoryLimited: (sessionId) => usageLimited.has(sessionId),
   };
