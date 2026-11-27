@@ -63,6 +63,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { skillHash } from './codex-skills.js';
+import { defaultChoice } from './model-discovery.js';
 import { childEnvValue, mergeChildEnv } from './child-env.js';
 import { deepseekCommands, deepseekSkillCompletions, quoteDeepseekSkillTokens } from './deepseek-skills.js';
 import { ACP_LAUNCH, acpMode, deepseekSavedSession, removeAgentTemp } from './acp-harnesses.js';
@@ -1273,6 +1274,16 @@ export function createEngine({
   }
 
   function pickerRows(harness) {
+    if (harness === 'codex') {
+      const models = discovered(harness);
+      const detection = detector?.get?.(harness);
+      // The native default can run without model/list. DSH also requires
+      // catalog membership for an already selected default on a later send.
+      const hasNativeDefault = models.some(model => model?.id === 'default');
+      const installed = detection?.installed === true && typeof detection.path === 'string' && detection.path.length > 0;
+      return modelRows(harness, !hasNativeDefault && installed
+        ? [defaultChoice(harness), ...models] : models);
+    }
     if (harness !== 'opencode') return modelRows(harness);
     const selected = savedOpenCodeModelIds(store);
     const catalog = discovered(harness, selected.length > 0);
@@ -1327,7 +1338,8 @@ export function createEngine({
       if (catalog && (!catalog.ok || !catalog.models.some((item) => item.id === model))) {
         throw new Error(catalog.error || 'The selected model is unavailable in this Pi connection.');
       }
-      const row = modelRows(harness, catalog?.models).find((candidate) => candidate.id === model);
+      const rows = harness === 'codex' ? pickerRows(harness) : modelRows(harness, catalog?.models);
+      const row = rows.find((candidate) => candidate.id === model);
       const reasoning = row ? reasoningOf(harness, row) : undefined;
       return {
         provider,

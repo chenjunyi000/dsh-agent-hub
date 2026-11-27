@@ -2915,11 +2915,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           effort: wanted && allowed.includes(wanted) ? wanted : null,
         };
         if (directory && conversation?.select) {
+          const route = ENGINE_PROVIDER_PREFIX + (value.providerId ?? value.agent);
+          const current = directory.current;
+          const currentEffort = current?.provider === route && current.model === value.model
+            ? current.reasoningEffort ?? null : null;
           void selectConversation({
-            provider: ENGINE_PROVIDER_PREFIX + (value.providerId ?? value.agent),
+            provider: route,
             model: value.model,
-            ...(value.effort ? { reasoningEffort: value.effort } : {}),
-          }, value);
+            ...(currentEffort ? { reasoningEffort: currentEffort } : {}),
+          }, { ...value, effort: currentEffort });
           return;
         }
         setRecent(pushRecentModel(value));
@@ -3750,7 +3754,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               ? recentPanel()
               : connectionChoice ? connectionPanel(connectionChoice) : harnessPanel(harness);
 
-      // On 当前对话 the row follows the host's contract for that exact model:
+      // In a conversation the row follows the host's contract for its selected model:
       // the levels its adapter published, and a 默认 level only when the model
       // reports no default of its own. A click saves at once (PandaCode `saveEffort`).
       const seatEfforts = directory?.chosen?.model.efforts ?? [];
@@ -3760,14 +3764,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           ...(directory.chosen.model.defaultEffort === null ? [{ value: null, label: '默认' }] : []),
           ...seatEfforts.map((level) => ({ value: level.id, label: level.name })),
         ];
-      const seatEffortOn = directory !== null && side === 'conversation';
-      const rowOptions = connectionChoice ? [] : seatEffortOn ? seatEffortOptions : effortOptions;
+      const seatEffortOn = directory !== null;
+      const rowOptions = connectionChoice || teamSelected ? [] : seatEffortOn ? seatEffortOptions : effortOptions;
       const rowActive = seatEffortOn ? directory.effort : (effort ?? null);
       const rowEnabled = seatEffortOn
         ? seatEfforts.length > 0 && !seatBusy && Boolean(directory.current)
         : effortOn && !seatBusy;
-      const rowHint = connectionChoice ? '选择模型后可调整推理强度。'
-        : (seatEffortOn ? seatEfforts.length === 0 : !effortOn) ? '当前模型不提供推理强度。' : null;
+      const rowHint = teamSelected ? '推理强度按工作智能体设置。'
+        : connectionChoice ? '选择模型后可调整推理强度。'
+        : (seatEffortOn ? seatEfforts.length === 0 : !effortOn) ? '当前模型不提供推理强度。'
+        : seatEffortOn && side === 'harness' && harness?.id !== harnessRouteOf(directory.current?.provider)
+          ? `当前对话 · ${directory.chosen.model.name}` : null;
       const floating = anchorRef !== null;
       const shownError = seatError || error;
       const panelStyle = floating

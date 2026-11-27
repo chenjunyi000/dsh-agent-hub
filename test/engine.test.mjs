@@ -2285,7 +2285,7 @@ test('Routes: register, refresh after a catalog change, status and dispose', asy
   const status = engine.status();
   assert.equal(status.prefix, 'agent-hub:');
   assert.deepEqual(status.providers.map((row) => [row.adapter, row.installed, row.models]), [
-    ['claude', true, 2], ['codex', true, 1], ['opencode', true, 1], ['pi', true, 1], ['grok', false, 0],
+    ['claude', true, 2], ['codex', true, 2], ['opencode', true, 1], ['pi', true, 1], ['grok', false, 0],
   ]);
   assert.equal(status.sessions, 0);
 
@@ -2294,6 +2294,31 @@ test('Routes: register, refresh after a catalog change, status and dispose', asy
   assert.equal(engine.status().registered, false);
   engine.refresh();
   assert.equal(calls.length, 4, 'nothing to announce once released');
+});
+
+test('the installed Codex default remains available before discovery and after a catalog failure', async () => {
+  const provider = engineProviderId('codex');
+  const known = { id: 'gpt', name: 'Known' };
+  const nativeDefault = { id: 'default', name: 'Configured default' };
+  let agents = {};
+  const models = { list: () => ({ agents }) };
+  const { engine } = makeEngine({ models, installed: ['codex'] });
+  const ids = async () => (await engine.adapter.listModels(provider)).map(({ id }) => id);
+  assert.deepEqual(await ids(), ['default']);
+  let resolved = await engine.adapter.resolveModel(provider, 'default');
+  assert.equal(resolved.name, 'Default');
+  assert.equal(resolved.reasoning, undefined);
+
+  agents = { codex: { ok: false, models: [nativeDefault, known] } };
+  assert.deepEqual(await ids(), ['default']);
+  agents = { codex: { ok: true, models: [nativeDefault, known] } };
+  assert.deepEqual(await ids(), ['default', 'gpt']);
+  resolved = await engine.adapter.resolveModel(provider, 'default');
+  assert.equal(resolved.name, 'Configured default');
+
+  agents = {};
+  const absent = makeEngine({ models, installed: [] }).engine;
+  assert.deepEqual(await absent.adapter.listModels(provider), []);
 });
 
 test('warm() lists the models of an installed harness that has none, then announces', async () => {

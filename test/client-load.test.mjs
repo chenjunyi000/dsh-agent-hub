@@ -3996,6 +3996,30 @@ test('p15 model seat: a CLI row selects the session provider and model once, eve
   assert.equal(modelRow(view)[1]['aria-current'], 'true');
 });
 
+test('p15 model seat: choosing a cold Codex default does not copy the current Pi effort', async () => {
+  const data = pickerFixture();
+  data.agents.push({ ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' });
+  delete data.models.agents.codex;
+  const snapshot = directorySnapshot({
+    current: { provider: 'agent-hub:pi', model: 'local', reasoningEffort: 'high' },
+    groups: [{ id: 'agent-hub:pi', name: 'Pi', models: [{
+      id: 'local', name: 'Local Pi model', reasoning: { efforts: [{ id: 'high', name: 'High' }] },
+    }] }],
+  });
+  const seat = seatClient(hookRuntime(), { snapshot, answer: url => {
+    if (url.endsWith('/overview')) return JSON.stringify(data);
+  } });
+  const view = await seat.open();
+  seat.byClass(view, 'ah-picker-harness').find(node => node[1]['data-stop'] === 'codex')[1].onClick();
+  const browsing = seat.snapshotOf();
+  assert.ok(browsing.texts.includes('当前对话 · Local Pi model'));
+  const option = seat.byClass(browsing, 'ah-picker-model').find(node => node[1]['data-option-key'] === 'default');
+  assert.equal(option[1].disabled, false);
+  option[1].onClick();
+  await flushAsync();
+  assert.deepEqual(plain(seat.selections), [{ provider: 'agent-hub:codex', model: 'default' }]);
+});
+
 test('the session picker uses named Pi models on both tabs and keeps global models out on discovery failure', async () => {
   const data = pickerFixture();
   const pi = { ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' };
@@ -5462,6 +5486,8 @@ test('p19 model seat: a named team picked in the picker is applied and the conve
   assert.ok(trigger.includes('Reviewers') && !trigger.includes('推理强度'), trigger);
   // The picker opens on 团队 while a named team is in use (model-picker.ts `teamSelected`).
   assert.ok(leaving.snapshotOf().nodes.some((node) => node[1]?.['data-option-key'] === 'team:team-2' && node[1]['aria-current'] === 'true'), 'the team in use is the row the keyboard starts on');
+  assert.ok(leaving.snapshotOf().texts.includes('推理强度按工作智能体设置。'));
+  assert.deepEqual(leaving.byClass(leaving.snapshotOf(), 'ah-picker-effort-option'), []);
   leaving.snapshotOf().nodes.find((node) => node[1]?.['data-stop'] === 'conversation')[1].onClick();
   const opus = leaving.snapshotOf().nodes.find((node) => classesOfNode(node).includes('ah-picker-conversation-model') && textsOf(node, runtime.run).includes('Claude Opus 5'));
   opus[1].onClick();

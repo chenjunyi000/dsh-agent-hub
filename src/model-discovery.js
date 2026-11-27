@@ -277,7 +277,7 @@ function acpEfforts(source, entries, limit = MAX_ACP_EFFORTS) {
 }
 
 /** The row every catalog starts with, identical to PandaCode's default_choice. */
-function defaultChoice(source) {
+export function defaultChoice(source) {
   return {
     id: 'default',
     name: 'Default',
