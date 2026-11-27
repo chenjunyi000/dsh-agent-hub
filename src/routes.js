@@ -801,7 +801,7 @@ export function createRouteHandler({
         }
         return result(200, { ok: true, enabled: connectionPool.enabled(provider), members: connectionPool.status(provider) });
       }
-      if (['/codex-task-state', '/codex-goal', '/codex-command'].includes(pathname)) {
+      if (['/codex-task-state', '/codex-goal', '/codex-command', '/codex-fork'].includes(pathname)) {
         const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
         if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) {
           return fail(400, 'INVALID_BODY', 'Unknown task.');
@@ -824,6 +824,10 @@ export function createRouteHandler({
           if (!engine?.codexCommand) throw missing('Codex command control', false);
           const answer = engine.codexCommand(sessionId, body.action, body.instructions);
           return answer.ok ? result(200, answer) : fail(400, 'INVALID_BODY', answer.error);
+        }
+        if (pathname === '/codex-fork' && method === 'POST') {
+          if (!engine?.forkCodex) throw missing('Codex native fork', false);
+          return result(200, { ok: true, ...await engine.forkCodex(sessionId) });
         }
         return methodNotAllowed(method);
       }

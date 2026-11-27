@@ -1193,6 +1193,109 @@ test('queued recipe skill fails before dispatch when its reviewed identity chang
   assert.equal(driverStarts, 0);
 });
 
+async function codexForkFixture() {
+  const provider = engineProviderId('codex');
+  const parentId = 'sess-1';
+  const childId = 'child-session';
+  const nativeParent = '019a0000-0000-7000-8000-000000000001';
+  const nativeChild = '019a0000-0000-7000-8000-000000000002';
+  const goal = { threadId: nativeChild, objective: 'Inherited goal', status: 'active', tokenBudget: 1080 };
+  const first = user('source-user', 'Initial request');
+  const session = fakeSession();
+  session.log[0].data = first;
+  const end = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const choice = { provider, model: 'gpt', reasoningEffort: 'high' };
+  const parent = { status: 'idle', options: choice, session,
+    runMaintenance: operation => operation(new AbortController().signal) };
+  const calls = [];
+  const child = { session: { append: (...args) => calls.push(['sandbox', ...args]), deriveMessages: () => [first] },
+    inbox: { clear: () => calls.push(['clear inbox']) } };
+  const connection = { id: 'account', revision: 2 };
+  const assignments = new Set([parentId]);
+  const launch = { executable: 'named-codex', args: [], env: { CODEX_HOME: 'isolated' }, secrets: [] };
+  const connections = {
+    find: id => assignments.has(id) ? connection : null,
+    contextEpoch: id => assignments.has(id) ? `${id}-epoch` : null,
+    launch: row => row ? launch : null,
+    assign(id, namedId) { assert.equal(namedId, connection.id); assignments.add(id); },
+  };
+  const preferences = { [parentId]: { plan: true, fast: false, connectionEpoch: `${parentId}-epoch` } };
+  const store = { get: () => ({}), getSection: name => name === 'codexSettings' ? preferences : undefined,
+    setSection(name, value) { assert.equal(name, 'codexSettings'); Object.assign(preferences, value); } };
+  const models = { ...fakeModels(), async forkSavedCodexThread(id, options) {
+    calls.push(['native fork', id, options.cwd, options.connection]);
+    return { ok: true, threadId: nativeChild, goal };
+  }, async archiveForkedCodexThread(id, options) {
+    calls.push(['native cleanup', id, options.connection]);
+    return { ok: true };
+  } };
+  const controller = {
+    async resolveAgent(id) { return { agent: id === parentId ? parent : child }; },
+    async fork(request) { calls.push(['host fork', request]); return { sessionId: childId }; },
+    async rename(request) { calls.push(['rename', request]); },
+    agents: { selectForNextRequest(agent, selection) { assert.equal(agent, child); calls.push(['model', selection]); } },
+  };
+  const { engine, dir } = makeEngine({ session, store, models, connections, sandbox: 'read-only', services: {
+    agents: { get: id => id === parentId ? parent : child }, sessionController: controller,
+    workspaceRegistry: { archiveSession: id => calls.push(['host cleanup', id]) },
+    sessionTitle: { get: () => ({ title: 'Source chat' }) },
+  }, drivers: { codex: () => ({
+    state: { decoded: 1, sessionId: nativeParent }, stdout: () => '', cancel() {},
+    events: { next: async () => ({ done: true, value: { result: { ok: true } } }) },
+  }) } });
+  const chunks = await collect(engine.stream({ provider, model: choice.model, sessionId: parentId, messages: [first] }));
+  assert.equal(chunks.find(chunk => chunk.type === 'finish')?.reason.kind, 'stop', JSON.stringify(chunks));
+  return { engine, dir, calls, parentId, childId, nativeParent, nativeChild, end, choice, session, connection,
+    launch, goal, preferences, models, controller, parent, first };
+}
+
+test('Codex native fork attaches the completed prefix and persists a separate continuation with source preferences', async () => {
+  const { engine, dir, calls, parentId, childId, nativeParent, nativeChild, end, choice, session, launch, goal, preferences, first } = await codexForkFixture();
+  assert.equal(engine.codexTaskState(parentId).forkAvailable, true);
+  assert.deepEqual(await engine.forkCodex(parentId), { sessionId: childId });
+  assert.deepEqual(calls, [
+    ['native fork', nativeParent, session.header.cwd, launch], ['host fork', { sessionId: parentId, atSeq: end.seq }],
+    ['clear inbox'], ['model', choice], ['sandbox', 'sandbox/mode', { mode: 'read-only' }],
+    ['rename', { sessionId: childId, title: 'Source chat（派生）' }],
+  ]);
+  assert.deepEqual(preferences[childId], { plan: true, fast: false, connectionEpoch: `${childId}-epoch` });
+  const { sessions } = JSON.parse(fs.readFileSync(path.join(dir, 'engine-sessions.json'), 'utf8'));
+  assert.equal(sessions[parentId].cliSessionId, nativeParent);
+  assert.equal(sessions[childId].cliSessionId, nativeChild);
+  assert.equal(sessions[childId].connectionEpoch, `${childId}-epoch`);
+  assert.equal(sessions[childId].connectionKey, 'account#2');
+  assert.deepEqual(sessions[childId].goal, goal);
+  const next = turnInput([first, user('child-user', 'New prompt')], sessions[childId]);
+  assert.deepEqual(next.fresh.map(message => message.id), ['child-user']);
+  assert.equal(next.needsTranscript, false);
+});
+
+test('Codex native fork rejects an unsettled prefix and cleans up only the new thread if the source changes', async () => {
+  const { engine, calls, parentId, nativeParent, nativeChild, end, session, connection, launch, models } = await codexForkFixture();
+  end.data.reason.kind = 'aborted';
+  assert.equal(engine.codexTaskState(parentId).forkAvailable, false);
+  await assert.rejects(engine.forkCodex(parentId), { code: 'AGENT_HUB_CONFLICT' });
+  assert.deepEqual(calls, []);
+  end.data.reason.kind = 'completed';
+  const forkThread = models.forkSavedCodexThread;
+  models.forkSavedCodexThread = async (...args) => {
+    const answer = await forkThread(...args);
+    connection.revision += 1;
+    return answer;
+  };
+  await assert.rejects(engine.forkCodex(parentId), { code: 'AGENT_HUB_CONFLICT' });
+  assert.deepEqual(calls, [['native fork', nativeParent, session.header.cwd, launch], ['native cleanup', nativeChild, launch]]);
+  assert.equal(engine.bindingOf(parentId).cliSessionId, nativeParent);
+});
+
+test('Codex native fork archives the created child if configuring its host branch fails', async () => {
+  const { engine, calls, parentId, childId, nativeChild, launch, controller } = await codexForkFixture();
+  controller.rename = async () => { throw new Error('host rename failed'); };
+  await assert.rejects(engine.forkCodex(parentId), /host rename failed/);
+  assert.deepEqual(calls.slice(-2), [['host cleanup', childId], ['native cleanup', nativeChild, launch]]);
+  assert.equal(engine.bindingOf(childId), null);
+});
+
 test('Codex goal refresh reads and persists the saved thread without queuing another turn', async () => {
   const session = fakeSession();
   const goal = { threadId: 'native', objective: 'Detached goal', status: 'paused' };

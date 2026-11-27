@@ -992,6 +992,101 @@ test('codex: saved goal refresh sends only a read and validates the native threa
   assert.deepEqual(wrong, { ok: false, error: 'Codex returned an invalid goal snapshot.' });
 });
 
+const forkParentId = '01aa0000-0000-7000-9000-0123456789ab';
+const forkChildId = '01aa0001-0000-7000-9000-0123456789ab';
+
+test('codex: a saved fork selects the named profile and defers the inherited goal', async () => {
+  const requests = [];
+  const goal = { threadId: forkChildId, objective: 'Complete the check', status: 'paused', tokensUsed: 4,
+    timeUsedSeconds: 1, createdAt: 1, updatedAt: 2, tokenBudget: 25 };
+  let exits = 0;
+  const script = scriptedSpawn({ 'named-codex': () => ({
+    onStart(_emit, child) { child.on('exit', () => { exits += 1; }); },
+    onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      requests.push(frame);
+      if (frame.method === 'initialize') {
+        emit({ id: 2, result: { thread: { id: forkParentId } } });
+        emit({ id: 1, result: {} });
+        emit({ id: 1, result: {} });
+      }
+      if (frame.method === 'thread/fork') emit({ id: frame.id, result: {
+        thread: { id: forkChildId }, model: 'gpt-6.2-sol', reasoningEffort: 'high',
+      } });
+      if (frame.method === 'thread/goal/get') emit({ id: frame.id, result: { goal } });
+      if (frame.method === 'thread/archive') emit({ id: frame.id, result: {} });
+    },
+  }) });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const cwd = path.resolve('project');
+  const options = { cwd, connection: { executable: 'named-codex', args: ['-c', 'model="gpt-6.2-sol"'], env: { CODEX_HOME: 'profile' } } };
+  assert.deepEqual(await models.forkSavedCodexThread(forkParentId, options), {
+    ok: true, threadId: forkChildId, model: 'gpt-6.2-sol', reasoningEffort: 'high', goal,
+  });
+  assert.deepEqual(requests.map(frame => frame.method), ['initialize', 'initialized', 'thread/fork', 'thread/goal/get']);
+  assert.deepEqual(requests[0].params.capabilities, { experimentalApi: true, requestAttestation: false });
+  assert.deepEqual(requests[2].params, { threadId: forkParentId, cwd, excludeTurns: true, deferGoalContinuation: true });
+  assert.deepEqual(requests[3].params, { threadId: forkChildId });
+  assert.deepEqual(script.calls[0].args, ['-c', 'model="gpt-6.2-sol"', 'app-server', '--enable', 'goals']);
+  assert.deepEqual(script.calls[0].options, { cwd, env: { CODEX_HOME: 'profile' } });
+  assert.deepEqual(await models.archiveForkedCodexThread(forkChildId, options), { ok: true });
+  assert.deepEqual(requests.slice(4).map(frame => frame.method), ['initialize', 'initialized', 'thread/archive']);
+  assert.deepEqual(requests.at(-1).params, { threadId: forkChildId });
+  assert.equal(exits, 2);
+});
+
+test('codex: saved fork rejects the parent or an invalid ID and keeps valid forks after goal errors', async () => {
+  let childId = forkParentId.toUpperCase();
+  let goalReplies = 0;
+  const script = scriptedSpawn({ codex: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'initialize') emit({ id: frame.id, result: {} });
+    if (frame.method === 'thread/fork') emit({ id: frame.id, result: { thread: { id: childId }, model: '\u0000secret' } });
+    if (frame.method === 'thread/goal/get') {
+      goalReplies += 1;
+      emit({ id: frame.id, error: { message: 'synthetic credentials must remain private' } });
+    }
+  } }) });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const options = { cwd: path.resolve('project') };
+  assert.deepEqual(await models.forkSavedCodexThread('invalid', options), { ok: false, error: 'Invalid Codex thread identifier.' });
+  assert.equal(script.calls.length, 0);
+  assert.deepEqual(await models.forkSavedCodexThread(forkParentId, options), { ok: false, error: 'Codex returned an invalid forked thread identifier.' });
+  assert.equal(goalReplies, 0);
+  childId = forkChildId;
+  assert.deepEqual(await models.forkSavedCodexThread(forkParentId, options), { ok: true, threadId: forkChildId });
+  assert.equal(goalReplies, 1);
+});
+
+test('codex: saved fork cancels before mutation and retains its native ID after mutation', async () => {
+  const controller = new AbortController();
+  const after = new AbortController();
+  const writes = [];
+  let first = true;
+  const script = scriptedSpawn({ codex: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    writes.push(frame.method);
+    if (frame.method === 'initialize') {
+      if (first) controller.abort();
+      emit({ id: frame.id, result: {} });
+    }
+    if (frame.method === 'thread/fork') {
+      after.abort();
+      emit({ id: frame.id, result: { thread: { id: forkChildId } } });
+    }
+    if (frame.method === 'thread/goal/get') emit('invalid json after finishing the fork');
+  } }) });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const cwd = path.resolve('project');
+  assert.deepEqual(await models.forkSavedCodexThread(forkParentId, { cwd, signal: controller.signal }), {
+    ok: false, error: 'Codex thread fork was cancelled',
+  });
+  assert.deepEqual(writes, ['initialize']);
+  first = false;
+  assert.deepEqual(await models.forkSavedCodexThread(forkParentId, { cwd, signal: after.signal }), { ok: true, threadId: forkChildId });
+  assert.deepEqual(writes.slice(1), ['initialize', 'initialized', 'thread/fork', 'thread/goal/get']);
+});
+
 test('codex: a JSON-RPC error and an invalid frame are short failures', async () => {
   const errored = scriptedSpawn({
     codex: () => ({ onWrite: (line, emit) => { if (JSON.parse(line).id === 1) emit({ id: 1, error: { message: 'boom' } }); } }),

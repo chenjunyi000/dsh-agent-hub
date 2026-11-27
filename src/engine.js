@@ -89,6 +89,7 @@ import { resolveLeadGuidance } from './lead-guidance.js';
 import { ownModelOf, teamOf } from './team.js';
 import { detectionOf, routingNote } from './router.js';
 import { CLAUDE_FAMILIES } from './claude-family.js';
+import { configureFork } from './session-fork.js';
 
 
 function codexChildren(saved, live) {
@@ -919,6 +920,14 @@ export function createEngine({
     return persistBindings();
   }
 
+  function requireBinding(sessionId, row, message) {
+    const previous = bindings.get(sessionId);
+    if (setBinding(sessionId, row)) return;
+    if (previous) bindings.set(sessionId, previous);
+    else bindings.delete(sessionId);
+    throw Object.assign(new Error(message), { code: 'AGENT_HUB_INVALID' });
+  }
+
   function persistBindings() {
     if (!bookFile) return true;
     const newest = [...bindings.entries()]
@@ -964,6 +973,88 @@ export function createEngine({
     return turn && turn.epoch === (connections?.contextEpoch?.(sessionId) ?? null) ? turn.driver : null;
   }
 
+  function codexForkSource(sessionId, agent = hostAgent(sessionId)) {
+    if (!agent?.session || typeof agent.runMaintenance !== 'function' || active.has(sessionId) || selectingConnections.has(sessionId)
+      || taskLimits?.isRecovering?.(sessionId) || typeof models.forkSavedCodexThread !== 'function'
+      || scope?.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) return null;
+    const choice = selectedModel(agent);
+    const cwd = sessionCwd(sessionId);
+    const connection = connections?.find(sessionId, 'codex');
+    const binding = savedCodexBinding(sessionId, connection);
+    if (choice?.provider !== engineProviderId('codex') || !choice.model || !binding?.cliSessionId || !cwd) return null;
+
+    const events = agent.session.snapshotEvents?.() ?? [];
+    const end = events.findLast(event => event.type === 'turn/end' || event.type === 'turn/start');
+    const lastUser = events.findLast(event => event.type === 'user/message' && isHuman(event.data));
+    if (end?.type !== 'turn/end' || end.data?.reason?.kind !== 'completed') return null;
+    const anchored = lastUser
+      ? lastUser.seq <= end.seq && lastUser.data.id === binding.lastMessageId
+      : binding.importedHistoryWithoutUser === true;
+    if (!anchored) return null;
+    return { choice, cwd, connection, binding, seq: end.seq };
+  }
+
+  /** `task_controls.rs::fork_codex_task`: fork native state and use the host for the visible branch. */
+  async function forkCodex(sessionId) {
+    checkConnectionSession(sessionId);
+    const conflict = message => connectionSelectionError(message, 'AGENT_HUB_CONFLICT');
+    const controller = scope?.get?.('sessionController');
+    if (!controller?.fork || !controller?.resolveAgent || !controller?.agents?.selectForNextRequest) {
+      throw connectionSelectionError('此宿主不支持派生 Codex 会话。');
+    }
+    const { agent } = await controller.resolveAgent(sessionId);
+    if (agent?.status !== 'idle' || !codexForkSource(sessionId, agent)) {
+      throw conflict('请先完成一个 Codex 回合，再派生会话。');
+    }
+    return agent.runMaintenance(async signal => {
+      const source = codexForkSource(sessionId, agent);
+      if (!source) throw conflict('原会话已变更，请刷新后再派生。');
+      const { choice, cwd, connection, binding, seq } = source;
+      const launch = connections?.launch(connection);
+      const mode = sessionSandbox(sessionId);
+      const title = scope?.get?.('sessionTitle')?.get?.(agent.session)?.title ?? 'Codex 会话';
+      const verifySource = () => {
+        signal?.throwIfAborted();
+        checkConnectionSession(sessionId);
+        const current = codexForkSource(sessionId, agent);
+        if (!current || current.seq !== seq || current.cwd !== cwd || current.binding.cliSessionId !== binding.cliSessionId
+          || current.binding.connectionKey !== binding.connectionKey || current.binding.connectionEpoch !== binding.connectionEpoch
+          || current.choice.model !== choice.model || current.choice.reasoningEffort !== choice.reasoningEffort
+          || sessionSandbox(sessionId) !== mode) throw conflict('原会话或连接已变更，请刷新后再派生。');
+      };
+      const native = await models.forkSavedCodexThread(binding.cliSessionId, { cwd, connection: launch, signal });
+      if (!native.ok) throw connectionSelectionError(native.error);
+      let childId;
+      try {
+        verifySource();
+        ({ sessionId: childId } = await controller.fork({ sessionId, atSeq: seq }));
+        const { agent: child } = await controller.resolveAgent(childId);
+        if (!child?.session || childId === sessionId) throw connectionSelectionError('无法打开派生会话。');
+        verifySource();
+        configureFork({ controller, child, childId, choice, mode, connection, connections, store, sourceId: sessionId,
+          sourceEpoch: binding.connectionEpoch ?? null, codex: true });
+        await controller.rename({ sessionId: childId, title: `${Array.from(title).slice(0, 100).join('')}（派生）` });
+        verifySource();
+        const lastMessageId = child.session.deriveMessages().findLast(isHuman)?.id ?? null;
+        requireBinding(childId, {
+          adapter: 'codex', cliSessionId: native.threadId, model: choice.model, lastMessageId,
+          connectionKey: binding.connectionKey ?? null, connectionEpoch: connections?.contextEpoch?.(childId) ?? null,
+          ...(lastMessageId === null ? { importedHistoryWithoutUser: true } : {}),
+          ...(Object.hasOwn(native, 'goal') ? { goal: native.goal } : {}),
+        }, '无法保存派生会话的续接信息。');
+        return { sessionId: childId };
+      } catch (error) {
+        const workspace = scope?.get?.('workspaceRegistry');
+        const cleanup = await Promise.allSettled([
+          Promise.resolve().then(() => childId && childId !== sessionId ? workspace?.archiveSession?.(childId) : null),
+          Promise.resolve().then(() => models.archiveForkedCodexThread?.(native.threadId, { cwd, connection: launch })),
+        ]);
+        if (cleanup.some(row => row.status === 'rejected' || row.value?.ok === false)) onWarn?.('Codex 分支清理未完成。');
+        throw error;
+      }
+    });
+  }
+
   function acceptModelSelection(sessionId, provider) {
     if (!sessionId || typeof provider !== 'string' || !connections?.invalidateContext) return;
     const epoch = connections.contextEpoch(sessionId);
@@ -994,8 +1085,10 @@ export function createEngine({
     if (childId !== null && childId !== undefined) {
       return childThreads.find(({ id }) => id === childId) ?? null;
     }
+    const agent = hostAgent(sessionId);
     return {
       running: active.has(sessionId),
+      forkAvailable: agent?.status === 'idle' && Boolean(codexForkSource(sessionId, agent)),
       pauseSettling: pausingCodexTurns.has(driver),
       goal: live && Object.hasOwn(live, 'goal') ? live.goal : saved?.goal ?? null,
       childThreads: childThreads.map(({ id, name, number, status, parent }) => ({ id, name, number, status, parent })),
@@ -2709,20 +2802,17 @@ export function createEngine({
         && (row.connectionEpoch ?? null) === (connections?.contextEpoch?.(id) ?? null));
       return entry?.[0] ?? null;
     },
+    forkCodex,
     adoptImportedConversation(sessionId, { harness, cliSessionId, model, lastMessageId, restore = false }) {
       const previous = bindings.get(sessionId);
       const connectionEpoch = connections?.contextEpoch?.(sessionId) ?? null;
       if (restore && (previous || connectionEpoch !== null || connections?.find?.(sessionId, harness))) return;
-      const saved = setBinding(sessionId, {
+      requireBinding(sessionId, {
         adapter: harness, cliSessionId, model, lastMessageId, connectionKey: null,
         connectionEpoch,
         ...(lastMessageId === null ? { importedHistoryWithoutUser: true } : {}),
         ...(harness === 'claude' ? { claudeTurnBriefing: false } : {}),
-      });
-      if (saved) return;
-      if (previous) bindings.set(sessionId, previous);
-      else bindings.delete(sessionId);
-      throw Object.assign(new Error('无法保存导入会话的续接信息。'), { code: 'AGENT_HUB_INVALID' });
+      }, '无法保存导入会话的续接信息。');
     },
     usageLinksOf,
     usageHistoryLimited: (sessionId) => usageLimited.has(sessionId),

@@ -1,4 +1,5 @@
 import { ENGINE_PROVIDER_PREFIX } from './engine.js';
+import { configureFork } from './session-fork.js';
 
 const PAGE_SIZE = 24;
 const CONTEXT_BOUNDARY = /\n\n(?=(?:File|Document|Folder|GitHub|Browser element|Main thread) context[ :(]|Attached (?:browser screenshot|image|mockup)[ :]|Bot brief:\n|Your ongoing role is:|Response style \(PandaCode token saver)/;
@@ -81,28 +82,8 @@ export function createPromptRewind({ ctx, connections, store }) {
       const childId = branch.sessionId;
       const { agent: child } = await controller.resolveAgent(childId);
       if (!child) throw invalid('The new conversation could not be opened.');
-      // A message queued before the cut may still be in the inherited inbox.
-      // Cancel inherited pending input before opening the branch to the composer.
-      child.inbox.clear();
-      if (choice?.provider && choice?.model) {
-        const selection = { provider: choice.provider, model: choice.model };
-        if (choice.reasoningEffort !== undefined) selection.reasoningEffort = choice.reasoningEffort;
-        copyModel.call(controller.agents, child, selection);
-      }
-      if (mode) child.session.append('sandbox/mode', { mode });
-      if (connection) connections.assign(childId, connection.id);
-      if (choice?.provider === `${ENGINE_PROVIDER_PREFIX}codex`) {
-        const records = new Map(Object.entries(store?.getSection('codexSettings') ?? {}));
-        const previous = records.get(sessionId);
-        if (previous && (previous.connectionEpoch ?? null) === (connections?.contextEpoch?.(sessionId) ?? null)) {
-          const settings = {};
-          for (const key of ['plan', 'fast']) if (typeof previous[key] === 'boolean') settings[key] = previous[key];
-          const epoch = connections?.contextEpoch?.(childId);
-          records.set(childId, epoch ? { ...settings, connectionEpoch: epoch } : settings);
-          if (records.size > 5000) records.delete(records.keys().next().value);
-          store.setSection('codexSettings', Object.fromEntries(records));
-        }
-      }
+      configureFork({ controller, child, childId, choice, mode, connection, connections, store, sourceId: sessionId,
+        codex: choice?.provider === `${ENGINE_PROVIDER_PREFIX}codex` });
       await controller.rename({ sessionId: childId, title: `${Array.from(title).slice(0, 100).join('')} (fork)` });
       return { sessionId: childId, draft };
     });

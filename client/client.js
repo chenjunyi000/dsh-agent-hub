@@ -1221,6 +1221,11 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-codex-activity{padding:0 12px;max-height:36vh;overflow:auto}
 .ah-codex-activity summary{cursor:pointer}
 .ah-codex-activity pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:14em;overflow:auto}
+.ah-codex-options{display:grid;gap:6px;padding:5px 0 4px}
+.ah-codex-options .ah-input{box-sizing:border-box;width:100%;min-width:0}
+.ah-codex-goal-form{display:grid;gap:6px;border-top:1px solid var(--ah-line);padding-top:6px}
+.ah-codex-goal-form p{margin:2px 0 0}
+.ah-codex-goal-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(118px,29%);gap:6px;align-items:start}
 .ah-codex-child-list{list-style:none;margin:8px 0;padding:0;display:grid;gap:4px}
 .ah-picker-side{display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden;padding:10px 8px 4px;border-right:1px solid var(--ah-line)}
 .ah-picker-scopes,.ah-picker-rail{display:flex;flex-direction:column;gap:2px;min-width:0}
@@ -1335,7 +1340,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 .ah-picker.is-anchored .ah-picker-tools .ah-picker-search label{display:inline-flex;align-items:center;gap:5px;color:var(--ah-muted)}
 .ah-picker.is-anchored .ah-picker-tools .ah-select{min-height:26px;height:26px;width:auto;padding:0 6px}
 .ah-picker.is-anchored .ah-picker-tools input[type=checkbox]{accent-color:var(--ah-accent);margin:0}
-.ah-picker.is-anchored .ah-codex-activity{flex:1 0 100%;min-width:0;max-height:25vh;padding:0;font-size:12px}
+.ah-picker.is-anchored .ah-codex-activity{flex:1 0 100%;min-width:0;max-height:30vh;padding:0;font-size:12px}
 .ah-picker.is-anchored .ah-codex-activity>summary{color:var(--ah-muted);width:fit-content}
 .ah-picker.is-anchored .ah-picker-body{grid-template-columns:clamp(112px,32%,184px) minmax(0,1fr);gap:0;border-top:1px solid var(--ah-line)}
 .ah-picker.is-anchored .ah-picker-side{position:relative;gap:6px;padding:8px 8px 12px;background:var(--ah-picker-well);border-inline-end:1px solid var(--ah-line)}
@@ -1699,6 +1704,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       flow: icon(h('path', { d: 'M2 2.5h4v3.8H2zM10 9.7h4v3.8h-4zM4 6.5v3a2 2 0 0 0 2 2h3' })),
       editPrompt: icon(h('path', { d: 'm4 10 7-7 2 2-7 7-3 1zM9.5 4.5l2 2' })),
       sideChat: icon(h('path', { d: 'M2 3.5h9v6H6l-2.6 2V9.5H2zM13 6.5h1v6h-1.5V14l-2-1.5H8' })),
+      fork: icon([h('path', { key: 'stem', d: 'M4 5v6.5m0-2h3.5A3.5 3.5 0 0 0 11 6V5' }),
+        h('circle', { key: 'main', cx: 4, cy: 3.5, r: 1.5 }), h('circle', { key: 'end', cx: 4, cy: 13, r: 1.5 }),
+        h('circle', { key: 'child', cx: 11, cy: 3.5, r: 1.5 })]),
       board: icon([h('rect', { x: 2.4, y: 3, width: 11.2, height: 10, rx: 1.6, key: 'r' }), h('path', { d: 'M6.2 3v10M9.8 3v10', key: 'p' })]),
       folder: icon(h('path', { d: 'M2.5 5A1.5 1.5 0 0 1 4 3.5h2.5L8 5h4a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5z' })),
       down: icon(h('path', { d: 'm4.5 6.5 3.5 3 3.5-3' })),
@@ -5582,10 +5590,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [budget, setBudget] = useState('');
       const goalDraftDirty = useRef(false);
       const budgetField = useRef(null);
-      const [working, setWorking] = useState(false);
+      const actionRequest = useRef(null);
+      const [pendingAction, setPendingAction] = useState(null);
       const [notice, setNotice] = useState('');
       const [error, setError] = useState('');
       const endpoint = `/codex-task-state?sessionId=${encodeURIComponent(sessionId)}`;
+      const working = pendingAction !== null;
+      const running = sessionRunning ?? (state?.running === true);
+      const canFork = state?.forkAvailable === true && !running && typeof hostServices.openSession === 'function';
+      useEffect(() => () => {
+        actionRequest.current?.abort();
+        actionRequest.current = null;
+      }, [sessionId]);
       useEffect(() => {
         if (working) return undefined;
         let live = true;
@@ -5624,17 +5640,29 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         return () => { live = false; clearTimeout(timer); };
       }, [endpoint, selected, sessionRunning]);
       const action = async (name) => {
+        if (actionRequest.current || (name === 'fork' && !canFork)) return;
         if (name === 'set' && !budgetField.current?.reportValidity()) return;
-        setWorking(true);
+        const request = new AbortController();
+        actionRequest.current = request;
+        setPendingAction(name);
         setError('');
         setNotice('');
         try {
+          if (name === 'fork') {
+            const answer = await api('/codex-fork', { method: 'POST', body: { sessionId }, signal: request.signal });
+            if (request.signal.aborted) return;
+            const childId = answer?.sessionId;
+            if (typeof childId !== 'string' || !childId || childId === sessionId) throw new Error('没有收到新会话的标识。');
+            await hostServices.openSession(childId);
+            return;
+          }
           const route = ['compact', 'review'].includes(name) ? '/codex-command' : '/codex-goal';
-          const answer = await api(route, { method: 'PUT', body: {
+          const answer = await api(route, { method: 'PUT', signal: request.signal, body: {
             sessionId, action: name === 'refresh' ? 'get' : name,
             ...(name === 'set' ? { objective, tokenBudget: budget === '' ? null : Number(budget) } : {}),
             ...(name === 'review' && reviewInstructions.trim() ? { instructions: reviewInstructions.trim() } : {}),
           } });
+          if (request.signal.aborted) return;
           if (answer?.queued) setNotice('已发送到当前对话。');
           if (name === 'review') setReviewInstructions('');
           if (name === 'set' || name === 'clear') {
@@ -5644,11 +5672,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               setBudget(answer.goal?.tokenBudget == null ? '' : String(answer.goal.tokenBudget));
             }
           }
-          setState(await api(endpoint));
+          const refreshed = await api(endpoint, { signal: request.signal });
+          if (!request.signal.aborted) setState(refreshed);
         } catch (failure) {
-          setError(messageOf(failure));
+          if (!request.signal.aborted) setError(messageOf(failure));
         } finally {
-          setWorking(false);
+          if (actionRequest.current === request) {
+            actionRequest.current = null;
+            setPendingAction(null);
+          }
         }
       };
       const control = (name, label, disabled) => h('button', {
@@ -5663,7 +5695,6 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setObjective(savedObjective);
         setBudget(savedBudget);
       }, [savedObjective, savedBudget]);
-      const running = sessionRunning ?? (state?.running === true);
       const statusLabel = (status) => ({
         running: '运行中', waiting: '等待中', completed: '已完成', failed: '失败', stopped: '已停止',
       }[status] ?? status);
@@ -5716,35 +5747,41 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         onToggle: (event) => setExpanded(event.currentTarget.open),
       },
         h('summary', { 'data-ah-task-setting': '' }, 'Codex 命令、目标与子线程'),
-        h('div', { className: 'ah-provider-actions' },
-          control('compact', '压缩上下文', running),
-          control('review', reviewInstructions.trim() ? '按说明审查' : '审查未提交改动', running)),
-        h('textarea', {
-          className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': '审查说明（可选）',
-          placeholder: '审查说明（可选）', value: reviewInstructions, rows: 2, disabled: working || running,
-          onChange: (event) => setReviewInstructions(event.target.value),
-        }),
-        goal ? h('div', null,
-          h('strong', null, goal.objective),
-          h('p', { role: 'status' }, goalSummary(goal)))
-          : h('span', null, '当前没有目标'),
-        h('textarea', {
-          className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Codex 目标', rows: 3, maxLength: 16384,
-          placeholder: '输入目标', value: objective, disabled: working,
-          onChange: (event) => { goalDraftDirty.current = true; setObjective(event.target.value); },
-        }),
-        h('input', {
-          className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Token 预算（可选）',
-          ref: budgetField, type: 'number', min: 1, step: 1, max: Number.MAX_SAFE_INTEGER, inputMode: 'numeric',
-          placeholder: 'Token 预算（可选）', value: budget, disabled: working,
-          onChange: (event) => { goalDraftDirty.current = true; setBudget(event.target.value); },
-        }),
-        h('div', { className: 'ah-provider-actions' },
-          control('set', goal ? '保存目标' : '开始目标', !state || !objective.trim()),
-          control('pause', '暂停目标', goal?.status !== 'active'),
-          control('resume', '继续目标', state?.pauseSettling || !['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(goal?.status)),
-          control('clear', '清除目标', !goal),
-          control('refresh', '刷新状态', false)),
+        h('div', { className: 'ah-codex-options' },
+          h('div', { className: 'ah-provider-actions' },
+            control('compact', '压缩上下文', running),
+            control('review', reviewInstructions.trim() ? '按说明审查' : '审查未提交改动', running),
+            h('button', { type: 'button', className: 'ah-btn', 'data-ah-task-setting': '',
+              disabled: working || !canFork, 'aria-busy': pendingAction === 'fork', onClick: () => void action('fork'),
+            }, icons.fork, pendingAction === 'fork' ? '正在派生…' : '派生 Codex 会话')),
+          h('textarea', {
+            className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': '审查说明（可选）',
+            placeholder: '审查说明（可选）', value: reviewInstructions, rows: 2, disabled: working || running,
+            onChange: (event) => setReviewInstructions(event.target.value),
+          }),
+          h('div', { className: 'ah-codex-goal-form' },
+            goal ? h('div', null,
+              h('strong', null, goal.objective),
+              h('p', { role: 'status' }, goalSummary(goal)))
+              : h('span', null, '当前没有目标'),
+            h('div', { className: 'ah-codex-goal-fields' },
+              h('textarea', {
+                className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Codex 目标', rows: 2, maxLength: 16384,
+                placeholder: '输入目标', value: objective, disabled: working,
+                onChange: (event) => { goalDraftDirty.current = true; setObjective(event.target.value); },
+              }),
+              h('input', {
+                className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Token 预算（可选）',
+                ref: budgetField, type: 'number', min: 1, step: 1, max: Number.MAX_SAFE_INTEGER, inputMode: 'numeric',
+                placeholder: 'Token 预算（可选）', value: budget, disabled: working,
+                onChange: (event) => { goalDraftDirty.current = true; setBudget(event.target.value); },
+              })),
+            h('div', { className: 'ah-provider-actions' },
+              control('set', goal ? '保存目标' : '开始目标', !state || !objective.trim()),
+              control('pause', '暂停目标', goal?.status !== 'active'),
+              control('resume', '继续目标', state?.pauseSettling || !['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(goal?.status)),
+              control('clear', '清除目标', !goal),
+              control('refresh', '刷新状态', false)))),
         notice ? h('p', { role: 'status' }, notice) : null,
         errorBox(error),
         state?.childThreads?.length ? h('ul', { className: 'ah-codex-child-list', 'aria-label': '子线程' },

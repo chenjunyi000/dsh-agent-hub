@@ -1281,7 +1281,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { SessionExportAction, SessionImportAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { SessionExportAction, SessionImportAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -1389,6 +1389,7 @@ function hookRuntime() {
   // Effects of components reached later through the tree are kept for
   // `flushEffects()`; nothing runs them until a test asks.
   let childEffects = [];
+  const unmountEffects = [];
   // One hook slot list per component, so `useRef` keeps the same object across renders.
   const slotAt = (owner, index, make) => {
     if (!slots.has(owner)) slots.set(owner, []);
@@ -1428,9 +1429,19 @@ function hookRuntime() {
       const pending = mountEffects;
       mountEffects = null;
       for (const effect of pending) {
-        try { effect(); } catch { /* a failed effect must not break the mount */ }
+        try {
+          const cleanup = effect();
+          if (typeof cleanup === 'function') unmountEffects.push(cleanup);
+        } catch { /* a failed effect must not break the mount */ }
       }
       return tree;
+    },
+    unmount() {
+      rootComponent = null;
+      for (const cleanup of unmountEffects.splice(0)) cleanup();
+      slots.clear();
+      childEffects = [];
+      tree = null;
     },
     /** Run the root again, as a store notification would make React do. */
     rerender: render,
@@ -1454,6 +1465,77 @@ async function flushAsync() {
   await new Promise((resolve) => setImmediate(resolve));
   for (let index = 0; index < 8; index += 1) await Promise.resolve();
 }
+
+test('the Codex activity forks an idle native conversation once and opens the new host session', async () => {
+  const runtime = hookRuntime();
+  const firstFork = Promise.withResolvers();
+  const opened = [];
+  let attempts = 0;
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (url.endsWith('/codex-fork')) {
+      assert.equal(init.method, 'POST');
+      assert.deepEqual(JSON.parse(init.body), { sessionId: 'source / 1' });
+      if (++attempts === 1) return firstFork.promise;
+      return JSON.stringify({ ok: true, sessionId: 'new-codex-session' });
+    }
+    assert.match(url, /\/codex-task-state\?sessionId=source%20%2F%201$/);
+    return JSON.stringify({ ok: true, running: false, forkAvailable: true });
+  } });
+  probe.hostServices.openSession = async (id) => { opened.push(id); };
+  runtime.mount(probe.CodexTaskActivity, { sessionId: 'source / 1', sessionRunning: false });
+  const snapshot = () => walkTree(runtime.tree, runtime.run);
+  const button = (label) => snapshot().nodes.find((node) => node[0] === 'button' && textOfNode(node, runtime.run) === label);
+  assert.equal(button('派生 Codex 会话')[1].disabled, true);
+  await flushAsync();
+  const ready = button('派生 Codex 会话');
+  assert.equal(ready[1].disabled, false);
+  assert.ok(walkTree(ready, runtime.run).nodes.some(([tag, props]) => tag === 'svg' && props['aria-hidden'] === 'true'));
+  ready[1].onClick();
+  ready[1].onClick();
+  assert.equal(attempts, 1);
+  assert.equal(button('正在派生…')[1].disabled, true);
+  assert.equal(button('正在派生…')[1]['aria-busy'], true);
+  firstFork.resolve(JSON.stringify({ ok: false, error: { message: '请等当前会话结束后再派生。' } }));
+  await flushAsync();
+  assert.match(snapshot().texts.join(' '), /请等当前会话结束后再派生/);
+  assert.deepEqual(opened, []);
+  button('派生 Codex 会话')[1].onClick();
+  await flushAsync();
+  assert.deepEqual(opened, ['new-codex-session']);
+  assert.equal(calls.filter(({ init }) => init.method === 'POST').length, 2);
+});
+
+test('Codex native fork checks current readiness and ignores a response after leaving the panel', async () => {
+  for (const { forkAvailable, sessionRunning } of [
+    { forkAvailable: false, sessionRunning: false }, { forkAvailable: true, sessionRunning: true },
+    { forkAvailable: true, sessionRunning: false },
+  ]) {
+    const runtime = hookRuntime();
+    const response = Promise.withResolvers();
+    const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+      return url.endsWith('/codex-fork') ? response.promise : JSON.stringify({ ok: true, forkAvailable });
+    } });
+    const opened = [];
+    probe.hostServices.openSession = async (id) => { opened.push(id); };
+    runtime.mount(probe.CodexTaskActivity, { sessionId: 'main', sessionRunning });
+    await flushAsync();
+    const button = walkTree(runtime.tree, runtime.run).nodes.find((node) => node[0] === 'button'
+      && textOfNode(node, runtime.run) === '派生 Codex 会话')[1];
+    assert.equal(button.disabled, !forkAvailable || sessionRunning);
+    button.onClick();
+    const post = calls.find(({ init }) => init.method === 'POST');
+    if (button.disabled) {
+      assert.equal(post, undefined);
+      continue;
+    }
+    assert.ok(post);
+    runtime.unmount();
+    assert.equal(post.init.signal.aborted, true);
+    response.resolve(JSON.stringify({ ok: true, sessionId: 'background-child' }));
+    await flushAsync();
+    assert.deepEqual(opened, []);
+  }
+});
 
 test('the session limit dock reflects reset, team, and session state and submits one recovery action', async () => {
   const base = { id: 'fault-1', harness: 'codex', limitedAt: Date.now(), limitedUntil: Date.now() + 60000,

@@ -1027,6 +1027,23 @@ test('the model route addresses candidate Pi catalogs and dispatches model and c
   assert.equal((await handler(request('GET', '/models/session/selection', {}, new URLSearchParams({ sessionId: 'task' })))).status, 405);
 });
 
+test('the Codex fork route delegates only valid writes and returns the host child identity', async () => {
+  const { store, detector, runner } = fixture();
+  const calls = [];
+  const handler = createRouteHandler({ store, detector, runner, engine: { async forkCodex(id) {
+    calls.push(id);
+    if (id === 'busy') throw Object.assign(new Error('Wait for the current turn.'), { code: 'AGENT_HUB_CONFLICT' });
+    return { sessionId: 'child-session' };
+  } } });
+  const query = new URLSearchParams({ sessionId: 'source' });
+  assert.equal((await handler(request('GET', '/codex-fork', {}, query))).status, 405);
+  assert.equal((await handler(request('POST', '/codex-fork', { sessionId: [] }))).status, 400);
+  assert.deepEqual((await handler(request('POST', '/codex-fork', { sessionId: 'source' }))).body,
+    { ok: true, sessionId: 'child-session' });
+  assert.equal((await handler(request('POST', '/codex-fork', { sessionId: 'busy' }))).status, 409);
+  assert.deepEqual(calls, ['source', 'busy']);
+});
+
 test('Codex task settings serialize acknowledgements per session and reject stale saves after context changes', async () => {
   const { store, detector, runner } = fixture();
   const epochs = new Map();

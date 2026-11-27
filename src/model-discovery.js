@@ -48,7 +48,7 @@ import { CATALOG, getAgent } from './catalog.js';
 import { mapLimit, launchEnv, launchFailure, resolveCommandPath, toSpawnTarget } from './detect.js';
 import { widenPath } from './launch.js';
 import { childEnvValue, mergeChildEnv, removeChildEnv } from './child-env.js';
-import { ACP_LAUNCH, acpDiscoveryEnvironment } from './acp-harnesses.js';
+import { ACP_LAUNCH, acpDiscoveryEnvironment, externalPath } from './acp-harnesses.js';
 import { normalizeHarnessEffort } from './adapters.js';
 import { MUSE_CLIENT_INFO, museCommandId } from './muse-driver.js';
 import { codexFastTier, readGoalState } from './codex-appserver-driver.js';
@@ -73,6 +73,7 @@ const MAX_DESCRIPTION_CHARS = 1000;
 
 const CLAUDE_TIMEOUT_MS = 15_000;
 const CODEX_TIMEOUT_MS = 8_000;
+const CODEX_THREAD_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const KIMI_TIMEOUT_MS = 8_000;
 const PI_TIMEOUT_MS = 15_000;
 const MUSE_TIMEOUT_MS = 20_000;
@@ -404,7 +405,12 @@ async function runCliExchange(spawnProcess, command, args, {
   maxBytes = MAX_LIVE_BYTES,
   maxFrame = MAX_LIVE_FRAME,
   spawnOptions,
+  signal,
+  canCancel,
+  expectedReply = 'a catalog',
 }) {
+  const cancelled = { error: `${label} was cancelled` };
+  if (signal?.aborted) return cancelled;
   let child;
   try {
     child = await spawnProcess(command, args, spawnOptions);
@@ -417,6 +423,7 @@ async function runCliExchange(spawnProcess, command, args, {
     let settled = false;
     let total = 0;
     let buffer = '';
+    let savedResult;
     const decoder = new StringDecoder('utf8');
     /** Set when the exchange is over and only the process is given a moment to leave. */
     let lingering = null;
@@ -425,8 +432,12 @@ async function runCliExchange(spawnProcess, command, args, {
       settled = true;
       clearTimeout(timer);
       clearTimeout(lingerTimer);
+      signal?.removeEventListener('abort', abort);
       try { child.kill?.(); } catch { /* already gone */ }
-      resolve(result);
+      resolve(result?.error && savedResult ? savedResult : result);
+    };
+    const abort = () => {
+      if (canCancel?.() !== false) finish(cancelled);
     };
     let timer = setTimeout(() => finish({ error: `${label} timed out` }), timeoutMs);
     timer.unref?.();
@@ -436,10 +447,17 @@ async function runCliExchange(spawnProcess, command, args, {
     child.stdin?.on?.('error', () => finish({ error: `${label} stopped reading its input` }));
     // A process that leaves on its own ended the exchange, unless it had already ended well.
     child.on?.('exit', () => finish(lingering === null
-      ? { error: `${label} exited before returning a catalog` }
+      ? { error: `${label} exited before returning ${expectedReply}` }
       : lingering.result));
 
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) {
+      abort();
+      if (settled) return;
+    }
+
     const handle = {
+      keepResult(result) { savedResult = result; },
       onDeadline(ms, callback) {
         clearTimeout(timer);
         timer = setTimeout(() => {
@@ -1554,37 +1572,47 @@ export function createModelDiscovery(options = {}) {
     return { models };
   }
 
-  function exchangeCodex(request, onReply, { command = 'codex', args = [], cwd, env } = {}) {
+  function exchangeCodex(request, onReply, { command = 'codex', args = [], cwd, env, control } = {}) {
     const readGoal = request.method === 'thread/goal/get';
     const readSkills = request.method === 'skills/list';
-    const label = readGoal ? 'Codex goal refresh' : readSkills ? 'Codex skill discovery' : 'Codex model discovery';
-    return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(readGoal ? ['--enable', 'goals'] : [])], {
+    const label = control?.label ?? (readGoal ? 'Codex goal refresh' : readSkills ? 'Codex skill discovery' : 'Codex model discovery');
+    let requested = false;
+    return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(readGoal || control?.onNextReply ? ['--enable', 'goals'] : [])], {
       label,
       timeoutMs: CODEX_TIMEOUT_MS,
+      ...(control ? { signal: control.signal, canCancel: () => !requested, expectedReply: 'a response' } : {}),
       ...(readSkills ? { maxBytes: LARGE_CATALOG_BYTES } : {}),
       ...(cwd || env ? { spawnOptions: { cwd, env } } : {}),
       start: (handle) => {
-        handle.write(`${JSON.stringify({
+        handle.write(jsonLine({
           id: 1,
           method: 'initialize',
-          params: { clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.1.0' } },
-        })}
-`);
+          params: {
+            clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.1.0' },
+            ...(control ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
+          },
+        }));
       },
       onFrame: (frame, handle) => {
         if (!frame || typeof frame !== 'object') return undefined;
         if (frame.id === 1 && frame.method === undefined) {
+          if (requested) return undefined;
+          if (control && (frame.error || !frame.result || typeof frame.result !== 'object' || Array.isArray(frame.result))) {
+            return { error: `${label} could not initialize` };
+          }
           if (frame.error) return { error: readGoal ? 'Codex refused the goal refresh' : readSkills ? 'Codex refused skill discovery' : 'Codex refused model discovery' };
-          handle.write(`${JSON.stringify({ method: 'initialized', params: {} })}
-`);
-          handle.write(`${JSON.stringify({ id: 2, ...request })}
-`);
+          if (!handle.write(jsonLine({ method: 'initialized', params: {} })) || control?.signal?.aborted) return undefined;
+          // Once a native mutation was sent, return its bounded reply even if the UI closed.
+          requested = true;
+          handle.write(jsonLine({ id: 2, ...request }));
           return undefined;
         }
-        if (frame.id === 2 && frame.method === undefined) {
+        if (requested && frame.id === 2 && frame.method === undefined) {
+          if (frame.error && control) return { error: `${label} was rejected` };
           if (frame.error) return { error: readGoal ? 'Codex could not read the saved goal' : readSkills ? 'Codex could not list its skills' : 'Codex could not list its models' };
           return onReply(frame.result, handle);
         }
+        if (requested && frame.id === 3 && frame.method === undefined) return control?.onNextReply?.(frame);
         return undefined;
       },
     });
@@ -1663,6 +1691,55 @@ export function createModelDiscovery(options = {}) {
     ));
     return exchange.error ? { ok: false, error: exchange.error } : { ok: true, goal: exchange.goal };
   }
+
+  async function mutateSavedCodexThread(threadId, { cwd, connection, signal } = {}, fork) {
+    if (typeof threadId !== 'string' || !CODEX_THREAD_ID.test(threadId)) {
+      return { ok: false, error: 'Invalid Codex thread identifier.' };
+    }
+    if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.includes('\0') || Buffer.byteLength(cwd) > 4096) {
+      return { ok: false, error: 'Invalid Codex project directory.' };
+    }
+    cwd = externalPath(cwd);
+    const executable = connection?.executable ?? pathOfProbe('codex') ?? 'codex';
+    const request = fork
+      ? { method: 'thread/fork', params: { threadId, cwd, excludeTurns: true, deferGoalContinuation: true } }
+      : { method: 'thread/archive', params: { threadId } };
+    let forked;
+    const onNextReply = fork ? frame => {
+      if (!forked) return undefined;
+      try {
+        const goal = readGoalState(frame.result?.goal, forked.threadId);
+        return goal ? { ...forked, goal } : forked;
+      } catch { return forked; }
+    } : undefined;
+    const result = await probing.run({ harness: 'codex', executable }, () => exchangeCodex(request, (reply, handle) => {
+      if (forked) return undefined;
+      if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return { error: 'Codex returned an invalid thread response.' };
+      if (!fork) return {};
+      const childId = reply.thread?.id;
+      if (typeof childId !== 'string' || !CODEX_THREAD_ID.test(childId) || childId.toLowerCase() === threadId.toLowerCase()) {
+        return { error: 'Codex returned an invalid forked thread identifier.' };
+      }
+      const model = typeof reply.model === 'string' && Buffer.byteLength(reply.model) <= 160 && !/\p{Cc}/u.test(reply.model)
+        ? validModelId(reply.model) : '';
+      const reasoningEffort = normalizeHarnessEffort('codex', reply.reasoningEffort);
+      forked = { threadId: childId, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) };
+      // The metadata read is optional. Retain the new ID on failure so the Host can attach or clean up the fork.
+      handle.keepResult(forked);
+      handle.onDeadline(1_500, () => forked);
+      handle.write(jsonLine({ id: 3, method: 'thread/goal/get', params: { threadId: childId } }));
+      return undefined;
+    }, {
+      command: executable, args: connection?.args, cwd, env: connection?.env,
+      control: { label: fork ? 'Codex thread fork' : 'Codex thread archive', signal, onNextReply },
+    }));
+    return result.error ? { ok: false, error: result.error } : { ok: true, ...result };
+  }
+
+  /** `command_operations.rs::fork_thread`: copy native state without starting an inherited goal. */
+  const forkSavedCodexThread = (threadId, options) => mutateSavedCodexThread(threadId, options, true);
+  /** Cleanup for a newly forked native thread the Host could not attach. */
+  const archiveForkedCodexThread = (threadId, options) => mutateSavedCodexThread(threadId, options, false);
 
   /* ------------------------------------------- plain-stdout / JSON probes */
 
@@ -2654,5 +2731,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexSkills, readSavedCodexGoal, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexSkills, readSavedCodexGoal, forkSavedCodexThread, archiveForkedCodexThread, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
 }
