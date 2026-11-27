@@ -1282,7 +1282,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -4580,7 +4580,12 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.ok(seat, 'the model seat is registered');
   assert.equal(seat.options.priority, -10);
   assert.equal(seat.component, taken.probe.ComposerModelSeat);
-  assert.deepEqual(plain(taken.scopes), [['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['sidebarRight'], ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
+  assert.deepEqual(plain(taken.scopes), [
+    ['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['sidebarRight'],
+    ['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
+    ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'],
+    ['slots', 'modelDirectories', 'sessions', 'remote.session'],
+  ]);
   assert.equal(taken.probe.seatStore.getSnapshot(), true, 'the team control yields');
   // Its injected face fails soft for a session that resolves nothing.
   assert.equal(seat.options.inject('s1').available, false);
@@ -6989,6 +6994,32 @@ test('usage cost trend preserves price coverage and stacks frameworks in day and
   assert.equal(yearly.at(-1).end, today);
   assert.deepEqual([yearly.at(-1).estimatedUsd, yearly.at(-1).pricedRequests, yearly.at(-1).reportedTurns], [1.5, 4, 7]);
   assert.equal(probe.activityCostTrend(rows, '2026-11-31', 7).length, 0);
+});
+
+test('session comparison restores a bounded selection and mirrors only visible message text', () => {
+  const { probe, storage } = probeClient(fakeReact());
+  const storageKey = 'agent-hub.session-comparison.v1';
+  storage.set(storageKey, JSON.stringify(['first', {}, 'second', 'first', 'third', 'fourth', 'fifth', 'sixth', 'seventh']));
+  const selection = probe.createComparisonSelection();
+  assert.deepEqual(plain(selection.getSnapshot()), ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']);
+  const order = ['system', 'hidden', 'user', 'approval', 'steering', 'assistant'];
+  const input = text => ({ content: [{ type: 'text', text }] });
+  const byKey = {
+    system: { kind: 'system-prompt', visibility: 'visible', data: input('system content') },
+    hidden: { kind: 'user', visibility: 'hidden', data: input('hidden content') },
+    user: { kind: 'user', visibility: 'visible', data: input('shown input') },
+    approval: { kind: 'tool', visibility: 'visible', data: input('tool arguments') },
+    steering: { kind: 'steering', visibility: 'visible', data: input('shown follow-up') },
+    assistant: { kind: 'assistant-step', visibility: 'visible', data: { blocks: [
+      { kind: 'reasoning', text: 'private reasoning' }, { kind: 'text', text: 'shown reply' },
+      { kind: 'tool-call', name: 'tool', argsRaw: 'private tool input' },
+    ] } },
+  };
+  assert.deepEqual(plain(probe.comparisonMessages({ order, nodes: { get: key => byKey[key] } })), [
+    { key: 'user', human: true, text: 'shown input' },
+    { key: 'steering', human: true, text: 'shown follow-up' },
+    { key: 'assistant', human: false, text: 'shown reply' },
+  ]);
 });
 
 test('active sessions group native interactions and navigate without querying the plugin', () => {

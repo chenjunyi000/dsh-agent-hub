@@ -671,6 +671,27 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-skill-inventory-error>.ah-error{flex:1 1 180px;margin:0}
 .ah-skill-inventory :focus-visible,.ah-skill-inventory-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
 @media(prefers-reduced-transparency:reduce){.ah-skill-inventory.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-compare-menu.ah-root{display:flex;align-items:center;gap:9px;padding:7px 10px;width:100%;border:0;border-radius:8px;background:transparent;text-align:start;color:var(--ah-text);cursor:pointer;font-size:13px}
+.ah-compare-menu:hover,.ah-compare-menu:focus-visible{background:var(--ah-hover)}
+.ah-compare-menu[aria-disabled=true]{color:var(--ah-muted);cursor:default}
+.ah-compare-menu svg,.ah-compare svg{flex:none;width:16px;height:16px}
+.ah-compare.ah-root{height:100%;min-height:0;overflow:auto;padding:14px;container-type:inline-size;background:radial-gradient(ellipse at 13% 0%,var(--ah-accent-soft),transparent 60%),var(--ah-page)}
+.ah-compare-grid{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;gap:10px}
+@container (min-width:720px){.ah-compare-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.ah-compare-card{min-width:0;overflow:hidden;border:1px solid var(--ah-line-2);border-radius:16px;background:var(--ah-glass);backdrop-filter:blur(24px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-card)}
+.ah-compare-card>header{display:flex;align-items:center;gap:8px;min-height:44px;padding:6px 8px 6px 13px;border-bottom:1px solid var(--ah-line)}
+.ah-compare-title{display:flex;align-items:center;flex:1;min-width:0;gap:7px;border:0;background:transparent;color:inherit;padding:4px 2px;text-align:start;cursor:pointer}
+.ah-compare-title strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:650}
+.ah-compare-title:hover strong{color:var(--ah-accent)}
+.ah-compare-title svg{color:var(--ah-info)}
+.ah-compare-running{font-size:11px;color:var(--ah-info);white-space:nowrap}
+.ah-compare-content{max-height:clamp(170px,42dvh,560px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.ah-compare-turns{margin:0;padding:10px 13px;list-style:none}
+.ah-compare-turns>li+li{padding-top:10px;margin-top:10px;border-top:1px solid var(--ah-line)}
+.ah-compare-turns p{margin:0;color:var(--ah-text);font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-compare-turns .ah-compare-human{padding:7px 9px;border-radius:9px;background:var(--ah-accent-soft)}
+.ah-compare-empty{padding:10px 13px;margin:0;font-size:13px;color:var(--ah-muted)}
+@media(prefers-reduced-transparency:reduce){.ah-compare-card{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-active-sessions.ah-root{position:fixed;inset:auto auto 10px 77px;pointer-events:auto;-webkit-app-region:no-drag}
 [data-sidebar-collapsed=true] .ah-active-sessions.ah-root{left:14px}
 .ah-active-sessions-trigger{display:flex;align-items:center;justify-content:center;gap:7px;min-width:36px;height:36px;padding:0 10px;border:1px solid var(--ah-line-2);border-radius:999px;background:var(--ah-glass);color:var(--ah-muted);backdrop-filter:blur(18px) saturate(150%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .26),var(--ah-shadow-raised);cursor:pointer}
@@ -1829,6 +1850,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       terminal: icon([h('rect', { key: 'frame', x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
         h('path', { key: 'prompt', d: 'm4.5 6 2 2-2 2M8.5 10h3' })]),
       skillInventory: icon(h('path', { d: 'M2.5 3h4.2L8 4.2 9.3 3h4.2v9.2H9.8L8 13.5l-1.8-1.3H2.5zM8 4.4v8.8M4.4 6.1h1.7m-1.7 2.6h1.7m3.8-2.6h1.7m-1.7 2.6h1.7' })),
+      compare: icon(h('path', { d: 'M3.25 3.25h9.5a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1v-7.5a1 1 0 0 1 1-1zM8 3.5v9M4.25 6h1.5m-1.5 2.5h1.5M10.25 6h1.5m-1.5 2.5h1.5' })),
       external: icon(h('path', { d: 'M8.5 3H13v4.5M13 3 7 9M6.5 4H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V9.5' })),
       alert: icon([h('path', { d: 'M8 2.5l6 10.5H2L8 2.5z', key: 'a' }), h('path', { d: 'M8 6v3.2M8 11.4v.1', key: 'b' })]),
       team: icon([h('circle', { cx: 6, cy: 5.2, r: 2.1, key: 'a' }), h('path', { d: 'M2.4 13.2c0-2 1.7-3.3 3.6-3.3s3.6 1.3 3.6 3.3', key: 'b' }), h('path', { d: 'M10.5 4.7a1.8 1.8 0 0 1 0 3.5M11.6 10.4c1.3.4 2.2 1.4 2.2 2.8', key: 'c' })]),
@@ -12797,6 +12819,221 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               button('取消', () => { setDraft(null); setError(''); }), button('保存流程', save)))) : null);
     }
 
+    const COMPARISON_KIND = 'agent-hub-session-comparison';
+    const COMPARISON_TITLE = '会话对照';
+    const COMPARISON_STORAGE = 'agent-hub.session-comparison.v1';
+    const MAX_COMPARED_SESSIONS = 6;
+
+    function createComparisonSelection() {
+      const subscribers = new Set();
+      let ids = [];
+      try {
+        const saved = JSON.parse(window.localStorage?.getItem(COMPARISON_STORAGE) ?? '[]');
+        if (Array.isArray(saved)) ids = [...new Set(saved.filter(id => typeof id === 'string'
+          && /^[A-Za-z0-9_:-]{1,160}$/.test(id)))].slice(0, MAX_COMPARED_SESSIONS);
+      } catch { /* The comparison can work without persisted state. */ }
+      return {
+        subscribe(listener) {
+          subscribers.add(listener);
+          return () => subscribers.delete(listener);
+        },
+        getSnapshot: () => ids,
+        set(next) {
+          ids = next;
+          try { window.localStorage?.setItem(COMPARISON_STORAGE, JSON.stringify(ids)); }
+          catch { /* Keep the in-memory selection. */ }
+          for (const listener of subscribers) listener();
+        },
+      };
+    }
+
+    function ComparisonMenuItem({ sessionId, selection, sessionList, workspaceList, addSession, useMenuOpenState }) {
+      const [, setMenuOpen] = useMenuOpenState();
+      const ids = useExternalStore(selection.subscribe, selection.getSnapshot);
+      const sessions = useExternalStore(sessionList.subscribe, sessionList.getSnapshot);
+      const workspaces = useExternalStore(workspaceList.subscribe, workspaceList.getSnapshot);
+      const visible = comparedSessionIds(ids, sessions, workspaces);
+      const selected = ids.includes(sessionId);
+      const full = !selected && visible.length >= MAX_COMPARED_SESSIONS;
+      if (workspaces.archivedSessionIds.includes(sessionId) || !sessions.ids.includes(sessionId)) return null;
+      return h('button', {
+        type: 'button', role: 'menuitem', className: 'ah-root ah-compare-menu', 'aria-disabled': full || undefined,
+        onClick: () => {
+          if (full) return;
+          setMenuOpen(false);
+          addSession(sessionId);
+        },
+      }, icons.compare, selected ? '查看会话对照' : full ? '会话对照已满' : '加入会话对照');
+    }
+
+    function ComparisonTile({ session, watchSession, openSession, removeSession }) {
+      const [messages, setMessages] = useState(null);
+      const [failed, setFailed] = useState(false);
+      const scroll = useRef(null);
+      const follow = useRef(true);
+      const id = session.id;
+      const title = session.title?.trim() || session.displayTitle || '未命名会话';
+      useEffect(() => watchSession(id, setMessages, () => setFailed(true)), [id, watchSession]);
+      useEffect(() => {
+        if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+      }, [messages]);
+      return h('article', { className: 'ah-compare-card', 'aria-label': title, 'data-session-id': id },
+        h('header', null,
+          h('button', { type: 'button', className: 'ah-compare-title', title: `打开会话 ${title}`,
+            'aria-label': `打开会话 ${title}`, onClick: () => openSession(id) }, icons.sideChat, h('strong', null, title)),
+          session.running ? h('span', { className: 'ah-compare-running' }, '运行中') : null,
+          h('button', { type: 'button', className: 'ah-icon-btn', title: '移出对照', 'aria-label': `移出对照 ${title}`,
+            onClick: () => removeSession(id) }, icons.close)),
+        h('div', {
+          ref: scroll, className: 'ah-compare-content', tabIndex: messages?.length ? 0 : undefined,
+          onScroll: ({ currentTarget }) => {
+            follow.current = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 40;
+          },
+        }, messages?.length ? h('ol', { className: 'ah-compare-turns' }, messages.map(({ key, human, text }) =>
+          h('li', { key }, h('p', { className: human ? 'ah-compare-human' : undefined,
+            'aria-label': human ? '用户' : '智能体' }, text)))) :
+          h('p', { className: 'ah-compare-empty', role: 'status' },
+            failed ? '无法读取这条会话。' : messages ? '还没有可显示的消息。' : '正在读取会话…')));
+    }
+
+    function comparedSessionIds(ids, sessions, workspaces) {
+      const known = new Set(sessions.ids);
+      const archived = new Set(workspaces.archivedSessionIds);
+      return ids.filter(id => known.has(id) && !archived.has(id));
+    }
+
+    function SessionComparison({ currentSession, selection, sessionList, workspaceList, watchSession, openSession }) {
+      const ids = useExternalStore(selection.subscribe, selection.getSnapshot);
+      const sessions = useExternalStore(sessionList.subscribe, sessionList.getSnapshot);
+      const workspaces = useExternalStore(workspaceList.subscribe, workspaceList.getSnapshot);
+      const current = useExternalStore(currentSession.subscribe, currentSession.getSnapshot);
+      const rows = comparedSessionIds(ids, sessions, workspaces).filter(id => id !== current)
+        .slice(0, MAX_COMPARED_SESSIONS - 1).map(id => sessions.byId[id]);
+      function removeSession(id) {
+        const next = selection.getSnapshot().filter(candidate => candidate !== id);
+        selection.set(next.length === 1 && next[0] === current ? [] : next);
+      }
+      return h('section', { className: 'ah-root ah-compare', 'aria-label': COMPARISON_TITLE },
+        rows.length ? h('div', { className: 'ah-compare-grid' }, rows.map(session =>
+          h(ComparisonTile, { key: session.id, session, watchSession, openSession, removeSession }))) :
+          h('p', { className: 'ah-compare-empty' }, '在左侧会话菜单选择「加入会话对照」。'));
+    }
+
+    function comparisonMessages(view) {
+      const messages = [];
+      for (let i = view.order.length - 1; i >= 0 && messages.length < 32; i--) {
+        const key = view.order[i];
+        const node = view.nodes.get(key);
+        if (node?.visibility !== 'visible') continue;
+        const human = node.kind === 'user' || node.kind === 'steering';
+        if (!human && node.kind !== 'assistant-step') continue;
+        const blocks = human ? node.data.content : node.data.blocks;
+        let text = '';
+        for (const block of blocks) {
+          if ((human ? block.type : block.kind) !== 'text') continue;
+          text += `${text ? '\n' : ''}${block.text.slice(0, 12001 - text.length)}`;
+          if (text.length > 12000) break;
+        }
+        text = text.trim();
+        if (text) messages.push({ key, human, text: text.length > 12000 ? `${text.slice(0, 12000)}…` : text });
+      }
+      return messages.reverse();
+    }
+
+    function watchComparisonSession(scope, id, onMessages, onError) {
+      const lifetime = new AbortController();
+      let reference;
+      let unsubscribe;
+      let timer;
+      async function watch() {
+        try {
+          reference = scope.sessions.retain(id, { source: 'agentHubComparison', signal: lifetime.signal });
+          const binding = await reference.ready;
+          if (lifetime.signal.aborted) return;
+          const source = scope.uiConversation.binding(binding).target('chat');
+          const publish = () => {
+            timer = undefined;
+            const view = source.getSnapshot();
+            if (view) onMessages(comparisonMessages(view));
+          };
+          unsubscribe = source.subscribe(() => { timer ??= setTimeout(publish, 125); });
+          publish();
+        } catch {
+          if (!lifetime.signal.aborted) onError();
+        }
+      }
+      void watch();
+      return () => {
+        lifetime.abort();
+        clearTimeout(timer);
+        unsubscribe?.();
+        reference?.release();
+      };
+    }
+
+    function registerSessionComparison(ctx, scope) {
+      const { sidebarRight, sidebarRightTabs, sessions, uiWorkspace, workspaces } = scope;
+      if (!sidebarRight?.mounted || !sidebarRightTabs?.register || !sessions?.list
+        || !scope.uiConversation?.binding || !workspaces?.list) return;
+      const selection = createComparisonSelection();
+      const observe = store => ({
+        subscribe: listener => store.subscribe(listener),
+        getSnapshot: () => store.getSnapshot(),
+      });
+      const currentSession = observe(sidebarRight.mounted);
+      const sessionList = observe(sessions.list);
+      const workspaceList = observe(workspaces.list);
+      const show = () => sidebarRight.openTab(COMPARISON_KIND);
+      let pending;
+      let revealTimer;
+      let expiryTimer;
+      const unmount = currentSession.subscribe(() => {
+        if (!pending || currentSession.getSnapshot() !== pending) return;
+        const id = pending;
+        pending = null;
+        clearTimeout(expiryTimer);
+        // The right sidebar adopts the arriving store in the same React render.
+        revealTimer = setTimeout(() => { if (currentSession.getSnapshot() === id) show(); }, 0);
+      });
+      const openSession = id => {
+        clearTimeout(expiryTimer);
+        clearTimeout(revealTimer);
+        pending = id;
+        expiryTimer = setTimeout(() => { pending = null; }, 8000);
+        uiWorkspace.openSession(id);
+      };
+      const addSession = id => {
+        const listed = sessionList.getSnapshot();
+        const known = new Set(comparedSessionIds(listed.ids, listed, workspaceList.getSnapshot()));
+        const ids = selection.getSnapshot().filter(candidate => known.has(candidate));
+        const current = currentSession.getSnapshot();
+        if (ids.length === 0 && current && current !== id && known.has(current)) ids.push(current);
+        if (!ids.includes(id) && known.has(id) && ids.length < MAX_COMPARED_SESSIONS) ids.push(id);
+        selection.set(ids);
+        if (current) show();
+        else openSession(id);
+      };
+      scope.effect?.(() => () => {
+        unmount();
+        clearTimeout(expiryTimer);
+        clearTimeout(revealTimer);
+      }, 'dsh-agent-hub: comparison navigation');
+      scope.effect?.(() => sidebarRightTabs.register({
+        id: COMPARISON_KIND, kind: COMPARISON_KIND, title: () => COMPARISON_TITLE,
+        guide: [{ id: COMPARISON_KIND, order: 36, title: () => COMPARISON_TITLE,
+          description: () => '并排阅读多个会话', icon: () => icons.compare }],
+      }), 'dsh-agent-hub: comparison tab type');
+      const watchSession = (id, onTurns, onError) => watchComparisonSession(scope, id, onTurns, onError);
+      scope.effect?.(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+        name: 'sidebar.right.pane.tab', key: COMPARISON_KIND,
+        inject: () => ({ currentSession, selection, sessionList, workspaceList, watchSession, openSession }),
+      }, SessionComparison)), 'dsh-agent-hub: comparison tab');
+      scope.effect?.(() => ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register({
+        name: 'sidebar.workspaces.session.menu.item', id: COMPARISON_KIND, order: 350,
+        inject: () => ({ selection, sessionList, workspaceList, addSession }),
+      }, ComparisonMenuItem)), 'dsh-agent-hub: comparison session menu');
+    }
+
     const activeSessionGroups = [
       ['approval', '待审批', icons.alert],
       ['plan-review', '待审阅计划', icons.changes],
@@ -15067,6 +15304,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           scope.effect?.(() => dispose, 'dsh-agent-hub: project content search');
         } catch { /* A host without the Files toolbar still has normal conversation search. */ }
       });
+      ctx.inject?.(['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
+        scope => registerSessionComparison(ctx, scope));
       try {
         const dispose = ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
           name: 'sidebar.right.tab.files.actions', id: 'agent-hub-skill-inventory', order: 21,
