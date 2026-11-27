@@ -57,7 +57,7 @@ test('skill inventory reports project, user and current connection sources witho
       deepseek: { name: 'DeepSeek local', env: { DSH_HOME: path.join(root, 'named-dsh') } },
     })[harness],
   });
-  assert.deepEqual(result.harnesses.map(row => row.id), ['codex', 'claude', 'pi', 'deepseek']);
+  assert.deepEqual(result.harnesses.map(row => row.id), ['codex', 'claude', 'pi', 'deepseek', 'opencode', 'kimi', 'cline']);
   const byName = new Map(result.skills.map(row => [row.name, row.sources]));
   assert.deepEqual([...byName.keys()], [
     'codex-current', 'codex-user', 'dsh-private', 'dsh-project', 'my-claude', 'review', 'shared', 'user-dsh',
@@ -76,6 +76,48 @@ test('skill inventory reports project, user and current connection sources witho
   assert.equal(JSON.stringify(result).includes(home), false);
   assert.equal(JSON.stringify(result).includes('Unused body'), false);
   assert.equal(result.truncated, false);
+});
+
+test('skill inventory includes the OpenCode, Kimi and Cline roots from PandaCode', async t => {
+  const { root, write, scan } = await fixture(t);
+  await Promise.all([
+    write('project/.opencode/skills/opencode-project/SKILL.md'),
+    write('user/.config/opencode/skills/opencode-global/SKILL.md'),
+    write('opencode-config/skills/opencode-configured/SKILL.md'),
+    write('opencode-named/skills/opencode-named/SKILL.md'),
+    write('project/.kimi/skills/kimi-project/SKILL.md'),
+    write('user/.kimi-code/skills/kimi-code-user/SKILL.md'),
+    write('user/.kimi/skills/kimi-user/SKILL.md'),
+    write('project/.cline/skills/cline-project/SKILL.md'),
+    write('project/.clinerules/skills/cline-rules/SKILL.md'),
+    write('project/.claude/skills/cline-shared/SKILL.md'),
+    write('user/.cline/skills/cline-user/SKILL.md'),
+    write('other-project/.cline/skills/outside-project/SKILL.md'),
+  ]);
+  const result = await scan({
+    environmentFor: harness => harness === 'opencode' ? { OPENCODE_CONFIG_DIR: path.join(root, 'opencode-config') } : {},
+    connectionFor: harness => harness === 'opencode'
+      ? { name: 'OpenCode local', configDir: path.join(root, 'opencode-named') } : null,
+  });
+  const byName = new Map(result.skills.map(row => [row.name, row.sources]));
+  assert.deepEqual([...byName.keys()], [
+    'cline-project', 'cline-rules', 'cline-shared', 'cline-user', 'kimi-code-user', 'kimi-project', 'kimi-user',
+    'opencode-configured', 'opencode-global', 'opencode-named', 'opencode-project',
+  ]);
+  assert.deepEqual(byName.get('cline-shared'), [
+    { harness: 'claude', scope: 'project', location: '.claude/skills/cline-shared/SKILL.md' },
+    { harness: 'cline', scope: 'project', location: '.claude/skills/cline-shared/SKILL.md' },
+  ]);
+  assert.deepEqual(byName.get('cline-rules'), [
+    { harness: 'cline', scope: 'project', location: '.clinerules/skills/cline-rules/SKILL.md' },
+  ]);
+  assert.deepEqual(byName.get('kimi-code-user'), [
+    { harness: 'kimi', scope: 'user', location: '~/.kimi-code/skills/kimi-code-user/SKILL.md' },
+  ]);
+  assert.deepEqual(byName.get('opencode-named'), [
+    { harness: 'opencode', scope: 'user', location: 'OPENCODE_CONFIG_DIR/skills/opencode-named/SKILL.md', connection: 'OpenCode local' },
+  ]);
+  assert.equal(JSON.stringify(result).includes(root), false);
 });
 
 test('skill inventory only reports in-scope directories and rejects substituted metadata files', async t => {

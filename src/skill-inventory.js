@@ -12,6 +12,12 @@ const HARNESSES = [
   { id: 'pi', name: 'Pi', project: ['.pi/skills'], user: [['PI_CODING_AGENT_DIR', '.pi/agent/skills']] },
   { id: 'deepseek', name: 'DeepSeek', project: ['.dsh/skills', '.agents/skills'],
     user: [['DSH_HOME', '.dsh/skills'], ['DSH_AGENTS_HOME', '.agents/skills']] },
+  { id: 'opencode', name: 'OpenCode', project: ['.opencode/skills'],
+    user: [[null, '.config/opencode/skills'], ['OPENCODE_CONFIG_DIR']] },
+  { id: 'kimi', name: 'Kimi Code', project: ['.kimi/skills'],
+    user: [[null, '.kimi-code/skills'], [null, '.kimi/skills']] },
+  { id: 'cline', name: 'Cline', project: ['.cline/skills', '.clinerules/skills', '.claude/skills'],
+    user: [[null, '.cline/skills']] },
 ];
 const MAX_PROJECT_DEPTH = 32;
 const MAX_SKILL_DEPTH = 8;
@@ -57,9 +63,9 @@ async function projectAncestors(cwd, signal) {
 }
 
 function configurationRoot(env, key, fallback, home, cwd) {
-  const value = childEnvValue(env, key);
+  const value = key && childEnvValue(env, key);
   const configured = typeof value === 'string' ? value.trim() : '';
-  if (!configured) return { base: home, relative: fallback, location: `~/${fallback}` };
+  if (!configured) return fallback ? { base: home, relative: fallback, location: `~/${fallback}` } : null;
   if (configured.includes('\0')) return null;
   const expanded = configured.replace(/^~(?=$|[/\\])/, () => home);
   if (path.isAbsolute(expanded) && !localAbsolute(expanded)) return null;
@@ -68,9 +74,7 @@ function configurationRoot(env, key, fallback, home, cwd) {
 
 async function rootsFor(harness, ancestors, env, connection, cwd, home) {
   const project = ancestors.at(-1);
-  let directories = ancestors;
-  if (harness.id === 'deepseek') directories = [project];
-  if (harness.id === 'pi') directories = [cwd];
+  const directories = ['codex', 'claude'].includes(harness.id) ? ancestors : [harness.id === 'pi' ? cwd : project];
   const roots = directories.flatMap(directory => harness.project.map(folder => {
     const relative = path.join(path.relative(project, directory), folder);
     return { base: project, relative, location: relative.split(path.sep).join('/'), scope: 'project' };
@@ -81,7 +85,7 @@ async function rootsFor(harness, ancestors, env, connection, cwd, home) {
   for (const [key, fallback] of harness.user) {
     const user = configurationRoot(env, key, fallback, home, cwd);
     if (user) roots.push({ ...user, scope: 'user' });
-    if (!connectionEnv) continue;
+    if (!connectionEnv || !key) continue;
     const active = configurationRoot(connectionEnv, key, fallback, home, cwd);
     if (!active) continue;
     const activeDir = await canonicalDirectory(active.base, active.relative);
