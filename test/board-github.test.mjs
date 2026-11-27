@@ -420,11 +420,144 @@ test('GitHub PR creation retries link an existing same-repository branch pair wi
   assert.equal(calls.some(call => call.args[0] === 'push' || call.args[0] === 'pr' && call.args[1] === 'create'), false);
 });
 
+const forkOwner = 'Contributors';
+const forkName = 'Workspace';
+const forkFullName = forkOwner + '/' + forkName;
+const forkUrl = 'https://github.com/' + forkFullName;
+const forkMetadata = { fork: true, full_name: forkFullName, html_url: forkUrl, default_branch: 'main',
+  parent: { full_name: repo.nameWithOwner, html_url: repo.url, default_branch: 'main' } };
+const forkInput = { ...createInput, repoUrl: forkUrl, forkSourceUrl: forkUrl, forkTargetUrl: repo.url };
+
+function forkResponse(number = 91, overrides = {}) {
+  return { number, title: createInput.title, state: 'open', html_url: repo.url + '/pull/' + number,
+    user: { login: 'contributor' }, updated_at: '2026-11-27T00:00:00Z',
+    head: { ref: feature, repo: { full_name: forkFullName, html_url: forkUrl } },
+    base: { ref: 'main', repo: { full_name: repo.nameWithOwner, html_url: repo.url } }, ...overrides };
+}
+
+function createForkFixture(answer, options) {
+  return createFixture(args => {
+    const custom = answer(args);
+    if (custom !== undefined) return custom;
+    if (args[0] === 'repo') return { ...repo, nameWithOwner: forkFullName, url: forkUrl, isFork: true };
+    if (args[0] === 'remote') return args.length === 1 ? 'origin\nupstream\n' : args.at(-1) === 'origin'
+      ? 'git@github.com:' + forkFullName + '.git\n' : repo.url + '.git\n';
+    if (args[0] !== 'api') return undefined;
+    if (args[5] === 'repos/' + forkFullName) return forkMetadata;
+    if (args[5] === 'repos/' + repo.nameWithOwner + '/branches?per_page=100') return [{ name: 'release' }, { name: '--other' }];
+    if (args[4] === 'GET' && args[5].startsWith('repos/' + repo.nameWithOwner + '/pulls?')) return [];
+    return assert.fail(JSON.stringify(args));
+  }, options);
+}
+
+test('fork PR creation previews a verified upstream and submits the confirmed commit only to the fork', async () => {
+  let requestPath;
+  let safetyChecks = 0;
+  const { github, calls } = createForkFixture(args => {
+    if (args[0] === 'api' && args[4] === 'POST') return (async () => {
+      assert.equal(safetyChecks, 3);
+      assert.deepEqual(args.slice(0, 7), ['api', '--hostname', 'github.com', '--method', 'POST', 'repos/' + repo.nameWithOwner + '/pulls', '--input']);
+      requestPath = args[7];
+      assert.deepEqual(JSON.parse(await readFile(requestPath, 'utf8')), {
+        title: createInput.title, body: createInput.body, head: forkOwner + ':' + feature, head_repo: forkName, base: 'main',
+      });
+      return forkResponse();
+    })();
+    if (args[0] === 'pr' && args[1] === 'view') {
+      assert.equal(args[3], '--repo=github.com/' + repo.nameWithOwner);
+      return pull(91);
+    }
+  });
+  const preview = await github.preparePullRequest(cwd, { includeFork: true });
+  assert.equal(preview.repo.url, forkUrl);
+  assert.deepEqual(preview.fork, {
+    source: { nameWithOwner: forkFullName, url: forkUrl, defaultBranch: 'main' },
+    target: { nameWithOwner: repo.nameWithOwner, url: repo.url, defaultBranch: 'main' },
+    branches: ['main', 'release'],
+  });
+  const created = await github.createPullRequest(cwd, { ...forkInput, assertCheckout: () => { safetyChecks++; } });
+  assert.equal(created.url, repo.url + '/pull/91');
+  assert.equal((await github.readPullDetails(cwd, created.url)).number, 91);
+  assert.deepEqual(calls.find(call => call.args[0] === 'push').args,
+    ['push', '--porcelain', '--', 'git@github.com:' + forkFullName + '.git', commit + ':refs/heads/' + feature]);
+  assert.ok(calls.some(call => call.args[5] === 'repos/' + repo.nameWithOwner + '/pulls?state=open&head=Contributors%3Afeature%2Fboard&base=main&per_page=30'));
+  await assert.rejects(readFile(requestPath, 'utf8'), { code: 'ENOENT' });
+});
+
+test('fork PR creation checks the current relationship, exact source and branch and safely reuses open PRs', async () => {
+  const { github, calls } = createForkFixture(args => {
+    if (args[0] === 'api' && args[4] === 'GET' && args[5].startsWith('repos/' + repo.nameWithOwner + '/pulls?')) return [
+      forkResponse(89, { head: { ref: feature, repo: { full_name: 'Someone/Workspace', html_url: 'https://github.com/Someone/Workspace' } } }),
+      forkResponse(90, { state: 'closed' }), forkResponse(91),
+    ];
+  });
+  const wrong = 'https://github.com/unrelated/base';
+  await assert.rejects(github.createPullRequest(cwd, { ...forkInput, forkTargetUrl: wrong }), /更改/);
+  await assert.rejects(github.createPullRequest(cwd, { ...forkInput, forkSourceUrl: undefined }), /有效的 fork/);
+  await assert.rejects(github.createPullRequest(cwd, { ...forkInput, base: feature }), /目标分支/);
+  assert.equal((await github.createPullRequest(cwd, forkInput)).number, 91);
+  await assert.rejects(github.readPullDiff(cwd, wrong + '/pull/91'), /不属于当前项目/);
+  assert.equal(calls.some(({ args }) => args[0] === 'push' || args.includes('POST')), false);
+});
+
+test('fork PR preparation uses the verified origin when GitHub CLI defaults to upstream', async () => {
+  const { github } = createForkFixture(args => args[0] === 'repo' ? repo : undefined);
+  const prepared = await github.preparePullRequest(cwd, { includeFork: true });
+  assert.equal(prepared.repo.url, repo.url);
+  assert.equal(prepared.fork?.source.url, forkUrl);
+  assert.equal(prepared.fork?.target.url, repo.url);
+  const unrelatedOrigin = createForkFixture(args => {
+    if (args[0] === 'repo') return repo;
+    if (args[0] === 'api' && args[5] === 'repos/' + forkFullName) return {
+      ...forkMetadata, parent: { full_name: 'Others/Repo', html_url: 'https://github.com/Others/Repo', default_branch: 'main' },
+    };
+  });
+  assert.equal((await unrelatedOrigin.github.preparePullRequest(cwd, { includeFork: true })).fork, undefined);
+  assert.equal(unrelatedOrigin.calls.some(({ args }) => args[5]?.includes('branches?')), false);
+});
+
+test('fork PR preparation prefers the configured fork even if Git origin points upstream', async () => {
+  const { github, calls } = createForkFixture(args => {
+    if (args[0] !== 'remote') return undefined;
+    return args.length === 1 ? 'origin\nfork\n' : args.at(-1) === 'origin' ? repo.url + '.git\n' : forkUrl + '.git\n';
+  });
+  const prepared = await github.preparePullRequest(cwd, { includeFork: true });
+  assert.equal(prepared.fork?.source.url, forkUrl);
+  assert.equal(prepared.fork?.target.url, repo.url);
+  assert.deepEqual(calls.filter(({ args }) => args[0] === 'api').map(({ args }) => args[5]),
+    ['repos/' + forkFullName, 'repos/' + repo.nameWithOwner + '/branches?per_page=100']);
+});
+
+test('fork link refresh scopes saved upstream PRs and keeps Issues in their original repository', async () => {
+  const { github, calls } = createForkFixture(args => {
+    if (args[1] !== 'graphql') return undefined;
+    const source = args.includes('--raw-field=owner=' + forkOwner);
+    return { data: { repository: source ? {
+      n41: { ...issue(41, { url: forkUrl + '/issues/41' }), __typename: 'Issue' },
+    } : {
+      n91: { ...pull(91, { state: 'MERGED' }), __typename: 'PullRequest' },
+      n92: { ...issue(92), __typename: 'Issue' },
+    } } };
+  });
+  const links = [
+    { kind: 'issue', number: 41, url: forkUrl + '/issues/41' },
+    { kind: 'pull', number: 91, url: repo.url + '/pull/91' },
+    { kind: 'issue', number: 92, url: repo.url + '/issues/92' },
+    { kind: 'pull', number: 93, url: 'https://github.com/Others/Repo/pull/93' },
+  ];
+  const states = await github.readLinkStates(cwd, links);
+  assert.deepEqual(states.map(({ kind, number, state }) => [kind, number, state]),
+    [['issue', 41, 'open'], ['pull', 91, 'merged']]);
+  const reads = calls.filter(({ args }) => args[1] === 'graphql').map(({ args }) => args[5]);
+  assert.equal(reads.length, 2);
+  assert.ok(reads.every(query => !query.includes('number: 92') && !query.includes('number: 93')));
+});
+
 test('GitHub status probes only the existing CLI with a noninteractive environment', async () => {
   const { github, calls } = fixture(args => {
     if (args[0] === '--version') return 'gh version 2.77.0 (2026-11-27)';
     if (args[0] === 'auth') return '';
-    assert.deepEqual(args, ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef,url']);
+    assert.deepEqual(args, ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef,url,isFork']);
     return repo;
   }, { env: { GH_REPO: 'other/private', gh_host: 'other.invalid', GIT_DIR: '/other', GH_FORCE_TTY: '1', GH_TOKEN: 'synthetic-fixture-token' } });
   const status = await github.status(cwd);
@@ -681,7 +814,7 @@ test('linked pull details normalize overview, files, commits, checks and reviews
     ],
   });
   assert.deepEqual(calls.map(({ args }) => args.slice(0, 5)), [
-    ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef,url'],
+    ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef,url,isFork'],
     ['pr', 'view', '12', '--repo=github.com/Tools/Workspace', '--json'],
   ]);
   assert.match(calls[1].args[5], /statusCheckRollup,files,commits,comments,reviews$/);

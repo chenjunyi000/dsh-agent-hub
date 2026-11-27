@@ -904,7 +904,7 @@ export function createRouteHandler({
           const cwd = githubTaskCheckout(task);
           if (!cwd) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
           if (task.githubPullRequest) return fail(409, 'CONFLICT', '此任务已关联 Pull Request。');
-          return result(200, { ok: true, preparation: await boardGithub.preparePullRequest(cwd) });
+          return result(200, { ok: true, preparation: await boardGithub.preparePullRequest(cwd, { includeFork: true }) });
         }
         if (pathname === '/tasks/github/pulls') {
           if (!boardGithub || !tasks) return missing('GitHub pull request linking', false);
@@ -1394,6 +1394,8 @@ export function createRouteHandler({
           const pull = await boardGithub.createPullRequest(cwd, {
             title: body.title, body: body.body, base: body.base, repoUrl: body.repoUrl,
             branch: body.branch, head: body.head, confirm: true,
+            ...(Object.hasOwn(body, 'forkSourceUrl') || Object.hasOwn(body, 'forkTargetUrl')
+              ? { forkSourceUrl: body.forkSourceUrl, forkTargetUrl: body.forkTargetUrl } : {}),
             assertCheckout() {
               if (!canLink()) throw Object.assign(new Error('任务关联或目录已变更，请重开创建面板。'), { code: 'AGENT_HUB_INVALID' });
             },

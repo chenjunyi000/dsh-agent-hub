@@ -366,6 +366,27 @@ function pushDestination(value) {
   } catch { return null; }
 }
 
+function forkRepository(value, origin) {
+  const nameWithOwner = textOf(value?.full_name);
+  const link = secureUrl(value?.html_url);
+  if (!link || link.origin !== origin || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(nameWithOwner)
+    || link.pathname.toLowerCase() !== '/' + nameWithOwner.toLowerCase()) return null;
+  link.pathname = '/' + nameWithOwner;
+  return { nameWithOwner, url: link.href, defaultBranch: field(value.default_branch, 255) };
+}
+
+function forkPullRequest(value, repo, source, branch, base) {
+  const origin = new URL(repo.url).origin;
+  const headRepo = forkRepository(value?.head?.repo, origin);
+  const baseRepo = forkRepository(value?.base?.repo, origin);
+  if (headRepo?.url.toLowerCase() !== source.url.toLowerCase() || baseRepo?.url.toLowerCase() !== repo.url.toLowerCase()
+    || value.head.ref !== branch || value.base.ref !== base) return null;
+  return asPullRequest({
+    ...value, state: value.merged === true || value.merged_at ? 'merged' : value.state, isDraft: value.draft,
+    url: value.html_url, updatedAt: value.updated_at, author: value.user,
+  }, repo);
+}
+
 function graphqlRepository(output) {
   try {
     const repository = JSON.parse(output)?.data?.repository;
@@ -435,13 +456,14 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
   }
 
   async function repository(cwd) {
-    const value = readJson(await gh(cwd, ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef,url']));
+    const value = readJson(await gh(cwd, ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef,url,isFork']));
     const nameWithOwner = textOf(value?.nameWithOwner);
     const link = secureUrl(value?.url);
     if (!link || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(nameWithOwner)
       || link.pathname.replace(/\/$/, '').toLowerCase() !== `/${nameWithOwner.toLowerCase()}`) throw failure(NO_REPOSITORY);
     link.pathname = `/${nameWithOwner}`;
-    return { nameWithOwner, defaultBranch: field(value?.defaultBranchRef?.name, 255) || 'main', url: link.href };
+    return { nameWithOwner, defaultBranch: field(value?.defaultBranchRef?.name, 255) || 'main', url: link.href,
+      ...(value.isFork === true ? { isFork: true } : {}) };
   }
 
   const repoArgument = (repo) => `--repo=${new URL(repo.url).hostname}/${repo.nameWithOwner}`;
@@ -454,15 +476,42 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     return readJson(result.stdout ?? '');
   }
 
+  async function forkRelation(cwd, repo, { inspectOrigin = false } = {}) {
+    const scoped = new URL(repo.url);
+    async function verify(candidate) {
+      const metadata = readJson(await gh(cwd, ['api', '--hostname', scoped.hostname, '--method', 'GET', 'repos/' + candidate.nameWithOwner]));
+      const source = forkRepository(metadata, scoped.origin);
+      const target = forkRepository(metadata?.parent, scoped.origin);
+      if (metadata?.fork !== true || !source || !target || source.url.toLowerCase() !== candidate.url.toLowerCase()
+        || source.url.toLowerCase() === target.url.toLowerCase() || !validBranch(target.defaultBranch)
+        || ![source.url, target.url].some(url => url.toLowerCase() === scoped.href.toLowerCase())) return null;
+      return { source, target };
+    }
+    if (repo.isFork) {
+      const preferred = await verify(repo).catch(() => null);
+      if (preferred || !inspectOrigin) return preferred;
+    }
+    if (!inspectOrigin) return null;
+    const urls = (await git(cwd, ['remote', 'get-url', '--push', '--all', 'origin']).catch(() => '')).split(/\r?\n/).filter(Boolean);
+    const pushUrl = urls.length === 1 ? secureUrl(pushDestination(urls[0])) : null;
+    if (pushUrl?.origin !== scoped.origin || pushUrl.href.toLowerCase() === repo.url.toLowerCase()) return null;
+    return verify({ url: pushUrl.href, nameWithOwner: pushUrl.pathname.slice(1) });
+  }
+
   async function resolvePullReference(cwd, reference, repoUrl) {
     const { number, repositoryUrl } = pullReference(reference);
-    const repo = await repository(cwd);
+    let repo = await repository(cwd);
     if (repoUrl !== undefined && repoUrl !== repo.url) {
       throw Object.assign(new Error('项目的 GitHub 仓库已更改，请重新加载 Pull Request。'), { code: 'AGENT_HUB_CONFLICT' });
     }
-    const base = new URL(repo.url);
-    if (repositoryUrl && (repositoryUrl.origin !== base.origin || repositoryUrl.pathname.toLowerCase() !== base.pathname.toLowerCase())) {
-      throw failure('这个 Pull Request 不属于当前项目的 GitHub 仓库。');
+    if (repositoryUrl && repositoryUrl.href.toLowerCase() !== repo.url.toLowerCase()) {
+      const scoped = new URL(repo.url);
+      const fork = repo.isFork && repositoryUrl.origin === scoped.origin
+        ? await forkRelation(cwd, repo).catch(() => null) : null;
+      if (fork?.target.url.toLowerCase() !== repositoryUrl.href.toLowerCase()) {
+        throw failure('这个 Pull Request 不属于当前项目的 GitHub 仓库。');
+      }
+      repo = fork.target;
     }
     return { number, repo };
   }
@@ -522,21 +571,34 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     return { branch, head, clean: !status };
   }
 
-  async function preparePullRequest(cwd) {
+  async function preparePullRequest(cwd, { includeFork = false } = {}) {
     const repo = await repository(cwd);
     const current = await checkout(cwd);
     const branches = (await git(cwd, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', 'refs/heads/']))
       .split(/\r?\n/).filter(validBranch).slice(0, 200);
-    return { repo, ...current, branches: [...new Set([repo.defaultBranch, ...branches].filter(validBranch))] };
+    const prepared = { repo, ...current, branches: [...new Set([repo.defaultBranch, ...branches].filter(validBranch))] };
+    if (includeFork) {
+      try {
+        const fork = await forkRelation(cwd, repo, { inspectOrigin: true });
+        if (fork) {
+          await matchingRemote(cwd, fork.source);
+          const value = await actionResponse(cwd, fork.target, 'branches?per_page=100');
+          if (!Array.isArray(value)) throw failure(UNEXPECTED);
+          prepared.fork = { ...fork, branches: [...new Set([fork.target.defaultBranch,
+            ...value.slice(0, 100).map(branch => branch?.name).filter(validBranch)])] };
+        }
+      } catch { /* The existing same-repository flow is still available. */ }
+    }
+    return prepared;
   }
 
-  async function matchingRemote(cwd, repo) {
+  async function matchingRemote(cwd, repo, { pinUrl = false } = {}) {
     const names = (await git(cwd, ['remote'])).split(/\r?\n/)
       .filter(name => /^[A-Za-z0-9][A-Za-z0-9_./-]*$/.test(name));
     const expected = repo.url.toLowerCase();
     for (const name of names.includes('origin') ? ['origin', ...names.filter(value => value !== 'origin')] : names) {
       const urls = (await git(cwd, ['remote', 'get-url', '--push', '--all', name])).split(/\r?\n/).filter(Boolean);
-      if (urls.length === 1 && pushDestination(urls[0])?.toLowerCase() === expected) return name;
+      if (urls.length === 1 && pushDestination(urls[0])?.toLowerCase() === expected) return pinUrl ? urls[0] : name;
     }
     throw failure('未找到与此 GitHub 仓库一致的 Git 推送远程。');
   }
@@ -554,32 +616,54 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     return null;
   }
 
+  async function existingForkPullRequest(cwd, repo, source, base, branch) {
+    const [owner] = source.nameWithOwner.split('/');
+    const params = new URLSearchParams({ state: 'open', head: owner + ':' + branch, base, per_page: '30' });
+    const values = await actionResponse(cwd, repo, 'pulls?' + params);
+    if (!Array.isArray(values)) throw failure(UNEXPECTED);
+    for (const value of values.slice(0, 30)) {
+      const pull = forkPullRequest(value, repo, source, branch, base);
+      if (pull && ['open', 'draft'].includes(pull.state)) return pull;
+    }
+    return null;
+  }
+
   const creating = new Set();
 
   return {
     preparePullRequest,
     async createPullRequest(cwd, input = {}) {
-      const { repoUrl, branch, head, base, confirm, assertCheckout } = input;
+      const { repoUrl, branch, head, base, confirm, assertCheckout, forkSourceUrl, forkTargetUrl } = input;
+      const forkRequested = forkSourceUrl !== undefined || forkTargetUrl !== undefined;
       const title = textOf(input.title);
       const body = typeof input.body === 'string' ? input.body : '';
       if (confirm !== true) throw failure('请确认推送当前提交并创建 Pull Request。');
       if (!title || Array.from(title).length > 256 || /[\r\n\0]/.test(title)) throw failure('请输入不超过 256 个字符的 Pull Request 标题。');
       if (Buffer.byteLength(body, 'utf8') > 64 * 1024 || body.includes('\0')) throw failure('请缩短 Pull Request 描述。');
-      if (!validBranch(base) || !validBranch(branch) || branch === base) throw failure('请选择不同的源分支和目标分支。');
-      const prepared = await preparePullRequest(cwd);
-      const { repo } = prepared;
-      if (repoUrl !== repo.url || branch !== prepared.branch || head !== prepared.head) throw failure('仓库、分支或提交已更改，请重新打开创建面板。');
+      if (!validBranch(base) || !validBranch(branch) || (!forkRequested && branch === base)) throw failure('请选择不同的源分支和目标分支。');
+      if (forkRequested && (!secureUrl(forkSourceUrl) || !secureUrl(forkTargetUrl))) throw failure('请选择有效的 fork 和上游仓库。');
+      const prepared = await preparePullRequest(cwd, { includeFork: forkRequested });
+      const { repo: local, fork } = prepared;
+      if (repoUrl !== local.url || branch !== prepared.branch || head !== prepared.head
+        || (forkRequested && (!fork || forkSourceUrl !== fork.source.url || forkTargetUrl !== fork.target.url))) {
+        throw failure('仓库、分支或提交已更改，请重新打开创建面板。');
+      }
       if (!prepared.clean) throw failure('请先提交或暂存工作区更改。');
-      if (!prepared.branches.includes(base)) throw failure('请选择当前仓库提供的目标分支。');
-      const key = `${repo.url.toLowerCase()}\0${branch}`;
+      if (!(forkRequested ? fork.branches : prepared.branches).includes(base)) throw failure('请选择当前仓库提供的目标分支。');
+      const repo = forkRequested ? fork.target : local;
+      const source = forkRequested ? fork.source : local;
+      const key = `${repo.url.toLowerCase()}\0${source.url.toLowerCase()}\0${branch}`;
       if (creating.has(key)) throw failure('此分支的 Pull Request 正在处理。');
       creating.add(key);
-      let temporary;
+      let temporary, payloadPath;
       try {
         await assertCheckout?.();
-        const existing = await existingPullRequest(cwd, repo, base, branch);
+        const existing = forkRequested ? await existingForkPullRequest(cwd, repo, source, base, branch)
+          : await existingPullRequest(cwd, repo, base, branch);
         if (existing) return existing;
-        const remote = await matchingRemote(cwd, repo);
+        // Use the precise verified fork push destination even if a remote
+        // alias is edited while the confirmed checkout is being checked.
+        const remote = await matchingRemote(cwd, source, { pinUrl: forkRequested });
         const live = await checkout(cwd);
         if (!live.clean || live.branch !== branch || live.head !== head) throw failure('分支或工作区已更改，请重新打开创建面板。');
         await assertCheckout?.();
@@ -587,10 +671,20 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
           timeoutMs: PUSH_TIMEOUT_MS, error: '无法推送已确认的提交，请检查 Git 权限和远程分支。',
         });
         temporary = await mkdtemp(path.join(tmpdir(), 'dsh-github-pr-'));
-        const bodyPath = path.join(temporary, 'body.md');
-        await writeFile(bodyPath, body, { encoding: 'utf8', mode: 0o600 });
+        payloadPath = path.join(temporary, forkRequested ? 'pull.json' : 'body.md');
+        const [owner, name] = source.nameWithOwner.split('/');
+        await writeFile(payloadPath, forkRequested ? JSON.stringify({ title, body, head: owner + ':' + branch, head_repo: name, base }) : body,
+          { encoding: 'utf8', mode: 0o600 });
         await assertCheckout?.();
-        const output = await gh(cwd, ['pr', 'create', repoArgument(repo), `--title=${title}`, `--body-file=${bodyPath}`,
+        if (forkRequested) {
+          const output = await runGh(cwd, ['api', '--hostname', new URL(repo.url).hostname, '--method', 'POST',
+            'repos/' + repo.nameWithOwner + '/pulls', '--input', payloadPath],
+          { timeoutMs: PULL_COMMAND_TIMEOUT_MS, maxStdoutBytes: PULL_OUTPUT_LIMIT });
+          const pull = output.stdoutTruncated ? null : forkPullRequest(readJson(output.stdout ?? ''), repo, source, branch, base);
+          if (!pull || !['open', 'draft'].includes(pull.state)) throw failure('无法确认 GitHub 返回的 Pull Request 链接。');
+          return pull;
+        }
+        const output = await gh(cwd, ['pr', 'create', repoArgument(repo), `--title=${title}`, `--body-file=${payloadPath}`,
           `--base=${base}`, `--head=${branch}`], PULL_COMMAND_TIMEOUT_MS);
         const resultUrl = String(output).split(/\r?\n/).map(line => line.trim()).reverse().find(line => line.startsWith('https://'));
         const reference = pullReference(resultUrl);
@@ -604,7 +698,7 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
       } finally {
         creating.delete(key);
         if (temporary) {
-          await rm(path.join(temporary, 'body.md'), { force: true }).catch(() => {});
+          if (payloadPath) await rm(payloadPath, { force: true }).catch(() => {});
           await rmdir(temporary).catch(() => {});
         }
       }
@@ -850,34 +944,51 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
         && Number.isSafeInteger(link.number) && link.number > 0 && secureUrl(link.url)) : [];
       if (!candidates.length) return [];
       const repo = await repository(cwd);
-      const kinds = new Map();
-      for (const { kind, number, url } of candidates) {
-        if (!repositoryLink(url, repo, kind, number)) continue;
-        if (!kinds.has(number) && kinds.size >= LINK_LIMIT) continue;
-        if (!kinds.has(number)) kinds.set(number, new Set());
-        kinds.get(number).add(kind);
-      }
-      if (!kinds.size) return [];
+      async function readScope(repo, candidates) {
+        const kinds = new Map();
+        for (const { kind, number, url } of candidates) {
+          if (!repositoryLink(url, repo, kind, number)) continue;
+          if (!kinds.has(number) && kinds.size >= LINK_LIMIT) continue;
+          if (!kinds.has(number)) kinds.set(number, new Set());
+          kinds.get(number).add(kind);
+        }
+        if (!kinds.size) return [];
 
-      const [owner, name] = repo.nameWithOwner.split('/');
-      const hostname = new URL(repo.url).hostname;
-      const numbers = [...kinds.keys()];
-      const batches = [];
-      for (let index = 0; index < numbers.length; index += LINK_BATCH_SIZE) batches.push(numbers.slice(index, index + LINK_BATCH_SIZE));
-      const reads = await Promise.allSettled(batches.map(async batch => {
-        const fields = batch.map(number => `n${number}: issueOrPullRequest(number: ${number}) { __typename ... on Issue { number title state url updatedAt } ... on PullRequest { number title state url isDraft updatedAt } }`).join(' ');
-        const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`;
-        const args = ['api', 'graphql', `--hostname=${hostname}`, `--raw-field=owner=${owner}`, `--raw-field=name=${name}`, `--raw-field=query=${query}`];
-        const result = graphqlRepository(await gh(cwd, args, TIMEOUT_MS, graphqlRepository));
-        if (!result) throw failure(UNEXPECTED);
-        return batch.flatMap(number => {
-          const value = result[`n${number}`];
-          const kind = value?.__typename === 'Issue' ? 'issue' : value?.__typename === 'PullRequest' ? 'pull' : null;
-          if (!kind || !kinds.get(number).has(kind) || value.number !== number) return [];
-          const state = asLinkState(value, repo, kind);
-          return state ? [{ kind, ...state }] : [];
-        });
-      }));
+        const [owner, name] = repo.nameWithOwner.split('/');
+        const hostname = new URL(repo.url).hostname;
+        const numbers = [...kinds.keys()];
+        const batches = [];
+        for (let index = 0; index < numbers.length; index += LINK_BATCH_SIZE) batches.push(numbers.slice(index, index + LINK_BATCH_SIZE));
+        const reads = await Promise.allSettled(batches.map(async batch => {
+          const fields = batch.map(number => `n${number}: issueOrPullRequest(number: ${number}) { __typename ... on Issue { number title state url updatedAt } ... on PullRequest { number title state url isDraft updatedAt } }`).join(' ');
+          const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`;
+          const args = ['api', 'graphql', `--hostname=${hostname}`, `--raw-field=owner=${owner}`, `--raw-field=name=${name}`, `--raw-field=query=${query}`];
+          const result = graphqlRepository(await gh(cwd, args, TIMEOUT_MS, graphqlRepository));
+          if (!result) throw failure(UNEXPECTED);
+          return batch.flatMap(number => {
+            const value = result[`n${number}`];
+            const kind = value?.__typename === 'Issue' ? 'issue' : value?.__typename === 'PullRequest' ? 'pull' : null;
+            if (!kind || !kinds.get(number).has(kind) || value.number !== number) return [];
+            const state = asLinkState(value, repo, kind);
+            return state ? [{ kind, ...state }] : [];
+          });
+        }));
+        const successful = reads.filter(read => read.status === 'fulfilled');
+        if (!successful.length) throw reads[0].reason;
+        return successful.flatMap(read => read.value);
+      }
+      const origin = new URL(repo.url).origin;
+      const outside = repo.isFork ? candidates.filter(({ kind, url, number }) => kind === 'pull'
+        && secureUrl(url)?.origin === origin && !repositoryLink(url, repo, kind, number)) : [];
+      const fork = outside.length ? await forkRelation(cwd, repo).catch(() => null) : null;
+      const upstream = fork ? outside.filter(({ url, number }) => repositoryLink(url, fork.target, 'pull', number)) : [];
+      if (!upstream.length) return readScope(repo, candidates);
+
+      const local = candidates.filter(({ kind, url, number }) => repositoryLink(url, repo, kind, number));
+      if (!local.length) return readScope(fork.target, upstream);
+      const remaining = LINK_LIMIT - new Set(local.map(({ number }) => number)).size;
+      if (remaining <= 0) return readScope(repo, local);
+      const reads = await Promise.allSettled([readScope(repo, local), readScope(fork.target, upstream.slice(0, remaining))]);
       const successful = reads.filter(read => read.status === 'fulfilled');
       if (!successful.length) throw reads[0].reason;
       return successful.flatMap(read => read.value);

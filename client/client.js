@@ -7343,9 +7343,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const initialBody = task.description?.trim() ?? '';
       const [body, setBody] = useState(initialBody);
       const [base, setBase] = useState('');
+      const [destination, setDestination] = useState('repository');
       const [saving, setSaving] = useState(false);
       const [error, setError] = useState('');
       const [remotePull, setRemotePull] = useState(null);
+      const bodyEdited = useRef(false);
+      const requestedDestination = useRef('repository');
+      const initialBodyFor = repo => task.githubIssue?.url?.toLowerCase().startsWith(repo.url.toLowerCase() + '/issues/')
+        ? (initialBody + '\n\nCloses #' + task.githubIssue.number).trim() : initialBody;
       useEffect(() => {
         const controller = new AbortController();
         setPreparation(null);
@@ -7354,17 +7359,30 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if (controller.signal.aborted) return;
           const prepared = answer.preparation;
           setPreparation(prepared);
-          setBase(previous => prepared.branches.includes(previous) ? previous : prepared.repo.defaultBranch);
-          const issue = task.githubIssue;
-          if (issue?.url?.toLowerCase().startsWith(`${prepared.repo.url.toLowerCase()}/issues/`)) {
-            setBody(previous => previous === initialBody ? `${initialBody}\n\nCloses #${issue.number}`.trim() : previous);
-          }
+          const fork = requestedDestination.current === 'upstream' ? prepared.fork : null;
+          const target = fork?.target ?? prepared.repo;
+          requestedDestination.current = fork ? 'upstream' : 'repository';
+          setDestination(requestedDestination.current);
+          setBase(previous => (fork?.branches ?? prepared.branches).includes(previous) ? previous : target.defaultBranch);
+          if (!bodyEdited.current) setBody(initialBodyFor(target));
         }).catch(problem => { if (!controller.signal.aborted) setError(messageOf(problem)); });
         return () => controller.abort();
       }, [task.id, revision]);
       const branch = preparation?.branch;
+      const fork = destination === 'upstream' ? preparation?.fork : null;
+      const target = fork?.target ?? preparation?.repo;
+      const source = fork?.source ?? preparation?.repo;
+      const branches = fork?.branches ?? preparation?.branches ?? [];
+      const changeDestination = value => {
+        requestedDestination.current = value;
+        setDestination(value);
+        const next = value === 'upstream' ? preparation.fork.target : preparation.repo;
+        setBase(next.defaultBranch);
+        if (!bodyEdited.current) setBody(initialBodyFor(next));
+        setError('');
+      };
       const blocked = preparation && (!preparation.clean ? '工作区有未提交的更改，请先提交或暂存。'
-        : !branch || !preparation.head ? '请先切换到已有提交的分支。' : branch === base ? '源分支与目标分支需要不同。' : '');
+        : !branch || !preparation.head ? '请先切换到已有提交的分支。' : !fork && branch === base ? '源分支与目标分支需要不同。' : '');
       const submit = async () => {
         if (busyRef.current || !preparation || blocked || !base || !title.trim() || remotePull) return;
         busyRef.current = true;
@@ -7373,7 +7391,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         try {
           const answer = await api('/tasks/github/pull/create', {
             method: 'POST', body: { id: task.id, repoUrl: preparation.repo.url, branch, head: preparation.head,
-              base, title: title.trim(), body, confirm: true },
+              base, title: title.trim(), body, confirm: true,
+              ...(fork ? { forkSourceUrl: fork.source.url, forkTargetUrl: fork.target.url } : {}) },
           });
           if (answer.task) await onCreated(answer.task);
           else setRemotePull(answer.pull);
@@ -7391,11 +7410,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('label', { className: 'ah-board-field' }, h('span', null, 'PR 标题'), h('input', { className: 'ah-input', value: title,
           maxLength: 256, required: true, autoFocus: true, readOnly: saving || Boolean(remotePull), onChange: event => setTitle(event.target.value) })),
         h('label', { className: 'ah-board-field' }, h('span', null, 'PR 描述'), h('textarea', { className: 'ah-textarea', value: body,
-          rows: 6, maxLength: 65536, readOnly: saving || Boolean(remotePull), onChange: event => setBody(event.target.value) })),
+          rows: 6, maxLength: 65536, readOnly: saving || Boolean(remotePull), onChange: event => {
+            bodyEdited.current = true;
+            setBody(event.target.value);
+          } })),
+        preparation?.fork ? h('label', { className: 'ah-board-field' }, h('span', null, 'PR 目标仓库'), h('select', {
+          className: 'ah-select', value: destination, disabled: saving || Boolean(remotePull),
+          onChange: event => changeDestination(event.target.value),
+        }, h('option', { value: 'repository' }, preparation.repo.nameWithOwner + ' · 当前仓库'),
+        h('option', { value: 'upstream' }, preparation.fork.target.nameWithOwner + ' · 从 fork 发起'))) : null,
         h('label', { className: 'ah-board-field' }, h('span', null, '目标分支'), h('select', { className: 'ah-select', value: base,
           disabled: saving || !preparation || Boolean(remotePull), onChange: event => setBase(event.target.value) },
-          preparation?.branches.map(name => h('option', { key: name, value: name }, name)))),
-        preparation && branch && !blocked ? h('p', { className: 'ah-board-github-meta' }, `确认后推送 ${branch}，并向 ${base} 开启 PR。`) : null,
+          branches.map(name => h('option', { key: name, value: name }, name)))),
+        preparation && branch && !blocked ? h('p', { className: 'ah-board-github-meta' }, fork
+          ? '推送 ' + source.nameWithOwner + ':' + branch + '，向 ' + target.nameWithOwner + ':' + base + ' 开启 PR。'
+          : '确认后推送 ' + branch + '，并向 ' + base + ' 开启 PR。') : null,
         errorBox(error || blocked),
         remotePull ? h('div', { role: 'status' }, 'PR 已创建，任务关联未保存。', h(BoardGithubLink, { source: remotePull, pull: true })) : null,
         h('div', { className: 'ah-board-dialog-foot' },

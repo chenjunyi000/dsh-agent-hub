@@ -618,13 +618,19 @@ test('board PR creation confirms checkout and returns the remote link even if lo
   const worktrees = { get: id => id === 'tree' ? { repo: project, path: checkout, status: 'active' } : null };
   let phase;
   const calls = [];
+  let forwardedFork;
   const boardGithub = {
-    preparePullRequest: cwd => { assert.equal(cwd, checkout); return preparation; },
+    preparePullRequest: (cwd, options) => {
+      assert.equal(cwd, checkout);
+      assert.deepEqual(options, { includeFork: true });
+      return preparation;
+    },
     async createPullRequest(cwd, options) {
       assert.equal(cwd, checkout);
       options.assertCheckout();
       if (phase?.beforePush) { await phase.beforePush.promise; options.assertCheckout(); }
       calls.push(options.body);
+      forwardedFork = [options.forkSourceUrl, options.forkTargetUrl];
       if (phase?.afterPush) await phase.afterPush.promise;
       return pull;
     },
@@ -644,10 +650,12 @@ test('board PR creation confirms checkout and returns the remote link even if lo
 
   tasks.update(task.id, { worktreeId: 'tree' });
   phase = { afterPush: Promise.withResolvers() };
-  const orphaned = send();
+  const forkTargetUrl = 'https://github.com/fixture-labs/upstream';
+  const orphaned = send({ forkSourceUrl: repo.url, forkTargetUrl });
   tasks.update(task.id, { worktreeId: null });
   phase.afterPush.resolve();
   assert.deepEqual((await orphaned).body, { ok: true, pull, task: null });
+  assert.deepEqual(forwardedFork, [repo.url, forkTargetUrl]);
   assert.equal(tasks.get(task.id).githubPullRequest, undefined);
 
   tasks.update(task.id, { worktreeId: 'tree' });
