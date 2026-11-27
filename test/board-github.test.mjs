@@ -88,6 +88,69 @@ test('GitHub Actions lists recent scoped runs and normalizes source states', asy
   assert.equal(calls[1].maxStdoutBytes, 2 * 1024 * 1024);
 });
 
+test('GitHub Actions infers missing PRs only from uniquely compatible scoped open heads', async () => {
+  const left = { id: 21, full_name: 'Left/Workspace' };
+  const right = { id: 22, full_name: 'Right/Workspace' };
+  const sha = letter => letter.repeat(40);
+  const dated = '2026-11-26T00:00:00Z';
+  const run = (id, extra = {}) => ({ id, name: 'CI', event: 'pull_request', head_branch: 'shared', created_at: dated,
+    html_url: repo.url + '/actions/runs/' + id, ...extra });
+  const open = (number, ref, repository, headSha, extra = {}) => ({
+    number, state: 'open', html_url: repo.url + '/pull/' + number,
+    head: { ref, repo: repository, sha: headSha }, ...extra,
+  });
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    if (args.at(-1) === 'repos/Tools/Workspace/actions/runs?per_page=50') return { workflow_runs: [
+      run(80, { pull_requests: [{ number: 91 }], head_repository: right }),
+      run(81, { head_repository: { ...right, full_name: left.full_name } }),
+      run(82, { head_repository: { full_name: 'LEFT/Workspace' }, head_sha: sha('c').toUpperCase() }),
+      run(83),
+      run(84, { head_sha: sha('b') }),
+      run(85, { head_repository: { id: 23, full_name: right.full_name } }),
+      run(86, { event: 'push', head_repository: right }),
+      run(87, { event: 'pull_request_target', head_repository: right, head_sha: sha('d') }),
+      run(88, { head_branch: 'legacy', head_sha: sha('a') }),
+      run(89, { head_branch: 'legacy' }),
+      run(90, { head_branch: 'reused', head_repository: right }),
+      run(91, { head_branch: 'shared-sha', head_sha: sha('b') }),
+      run(92, { head_branch: 'closed', head_repository: right }),
+    ] };
+    assert.equal(args.at(-1), 'repos/Tools/Workspace/pulls?state=open&per_page=50');
+    return [
+      open(101, 'shared', left, sha('a')),
+      open(102, 'shared', right, sha('b')),
+      open(103, 'shared', left, sha('c')),
+      open(104, 'shared', right, sha('b'), { html_url: 'https://github.com/Another/Workspace/pull/104' }),
+      open(105, 'legacy', null, sha('d')),
+      open(106, 'reused', right, sha('a'), { created_at: '2026-11-27T00:00:00Z' }),
+      open(107, 'shared-sha', left, sha('b')),
+      open(108, 'shared-sha', right, sha('b')),
+      open(109, 'closed', right, sha('b'), { state: 'closed' }),
+    ];
+  });
+  const { runs } = await github.listActionRuns(cwd);
+  assert.deepEqual(runs.map(run => [run.id, run.pulls, run.pullsInferred]), [
+    [80, [91], undefined], [81, [102], true], [82, [103], true], [83, [], undefined], [84, [102], true],
+    [85, [], undefined], [86, [], undefined], [87, [102], true], [88, [], undefined], [89, [105], true],
+    [90, [], undefined], [91, [], undefined], [92, [], undefined],
+  ]);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2].args, ['api', '--hostname', 'github.com', '--method', 'GET', 'repos/Tools/Workspace/pulls?state=open&per_page=50']);
+  assert.equal(calls[2].cwd, cwd);
+});
+
+test('GitHub Actions keeps runs when the optional PR fallback is unavailable', async () => {
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    if (args.at(-1) === 'repos/Tools/Workspace/pulls?state=open&per_page=50') return { code: 1, stderr: 'Access denied' };
+    return { workflow_runs: [{ id: 71, head_branch: 'feature', event: 'pull_request', html_url: repo.url + '/actions/runs/71' }] };
+  });
+  const { runs } = await github.listActionRuns(cwd);
+  assert.deepEqual(runs.map(run => [run.id, run.pulls]), [[71, []]]);
+  assert.equal(calls.length, 3);
+});
+
 test('GitHub Actions lazily reads scoped jobs, steps and artifact metadata', async () => {
   const detailPath = 'repos/Tools/Workspace/actions/runs/81';
   const timing = { started_at: '2026-11-27T01:02:00Z', completed_at: '2026-11-27T01:04:00Z' };

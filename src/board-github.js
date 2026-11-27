@@ -157,6 +157,34 @@ function asActionRun(value, repo) {
   };
 }
 
+function actionHead(ref, repository, sha) {
+  const name = textOf(repository?.full_name);
+  return {
+    ref: textOf(ref),
+    id: actionId(repository?.id) ? repository.id : null,
+    name: /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name) ? name.toLowerCase() : '',
+    sha: /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(textOf(sha)) ? sha.trim().toLowerCase() : '',
+  };
+}
+
+function inferredActionPull(row, candidates) {
+  const run = actionHead(row.head_branch, row.head_repository, row.head_sha);
+  const createdAt = Date.parse(textOf(row.created_at));
+  const matches = candidates.filter(candidate => {
+    if (candidate.head.ref !== run.ref || (Number.isFinite(createdAt) && candidate.createdAt > createdAt)) return false;
+    if (run.id && candidate.head.id) return run.id === candidate.head.id;
+    if (run.name) return run.name === candidate.head.name;
+    return !run.id;
+  });
+  const exact = run.sha ? matches.filter(candidate => candidate.head.sha === run.sha) : [];
+  if (exact.length === 1) return exact[0].number;
+  if (matches.length !== 1) return null;
+  const match = matches[0];
+  // A known source repository permits older commits on its branch. If the
+  // source was omitted, a different known SHA is evidence against the match.
+  return run.id || run.name || !run.sha || !match.head.sha ? match.number : null;
+}
+
 function asActionJob(value, repo, runId) {
   const id = value?.id;
   if (!actionId(id) || (value.run_id != null && value.run_id !== runId)) return null;
@@ -639,9 +667,26 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
       const repo = await repository(cwd);
       const value = await actionResponse(cwd, repo, 'actions/runs?per_page=' + ACTION_RUN_LIMIT);
       const runs = new Map();
+      const unresolved = [];
       for (const row of actionRows(value, 'workflow_runs').slice(0, ACTION_RUN_LIMIT)) {
         const run = asActionRun(row, repo);
-        if (run && !runs.has(run.id)) runs.set(run.id, run);
+        if (!run || runs.has(run.id)) continue;
+        runs.set(run.id, run);
+        if (!run.pulls.length && run.branch && /^pull_request(?:_|$)/.test(run.event)) unresolved.push({ run, row });
+      }
+      if (unresolved.length) {
+        const pulls = await actionResponse(cwd, repo, 'pulls?state=open&per_page=' + PROJECT_PULL_LIMIT).catch(() => null);
+        const candidates = new Map();
+        for (const pull of Array.isArray(pulls) ? pulls.slice(0, PROJECT_PULL_LIMIT) : []) {
+          if (!actionId(pull?.number) || pull.state !== 'open' || !repositoryLink(pull.html_url, repo, 'pull', pull.number)) continue;
+          const head = actionHead(pull.head?.ref, pull.head?.repo, pull.head?.sha);
+          if (head.ref) candidates.set(pull.number, { number: pull.number, head, createdAt: Date.parse(textOf(pull.created_at)) });
+        }
+        const candidateList = [...candidates.values()];
+        for (const { run, row } of unresolved) {
+          const number = inferredActionPull(row, candidateList);
+          if (number !== null) runs.set(run.id, { ...run, pulls: [number], pullsInferred: true });
+        }
       }
       return { repo, runs: [...runs.values()] };
     },
