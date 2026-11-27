@@ -4020,12 +4020,85 @@ test('p15 model seat: choosing a cold Codex default does not copy the current Pi
   assert.deepEqual(plain(seat.selections), [{ provider: 'agent-hub:codex', model: 'default' }]);
 });
 
+test('a bare CLI pick clears its named assignment before the connection inventory arrives', async () => {
+  const id = '5adf3788-7b53-48fc-a7b2-d9f6a3f63cfb';
+  const stale = Promise.withResolvers();
+  const after = Promise.withResolvers();
+  let reads = 0;
+  const inventory = tasks => JSON.stringify({ ok: true, tasks, connections: [{ id, provider: 'codex', name: 'Named Codex' }] });
+  const snapshot = directorySnapshot({
+    current: { provider: 'agent-hub:codex', model: 'default' },
+    groups: [{ id: 'agent-hub:codex', name: 'Codex', models: [{ id: 'default', name: 'Default' }] }],
+  });
+  const seat = seatClient(hookRuntime(), { snapshot, face: { sessionId: 'session' }, answer: url => {
+    if (url.endsWith('/models/session/selection')) return '{"ok":true,"connectionId":null}';
+    if (url.endsWith('/models/session?sessionId=session')) return '{"ok":true,"pi":null,"connectionSelection":true}';
+    if (url.endsWith('/connections')) {
+      reads++;
+      if (reads === 2) return inventory({});
+      const response = reads === 1 ? stale.promise : after.promise;
+      return { ok: true, status: 200, text: () => response };
+    }
+  } });
+  const browseCodex = view => seat.byClass(view, 'ah-picker-harness').find(node => node[1]['data-stop'] === 'codex')[1].onClick();
+  browseCodex(await seat.open());
+  assert.equal(reads, 1);
+  assert.ok(!seat.snapshotOf().texts.includes('Named Codex'));
+  seat.byClass(seat.snapshotOf(), 'ah-picker-model').find(node => node[1]['data-option-key'] === 'default')[1].onClick();
+  await flushAsync();
+  const write = seat.calls.find(call => call.url.endsWith('/models/session/selection'));
+  assert.deepEqual(JSON.parse(write.init.body), { sessionId: 'session', provider: 'agent-hub:codex', model: 'default', connectionId: null });
+  assert.deepEqual(plain(seat.selections), []);
+  assert.equal(JSON.parse(seat.storage.get('ah:recent-models'))[0].connectionId, null);
+  assert.equal(seat.picker(seat.snapshotOf()), null);
+
+  stale.resolve(inventory({ session: id }));
+  await flushAsync();
+  browseCodex(await seat.open());
+  const defaultRow = seat.byClass(seat.snapshotOf(), 'ah-picker-model')
+    .find(node => node[1]['data-option-key'] === 'codex:default:default');
+  assert.equal(defaultRow[1]['aria-current'], 'true', 'a late read cannot restore the previous named selection');
+  after.resolve(inventory({}));
+});
+
+test('older model routes cannot turn a bare Codex choice into a Pi choice', async () => {
+  for (const mode of ['unassigned', 'assigned', 'combined', 'host-denied']) {
+    const failure = (status, message) => ({
+      ok: false, status, text: async () => JSON.stringify({ ok: false, error: { message } }),
+    });
+    const seat = seatClient(hookRuntime(), { face: { sessionId: 'session' }, answer: url => {
+      if (url.endsWith('/models/session/selection')) {
+        return mode === 'host-denied' ? failure(404, 'Unknown conversation.')
+          : failure(404, 'unknown route /models/session/selection');
+      }
+      if (url.endsWith('/models/session?sessionId=session')) {
+        return JSON.stringify({ ok: true, pi: null, ...(mode === 'combined' ? { connectionSelection: true } : {}) });
+      }
+      if (url.endsWith('/connections')) {
+        return JSON.stringify({ ok: true, tasks: mode === 'assigned' ? { session: 'existing' } : {}, connections: [] });
+      }
+      if (url.endsWith('/models/session')) return '{"ok":true,"connectionId":null}';
+    } });
+    const view = await seat.open();
+    seat.byClass(view, 'ah-picker-harness').find(node => node[1]['data-stop'] === 'codex')[1].onClick();
+    seat.byClass(seat.snapshotOf(), 'ah-picker-model').find(node => node[1]['data-option-key'] === 'default')[1].onClick();
+    await flushAsync();
+    const oldWrites = seat.calls.filter(call => call.url.endsWith('/models/session') && call.init.method === 'PUT');
+    assert.equal(oldWrites.length, Number(mode === 'combined'), mode);
+    if (oldWrites.length) assert.equal(JSON.parse(oldWrites[0].init.body).provider, 'agent-hub:codex');
+    assert.deepEqual(plain(seat.selections), mode === 'unassigned' ? [{ provider: 'agent-hub:codex', model: 'default' }] : [], mode);
+    if (mode === 'assigned' || mode === 'host-denied') {
+      assert.ok(seat.snapshotOf().texts.some(text => text.includes(mode === 'assigned' ? '再切换连接' : 'Unknown conversation.')));
+    }
+  }
+});
+
 test('the session picker uses named Pi models on both tabs and keeps global models out on discovery failure', async () => {
   const data = pickerFixture();
   const pi = { ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' };
   data.agents.push(pi);
   data.models.agents.pi = { ok: true, models: [{ id: 'global', name: 'Global model' }] };
-  const snapshot = directorySnapshot();
+  const snapshot = directorySnapshot({ current: { provider: 'agent-hub:pi', model: 'default' } });
   snapshot.groups.push({ id: 'agent-hub:pi', models: [{ id: 'global', name: 'Global model' }] });
   for (const result of [
     { ok: true, models: [{ id: 'default' }, { id: 'private', name: 'Named model' }] },
@@ -4199,11 +4272,14 @@ test('Pi picker on older hosts refreshes the default CLI and verifies the connec
   const data = pickerFixture();
   data.agents.push({ ...data.agents[0], id: 'pi', name: 'Pi', adapter: 'pi' });
   data.models.agents.pi = { ok: true, models: [{ id: 'stale', name: 'Old global entry' }] };
-  const missing = status => ({ ok: false, status, text: async () => JSON.stringify({ ok: false, error: { message: 'unknown route /models/session' } }) });
+  const missing = (status, path = '/models/session') => ({
+    ok: false, status, text: async () => JSON.stringify({ ok: false, error: { message: 'unknown route ' + path } }),
+  });
   for (const mode of ['default', 'named', 'unknown', 'reassigned', 'server-error', 'other-404']) {
     let connections = 0;
     const seat = seatClient(hookRuntime(), { face: { sessionId: 'session' }, answer: url => {
       if (url.endsWith('/overview')) return JSON.stringify(data);
+      if (url.endsWith('/models/session/selection')) return missing(404, '/models/session/selection');
       if (url.includes('/models/session?')) return mode === 'other-404'
         ? { ok: false, status: 404, text: async () => '{"ok":false,"error":{"message":"unknown session"}}' }
         : missing(mode === 'server-error' ? 500 : 404);

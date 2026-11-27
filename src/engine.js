@@ -1161,7 +1161,10 @@ export function createEngine({
     if (!controller?.resolveAgent || !controller?.selectModel) throw connectionSelectionError('Host model selection is unavailable.');
     selectingConnections.add(sessionId);
     try {
-      const { agent } = await controller.resolveAgent(sessionId);
+      const { agent, error } = await controller.resolveAgent(sessionId);
+      if (error?.code === 'session/writer-held' || error?.code === 'session/agent-busy') {
+        throw connectionSelectionError(error.message, 'AGENT_HUB_CONFLICT');
+      }
       if (!agent?.session) throw connectionSelectionError('Unknown conversation.', 'AGENT_HUB_NOT_FOUND');
       if (agent.status !== 'idle' || typeof agent.runMaintenance !== 'function' || isConnectionActive?.(sessionId)) {
         throw connectionSelectionError('Wait for the conversation to become idle.', 'AGENT_HUB_CONFLICT');

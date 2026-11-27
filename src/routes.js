@@ -827,7 +827,9 @@ export function createRouteHandler({
         if (pathname === '/codex-completions') return result(200, { ok: true, commands: await engine.codexCompletions(sessionId) });
         return result(200, { ok: true, ...await engine.slashCompletions(sessionId) });
       }
-      if (pathname === '/models/session') {
+      if (pathname === '/models/session' || pathname === '/models/session/selection') {
+        const selectionOnly = pathname === '/models/session/selection';
+        if (selectionOnly && method !== 'PUT') return methodNotAllowed(method);
         const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
         if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) return fail(400, 'INVALID_BODY', 'Unknown task.');
         if (method === 'PUT') {
@@ -835,7 +837,7 @@ export function createRouteHandler({
             || (body.reasoningEffort !== undefined && typeof body.reasoningEffort !== 'string')) {
             return fail(400, 'INVALID_BODY', 'Choose a model.');
           }
-          if (Object.hasOwn(body, 'connectionId')) {
+          if (selectionOnly || Object.hasOwn(body, 'connectionId')) {
             if (typeof body.provider !== 'string' || !body.provider.startsWith('agent-hub:')
               || (body.connectionId !== null && (typeof body.connectionId !== 'string' || body.connectionId.length !== 36))) {
               return fail(400, 'INVALID_BODY', 'Choose a CLI model and connection.');

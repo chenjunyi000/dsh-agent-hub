@@ -1021,6 +1021,10 @@ test('the model route addresses candidate Pi catalogs and dispatches model and c
   assert.deepEqual(selected.body, { ok: true, selected: { sessionId: 'task', provider: 'agent-hub:codex', model: 'example' }, connectionId: id });
   assert.equal((await handler(request('PUT', '/models/session', { ...selection, connectionId: null }))).body.connectionId, null);
   assert.equal((await handler(request('PUT', '/models/session', { ...selection, connectionId: 'bad' }))).status, 400);
+  const safeWrite = body => handler(request('PUT', '/models/session/selection', body));
+  assert.equal((await safeWrite({ sessionId: 'task', provider: 'agent-hub:codex', model: 'example' })).status, 400);
+  assert.equal((await safeWrite({ ...selection, connectionId: null })).body.connectionId, null);
+  assert.equal((await handler(request('GET', '/models/session/selection', {}, new URLSearchParams({ sessionId: 'task' })))).status, 405);
 });
 
 test('Codex task settings serialize acknowledgements per session and reject stale saves after context changes', async () => {

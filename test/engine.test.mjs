@@ -233,6 +233,7 @@ test('named model selection previews a Pi connection without assigning it and co
   let withinMaintenance = false;
   let activeSelection = previous;
   let assigned = null;
+  let writerHeld = false;
   let refuse = false;
   let failWrite = false;
   let invalidations = 0;
@@ -272,7 +273,9 @@ test('named model selection previews a Pi connection without assigning it and co
       return connection ? catalog : { ok: true, models: [{ id: 'pi-model' }] };
     } },
     services: { sessionController: {
-      resolveAgent: async () => ({ agent }),
+      resolveAgent: async () => writerHeld
+        ? { error: { code: 'session/writer-held', message: 'Another host owns the session.' } }
+        : { agent },
       async selectModel(request) {
         assert.equal(withinMaintenance, true);
         if (request.provider === 'agent-hub:pi') {
@@ -292,6 +295,12 @@ test('named model selection previews a Pi connection without assigning it and co
   assert.deepEqual(await engine.scopedModels('sess-1', name), catalog);
   assert.equal(assigned, null);
   const pick = { provider: 'agent-hub:pi', model: 'named-only', connectionId: name };
+  writerHeld = true;
+  await assert.rejects(engine.selectConnectionModel('sess-1', pick), {
+    code: 'AGENT_HUB_CONFLICT', message: 'Another host owns the session.',
+  });
+  assert.equal(assigned, null);
+  writerHeld = false;
   refuse = true;
   await assert.rejects(engine.selectConnectionModel('sess-1', pick), /host rejected model/);
   assert.equal(assigned, null);

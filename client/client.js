@@ -1615,6 +1615,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return payload;
     }
 
+    const unknownRoute = (failure, pathname) => failure?.status === 404 && failure.message === 'unknown route ' + pathname;
+
     function useOverview({ poll = true } = {}) {
       const [state, setState] = useState({ loading: true, error: '', data: null });
       const alive = useRef(true);
@@ -2667,8 +2669,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const recent = recentAll.filter((entry) => {
         if (!directory && entry.conversation) return false;
         if (Object.hasOwn(entry, 'connectionId')) {
-          return conversation?.connectionSelection === true
-            && (entry.connectionId === null || Boolean(connectionFor(entry.connectionId)));
+          return (entry.connectionId === null && !conversationOnly)
+            || (conversation?.connectionSelection === true && Boolean(connectionFor(entry.connectionId)));
         }
         if (conversation?.scopedPi && (entry.provider === 'agent-hub:pi' || entry.agent === 'pi')) {
           return conversation.scopedPi.models.some((model) => model.id === entry.model);
@@ -2893,6 +2895,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [harness?.id, providerNeed, browsingHarnesses]);
 
+      const isScopedPiModel = provider => provider === 'agent-hub:pi'
+        && directory?.current?.provider === provider && conversation?.scopedPi?.ok === true;
+
       /** A harness row changes the model of the picker’s caller. */
       const commit = (selection) => {
         if (saving) return;
@@ -2923,7 +2928,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             provider: route,
             model: value.model,
             ...(currentEffort ? { reasoningEffort: currentEffort } : {}),
-          }, { ...value, effort: currentEffort });
+          }, { ...value, effort: currentEffort }, { preserveConnection: isScopedPiModel(route) });
           return;
         }
         setRecent(pushRecentModel(value));
@@ -2946,7 +2951,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
        * stays open; an accepted model closes it, an accepted reasoning level
        * keeps it open (PandaCode's picker does the same for `saveEffort`).
        */
-      const selectConversation = async (selection, remembered, { keepOpen = false } = {}) => {
+      const conversationRecent = (remembered, selection, connectionId) => ({
+        conversation: true, provider: selection.provider, model: selection.model,
+        ...(remembered.modelName ? { modelName: remembered.modelName } : {}),
+        effort: remembered.effort ?? null, connectionId,
+      });
+      const selectConversation = async (selection, remembered, { keepOpen = false, preserveConnection = false } = {}) => {
         if (!conversation?.select || seatBusy || selecting.current) return;
         selecting.current = true;
         // Seen to when the save is over (the effect at `seatBusy`). The level being saved
@@ -2958,14 +2968,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setSeatError('');
         setSeatPending(true);
         try {
-          const result = await conversation.select(selection);
+          const result = await conversation.select(selection, { preserveConnection: keepOpen || preserveConnection });
           // undefined: this session cannot select a model (an addressed subagent).
           if (result === undefined) return;
           if (result?.ok === false) {
             setSeatError(selectionErrorOf(result.error));
             return;
           }
-          setRecent(pushRecentModel(remembered));
+          let connectionId = result?.connectionId;
+          if (connectionId === undefined && (keepOpen || preserveConnection)) {
+            connectionId = conversation.currentConnectionId ?? undefined;
+          }
+          setRecent(pushRecentModel(connectionId !== undefined
+            ? conversationRecent(remembered, selection, connectionId) : remembered));
           if (!keepOpen) close('select');
         } catch (error) {
           setSeatError(messageOf(error));
@@ -3356,6 +3371,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             void selectConversation(
               { provider: provider.id, model: model.id },
               { conversation: true, provider: provider.id, model: model.id, effort: null },
+              { preserveConnection: isScopedPiModel(provider.id) },
             );
           },
         },
@@ -3568,6 +3584,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                     { provider: entry.provider, model: entry.model, ...(entry.effort ? { reasoningEffort: entry.effort } : {}),
                       ...(hasConnection ? { connectionId: entry.connectionId } : {}) },
                     entry,
+                    { preserveConnection: !hasConnection && isScopedPiModel(entry.provider) },
                   );
                 },
               },
@@ -13217,14 +13234,20 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const triggerRef = useRef(null);
       const [piScope, setPiScope] = useState(null);
       const [connectionInventory, setConnectionInventory] = useState(null);
+      const connectionRequest = useRef(0);
       const previewPi = useCallback(async (connectionId, signal) => {
         const result = await api('/models/session?sessionId=' + encodeURIComponent(sessionId) +
           '&connectionId=' + encodeURIComponent(connectionId), { signal });
         return result.pi ?? { ok: false, error: '此宿主无法读取命名连接的 Pi 模型目录。' };
       }, [sessionId]);
       async function refreshConnections() {
-        try { setConnectionInventory({ sessionId, ...await api('/connections') }); }
-        catch { setConnectionInventory(null); }
+        const request = ++connectionRequest.current;
+        try {
+          const state = await api('/connections');
+          if (request === connectionRequest.current) setConnectionInventory({ sessionId, ...state });
+        } catch {
+          if (request === connectionRequest.current) setConnectionInventory(null);
+        }
       }
       const piRequest = useRef(0);
       const refreshPi = async () => {
@@ -13239,7 +13262,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if (result.connectionSelection === true) void refreshConnections();
         } catch (failure) {
           entry = { ok: false, models: [], error: messageOf(failure) };
-          if (failure.status === 404 && messageOf(failure) === 'unknown route /models/session') {
+          if (unknownRoute(failure, '/models/session')) {
             try {
               await requireDefaultPiConnection(sessionId);
               const refreshed = await api('/models/discover', { method: 'POST', body: { agent_id: 'pi', force: true } });
@@ -13338,12 +13361,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         if (!piEntry.models.some(row => row.id === selection.model)) throw new Error('该模型不在当前会话的 Pi 模型目录中。');
       }
 
-      const selectConversation = async (selection) => {
-        if (Object.hasOwn(selection, 'connectionId')) {
-          const result = await api('/models/session', { method: 'PUT', body: { ...selection, sessionId } });
-          if (result?.ok !== false) await refreshPi();
-          return result;
-        }
+      const selectCurrentConnectionModel = async (selection) => {
         checkScopedPi(selection);
         if (selection.provider !== 'agent-hub:pi' || !piEntry) return selectModel(selection);
         if (!piScope?.legacy) return api('/models/session', { method: 'PUT', body: { ...selection, sessionId } });
@@ -13352,7 +13370,52 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         return selectModel(selection);
       };
 
-      const seatSelect = async (selection) => {
+      async function selectConversation(selection) {
+        if (!Object.hasOwn(selection, 'connectionId')) return selectCurrentConnectionModel(selection);
+        const pathname = '/models/session/selection';
+        const options = { method: 'PUT', body: { ...selection, sessionId } };
+        let result;
+        try {
+          result = await api(pathname, options);
+        } catch (failure) {
+          if (!unknownRoute(failure, pathname)) throw failure;
+          // An older /models/session PUT may ignore the provider and always
+          // select Pi. Fall back to it only with a positive capability signal.
+          const old = await api('/models/session?sessionId=' + encodeURIComponent(sessionId)).catch(error => {
+            if (unknownRoute(error, '/models/session')) return null;
+            throw error;
+          });
+          if (old?.connectionSelection === true) {
+            result = await api('/models/session', options);
+          } else {
+            const reload = '请完整退出并重新打开 DeepSeek Harness，再切换连接。';
+            if (selection.connectionId !== null) throw new Error(reload);
+            const state = await api('/connections');
+            if (!state?.tasks || typeof state.tasks !== 'object' || Array.isArray(state.tasks)
+              || Object.hasOwn(state.tasks, sessionId)) throw new Error(reload);
+            const model = { ...selection };
+            delete model.connectionId;
+            return selectCurrentConnectionModel(model);
+          }
+        }
+        // A catalog read started before the write may still return the old
+        // assignment. Discard it and publish the confirmed change immediately.
+        connectionRequest.current++;
+        setConnectionInventory(previous => {
+          if (previous?.sessionId !== sessionId) return previous;
+          const tasks = { ...previous.tasks };
+          if (result.connectionId === null) delete tasks[sessionId];
+          else if (typeof result.connectionId === 'string') tasks[sessionId] = result.connectionId;
+          return { ...previous, tasks };
+        });
+        await refreshPi();
+        return result;
+      }
+
+      const seatSelect = async (selection, { preserveConnection = false } = {}) => {
+        if (sessionId && !preserveConnection && harnessRouteOf(selection.provider) && !Object.hasOwn(selection, 'connectionId')) {
+          selection = { ...selection, connectionId: null };
+        }
         const result = await selectConversation(selection);
         if (namedTeam && result !== undefined && result?.ok !== false) await leaveNamedTeam();
         return result;
