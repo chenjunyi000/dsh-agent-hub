@@ -907,10 +907,16 @@ export const ACP_LAUNCH = Object.freeze({
     // and Accept edits share it (`devin.rs` `mode_id`).
     sessionModes: (mode) => [mode === 'plan' ? 'plan' : mode === 'full' ? 'bypass' : 'accept-edits'],
     permissionModes: true,
-    configure(launch) {
+    after(launch, { baseEnv, platform, options }) {
       // Devin Desktop's own terminals export `ACP_BACKEND`; with it set,
       // `devin acp` ignores the CLI sign-in and waits for a host that is not there.
       removeEnv(launch, 'ACP_BACKEND');
+      if (platform !== 'win32') return;
+      // The spawn layers merge their environments again. Record each Windows alias.
+      const sources = { ...baseEnv, ...options.savedEnv, ...launch.env };
+      for (const name of Object.keys(sources)) {
+        if (name.toUpperCase() === 'ACP_BACKEND') removeEnv(launch, name);
+      }
     },
   }),
   hermes: entry({

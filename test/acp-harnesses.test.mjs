@@ -651,6 +651,29 @@ test('Devin: acp without the desktop host\'s credentials; the bundled CLI is the
   for (const platform of ['win32', 'linux']) assert.equal(devinBundled({ home: HOME, platform, fsImpl: disk }), undefined, platform);
 });
 
+test('Devin removes the Windows desktop backend alias after every launch layer', () => {
+  const inputs = {
+    env: { ...BASE, Acp_Backend: 'process-marker', ACP_BACKEND_URL: 'unrelated' },
+    savedEnv: { acp_backend: 'saved-marker' },
+    connection: { env: { ACP_Backend: 'named-marker', ACP_BACKEND: 'named-canonical', OTHER: '1' } },
+  };
+  const windows = launch('devin', { ...inputs, platform: 'win32' });
+  const names = ['ACP_BACKEND', 'Acp_Backend', 'acp_backend', 'ACP_Backend'];
+  for (const name of names) {
+    assert.equal(Object.hasOwn(windows.env, name), false);
+    assert.ok(windows.envRemove.includes(name));
+  }
+  assert.equal(windows.env.ACP_BACKEND_URL, 'unrelated');
+  assert.equal(windows.env.OTHER, '1');
+
+  const posix = launch('devin', { ...inputs, platform: 'linux' });
+  assert.deepEqual(posix.envRemove, ['ACP_BACKEND']);
+  assert.equal(Object.hasOwn(posix.env, 'ACP_BACKEND'), false);
+  assert.equal(posix.env.Acp_Backend, 'process-marker');
+  assert.equal(posix.env.acp_backend, 'saved-marker');
+  assert.equal(posix.env.ACP_Backend, 'named-marker');
+});
+
 test('Hermes: hermes acp, or nothing for hermes-acp; yolo only for full access', () => {
   // `hermes.rs` `configure` (5-11) and `configure_command` (13-17); tests
   // `configure_command_handles_hermes_and_hermes_acp_binary` (91-103) and `hermes_full_access_sets_yolo_env_and_selects_dont_ask_mode` (acp.rs:2395-2400).

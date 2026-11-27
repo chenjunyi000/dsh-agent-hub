@@ -136,6 +136,25 @@ test('An ACP turn starts with its launch table entry, and the variables the laun
   assert.equal(kilo.spawnOptions.options.env.OWN, '1');
   assert.equal(kilo.spawnOptions.options.env.KILO_DISABLE_AUTOUPDATE, 'true');
 
+  const devin = fakeAgent(cooperative((frame, peer) => {
+    if (frame.method !== 'session/new') return false;
+    peer.say({ jsonrpc: '2.0', id: frame.id, result: {
+      sessionId: 'remote',
+      modes: { currentModeId: 'accept-edits', availableModes: [{ id: 'accept-edits', name: 'Accept edits' }] },
+    } });
+    return true;
+  }));
+  const devinTurn = await collect(turn(drivers, 'devin', devin, {
+    env: { Acp_Backend: 'saved-marker' },
+    connection: { env: { ACP_Backend: 'named-marker', ACP_BACKEND: 'canonical', OTHER: '1' } },
+  }));
+  assert.equal(devinTurn.outcome.result.ok, true);
+  const devinEnv = devin.spawnOptions.options.env;
+  assert.equal(Object.hasOwn(devinEnv, 'ACP_BACKEND'), false);
+  assert.equal(devinEnv.Acp_Backend, process.platform === 'win32' ? undefined : 'saved-marker');
+  assert.equal(devinEnv.ACP_Backend, process.platform === 'win32' ? undefined : 'named-marker');
+  assert.equal(devinEnv.OTHER, '1');
+
   const { required, ...server } = {
     name: 'agent-hub', type: 'http', url: 'http://127.0.0.1:1234/mcp', headers: [], required: true,
   };

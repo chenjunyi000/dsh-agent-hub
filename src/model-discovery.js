@@ -10,7 +10,8 @@
  *   - codex: `codex app-server`, JSON-RPC `initialize` → `initialized` →
  *     `model/list`; each row has `model`, `displayName`, `hidden`,
  *     `supportedReasoningEfforts` and `defaultReasoningEffort`.
- *   - opencode: `opencode models` (one `provider/model` per line).
+ *   - opencode: v2's standalone model API or v1's verbose catalog, with
+ *     `opencode models` as the fallback for CLI builds without metadata.
  *   - kimi: `kimi provider list --json` (the CLI's own configured catalog).
  *   - pi / omp: `--mode rpc` JSON-lines `get_available_models`.
  *   - muse: `muse serve --no-session-log` JSON-RPC `initialize` → `model/list`.
@@ -54,6 +55,9 @@ const SUCCESS_TTL_MS = 10 * 60_000;
 const FAILURE_TTL_MS = 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
 const RUN_TIMEOUT_MS = 15_000;
+const OPENCODE_VERSION_TIMEOUT_MS = 5_000;
+const MAX_OPENCODE_MODELS = 10_000;
+const OPENCODE_CATALOG_FORMAT = 1;
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_LIVE_BYTES = 2 * 1024 * 1024;
 const MAX_LIVE_FRAME = 256 * 1024;
@@ -72,7 +76,7 @@ const MUSE_TIMEOUT_MS = 20_000;
 const ZCODE_TIMEOUT_MS = 20_000;
 /** ACP servers boot slowly (PandaCode waits 60 s); stay bounded below that. */
 const ACP_TIMEOUT_MS = 60_000; // `acp.rs::DISCOVERY_STARTUP`
-/** Pi/omp and ZCode catalogs are large; their own limit is 16 MiB. */
+/** OpenCode, Pi/omp and ZCode catalogs can be large. */
 const LARGE_CATALOG_BYTES = 16 * 1024 * 1024;
 /** omp reassembles protocol-v2 responses up to this size. */
 const MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
@@ -95,6 +99,8 @@ const OMP_SOURCE = 'omp';
 const CATALOG_SOURCE = 'catalog';
 
 const OPENCODE_LINE = /^[\w.-]+\/[\w.:-]+$/;
+const OPENCODE_EFFORT = /^[\w-]{1,64}$/;
+const OPENCODE_EFFORT_ORDER = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 /** The effort levels our adapters can really pass to a CLI. */
 const EFFORT_IDS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -127,10 +133,9 @@ const CLAUDE_REQUEST = `${JSON.stringify({
  * Default command runner. On Windows `opencode` is an npm `.cmd` shim, which
  * `execFile` cannot start directly; the shim is resolved and started as the
  * runner starts a CLI (`toSpawnTarget`, `launch.js`). The command and args
- * here are fixed (`opencode models`), so no prompt or user text ever reaches a
- * program's arguments.
+ * are fixed probe arguments and an internally created working directory.
  */
-async function defaultRunCommand(command, args = [], { timeoutMs = RUN_TIMEOUT_MS, env } = {}) {
+async function defaultRunCommand(command, args = [], { timeoutMs = RUN_TIMEOUT_MS, maxBuffer = MAX_BODY_BYTES, cwd, env } = {}) {
   let target = { command, args };
   try {
     const resolved = await resolveCommandPath(command, { env: process.env });
@@ -148,7 +153,8 @@ async function defaultRunCommand(command, args = [], { timeoutMs = RUN_TIMEOUT_M
       {
         timeout: timeoutMs,
         windowsHide: true,
-        maxBuffer: MAX_BODY_BYTES,
+        maxBuffer,
+        cwd,
         encoding: 'utf8',
         shell: false,
         windowsVerbatimArguments: Boolean(target.windowsVerbatimArguments),
@@ -227,6 +233,11 @@ function effortRows(values, describe) {
   return out;
 }
 
+function opencodeEfforts(values) {
+  const ids = [...new Set(values.filter(id => typeof id === 'string' && OPENCODE_EFFORT.test(id)))].slice(0, 20);
+  return ids.map(id => ({ id, name: id, description: null }));
+}
+
 /** The row every catalog starts with, identical to PandaCode's default_choice. */
 function defaultChoice(source) {
   return {
@@ -243,8 +254,10 @@ function defaultChoice(source) {
 function normalizeModelRow(model, source) {
   const id = validModelId(model?.id);
   if (id.length === 0) return null;
-  const efforts = effortRows(model?.reasoningEfforts?.map?.((item) => item?.id ?? item) ?? model?.reasoningEfforts,
-    (value) => model?.reasoningEfforts?.find?.((item) => item?.id === value)?.description);
+  const effortValues = Array.isArray(model?.reasoningEfforts) ? model.reasoningEfforts.map(item => item?.id ?? item) : [];
+  const efforts = (model?.source ?? source) === OPENCODE_SOURCE
+    ? opencodeEfforts(effortValues)
+    : effortRows(effortValues, value => model?.reasoningEfforts?.find?.(item => item?.id === value)?.description);
   const effortIds = new Set(efforts.map((item) => item.id));
   const defaultEffort = typeof model?.defaultReasoningEffort === 'string'
     && effortIds.has(model.defaultReasoningEffort)
@@ -980,7 +993,9 @@ export function createModelDiscovery(options = {}) {
       for (const [id, entry] of Object.entries(entries)) {
         const stale = entry?.piRelayOrigin !== undefined ? entry.piRelayOrigin !== origin
           : origin && entry?.models?.some(row => row?.source === PI_SOURCE && row.id?.startsWith('anthropic/'));
-        if (stale) delete entries[id];
+        const legacyOpencode = entry?.opencodeCatalogFormat !== OPENCODE_CATALOG_FORMAT
+          && Array.isArray(entry?.models) && entry.models.some(row => row?.source === OPENCODE_SOURCE);
+        if (stale || legacyOpencode) delete entries[id];
       }
     }
     return section;
@@ -1216,22 +1231,131 @@ export function createModelDiscovery(options = {}) {
     return models;
   }
 
+  function opencodeRow(id, model, variants) {
+    const context = model?.limit?.context;
+    return {
+      id, source: OPENCODE_SOURCE,
+      name: modelText(model?.name, id, 160),
+      description: id,
+      reasoningEfforts: opencodeEfforts(variants),
+      contextWindow: Number.isSafeInteger(context) && context > 0 && context <= 1_000_000_000 ? context : null,
+    };
+  }
+
+  function parseOpencodeV2(stdout) {
+    const entries = JSON.parse(stdout)?.data;
+    if (!Array.isArray(entries) || entries.length > MAX_OPENCODE_MODELS) return null;
+    const models = new Map();
+    for (const entry of entries) {
+      const provider = entry?.providerID;
+      const model = entry?.id;
+      if (typeof provider !== 'string' || !provider || typeof model !== 'string' || !model) return null;
+      const id = `${provider}/${model}`;
+      if (validModelId(id) !== id) return null;
+      if (models.has(id)) continue;
+      const variants = Array.isArray(entry.variants) ? entry.variants.map(variant => variant?.id) : [];
+      models.set(id, opencodeRow(id, entry, variants));
+    }
+    return [defaultChoice(OPENCODE_SOURCE), ...[...models.values()].sort((a, b) => a.id < b.id ? -1 : 1)];
+  }
+
+  // The v1 command prints a model ID line followed by a possibly multiline JSON object.
+  function endOfJsonObject(text, start) {
+    if (text[start] !== '{') return -1;
+    let quoted = false;
+    let depth = 0;
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index];
+      if (quoted) {
+        if (char === '\\') index += 1;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') quoted = true;
+      else if (char === '{') depth += 1;
+      else if (char === '}' && --depth === 0) return index + 1;
+    }
+    return -1;
+  }
+
+  function parseOpencodeVerbose(stdout) {
+    const models = [defaultChoice(OPENCODE_SOURCE)];
+    const seen = new Set();
+    const nonWhitespace = /\S/g;
+    let offset = 0;
+    for (let count = 0; ; count += 1) {
+      nonWhitespace.lastIndex = offset;
+      const start = nonWhitespace.exec(stdout)?.index;
+      if (start === undefined) return models;
+      if (count >= MAX_OPENCODE_MODELS) return null;
+      const lineEnd = stdout.indexOf('\n', start);
+      if (lineEnd === -1) return null;
+      const id = stdout.slice(start, lineEnd).trim();
+      if (!id.includes('/') || !validModelId(id)) return null;
+      nonWhitespace.lastIndex = lineEnd + 1;
+      const bodyStart = nonWhitespace.exec(stdout)?.index;
+      if (bodyStart === undefined) return null;
+      offset = endOfJsonObject(stdout, bodyStart);
+      if (offset === -1) return null;
+      const model = JSON.parse(stdout.slice(bodyStart, offset));
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const rank = (value) => {
+        const index = OPENCODE_EFFORT_ORDER.indexOf(value);
+        return index < 0 ? OPENCODE_EFFORT_ORDER.length : index;
+      };
+      const variants = model?.variants && typeof model.variants === 'object' && !Array.isArray(model.variants)
+        ? Object.keys(model.variants).sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1))
+        : [];
+      models.push(opencodeRow(id, model, variants));
+    }
+  }
+
+  function readOpencodeMetadata(result, parse) {
+    if (!(result?.ok ?? result?.code === 0) || typeof result.stdout !== 'string'
+      || Buffer.byteLength(result.stdout, 'utf8') > LARGE_CATALOG_BYTES) return null;
+    try { return parse(result.stdout); }
+    catch { return null; }
+  }
+
   async function probeOpencode() {
-    let result;
+    let cwd;
     try {
-      result = await runCommand('opencode', ['models'], { timeoutMs: RUN_TIMEOUT_MS });
+      cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-opencode-discovery-'));
     } catch {
-      return failEntry('opencode models failed');
+      return failEntry('Could not create a private folder for OpenCode model discovery');
     }
-    if (!result) return failEntry('opencode models failed');
-    if (result.timedOut) return failEntry('opencode models timed out');
-    const ok = typeof result.ok === 'boolean' ? result.ok : result.code === 0;
-    if (!ok) {
-      return failEntry(typeof result.code === 'number'
-        ? `opencode models exited with code ${result.code}`
-        : 'opencode models failed');
+    const call = async (args, options) => {
+      try { return await runCommand('opencode', args, { cwd, ...options }); }
+      catch { return null; }
+    };
+    try {
+      const version = await call(['--version'], { timeoutMs: OPENCODE_VERSION_TIMEOUT_MS });
+      const major = typeof version?.stdout === 'string'
+        ? version.stdout.match(/(?:^|\s)v?(\d+)\.\d+(?:\.\d+)?(?=[\s+-]|$)/)?.[1]
+        : undefined;
+      const metadataOptions = { timeoutMs: RUN_TIMEOUT_MS, maxBuffer: LARGE_CATALOG_BYTES };
+      if (Number(major) >= 2) {
+        const result = await call(['--standalone', 'api', 'model.list', '--param', `directory=${cwd}`], metadataOptions);
+        if (result?.timedOut) return failEntry('OpenCode model discovery timed out');
+        const models = readOpencodeMetadata(result, parseOpencodeV2);
+        if (models) return okEntry(models);
+      }
+      const verbose = await call(['models', '--verbose'], metadataOptions);
+      if (verbose?.timedOut) return failEntry('OpenCode model discovery timed out');
+      const models = readOpencodeMetadata(verbose, parseOpencodeVerbose);
+      if (models) return okEntry(models);
+      const result = await call(['models'], { timeoutMs: RUN_TIMEOUT_MS });
+      if (!result) return failEntry('opencode models failed');
+      if (result.timedOut) return failEntry('opencode models timed out');
+      const ok = typeof result.ok === 'boolean' ? result.ok : result.code === 0;
+      if (!ok) {
+        return failEntry(typeof result.code === 'number'
+          ? `opencode models exited with code ${result.code}`
+          : 'opencode models failed');
+      }
+      return okEntry(parseOpencodeModels(result.stdout));
+    } finally {
+      await fs.promises.rm(cwd, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
     }
-    return okEntry(parseOpencodeModels(result.stdout));
   }
 
   /* ------------------------------------------------------- live CLI probes */
@@ -2393,7 +2517,7 @@ export function createModelDiscovery(options = {}) {
 
   async function probeHarness(key) {
     if (key.length === 0) return failEntry('unknown agent');
-    if (key === 'opencode') return probeOpencode();
+    if (key === 'opencode') return { ...await probeOpencode(), opencodeCatalogFormat: OPENCODE_CATALOG_FORMAT };
     if (key === 'claude') return probeClaude();
     if (key === 'codex') return probeCodex();
     if (key === 'glm' || key === 'mimo') return okEntry(claudePlanModels(key));

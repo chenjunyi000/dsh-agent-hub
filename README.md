@@ -100,7 +100,7 @@ PandaCode 的 composer 只有一个模型选择器，选中即 `configure_sessio
 |---|---|---|
 | Claude Code | `claude -p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio --no-session-persistence --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings '{"disableAllHooks":true}'`，写一条 `control_request: initialize` 再读 `control_response` | `models[].value`（id）、`resolvedModel`（显示名）、`supportedEffortLevels`、`contextWindow`、`description` |
 | Codex | `codex app-server` → `initialize` → `initialized` → `model/list`（`limit:100`） | `data[]` 的 `model`/`displayName`/`hidden`/`supportedReasoningEfforts` |
-| OpenCode | `opencode models` | 一行一个 `provider/model` |
+| OpenCode | v2 独立模型 API，v1 `opencode models --verbose` | 模型名称、上下文容量、已配置推理档位。详细目录不可用时读取模型 ID 列表。 |
 | Kimi | `kimi provider list --json` | 只读白名单字段（id / 名称 / 默认说明），凭据类字段永不进结果 |
 | Pi / Oh My Pi | `--mode rpc` 握手上问 `get_available_models`；omp 先等 `ready`，大目录走 base64 `rpc_chunk` 重组 | 模型 id、名称、efforts、上下文窗口 |
 | Muse | `muse serve --no-session-log`（`MUSE_LOGIN=0`）→ `initialize` → `model/list` | 目录行 |
@@ -576,7 +576,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1745 项，1742 通过，0 失败，3 跳过（87 个测试文件）
+npm test          # 2026-11-27 本机实测：1749 项，1746 通过，0 失败，3 跳过（87 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -708,7 +708,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1745 项，1742 通过，0 失败，3 跳过**（87 个测试文件，2026-11-27 本机实测）
+- `npm test` **1749 项，1746 通过，0 失败，3 跳过**（87 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

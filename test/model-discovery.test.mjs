@@ -511,10 +511,9 @@ test('opencode: one provider/model per line, invalid lines dropped, 200 cap', as
   });
 
   const entry = await models.discoverAgent('opencode');
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].command, 'opencode');
-  assert.deepEqual(calls[0].args, ['models']);
-  assert.equal(calls[0].options.timeoutMs, 15_000);
+  assert.deepEqual(calls.map(call => call.args), [['--version'], ['models', '--verbose'], ['models']]);
+  assert.ok(calls.every(call => call.command === 'opencode'));
+  assert.equal(calls.at(-1).options.timeoutMs, 15_000);
   assert.equal(entry.ok, true);
   assert.equal(entry.error, null);
   assert.deepEqual(entry.models.map((model) => model.id), [
@@ -532,6 +531,96 @@ test('opencode: one provider/model per line, invalid lines dropped, 200 cap', as
     runCommand: async () => ({ ok: true, code: 0, stdout: many, stderr: '' }),
   });
   assert.equal((await capped.discoverAgent('opencode')).models.length, 200);
+});
+
+test('opencode v1 parses multiline model records and retains only native variant metadata', async () => {
+  const details = {
+    name: 'Model with "quotes" and a } brace',
+    headers: { Authorization: KEY }, options: { apiKey: KEY },
+    variants: { max: { secret: KEY }, off: {}, low: {}, 'Vendor_Turbo': {}, 'invalid effort': {} },
+    limit: { context: 200_000 },
+  };
+  const stdout = `vendor/model:free\r\n${JSON.stringify(details, null, 2)}\r\nvendor/model2\n{}\n`;
+  const store = makeStore();
+  const calls = [];
+  const discovery = makeDiscovery({
+    store,
+    environmentFor: id => id === 'opencode' ? { OPENCODE_CONFIG: '/isolated/config.json' } : {},
+    runCommand: async (command, args, options) => {
+      calls.push({ command, args, options });
+      assert.ok(fs.existsSync(options.cwd));
+      assert.equal(options.env.OPENCODE_CONFIG, '/isolated/config.json');
+      return { ok: true, stdout: args[0] === '--version' ? '1.19.6\n' : stdout, stderr: KEY };
+    },
+  });
+  const entry = await discovery.discoverAgent('opencode');
+  assert.equal(entry.ok, true);
+  assert.deepEqual(calls.map(call => call.args), [['--version'], ['models', '--verbose']]);
+  assert.equal(calls[0].options.cwd, calls[1].options.cwd);
+  assert.equal(fs.existsSync(calls[0].options.cwd), false);
+  assert.deepEqual(entry.models.map(model => model.id), ['default', 'vendor/model:free', 'vendor/model2']);
+  assert.equal(entry.models[1].name, details.name);
+  assert.equal(entry.models[1].contextWindow, 200_000);
+  assert.deepEqual(entry.models[1].reasoningEfforts.map(effort => effort.id), ['off', 'low', 'max', 'Vendor_Turbo']);
+  assert.equal(JSON.stringify(entry).includes(KEY), false);
+  assert.equal(JSON.stringify(store.getSection('modelCatalog')).includes(KEY), false);
+});
+
+test('opencode v2 uses the private standalone API and preserves its variant order for large catalogs', async () => {
+  const calls = [];
+  const metadata = {
+    providerID: 'vendor', id: 'detailed', name: 'Detailed model',
+    variants: [{ id: 'low' }, { id: 'Vendor_Turbo', options: { apiKey: KEY } }, { id: 'max' }, { id: 'bad value' }],
+    settings: { apiKey: KEY }, headers: { Authorization: KEY }, limit: { context: 123_456 },
+  };
+  const data = [
+    ...Array.from({ length: 201 }, (_, index) => ({ providerID: 'vendor', id: `skeleton-${index}` })),
+    metadata,
+  ];
+  const store = makeStore({
+    section: { agents: { opencode: { ok: true, fetchedAt: START, models: [{ id: 'legacy/model', source: 'opencode' }] } } },
+  });
+  const discovery = makeDiscovery({
+    store,
+    runCommand: async (command, args, options) => {
+      calls.push({ command, args, options });
+      return { code: 0, stdout: args[0] === '--version' ? 'opencode v2.2.5' : JSON.stringify({ data }) };
+    },
+  });
+  assert.equal(discovery.list().agents.opencode, undefined, 'legacy bare discovery must refresh even before its old cache expires');
+  const entry = await discovery.discoverAgent('opencode');
+  assert.deepEqual(calls.map(call => call.args), [
+    ['--version'], ['--standalone', 'api', 'model.list', '--param', `directory=${calls[1].options.cwd}`],
+  ]);
+  assert.equal(calls[1].options.maxBuffer, 16 * 1024 * 1024);
+  assert.equal(calls[0].options.cwd, calls[1].options.cwd);
+  assert.equal(fs.existsSync(calls[0].options.cwd), false);
+  assert.equal(entry.models.length, 203);
+  assert.deepEqual(entry.models.slice(0, 2).map(model => model.id), ['default', 'vendor/detailed']);
+  const model = entry.models[1];
+  assert.equal(model.name, metadata.name);
+  assert.equal(model.contextWindow, 123_456);
+  assert.deepEqual(model.reasoningEfforts.map(effort => effort.id), ['low', 'Vendor_Turbo', 'max']);
+  assert.equal(JSON.stringify(store.getSection('modelCatalog')).includes(KEY), false);
+  assert.deepEqual(discovery.list().agents.opencode, entry);
+  assert.deepEqual(await discovery.discoverAgent('opencode'), entry);
+  assert.equal(calls.length, 2);
+});
+
+test('a timed out OpenCode metadata lookup does not start another catalog process', async () => {
+  const calls = [];
+  const discovery = makeDiscovery({
+    runCommand: async (_command, args, options) => {
+      calls.push({ args, options });
+      return args[0] === '--version' ? { ok: true, stdout: 'v2.2.5' } : { ok: false, timedOut: true, stdout: KEY };
+    },
+  });
+  const entry = await discovery.discoverAgent('opencode');
+  assert.equal(entry.ok, false);
+  assert.equal(entry.error, 'OpenCode model discovery timed out');
+  assert.equal(JSON.stringify(entry).includes(KEY), false);
+  assert.deepEqual(calls.map(call => call.args[0]), ['--version', '--standalone']);
+  assert.equal(fs.existsSync(calls[1].options.cwd), false);
 });
 
 test('opencode failures are short, avoid stderr and respect the cache/force rules', async () => {
@@ -553,9 +642,9 @@ test('opencode failures are short, avoid stderr and respect the cache/force rule
   assert.equal(JSON.stringify(entry).includes('stack trace'), false);
   clock.advance(30_000);
   await models.discoverAgent('opencode');
-  assert.equal(calls, 1);
+  assert.equal(calls, 3);
   await models.discoverAgent('opencode', { force: true });
-  assert.equal(calls, 2);
+  assert.equal(calls, 6);
 });
 
 test('claude: the initialize control response supplies the live catalog', async () => {
@@ -2423,8 +2512,8 @@ test('a CLI provider with no Base URL falls back to the installed CLI source', a
   const entry = await models.discoverProvider('opencode');
   assert.equal(entry.ok, true);
   assert.equal(fetches, 0);
-  assert.equal(calls[0].command, 'opencode');
-  assert.deepEqual(calls[0].args, ['models']);
+  assert.ok(calls.every(call => call.command === 'opencode'));
+  assert.deepEqual(calls.map(call => call.args), [['--version'], ['models', '--verbose'], ['models']]);
   assert.deepEqual(entry.models.map((model) => model.id), ['opencode-go/deepseek-v4.1-flash', 'opencode-go/kimi-k3']);
   assert.ok(entry.models.every((model) => model.source === 'opencode'));
   assert.deepEqual(models.list().providers.opencode.models.map((model) => model.id), entry.models.map((model) => model.id));
