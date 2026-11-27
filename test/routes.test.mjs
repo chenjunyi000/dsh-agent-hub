@@ -203,6 +203,44 @@ test('board PR linking follows the bound worktree and rejects a checkout change 
   assert.equal(createTasks({ store }).get(id).githubPullRequest.number, 71);
 });
 
+test('board PR details and diff use the persisted association and discard a stale read', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'project');
+  const checkout = path.join(dir, 'checkout');
+  const repo = 'https://github.com/fixture-labs/project';
+  const pull = { number: 71, title: 'Review changes', state: 'open', url: repo + '/pull/71' };
+  const tasks = createTasks({ store });
+  const task = tasks.create({ title: 'Local task', cwd: project, worktreeId: 'tree' });
+  const worktrees = { get: id => id === 'tree' ? { repo: project, path: checkout, status: 'active' } : null };
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const diff = { patch: 'diff --git a/a.txt b/a.txt\n', truncated: false };
+  const boardGithub = {
+    readPullDetails: (cwd, reference) => {
+      calls.push(['details', cwd, reference]);
+      return reference === pull.url ? pending.promise : { body: 'Current details' };
+    },
+    readPullDiff: (cwd, reference) => { calls.push(['diff', cwd, reference]); return diff; },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardGithub, workspaceRoots: () => [project] });
+  const read = (view, expectedUrl = pull.url, taskId = task.id) => handle(request('GET', '/tasks/github/pull/' + view, {},
+    new URLSearchParams({ taskId, expectedUrl })));
+  assert.equal((await read('details', pull.url, 'unknown')).status, 404);
+  assert.equal((await read('diff')).status, 404);
+  tasks.linkGithubPull(task.id, pull);
+  assert.equal((await read('diff', repo + '/pull/70')).status, 409);
+  assert.deepEqual(calls, []);
+  assert.deepEqual((await read('diff')).body, { ok: true, diff });
+  const oldRead = read('details');
+  assert.deepEqual(calls, [['diff', checkout, pull.url], ['details', checkout, pull.url]]);
+  tasks.linkGithubPull(task.id, { ...pull, number: 72, url: repo + '/pull/72' });
+  pending.resolve({ ...pull, body: 'Outdated details' });
+  assert.equal((await oldRead).status, 409);
+  assert.deepEqual((await read('details', repo + '/pull/72')).body, { ok: true, detail: { body: 'Current details' } });
+});
+
 test('board PR creation confirms checkout and returns the remote link even if local association races', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

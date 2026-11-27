@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { createBoardGithub } from '../src/board-github.js';
+import { createRunCommand } from '../src/detect.js';
 
 const cwd = path.resolve('fixture-project');
 const executable = path.resolve('fixture-bin', process.platform === 'win32' ? 'gh.exe' : 'gh');
@@ -237,6 +239,97 @@ test('GitHub pull lookup validates pasted references, resolved ownership and ret
   }
   await assert.rejects(github.readPullRequest(cwd, 14), /无法确认.*#14/);
   await assert.rejects(github.readPullRequest(cwd, 15), /无法确认.*#15/);
+});
+
+test('linked pull details normalize overview, files, commits, checks and reviews', async () => {
+  const { github, calls } = fixture(args => args[0] === 'repo' ? repo : pull(12, {
+    isDraft: true, body: '## Change\nA description', baseRefName: 'main', headRefName: 'feature',
+    additions: 13, deletions: 2, changedFiles: 1, createdAt: '2026-11-25T00:00:00Z',
+    mergedAt: null, mergeable: 'MERGEABLE', reviewDecision: 'CHANGES_REQUESTED',
+    labels: [{ name: 'Bug' }],
+    statusCheckRollup: [
+      { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'SUCCESS', workflowName: 'CI', name: 'Build',
+        detailsUrl: `${repo.url}/actions/runs/2?check_suite_focus=true` },
+      { __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'TIMED_OUT', name: 'Windows', detailsUrl: 'javascript:alert(1)' },
+      { __typename: 'StatusContext', state: 'PENDING', context: 'Coverage' },
+    ],
+    files: [{ path: 'src/ 带空格.js', additions: 13, deletions: 2 }],
+    commits: [{ oid: commit, messageHeadline: 'Fix issue', committedDate: '2026-11-26T00:00:00Z',
+      authors: [{ login: '', name: 'Ada' }] }],
+    comments: [{ author: { login: 'contributor' }, body: 'Updated the patch', createdAt: '2026-11-27T00:00:00Z' }],
+    reviews: [
+      { author: { login: 'reviewer' }, body: '', state: 'COMMENTED', submittedAt: '2026-11-26T00:00:00Z' },
+      { author: { login: 'reviewer' }, body: 'Please add a check', state: 'CHANGES_REQUESTED', submittedAt: '2026-11-25T00:00:00Z' },
+    ],
+  }));
+  assert.deepEqual(await github.readPullDetails(cwd, `${repo.url}/pull/12`), {
+    number: 12, title: 'Pull request 12', state: 'draft', url: `${repo.url}/pull/12`, author: 'maintainer',
+    updatedAt: '2026-11-27T00:00:00Z', body: '## Change\nA description', bodyTruncated: false, truncated: false,
+    base: 'main', head: 'feature', additions: 13, deletions: 2, changedFiles: 1,
+    createdAt: '2026-11-25T00:00:00Z', mergedAt: '', mergeable: 'mergeable', reviewDecision: 'changes_requested',
+    labels: ['Bug'],
+    checks: [
+      { name: 'CI / Build', state: 'success', url: `${repo.url}/actions/runs/2?check_suite_focus=true` },
+      { name: 'Windows', state: 'failure', url: '' },
+      { name: 'Coverage', state: 'pending', url: '' },
+    ],
+    files: [{ path: 'src/ 带空格.js', additions: 13, deletions: 2 }],
+    commits: [{ oid: 'bbbbbbb', headline: 'Fix issue', author: 'Ada', date: '2026-11-26T00:00:00Z' }],
+    timeline: [
+      { kind: 'review', author: 'reviewer', body: 'Please add a check', state: 'changes_requested', createdAt: '2026-11-25T00:00:00Z' },
+      { kind: 'comment', author: 'contributor', body: 'Updated the patch', state: '', createdAt: '2026-11-27T00:00:00Z' },
+    ],
+  });
+  assert.deepEqual(calls.map(({ args }) => args.slice(0, 5)), [
+    ['repo', 'view', '--json', 'nameWithOwner,defaultBranchRef,url'],
+    ['pr', 'view', '12', '--repo=github.com/Tools/Workspace', '--json'],
+  ]);
+  assert.match(calls[1].args[5], /statusCheckRollup,files,commits,comments,reviews$/);
+  assert.equal(calls[1].args.length, 6);
+  assert.equal(calls[1].maxStdoutBytes, 2 * 1024 * 1024);
+});
+
+test('linked pull reads enforce repository ownership and return a bounded unchanged diff', async () => {
+  const patch = '\ndiff --git a/old.js b/old.js\n+你好\n';
+  const oversized = `x${'汉'.repeat(2 * 1024 * 1024)}`;
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    if (args[1] === 'view') return pull(20, { url: 'https://github.com/other/repo/pull/20' });
+    assert.deepEqual(args, ['pr', 'diff', args[2], '--repo=github.com/Tools/Workspace', '--color=never']);
+    return args[2] === '13' ? oversized : patch;
+  });
+  const foreign = 'https://github.com/someone/else/pull/12';
+  await assert.rejects(github.readPullDetails(cwd, foreign), /不属于当前项目/);
+  await assert.rejects(github.readPullDiff(cwd, foreign), /不属于当前项目/);
+  assert.ok(calls.every(({ args }) => args[0] === 'repo'));
+  await assert.rejects(github.readPullDetails(cwd, `${repo.url}/pull/20`), /无法确认.*#20/);
+  assert.deepEqual(await github.readPullDiff(cwd, `${repo.url}/pull/12`), { patch, truncated: false });
+  const excerpt = await github.readPullDiff(cwd, `${repo.url}/pull/13`);
+  assert.equal(excerpt.truncated, true);
+  assert.match(excerpt.patch, /^x汉+$/);
+  assert.equal(Buffer.byteLength(excerpt.patch), 2 * 1024 * 1024 - 1);
+  assert.equal(calls.at(-1).timeoutMs, 60_000);
+});
+
+test('bounded command capture joins split UTF-8 and reports only actual overflow', async () => {
+  const source = Buffer.from('a雪中b');
+  const runCommand = createRunCommand({ spawnFn: () => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter() });
+    queueMicrotask(() => {
+      child.stdout.emit('data', source.subarray(0, 2));
+      child.stdout.emit('data', source.subarray(2, 6));
+      child.stdout.emit('data', source.subarray(6));
+      child.emit('close', 0);
+    });
+    return child;
+  } });
+  const complete = await runCommand(process.execPath, [], { maxStdoutBytes: source.length });
+  assert.equal(complete.stdout, 'a雪中b');
+  assert.equal(complete.stdoutTruncated, false);
+  const cut = await runCommand(process.execPath, [], { maxStdoutBytes: 6 });
+  assert.equal(cut.stdout, 'a雪');
+  assert.equal(cut.stdoutTruncated, true);
+  assert.equal('stdoutTruncated' in await runCommand(process.execPath), false);
 });
 
 test('linked GitHub states read valid peers from partial responses and reject mismatched links', async () => {

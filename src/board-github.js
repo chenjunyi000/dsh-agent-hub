@@ -9,9 +9,12 @@ const PULL_LIMIT = 10;
 const LINK_LIMIT = 100;
 const LINK_BATCH_SIZE = 25;
 const ISSUE_BODY_LIMIT = 16 * 1024;
+const PULL_BODY_LIMIT = 64 * 1024;
+const PULL_COMMENT_LIMIT = 16 * 1024;
+const PULL_OUTPUT_LIMIT = 2 * 1024 * 1024;
 const TIMEOUT_MS = 30_000;
 const PUSH_TIMEOUT_MS = 180_000;
-const CREATE_PULL_TIMEOUT_MS = 60_000;
+const PULL_COMMAND_TIMEOUT_MS = 60_000;
 const NO_REPOSITORY = '此项目没有可读取的 GitHub 远程仓库。';
 const NOT_AUTHENTICATED = '当前 GitHub CLI 登录不可用。';
 const NO_CLI = '未找到 GitHub CLI（gh）。';
@@ -19,6 +22,7 @@ const UNEXPECTED = 'GitHub CLI 返回了无法读取的数据。';
 const REMOTE_FAILURE = '无法读取此项目的 GitHub 数据。';
 const ISSUE_FIELDS = 'number,title,state,url,labels,assignees,updatedAt';
 const PULL_FIELDS = 'number,title,state,isDraft,url,author,updatedAt';
+const PULL_DETAIL_FIELDS = PULL_FIELDS + ',body,baseRefName,headRefName,additions,deletions,changedFiles,createdAt,mergedAt,mergeable,reviewDecision,labels,statusCheckRollup,files,commits,comments,reviews';
 // Preserve the original's 50-issue list without overflowing the shared runner's
 // output buffer. Issue bodies and full titles are read individually on import.
 const ISSUE_LIST_JQ = 'if (tojson | utf8bytelength) < 60000 then . else map({number, title:(.title[:140]), state, url:(.url[:350]), updatedAt, labels:(.labels[:3] | map({name:(.name[:14])})), assignees:(.assignees[:2] | map({login:(.login[:30])}))}) end';
@@ -28,12 +32,17 @@ const failure = (message) => Object.assign(new Error(message), { code: 'AGENT_HU
 const textOf = (value) => typeof value === 'string' ? value.trim() : '';
 const field = (value, max) => Array.from(textOf(value)).slice(0, max).join('');
 
-function issueBody(value) {
-  const source = Buffer.from(textOf(value), 'utf8');
-  if (source.length <= ISSUE_BODY_LIMIT) return source.toString('utf8');
-  let end = ISSUE_BODY_LIMIT;
+function excerpt(value, maxBytes) {
+  const text = typeof value === 'string' ? value : '';
+  const source = Buffer.from(text, 'utf8');
+  if (source.length <= maxBytes) return { text, truncated: false };
+  let end = maxBytes;
   while ((source[end] & 0xc0) === 0x80) end -= 1;
-  return source.subarray(0, end).toString('utf8').trimEnd();
+  return { text: source.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+function issueBody(value) {
+  return excerpt(textOf(value), ISSUE_BODY_LIMIT).text.trimEnd();
 }
 
 function secureUrl(value) {
@@ -99,6 +108,71 @@ function asPullRequest(value, repo) {
   return state ? { ...state, author: field(value.author?.login, 100) } : null;
 }
 
+function checkUrl(value) {
+  try {
+    const url = new URL(textOf(value));
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : '';
+  } catch { return ''; }
+}
+
+function asPullCheck(value) {
+  const status = textOf(value?.state).toLowerCase();
+  if (value?.__typename === 'StatusContext') {
+    const state = status === 'success' ? 'success' : ['failure', 'error'].includes(status) ? 'failure' : 'pending';
+    return { name: field(value.context, 256), state, url: checkUrl(value.targetUrl) };
+  }
+  const conclusion = textOf(value?.conclusion).toLowerCase();
+  let state = 'pending';
+  if (textOf(value?.status).toLowerCase() === 'completed') {
+    if (['success', 'skipped'].includes(conclusion)) state = conclusion;
+    else if (['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(conclusion)) state = 'failure';
+    else state = 'neutral';
+  }
+  const workflow = field(value?.workflowName, 256);
+  const job = field(value?.name, 256);
+  return { name: workflow && workflow !== job ? `${workflow} / ${job}` : job, state, url: checkUrl(value?.detailsUrl) };
+}
+
+function asPullComment(value, kind, dateKey) {
+  const { text, truncated } = excerpt(textOf(value?.body), PULL_COMMENT_LIMIT);
+  return {
+    kind, author: field(value?.author?.login, 100), body: truncated ? `${text}\n\n[…]` : text,
+    state: kind === 'review' ? textOf(value?.state).toLowerCase() : '', createdAt: field(value?.[dateKey], 50),
+  };
+}
+
+function asPullDetails(value, pull) {
+  const rows = (key) => Array.isArray(value[key]) ? value[key] : [];
+  const count = (number) => Number.isSafeInteger(number) && number >= 0 ? number : 0;
+  const body = excerpt(textOf(value.body), PULL_BODY_LIMIT);
+  const activity = [
+    ...rows('comments').map(comment => asPullComment(comment, 'comment', 'createdAt')),
+    ...rows('reviews').map(review => asPullComment(review, 'review', 'submittedAt'))
+      .filter(review => review.body || review.state !== 'commented'),
+  ].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const files = rows('files').map(file => ({
+    path: typeof file?.path === 'string' ? file.path : '', additions: count(file?.additions), deletions: count(file?.deletions),
+  })).filter(file => file.path);
+  const commits = rows('commits');
+  return {
+    ...pull, body: body.text, bodyTruncated: body.truncated,
+    truncated: activity.length > 60 || commits.length > 100 || files.length < count(value.changedFiles),
+    base: field(value.baseRefName, 256), head: field(value.headRefName, 256),
+    additions: count(value.additions), deletions: count(value.deletions), changedFiles: count(value.changedFiles),
+    createdAt: field(value.createdAt, 50), mergedAt: field(value.mergedAt, 50),
+    mergeable: textOf(value.mergeable).toLowerCase(), reviewDecision: textOf(value.reviewDecision).toLowerCase(),
+    labels: rows('labels').map(label => field(label?.name, 100)).filter(Boolean),
+    checks: rows('statusCheckRollup').map(asPullCheck),
+    files,
+    commits: commits.slice(-100).map(commit => ({
+      oid: field(commit?.oid, 7), headline: field(commit?.messageHeadline, 512),
+      author: field(commit?.authors?.[0]?.login, 100) || field(commit?.authors?.[0]?.name, 100),
+      date: field(commit?.committedDate, 50),
+    })),
+    timeline: activity.slice(-60),
+  };
+}
+
 function validBranch(value) {
   return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= 200
     && !value.startsWith('-') && !value.endsWith('.') && !value.includes('..') && !value.includes('@{')
@@ -152,18 +226,22 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
   Object.assign(hostEnv, { PATH: dirs.join(path.delimiter), GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1',
     GH_NO_EXTENSION_UPDATE_NOTIFIER: '1', GH_PAGER: 'cat', NO_COLOR: '1', CLICOLOR: '0', GIT_TERMINAL_PROMPT: '0' });
 
-  async function gh(cwd, args, timeoutMs = TIMEOUT_MS, acceptPartial) {
+  async function runGh(cwd, args, { timeoutMs = TIMEOUT_MS, acceptPartial, maxStdoutBytes } = {}) {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.includes('\0')) throw failure(NO_REPOSITORY);
     const executable = resolveProgram('gh', findProgram);
     if (!executable || !path.isAbsolute(executable)) throw failure(NO_CLI);
     let outcome;
-    try { outcome = await runCommand(executable, args, { cwd, env: hostEnv, timeoutMs }); }
+    try {
+      const options = { cwd, env: hostEnv, timeoutMs };
+      if (maxStdoutBytes !== undefined) options.maxStdoutBytes = maxStdoutBytes;
+      outcome = await runCommand(executable, args, options);
+    }
     catch { throw failure(REMOTE_FAILURE); }
-    if (outcome?.code === 0 && !outcome.timedOut) return outcome.stdout ?? '';
+    if (outcome?.code === 0 && !outcome.timedOut) return outcome;
     if (outcome?.timedOut) throw failure('读取 GitHub 数据超时。');
     // A deleted or transferred issue can make gh exit nonzero while data for
     // the other aliases is still available. Only the GraphQL reader opts in.
-    if (acceptPartial?.(outcome?.stdout)) return outcome.stdout;
+    if (acceptPartial?.(outcome?.stdout)) return outcome;
     // stderr may contain a private remote URL or account details. Recognize
     // known errors locally and never pass the original process output on.
     const stderr = String(outcome?.stderr ?? '');
@@ -173,6 +251,10 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     }
     if (args[0] === '--version' && outcome?.code == null) throw failure(NO_CLI);
     throw failure(REMOTE_FAILURE);
+  }
+
+  async function gh(cwd, args, timeoutMs, acceptPartial) {
+    return (await runGh(cwd, args, { timeoutMs, acceptPartial })).stdout ?? '';
   }
 
   async function repository(cwd) {
@@ -186,6 +268,28 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
   }
 
   const repoArgument = (repo) => `--repo=${new URL(repo.url).hostname}/${repo.nameWithOwner}`;
+
+  async function resolvePullReference(cwd, reference, repoUrl) {
+    const { number, repositoryUrl } = pullReference(reference);
+    const repo = await repository(cwd);
+    if (repoUrl !== undefined && repoUrl !== repo.url) throw failure('项目的 GitHub 仓库已更改，请重新打开关联面板。');
+    const base = new URL(repo.url);
+    if (repositoryUrl && (repositoryUrl.origin !== base.origin || repositoryUrl.pathname.toLowerCase() !== base.pathname.toLowerCase())) {
+      throw failure('这个 Pull Request 不属于当前项目的 GitHub 仓库。');
+    }
+    return { number, repo };
+  }
+
+  async function viewPull(cwd, reference, repoUrl, details = false) {
+    const { number, repo } = await resolvePullReference(cwd, reference, repoUrl);
+    const args = ['pr', 'view', String(number), repoArgument(repo), '--json', details ? PULL_DETAIL_FIELDS : PULL_FIELDS];
+    const output = details ? await runGh(cwd, args, { maxStdoutBytes: PULL_OUTPUT_LIMIT }) : await runGh(cwd, args);
+    if (output.stdoutTruncated) throw failure('Pull Request 详情超出读取上限。');
+    const value = readJson(output.stdout ?? '');
+    const pull = asPullRequest(value, repo);
+    if (!pull || pull.number !== number) throw failure(`无法确认 Pull Request #${number} 属于当前项目。`);
+    return details ? asPullDetails(value, pull) : pull;
+  }
 
   async function git(cwd, args, { timeoutMs = TIMEOUT_MS, missingRef = false, error = '无法读取任务检出的 Git 状态。' } = {}) {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.includes('\0')) throw failure(NO_REPOSITORY);
@@ -276,7 +380,7 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
         await writeFile(bodyPath, body, { encoding: 'utf8', mode: 0o600 });
         await assertCheckout?.();
         const output = await gh(cwd, ['pr', 'create', repoArgument(repo), `--title=${title}`, `--body-file=${bodyPath}`,
-          `--base=${base}`, `--head=${branch}`], CREATE_PULL_TIMEOUT_MS);
+          `--base=${base}`, `--head=${branch}`], PULL_COMMAND_TIMEOUT_MS);
         const resultUrl = String(output).split(/\r?\n/).map(line => line.trim()).reverse().find(line => line.startsWith('https://'));
         const reference = pullReference(resultUrl);
         const url = repositoryLink(resultUrl, repo, 'pull', reference.number);
@@ -363,17 +467,19 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     },
 
     async readPullRequest(cwd, reference, { repoUrl } = {}) {
-      const { number, repositoryUrl } = pullReference(reference);
-      const repo = await repository(cwd);
-      if (repoUrl !== undefined && repoUrl !== repo.url) throw failure('项目的 GitHub 仓库已更改，请重新打开关联面板。');
-      const base = new URL(repo.url);
-      if (repositoryUrl && (repositoryUrl.origin !== base.origin || repositoryUrl.pathname.toLowerCase() !== base.pathname.toLowerCase())) {
-        throw failure('这个 Pull Request 不属于当前项目的 GitHub 仓库。');
-      }
-      const args = ['pr', 'view', String(number), repoArgument(repo), '--json', PULL_FIELDS];
-      const pull = asPullRequest(readJson(await gh(cwd, args)), repo);
-      if (!pull || pull.number !== number) throw failure(`无法确认 Pull Request #${number} 属于当前项目。`);
-      return pull;
+      return viewPull(cwd, reference, repoUrl);
+    },
+
+    async readPullDetails(cwd, reference) {
+      return viewPull(cwd, reference, undefined, true);
+    },
+
+    async readPullDiff(cwd, reference) {
+      const { number, repo } = await resolvePullReference(cwd, reference);
+      const args = ['pr', 'diff', String(number), repoArgument(repo), '--color=never'];
+      const output = await runGh(cwd, args, { timeoutMs: PULL_COMMAND_TIMEOUT_MS, maxStdoutBytes: PULL_OUTPUT_LIMIT });
+      const { text: patch, truncated } = excerpt(output.stdout, PULL_OUTPUT_LIMIT);
+      return { patch, truncated: truncated || output.stdoutTruncated === true };
     },
 
     async readLinkStates(cwd, links) {

@@ -838,6 +838,23 @@ export function createRouteHandler({
           if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
           return result(200, { ok: true, tasks: tasks.list(options) });
         }
+        if (pathname === '/tasks/github/pull/details' || pathname === '/tasks/github/pull/diff') {
+          if (!boardGithub || !tasks) return missing('GitHub pull request details', false);
+          const id = query.get('taskId');
+          const previous = tasks.get(id);
+          const cwd = githubTaskCheckout(previous);
+          const reference = previous?.githubPullRequest?.url;
+          if (!cwd || !reference) return fail(404, 'NOT_FOUND', '任务没有可读取的 Pull Request。');
+          if (query.has('expectedUrl') && query.get('expectedUrl') !== reference) return fail(409, 'CONFLICT', '任务关联已变更，请重新打开详情。');
+          const details = pathname.endsWith('/details');
+          const value = details ? await boardGithub.readPullDetails(cwd, reference) : await boardGithub.readPullDiff(cwd, reference);
+          const current = tasks.get(id);
+          if (!current || current.githubPullRequest?.url !== reference || current.worktreeId !== previous.worktreeId
+            || taskProjectPathKey(githubTaskCheckout(current)) !== taskProjectPathKey(cwd)) {
+            return fail(409, 'CONFLICT', '任务目录或关联已变更，请重新打开详情。');
+          }
+          return result(200, details ? { ok: true, detail: value } : { ok: true, diff: value });
+        }
         if (pathname === '/tasks/github/pull/prepare') {
           if (!boardGithub || !tasks) return missing('GitHub pull request creation', false);
           const task = tasks.get(query.get('taskId'));

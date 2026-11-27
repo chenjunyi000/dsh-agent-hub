@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { BY_ID, CATALOG, capabilitiesOf, getAgent } from './catalog.js';
 import { bundledCommand, resolveLaunch, searchDirectories } from './launch.js';
 import {
@@ -285,6 +286,8 @@ export function createRunCommand({ platform = process.platform, spawnFn = spawn 
     const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
       ? options.timeoutMs
       : DETECT_TIMEOUT_MS;
+    const maxStdoutBytes = options.maxStdoutBytes;
+    const boundedStdout = Number.isSafeInteger(maxStdoutBytes) && maxStdoutBytes > 0;
     const env = options.env ?? process.env;
     const target = toSpawnTarget(command, args, platform, env);
     const refused = launchFailure(target);
@@ -307,6 +310,9 @@ export function createRunCommand({ platform = process.platform, spawnFn = spawn 
       }
 
       let stdout = '';
+      const stdoutChunks = [];
+      let stdoutBytes = 0;
+      let stdoutTruncated = false;
       let stderr = '';
       let timedOut = false;
       let settled = false;
@@ -327,11 +333,27 @@ export function createRunCommand({ platform = process.platform, spawnFn = spawn 
         settled = true;
         clearTimeout(timer);
         options.signal?.removeEventListener?.('abort', onAbort);
+        if (boundedStdout) {
+          const decoder = new StringDecoder('utf8');
+          stdout = decoder.write(Buffer.concat(stdoutChunks, stdoutBytes));
+          if (!stdoutTruncated) stdout += decoder.end();
+          extra = { ...extra, stdoutTruncated };
+        }
         resolve({ code: code ?? null, stdout, stderr, timedOut, ...extra });
       };
 
       child.stdout?.on?.('data', (chunk) => {
-        if (stdout.length < 64 * 1024) stdout += String(chunk);
+        if (!boundedStdout) {
+          if (stdout.length < 64 * 1024) stdout += String(chunk);
+          return;
+        }
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+        const length = Math.min(bytes.length, maxStdoutBytes - stdoutBytes);
+        if (length < bytes.length) stdoutTruncated = true;
+        if (length > 0) {
+          stdoutChunks.push(bytes.subarray(0, length));
+          stdoutBytes += length;
+        }
       });
       child.stderr?.on?.('data', (chunk) => {
         if (stderr.length < 64 * 1024) stderr += String(chunk);
