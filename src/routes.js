@@ -21,6 +21,11 @@ export { ROUTE_PREFIX };
 const JSON_LIMIT = 64 * 1024;
 const VERSION = '0.1.0';
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
+const TERMINAL_ROUTES = new Set(['/tasks/terminals', '/tasks/terminals/output', '/tasks/terminals/input', '/tasks/terminals/resize']);
+
+function routePath(value) {
+  return `/${String(value ?? '/').replace(/^\/+|\/+$/g, '')}`;
+}
 
 function result(status, body) {
   return { status, body };
@@ -175,6 +180,7 @@ export function createRouteHandler({
   workspaceRoots = () => [],
   boardGithub,
   boardChanges,
+  boardTerminal,
   githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -185,6 +191,45 @@ export function createRouteHandler({
   const methodNotAllowed = (method) => fail(405, 'METHOD_NOT_ALLOWED', `${method} is not supported`);
   const idIn = (body) => (typeof body.id === 'string' && body.id.trim().length > 0 ? body.id.trim() : '');
   const { registeredProject, githubTaskCheckout, githubTaskLocation, projectCheckoutKey } = createBoardGithubScope(workspaceRoots, worktrees);
+  const terminalScope = taskId => {
+    const task = tasks?.get(taskId);
+    const cwd = githubTaskCheckout(task);
+    return cwd ? { taskId, cwd, worktreeId: task.worktreeId ?? null } : null;
+  };
+
+  async function terminalRoute(method, pathname, query, body) {
+    if (!boardTerminal || !tasks) return missing('Task terminal', false);
+    const list = pathname === '/tasks/terminals';
+    const output = pathname === '/tasks/terminals/output';
+    if (list ? !['GET', 'POST', 'DELETE'].includes(method) : method !== (output ? 'GET' : 'POST')) {
+      return methodNotAllowed(method);
+    }
+    const taskId = method === 'GET' ? query.get('taskId') : body.taskId;
+    if (typeof taskId !== 'string' || !taskId || taskId.length > 200) return fail(400, 'INVALID_BODY', '请选择有效的任务。');
+    const terminalId = method === 'GET' ? query.get('terminalId') : body.terminalId;
+    if ((!list || method === 'DELETE') && (typeof terminalId !== 'string' || !terminalId || terminalId.length > 128)) {
+      return fail(400, 'INVALID_BODY', '请选择有效的终端。');
+    }
+    if (method === 'DELETE') return result(200, { ok: true, closed: await boardTerminal.close(taskId, terminalId) });
+    const scope = terminalScope(taskId);
+    if (!scope) {
+      boardTerminal.reconcile(taskId);
+      return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+    }
+    if (list) {
+      if (method === 'GET') return result(200, { ok: true, terminals: boardTerminal.list(taskId) });
+      const terminal = await boardTerminal.start(scope, { cols: body.cols, rows: body.rows }, () => terminalScope(taskId));
+      return result(200, { ok: true, terminal });
+    }
+    if (output) {
+      const after = query.get('after') ?? '0';
+      if (!/^\d{1,16}$/.test(after)) return fail(400, 'INVALID_BODY', '终端输出位置无效。');
+      return result(200, { ok: true, ...boardTerminal.read(taskId, terminalId, Number(after)) });
+    }
+    if (pathname.endsWith('/input')) await boardTerminal.input(taskId, terminalId, body.data);
+    else await boardTerminal.resize(taskId, terminalId, { cols: body.cols, rows: body.rows });
+    return result(200, { ok: true });
+  }
   const githubLinkRefresh = new Map();
   const githubMergingPulls = new Set();
   const linkKey = (kind, url) => `${kind}:${url.toLowerCase()}`;
@@ -427,12 +472,12 @@ export function createRouteHandler({
 
   return async function handle(request = {}) {
     const method = String(request.method ?? 'GET').toUpperCase();
-    const rawPath = String(request.pathname ?? '/');
-    const pathname = rawPath === '/' ? '/' : `/${rawPath.replace(/^\/+|\/+$/g, '')}`;
+    const pathname = routePath(request.pathname);
     const body = request.body ?? {};
     const query = request.query ?? new URLSearchParams();
 
     try {
+      if (TERMINAL_ROUTES.has(pathname)) return await terminalRoute(method, pathname, query, body);
       if (pathname === '/token-saver/tools') {
         if (!rtk) return missing('RTK', false);
         if (method === 'GET') return result(200, { ok: true, rtk: await rtk.get({ refresh: query.get('refresh') === '1' }) });
@@ -1379,12 +1424,15 @@ export function createRouteHandler({
         if (method === 'DELETE') {
           const id = idIn(body);
           if (!id) return fail(400, 'INVALID_BODY', 'id is required');
-          return result(200, { ok: true, removed: tasks.remove(id) });
+          const removed = tasks.remove(id);
+          if (removed) boardTerminal?.reconcile(id);
+          return result(200, { ok: true, removed });
         }
         if (method === 'PUT') {
           const id = idIn(body);
           if (!id) return fail(400, 'INVALID_BODY', 'id is required');
           const task = tasks.update(id, pickFields(body, TASK_FIELDS));
+          if (task) boardTerminal?.reconcile(id);
           return task ? result(200, { ok: true, task }) : fail(404, 'NOT_FOUND', 'unknown task');
         }
         if (method !== 'POST') return methodNotAllowed(method);
@@ -2153,6 +2201,19 @@ export async function serveHttp(req, res, handler) {
   }
 
   const method = String(req.method ?? 'GET').toUpperCase();
+  const subpath = url.pathname.slice(ROUTE_PREFIX.length) || '/';
+  if (TERMINAL_ROUTES.has(routePath(subpath))) {
+    const { origin, host } = req.headers;
+    if (origin === 'null' || origin?.startsWith('file:') || isCrossSite({ origin, host })
+      || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) {
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'cross-origin terminal request rejected' } });
+      return;
+    }
+    if (method !== 'GET' && method !== 'HEAD' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+      sendJson(res, 415, { ok: false, error: { code: 'INVALID_BODY', message: 'terminal writes require JSON' } });
+      return;
+    }
+  }
   if (method !== 'GET' && method !== 'HEAD' && isCrossSite({ origin: req.headers.origin, host: req.headers.host })) {
     sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: 'cross-origin request rejected' } });
     return;
@@ -2177,7 +2238,6 @@ export async function serveHttp(req, res, handler) {
     }
   }
 
-  const subpath = url.pathname.slice(ROUTE_PREFIX.length) || '/';
   let answer;
   try {
     answer = await handler({
