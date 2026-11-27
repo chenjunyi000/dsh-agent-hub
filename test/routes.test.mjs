@@ -1635,3 +1635,43 @@ test('design review anchors comment writes to the authorized session checkout', 
   assert.deepEqual(await update('mine'), { status: 200, body: { ok: true, comment: payload } });
   assert.deepEqual(calls, [{ cwd: dir, id: 'comment-a', note: '已处理' }]);
 });
+
+test('local services inventory requires an authorized current session and a same-machine request', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const inventory = { services: [{ port: 3200, process: 'node', url: 'http://127.0.0.1:3200' }], truncated: false };
+  const handler = createRouteHandler({ store, detector, runner, async localServices(id, signal) {
+    assert.ok(signal instanceof AbortSignal);
+    calls.push(id);
+    if (id === 'unsupported') throw Object.assign(new Error('当前系统不可用。'), { code: 'LOCAL_SERVICES_UNSUPPORTED' });
+    if (id === 'error') throw new Error('Raw process information');
+    return id === 'mine' ? inventory : null;
+  } });
+  async function serve({ method = 'GET', query = '?sessionId=mine', address = '127.0.0.1', headers = {} } = {}) {
+    let status;
+    let body;
+    await serveHttp({ url: ROUTE_PREFIX + '/local-services' + query, method, socket: { remoteAddress: address },
+      headers: { host: '127.0.0.1:3000', ...headers } },
+    { writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); } }, handler);
+    return { status, body };
+  }
+  assert.deepEqual(await serve(), { status: 200, body: { ok: true, ...inventory } });
+  assert.equal((await serve({ headers: { origin: 'http://127.0.0.1:3000' }, address: '::ffff:127.0.0.1' })).status, 200);
+  assert.equal((await serve({ headers: { origin: 'file:///example' } })).status, 403);
+  assert.equal((await serve({ headers: { origin: 'http://127.0.0.1:3001' } })).status, 403);
+  assert.equal((await serve({ headers: { origin: 'dsh-app://elsewhere' } })).status, 403);
+  assert.equal((await serve({ headers: { 'sec-fetch-site': 'same-site' } })).status, 403);
+  assert.equal((await serve({ headers: { 'x-forwarded-for': '192.0.2.1' } })).status, 403);
+  assert.equal((await serve({ headers: { host: 'example.test:3000' } })).status, 403);
+  assert.equal((await serve({ address: '192.0.2.1' })).status, 403);
+  assert.equal((await serve({ method: 'HEAD' })).status, 405);
+  assert.equal((await serve({ query: '?sessionId=../outside' })).status, 400);
+  assert.equal((await serve({ query: '?sessionId=theirs' })).status, 404);
+  assert.equal((await serve({ query: '?sessionId=unsupported' })).status, 501);
+  const failure = await serve({ query: '?sessionId=error' });
+  assert.equal(failure.status, 503);
+  assert.equal(failure.body.error.code, 'LOCAL_SERVICES_UNAVAILABLE');
+  assert.doesNotMatch(failure.body.error.message, /Raw/);
+  assert.deepEqual(calls, ['mine', 'mine', 'theirs', 'unsupported', 'error']);
+});

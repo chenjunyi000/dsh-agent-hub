@@ -616,9 +616,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-thread-find-status{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-thread-find-more{justify-self:end}
 .ah-thread-find :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
-:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger).ah-root{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);cursor:pointer}
-:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger):is(:hover,[aria-expanded=true]){color:var(--ah-text);background:var(--ah-hover)}
-:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger) svg,.ah-project-search .ah-pop-title svg,.ah-skill-inventory .ah-pop-title svg{width:16px;height:16px}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger,.ah-local-services-trigger).ah-root{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);cursor:pointer}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger,.ah-local-services-trigger):is(:hover,[aria-expanded=true]){color:var(--ah-text);background:var(--ah-hover)}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger,.ah-design-review-trigger,.ah-local-services-trigger) svg,.ah-project-search .ah-pop-title svg,.ah-skill-inventory .ah-pop-title svg{width:16px;height:16px}
 .ah-project-search.ah-pop{inset:66px 22px auto auto;margin:0;width:min(530px,calc(100vw - 44px));max-height:calc(100dvh - 86px);box-sizing:border-box;padding:0;overflow:hidden;border-radius:20px;background:linear-gradient(145deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 48%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%)}
 .ah-project-search-inner{display:flex;flex-direction:column;max-height:inherit}
 .ah-project-search .ah-pop-head{margin:0;padding:11px 13px 10px 16px}.ah-project-search .ah-pop-title svg{color:var(--ah-accent)}
@@ -687,6 +687,25 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-design-review-status{margin:1px 0}
 .ah-design-review :focus-visible,.ah-design-review-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
 @media(prefers-reduced-transparency:reduce){.ah-design-review-bar,.ah-design-review-card{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-local-services.ah-pop{inset:66px 22px auto auto;margin:0;width:min(390px,calc(100vw - 44px));max-height:min(470px,calc(100dvh - 86px));box-sizing:border-box;padding:0;overflow:hidden;border-radius:22px;background:radial-gradient(ellipse at 0 0,var(--ah-accent-soft),transparent 64%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .25),var(--ah-shadow-pop)}
+.ah-local-services-inner{display:flex;flex-direction:column;max-height:inherit}
+.ah-local-services .ah-pop-head{margin:0;padding:11px 12px 8px 16px}
+.ah-local-services .ah-pop-title>svg{color:var(--ah-accent)}
+.ah-local-services-controls{display:flex;gap:4px}
+.ah-local-services-status{margin:0;padding:0 16px 9px;color:var(--ah-muted);font-size:12px}
+.ah-local-services-list{min-height:0;overflow:auto;overscroll-behavior:contain;list-style:none;margin:0;padding:0 8px 9px}
+.ah-local-services-list li+li{border-top:1px solid var(--ah-line)}
+.ah-local-services-row{display:grid;grid-template-columns:10px minmax(0,1fr) 16px;gap:9px;align-items:center;width:100%;min-height:44px;padding:6px 8px;border:0;border-radius:10px;background:transparent;color:var(--ah-text);text-align:start;cursor:pointer}
+.ah-local-services-row:hover{background:var(--ah-hover)}
+.ah-local-services-row:disabled{opacity:.6;cursor:default}
+.ah-local-services-row>svg{width:14px;height:14px;color:var(--ah-muted)}
+.ah-local-services-indicator{width:6px;height:6px;margin-inline:2px;border-radius:50%;background:var(--ah-accent);box-shadow:0 0 0 3px var(--ah-accent-soft)}
+.ah-local-services-name{display:grid;gap:2px;min-width:0}
+.ah-local-services-name code{font:600 12px/1.4 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-local-services-name small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ah-muted);font-size:11px}
+.ah-local-services .ah-error{margin:0 12px 12px}
+.ah-local-services :focus-visible,.ah-local-services-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+@media(prefers-reduced-transparency:reduce){.ah-local-services.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-compare-menu.ah-root{display:flex;align-items:center;gap:9px;padding:7px 10px;width:100%;border:0;border-radius:8px;background:transparent;text-align:start;color:var(--ah-text);cursor:pointer;font-size:13px}
 .ah-compare-menu:hover,.ah-compare-menu:focus-visible{background:var(--ah-hover)}
 .ah-compare-menu[aria-disabled=true]{color:var(--ah-muted);cursor:default}
@@ -1867,6 +1886,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('path', { key: 'prompt', d: 'm4.5 6 2 2-2 2M8.5 10h3' })]),
       skillInventory: icon(h('path', { d: 'M2.5 3h4.2L8 4.2 9.3 3h4.2v9.2H9.8L8 13.5l-1.8-1.3H2.5zM8 4.4v8.8M4.4 6.1h1.7m-1.7 2.6h1.7m3.8-2.6h1.7m-1.7 2.6h1.7' })),
       designReview: icon(h('path', { d: 'M6 2.5h7.5v7H9l-2.5 2v-2H6zM8.25 5h3m-3 2h2M3 5v8.5h7.5' })),
+      localServices: icon(h('path', { d: 'M3 3h10v4H3zm0 6h10v4H3zm2-4h.01M5 11h.01M9 5h2m-2 6h2' })),
       compare: icon(h('path', { d: 'M3.25 3.25h9.5a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1v-7.5a1 1 0 0 1 1-1zM8 3.5v9M4.25 6h1.5m-1.5 2.5h1.5M10.25 6h1.5m-1.5 2.5h1.5' })),
       external: icon(h('path', { d: 'M8.5 3H13v4.5M13 3 7 9M6.5 4H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V9.5' })),
       alert: icon([h('path', { d: 'M8 2.5l6 10.5H2L8 2.5z', key: 'a' }), h('path', { d: 'M8 6v3.2M8 11.4v.1', key: 'b' })]),
@@ -13470,6 +13490,120 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           contents)) : null);
     }
 
+    function LocalServicesAction({ sessionId, openBrowser }) {
+      const [open, setOpen] = useState(false);
+      const [result, setResult] = useState(null);
+      const [error, setError] = useState('');
+      const trigger = useRef(null);
+      const closeButton = useRef(null);
+      const pending = useRef(null);
+      const showPanel = useCallback(node => {
+        if (!node) return;
+        node.showPopover?.();
+        closeButton.current?.focus();
+      }, []);
+
+      useEffect(() => () => pending.current?.abort(), [sessionId]);
+
+      async function load() {
+        pending.current?.abort();
+        const request = new AbortController();
+        pending.current = request;
+        setResult(null);
+        setError('');
+        try {
+          const value = await api(`/local-services?sessionId=${encodeURIComponent(sessionId)}`, { signal: request.signal });
+          if (!request.signal.aborted) setResult(value);
+        } catch (failure) {
+          if (!request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (pending.current === request) pending.current = null;
+        }
+      }
+
+      function close() {
+        pending.current?.abort();
+        setOpen(false);
+        trigger.current?.focus();
+      }
+
+      function onOpen(service) {
+        try {
+          openBrowser(sessionId, service.url);
+          close();
+        } catch (failure) {
+          setError(messageOf(failure));
+        }
+      }
+
+      if (!sessionId || !openBrowser) return null;
+      const services = result?.services ?? [];
+      const status = result
+        ? services.length ? (result.truncated ? `显示 ${services.length} 项服务` : `${services.length} 项正在监听`)
+          : '未发现本地监听服务。'
+        : error ? '' : '正在读取监听端口…';
+
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-local-services-trigger',
+          'aria-label': '本地服务', title: '本地服务', 'aria-haspopup': 'dialog', 'aria-expanded': open,
+          onClick: () => {
+            if (open) close();
+            else {
+              setOpen(true);
+              void load();
+            }
+          },
+        }, icons.localServices),
+        open ? h('section', { ref: showPanel, popover: 'manual', className: 'ah-root ah-pop ah-local-services',
+          role: 'dialog', 'aria-label': '本地服务',
+          onKeyDown: event => {
+            if (event.key !== 'Escape' || isImeKey(event.nativeEvent ?? event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          },
+        }, h('div', { className: 'ah-local-services-inner' },
+          h('div', { className: 'ah-pop-head' },
+            h('div', { className: 'ah-pop-title' }, icons.localServices, h('strong', null, '本地服务')),
+            h('div', { className: 'ah-local-services-controls' },
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新本地服务',
+                onClick: () => void load() }, icons.refresh),
+              h('button', { ref: closeButton, type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭本地服务',
+                onClick: close }, icons.close))),
+          status ? h('p', { className: 'ah-local-services-status', role: 'status' }, status) : null,
+          errorBox(error),
+          services.length ? h('ul', { className: 'ah-local-services-list' },
+            services.map(service => {
+              const address = service.url.replace(/^http:\/\//, '').replace(/\/$/, '');
+              return h('li', { key: service.url },
+                h('button', { type: 'button', className: 'ah-local-services-row', 'aria-label': `在浏览器打开 ${address}`,
+                  onClick: () => onOpen(service) },
+                h('span', { className: 'ah-local-services-indicator', 'aria-hidden': true }),
+                h('span', { className: 'ah-local-services-name' }, h('code', null, address),
+                  h('small', { title: service.process }, service.process)),
+                icons.external));
+            })) : null)) : null);
+    }
+
+    function registerLocalServices(ctx, scope) {
+      const { sidebarRight, sidebarRightTabs } = scope;
+      if (typeof sidebarRight?.openTab !== 'function' || typeof sidebarRightTabs?.get !== 'function') return;
+      const openBrowser = (sessionId, url) => {
+        if (sidebarRight.mounted?.getSnapshot() !== sessionId) throw new Error('会话已切换，请重新打开本地服务。');
+        if (!sidebarRightTabs.get('browser')) throw new Error('当前桌面没有启用原生浏览器。');
+        const loopback = /^http:\/\/(?:127(?:\.\d{1,3}){3}|\[::1\]|\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]):[1-9]\d{0,4}\/?$/i;
+        if (!loopback.test(url)) {
+          throw new Error('无效的本机服务地址。');
+        }
+        const target = new URL(url);
+        sidebarRight.openTab('browser', { params: { url: target.href }, revealIfOpened: false });
+      };
+      scope.effect(() => ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
+        name: 'sidebar.right.tab.files.actions', id: 'agent-hub-local-services', order: 23, label: '本地服务',
+        inject: sessionId => sidebarRightTabs.get('browser') ? { sessionId, key: sessionId, openBrowser } : null,
+      }, LocalServicesAction)), 'dsh-agent-hub: local services toolbar');
+    }
+
     const DESIGN_REVIEW_KIND = 'agent-hub-design-review';
     const DESIGN_REVIEW_TITLE = '设计批注';
 
@@ -15500,7 +15634,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       });
       ctx.inject?.(['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
         scope => registerSessionComparison(ctx, scope));
-      ctx.inject?.(['sidebarRight', 'sidebarRightTabs'], scope => registerDesignReview(ctx, scope));
+      ctx.inject?.(['sidebarRight', 'sidebarRightTabs'], scope => {
+        registerDesignReview(ctx, scope);
+        registerLocalServices(ctx, scope);
+      });
       try {
         const dispose = ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
           name: 'sidebar.right.tab.files.actions', id: 'agent-hub-skill-inventory', order: 21,

@@ -624,6 +624,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 **项目设计批注**。对照原版 `src-tauri/src/design.rs` 和 `src/design-canvas.ts`，插件读取项目中的 `.pandacode/design` 并兼容原版矩形坐标批注。用户在磨砂右栏选择画板、填写 CSS 选择器及可选源码行号，可保存、解决、删除或追加到当前会话草稿。Windows 安装版验证了宿主 HTML 预览、草稿保留、增删、正常重启恢复、减少透明度及纯文本模式下高亮第 256 行，上述操作均无额外模型请求。宿主沙箱隔离渲染 DOM，画板内的元素点选仍需要宿主接口。真实 Codex 0.169.1 通过本地 Responses 端点在同一原生线程读取批注、经原生审批解决，再切到「仅可查看」读取结果，写工具已从只读目录移除。另一个项目的记录保持独立。证据见 `dsh-design-preview-boundary-7WvTp1/report.json`、`dsh-design-review-native-text-MlH9Rc/report.json` 与 `dsh-design-codex-desktop-oJE1cj/report.json`。[桌面截图](design-review.png)
 
+**本地服务入口**。对照原版 `src-tauri/src/local_servers.rs` 和 `src/browser.ts`，右侧「文件」工具栏列出本机 TCP 监听项。Windows 使用 `Get-NetTCPConnection`，macOS 和 Linux 使用 `lsof`，Linux 可回退到 `ss`。窗口打开和刷新只读取系统监听表，点击后才由 DSH 原生浏览器访问。隔离 Windows 安装版验证两个真实服务的 IPv4 和 IPv6 页面、停止后的刷新、Esc 焦点恢复及减少透明度，交互全程零额外模型请求。macOS 和 Linux 由协议输出样本覆盖。证据见 `dsh-local-services-desktop-8fbwDI/report.json`。[原生浏览器截图](local-services-browser.png)
+
 | 优先级 | 原版行为 | 在 DSH 中的落点 |
 | --- | --- | --- |
 | 已接入并完成桌面验收 | **项目内全文搜索**。见原版 `src-tauri/src/workspace/text_search.rs` 和 `src/search-panel.ts`。文本查找支持大小写、全字、正则、文件分组和行内高亮。 | 在右侧文件栏打开磨砂搜索面板。后端从当前授权会话取得目录，优先使用宿主的 ripgrep，并限制搜索量。选中结果用 DSH 原生文件预览和行号定位。安装版用两个工作区的同名文件验证搜索范围，同时核对中文及 `#` 路径、emoji、CRLF、高亮、键盘焦点与第 207 行定位。搜索及打开结果没有发起模型请求（`dsh-project-search-desktop-RXvMNI/report.json`）。[桌面截图](project-content-search.png) |

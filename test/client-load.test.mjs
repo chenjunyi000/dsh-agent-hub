@@ -1311,6 +1311,7 @@ function probeClient(react, { respond } = {}) {
     window,
     document,
     AbortController,
+    URL,
     navigator: { clipboard: { writeText: async () => {} } },
     fetch: (url, init) => {
       calls.push({ url, init });
@@ -7273,4 +7274,51 @@ test('design review reuses the native resource preview and appends comment text 
   await flushAsync();
   assert.equal(calls[3].init.method, 'DELETE');
   assert.equal(view().texts.includes('补上标题'), false);
+});
+
+test('local services lists without navigation and opens only the chosen loopback URL in the native browser', async () => {
+  const runtime = hookRuntime();
+  const services = [
+    { port: 4087, process: 'node', url: 'http://127.0.0.1:4087/' },
+    { port: 4088, process: 'vite', url: 'http://[::1]:4088/' },
+  ];
+  const { api, calls } = probeClient(runtime.hooks, { respond: () => JSON.stringify({ services }) });
+  const slots = [];
+  const tabs = [];
+  const sessionId = 'local:project';
+  let mounted = sessionId;
+  api.apply({
+    inject(services, setup) {
+      if (services.join(',') !== 'sidebarRight,sidebarRightTabs') return;
+      setup({
+        sidebarRight: { openTab: (...args) => tabs.push(args), mounted: { getSnapshot: () => mounted } },
+        sidebarRightTabs: { get: kind => kind === 'browser' ? {} : undefined },
+        effect: callback => callback(),
+      });
+    },
+    slots: {
+      inject(_name, register) { return register(); },
+      register(definition, component) { slots.push({ definition, component }); return () => {}; },
+    },
+  });
+  const toolbar = slots.find(({ definition }) => definition.id === 'agent-hub-local-services');
+  runtime.mount(toolbar.component, toolbar.definition.inject(sessionId));
+  const button = label => walkTree(runtime.tree, runtime.run).nodes
+    .find(([tag, props]) => tag === 'button' && props['aria-label'] === label)?.[1];
+  assert.equal(calls.length, 0);
+  button('本地服务').onClick();
+  await flushAsync();
+  assert.match(calls[0].url, /\/local-services\?sessionId=local%3Aproject$/);
+  assert.deepEqual(tabs, []);
+  mounted = 'different';
+  button('在浏览器打开 127.0.0.1:4087').onClick();
+  assert.deepEqual(tabs, []);
+  mounted = sessionId;
+  button('刷新本地服务').onClick();
+  await flushAsync();
+  assert.deepEqual(tabs, []);
+  button('在浏览器打开 [::1]:4088').onClick();
+  assert.deepEqual(plain(tabs), [['browser', { params: { url: services[1].url }, revealIfOpened: false }]]);
+  assert.equal(button('本地服务')['aria-expanded'], false);
+  assert.throws(() => toolbar.definition.inject(sessionId).openBrowser(sessionId, 'https://example.invalid:4088/'), /无效/);
 });

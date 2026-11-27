@@ -31,6 +31,7 @@ const LOCAL_SURFACES = new Map([
   ['/skill-inventory', 'CLI 技能总览'],
   ['/design-review', '设计批注'],
   ['/design-review/comment', '设计批注'],
+  ['/local-services', '本地服务'],
 ]);
 
 function routePath(value) {
@@ -200,6 +201,7 @@ export function createRouteHandler({
   skillInventory,
   designReview,
   designReviewRoot,
+  localServices,
   githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -629,6 +631,22 @@ export function createRouteHandler({
           if (error?.code === 'AGENT_HUB_DESIGN_NOT_FOUND') return fail(404, 'NOT_FOUND', messageOf(error));
           if (error?.code === 'AGENT_HUB_INVALID_DESIGN') return fail(400, 'INVALID_BODY', messageOf(error));
           return fail(500, 'INTERNAL', '无法读取或保存项目设计批注。');
+        }
+      }
+      if (pathname === '/local-services') {
+        if (method !== 'GET') return methodNotAllowed(method);
+        if (!localServices) return missing('local services', false);
+        const sessionId = query.get('sessionId');
+        if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)) {
+          return fail(400, 'INVALID_BODY', '请选择一个会话。');
+        }
+        try {
+          const inventory = await localServices(sessionId, request.signal);
+          if (!inventory) return fail(404, 'NOT_FOUND', '找不到此会话。');
+          return result(200, { ok: true, ...inventory });
+        } catch (error) {
+          if (error?.code === 'LOCAL_SERVICES_UNSUPPORTED') return fail(501, error.code, messageOf(error));
+          return fail(503, 'LOCAL_SERVICES_UNAVAILABLE', '无法读取本机监听端口，请刷新重试。');
         }
       }
       if (pathname === '/skill-inventory') {
@@ -2377,8 +2395,12 @@ export async function serveHttp(req, res, handler) {
     const { origin, host } = req.headers;
     const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
     const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host ?? '');
+    const forwarded = req.headers.forwarded !== undefined || req.headers['x-forwarded-for'] !== undefined
+      || req.headers['x-forwarded-host'] !== undefined;
+    const remoteServiceRequest = localSurface === '/local-services'
+      && (forwarded || (origin !== undefined && origin !== `http://${host}` && origin !== `https://${host}`));
     if (!loopback || !localHost || origin === 'null' || origin?.startsWith('file:') || isCrossSite({ origin, host })
-      || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) {
+      || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']) || remoteServiceRequest) {
       sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: `${label}只在本机开放。` } });
       return;
     }
@@ -2424,7 +2446,7 @@ export async function serveHttp(req, res, handler) {
   }
 
   let answer;
-  const scanLifetime = ['/project-content-search', '/skill-inventory'].includes(localSurface) ? new AbortController() : null;
+  const scanLifetime = ['/project-content-search', '/skill-inventory', '/local-services'].includes(localSurface) ? new AbortController() : null;
   const abortScan = () => scanLifetime?.abort();
   if (scanLifetime) {
     res.once?.('close', abortScan);
