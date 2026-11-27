@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { createBoardGithub } from '../src/board-github.js';
 
 const cwd = path.resolve('fixture-project');
 const executable = path.resolve('fixture-bin', process.platform === 'win32' ? 'gh.exe' : 'gh');
+const gitExecutable = path.resolve('fixture-bin', process.platform === 'win32' ? 'git.exe' : 'git');
 const repo = { nameWithOwner: 'Tools/Workspace', defaultBranchRef: { name: 'main' }, url: 'https://github.com/Tools/Workspace' };
 
 function fixture(answer, options = {}) {
@@ -27,6 +29,88 @@ function pull(number, extra = {}) {
   return { number, title: `Pull request ${number}`, state: 'OPEN', isDraft: false, url: `${repo.url}/pull/${number}`,
     author: { login: 'maintainer' }, updatedAt: '2026-11-27T00:00:00Z', ...extra };
 }
+
+const commit = 'b'.repeat(40);
+const feature = 'feature/board';
+
+function createFixture(answer, options) {
+  return fixture((args) => {
+    const custom = answer(args);
+    if (custom !== undefined) return custom;
+    switch (args[0]) {
+      case 'repo': return repo;
+      case 'symbolic-ref': return `${feature}\n`;
+      case 'rev-parse': return `${commit}\n`;
+      case 'status': return '';
+      case 'for-each-ref': return `${feature}\nmain\nrelease\n`;
+      case 'remote': return args.length === 1 ? 'origin\n' : 'git@github.com:Tools/Workspace.git\n';
+      case 'push': return '';
+      default: if (args[0] === 'pr' && args[1] === 'list') return []; else return assert.fail(JSON.stringify(args));
+    }
+  }, { findGitProgram: () => gitExecutable, ...options });
+}
+
+const createInput = { repoUrl: repo.url, branch: feature, head: commit, base: 'main', title: 'Board change', body: 'Review text', confirm: true };
+
+test('GitHub PR preparation and creation push only the confirmed commit and leave no body file', async () => {
+  let bodyPath;
+  let bindingChecks = 0;
+  const { github, calls } = createFixture(args => {
+    if (args[0] === 'remote') return args.length === 1 ? 'origin\nverified\n' : args.at(-1) === 'origin'
+      ? 'https://github.com/elsewhere/repo\nhttps://github.com/Tools/Workspace.git\n' : 'git@github.com:Tools/Workspace.git\n';
+    if (args[0] === 'pr' && args[1] === 'create') return (async () => {
+      assert.equal(bindingChecks, 3);
+      bodyPath = args.find(arg => arg.startsWith('--body-file=')).slice('--body-file='.length);
+      assert.equal(await readFile(bodyPath, 'utf8'), 'Review text');
+      return `${repo.url}/pull/81\n`;
+    })();
+    if (args[0] === 'pr' && args[1] === 'view') return pull(81, { title: 'Board change' });
+  });
+  assert.deepEqual(await github.preparePullRequest(cwd), {
+    repo: { nameWithOwner: 'Tools/Workspace', defaultBranch: 'main', url: repo.url },
+    branch: feature, branches: ['main', feature, 'release'], clean: true, head: commit,
+  });
+  assert.equal((await github.createPullRequest(cwd, { ...createInput, assertCheckout: () => { bindingChecks++; } })).number, 81);
+  assert.deepEqual(calls.find(call => call.args[0] === 'push')?.args,
+    ['push', '--porcelain', '--', 'verified', `${commit}:refs/heads/${feature}`]);
+  assert.equal(calls.find(call => call.args[0] === 'push').program, gitExecutable);
+  const prArgs = calls.find(call => call.args[0] === 'pr' && call.args[1] === 'create').args;
+  assert.deepEqual(prArgs, ['pr', 'create', '--repo=github.com/Tools/Workspace', '--title=Board change',
+    `--body-file=${bodyPath}`, '--base=main', '--head=feature/board']);
+  await assert.rejects(readFile(bodyPath), { code: 'ENOENT' });
+});
+
+test('GitHub PR creation refuses missing confirmation, stale checkout, dirty worktrees and wrong push remotes', async () => {
+  const ordinary = createFixture(() => undefined);
+  await assert.rejects(ordinary.github.createPullRequest(cwd, { ...createInput, confirm: false }), /确认推送/);
+  await assert.rejects(ordinary.github.createPullRequest(cwd, { ...createInput, base: '--help' }), /目标分支/);
+  assert.equal(ordinary.calls.length, 0);
+  await assert.rejects(ordinary.github.createPullRequest(cwd, { ...createInput, head: 'a'.repeat(40) }), /已更改/);
+  const changed = createFixture(args => args[0] === 'status' ? '?? untracked.txt\0' : undefined);
+  await assert.rejects(changed.github.createPullRequest(cwd, createInput), /提交或暂存/);
+  const foreign = createFixture(args => args[0] === 'remote' && args.length > 1 ? 'file:///tmp/bare.git\n' : undefined);
+  await assert.rejects(foreign.github.createPullRequest(cwd, createInput), /推送远程/);
+  let checks = 0;
+  await assert.rejects(ordinary.github.createPullRequest(cwd, { ...createInput, assertCheckout: () => {
+    if (++checks === 2) throw new Error('task checkout changed');
+  } }), /task checkout changed/);
+  for (const entry of [...ordinary.calls, ...changed.calls, ...foreign.calls]) {
+    assert.notEqual(entry.args[0], 'push');
+    assert.notDeepEqual(entry.args.slice(0, 2), ['pr', 'create']);
+  }
+});
+
+test('GitHub PR creation retries link an existing same-repository branch pair without mutation', async () => {
+  const { github, calls } = createFixture(args => args[0] === 'pr' && args[1] === 'list' ? [
+    pull(49, { baseRefName: 'main', headRefName: feature, isCrossRepository: true }),
+    pull(50, { baseRefName: 'main', headRefName: feature, isCrossRepository: false }),
+  ] : undefined);
+  assert.equal((await github.createPullRequest(cwd, createInput)).number, 50);
+  const lookup = calls.find(call => call.args[0] === 'pr');
+  assert.ok(lookup.args.includes('--base=main'));
+  assert.ok(lookup.args.includes('--head=feature/board'));
+  assert.equal(calls.some(call => call.args[0] === 'push' || call.args[0] === 'pr' && call.args[1] === 'create'), false);
+});
 
 test('GitHub status probes only the existing CLI with a noninteractive environment', async () => {
   const { github, calls } = fixture(args => {

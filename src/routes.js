@@ -163,6 +163,7 @@ export function createRouteHandler({
     return tree?.status === 'active' && registeredProject(tree.repo) && taskProjectPathKey(tree.path) ? tree.path : null;
   };
   const githubLinkRefresh = new Map();
+  const githubPullWrites = new Set();
   const linkKey = (kind, url) => `${kind}:${url.toLowerCase()}`;
   const tasksInProject = key => tasks.list({ limit: 200 }).filter(task => {
     const worktree = task.worktreeId ? worktrees?.get?.(task.worktreeId) : null;
@@ -837,6 +838,14 @@ export function createRouteHandler({
           if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
           return result(200, { ok: true, tasks: tasks.list(options) });
         }
+        if (pathname === '/tasks/github/pull/prepare') {
+          if (!boardGithub || !tasks) return missing('GitHub pull request creation', false);
+          const task = tasks.get(query.get('taskId'));
+          const cwd = githubTaskCheckout(task);
+          if (!cwd) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+          if (task.githubPullRequest) return fail(409, 'CONFLICT', '此任务已关联 Pull Request。');
+          return result(200, { ok: true, preparation: await boardGithub.preparePullRequest(cwd) });
+        }
         if (pathname === '/tasks/github/pulls') {
           if (!boardGithub || !tasks) return missing('GitHub pull request linking', false);
           const cwd = githubTaskCheckout(tasks.get(query.get('taskId')));
@@ -1283,6 +1292,36 @@ export function createRouteHandler({
         const cwd = registeredProject(body.projectPath);
         if (!cwd) return fail(404, 'NOT_FOUND', '请选择已登记的项目。');
         return result(200, { ok: true, ...await refreshGithubLinks(cwd, body.force === true) });
+      }
+
+      if (pathname === '/tasks/github/pull/create') {
+        if (!boardGithub || !tasks) return missing('GitHub pull request creation', false);
+        if (method !== 'POST') return methodNotAllowed(method);
+        const id = idIn(body);
+        if (!id || body.confirm !== true) return fail(400, 'INVALID_BODY', '请确认推送并创建 Pull Request。');
+        const previous = tasks.get(id);
+        const cwd = githubTaskCheckout(previous);
+        if (!cwd) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+        if (previous.githubPullRequest || githubPullWrites.has(id)) return fail(409, 'CONFLICT', '此任务已关联或正在创建 Pull Request。');
+        const canLink = () => {
+          const current = tasks.get(id);
+          return current && !current.githubPullRequest && current.worktreeId === previous.worktreeId
+            && taskProjectPathKey(githubTaskCheckout(current)) === taskProjectPathKey(cwd);
+        };
+        githubPullWrites.add(id);
+        try {
+          const pull = await boardGithub.createPullRequest(cwd, {
+            title: body.title, body: body.body, base: body.base, repoUrl: body.repoUrl,
+            branch: body.branch, head: body.head, confirm: true,
+            assertCheckout() {
+              if (!canLink()) throw Object.assign(new Error('任务关联或目录已变更，请重开创建面板。'), { code: 'AGENT_HUB_INVALID' });
+            },
+          });
+          // The remote PR may already exist if the task moved while GitHub was answering.
+          // Return the link even when local association cannot be saved.
+          const task = canLink() ? attempt(() => tasks.linkGithubPull(id, pull), null) : null;
+          return result(200, { ok: true, pull, task });
+        } finally { githubPullWrites.delete(id); }
       }
 
       if (pathname === '/tasks/github/pull') {
@@ -1858,7 +1897,10 @@ export async function serveHttp(req, res, handler) {
     try {
       const uploading = method === 'POST' && url.pathname === ROUTE_PREFIX + '/moodboards' && url.searchParams.get('action') === 'add';
       const architectUpload = method === 'POST' && ['/architect/start', '/architect/drafts'].some(route => url.pathname === ROUTE_PREFIX + route);
-      const uploadLimit = uploading ? 128 * 1024 * 1024 : architectUpload ? 16 * 1024 * 1024 : 0;
+      const pullCreate = method === 'POST' && url.pathname === ROUTE_PREFIX + '/tasks/github/pull/create';
+      // The PR adapter caps the decoded Markdown at 64 KiB. JSON escapes may
+      // expand individual bytes sixfold before they reach that validation.
+      const uploadLimit = uploading ? 128 * 1024 * 1024 : architectUpload ? 16 * 1024 * 1024 : pullCreate ? 6 * JSON_LIMIT : 0;
       body = await readJsonBody(req, uploadLimit + JSON_LIMIT);
     } catch (error) {
       sendJson(res, error?.status === 413 ? 413 : 400, {

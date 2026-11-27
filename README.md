@@ -312,6 +312,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - 已登记的工作区可通过「从 GitHub 导入」读取开放 Issue。使用本机 `gh` 登录，按指派人、标签和关键词筛选后批量加入待处理列。任务保留来源链接，未启动时可同步 Issue 更新。
 - 任务详情可关联当前仓库已有的 Pull Request。可从开放列表选取，或输入 PR 编号及同仓库链接。看板卡片与详情同时显示 Issue 来源和 PR 状态。
 - 打开看板或重新聚焦窗口时，会检查当前项目的 GitHub 关联状态。看板打开期间每五分钟检查一次，读取失败时继续显示上次成功的状态。
+- 任务详情可预览仓库、源分支和目标分支。点击「推送并创建 PR」会重新核对干净工作区与已确认提交，推送同仓库分支并将新 PR 关联到任务。
 - 四列 **待处理 / 进行中 / 待审查 / 已结算**，列头有 stage dot、计数和待处理的 `+`；空列有原版占位文案。
 - 任务卡：标题、两行描述、agent 头像 + 名称 + workspace、worktree chip、运行中点、错误行、`▶ 启动` / `重试`。
 - 点击卡片打开 400px 详情：stage、agent/model/approval/worktree、描述、Start/Retry/Settle/Reopen/Stop、两击 Delete、runs、关联 persistent worker 的 transcript + live output。
@@ -558,7 +559,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1682 项，1679 通过，0 失败，3 跳过（81 个测试文件）
+npm test          # 2026-11-27 本机实测：1686 项，1683 通过，0 失败，3 跳过（81 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -681,7 +682,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1682 项，1679 通过，0 失败，3 跳过**（81 个测试文件，2026-11-27 本机实测）
+- `npm test` **1686 项，1683 通过，0 失败，3 跳过**（81 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

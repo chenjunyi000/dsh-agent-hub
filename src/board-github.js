@@ -1,3 +1,5 @@
+import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRunCommand } from './detect.js';
 import { findInDirectories, searchDirectories } from './launch.js';
@@ -8,6 +10,8 @@ const LINK_LIMIT = 100;
 const LINK_BATCH_SIZE = 25;
 const ISSUE_BODY_LIMIT = 16 * 1024;
 const TIMEOUT_MS = 30_000;
+const PUSH_TIMEOUT_MS = 180_000;
+const CREATE_PULL_TIMEOUT_MS = 60_000;
 const NO_REPOSITORY = '此项目没有可读取的 GitHub 远程仓库。';
 const NOT_AUTHENTICATED = '当前 GitHub CLI 登录不可用。';
 const NO_CLI = '未找到 GitHub CLI（gh）。';
@@ -56,7 +60,7 @@ function repositoryLink(value, repo, kind, number) {
 
 function asLinkState(value, repo, kind) {
   const number = value?.number;
-  const title = field(value?.title, 200);
+  const title = field(value?.title, kind === 'pull' ? 256 : 200);
   const state = textOf(value?.state).toLowerCase();
   if (!Number.isSafeInteger(number) || number <= 0 || !title || !['open', 'closed', ...(kind === 'pull' ? ['merged'] : [])].includes(state)) return null;
   const link = repositoryLink(value?.url, repo, kind, number);
@@ -95,6 +99,25 @@ function asPullRequest(value, repo) {
   return state ? { ...state, author: field(value.author?.login, 100) } : null;
 }
 
+function validBranch(value) {
+  return typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= 200
+    && !value.startsWith('-') && !value.endsWith('.') && !value.includes('..') && !value.includes('@{')
+    && !/[\u0000-\u0020\u007f~^:?*\[\\]/.test(value)
+    && value.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+function pushDestination(value) {
+  const scp = /^git@([A-Za-z0-9.-]+):([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(value);
+  if (scp) return `https://${scp[1].toLowerCase()}/${scp[2].replace(/\.git$/i, '')}`;
+  try {
+    const url = new URL(value);
+    const native = url.protocol === 'ssh:' && url.username === 'git';
+    if ((!native && (url.protocol !== 'https:' || url.username)) || url.password || url.port || url.search || url.hash
+      || !/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/?$/.test(url.pathname)) return null;
+    return `https://${url.hostname}/${url.pathname.slice(1).replace(/\/$/, '').replace(/\.git$/i, '')}`;
+  } catch { return null; }
+}
+
 function graphqlRepository(output) {
   try {
     const repository = JSON.parse(output)?.data?.repository;
@@ -108,30 +131,30 @@ function checkedFilter(value, limit, message) {
   return text;
 }
 
-/** Read-only GitHub adapter for an already-authorized board checkout. */
-export function createBoardGithub({ runCommand = createRunCommand(), env = process.env, findProgram } = {}) {
+/** GitHub adapter for an already-authorized board checkout. */
+export function createBoardGithub({ runCommand = createRunCommand(), env = process.env, findProgram, findGitProgram } = {}) {
   const directories = searchDirectories({ env });
   if (process.platform === 'win32' && path.isAbsolute(env.ProgramFiles ?? '')) {
     directories.push(path.join(env.ProgramFiles, 'GitHub CLI'));
   }
   const dirs = [...new Set(directories.filter((directory) => path.isAbsolute(directory)))];
-  const program = () => {
-    if (findProgram) return findProgram();
+  const resolveProgram = (name, override) => {
+    if (override) return override();
     // A checkout must never supply a relative executable, or a shell shim on Windows.
     for (const directory of dirs) {
-      const found = findInDirectories('gh', [directory]);
+      const found = findInDirectories(name, [directory]);
       if (found && (process.platform !== 'win32' || /\.exe$/i.test(found))) return found;
     }
     return null;
   };
   const hostEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
-    !/^(?:PATH|GH_HOST|GH_REPO|GH_FORCE_TTY|GH_DEBUG|GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_INDEX_FILE|GIT_CONFIG|GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GH_PROMPT_DISABLED|GH_NO_UPDATE_NOTIFIER|GH_NO_EXTENSION_UPDATE_NOTIFIER|GH_PAGER|NO_COLOR|CLICOLOR)$/i.test(key)));
+    !/^(?:PATH|GH_HOST|GH_REPO|GH_FORCE_TTY|GH_DEBUG|GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_INDEX_FILE|GIT_CONFIG|GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_TERMINAL_PROMPT|GH_PROMPT_DISABLED|GH_NO_UPDATE_NOTIFIER|GH_NO_EXTENSION_UPDATE_NOTIFIER|GH_PAGER|NO_COLOR|CLICOLOR)$/i.test(key)));
   Object.assign(hostEnv, { PATH: dirs.join(path.delimiter), GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1',
-    GH_NO_EXTENSION_UPDATE_NOTIFIER: '1', GH_PAGER: 'cat', NO_COLOR: '1', CLICOLOR: '0' });
+    GH_NO_EXTENSION_UPDATE_NOTIFIER: '1', GH_PAGER: 'cat', NO_COLOR: '1', CLICOLOR: '0', GIT_TERMINAL_PROMPT: '0' });
 
   async function gh(cwd, args, timeoutMs = TIMEOUT_MS, acceptPartial) {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.includes('\0')) throw failure(NO_REPOSITORY);
-    const executable = program();
+    const executable = resolveProgram('gh', findProgram);
     if (!executable || !path.isAbsolute(executable)) throw failure(NO_CLI);
     let outcome;
     try { outcome = await runCommand(executable, args, { cwd, env: hostEnv, timeoutMs }); }
@@ -164,7 +187,113 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
 
   const repoArgument = (repo) => `--repo=${new URL(repo.url).hostname}/${repo.nameWithOwner}`;
 
+  async function git(cwd, args, { timeoutMs = TIMEOUT_MS, missingRef = false, error = '无法读取任务检出的 Git 状态。' } = {}) {
+    if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.includes('\0')) throw failure(NO_REPOSITORY);
+    const executable = resolveProgram('git', findGitProgram);
+    if (!executable || !path.isAbsolute(executable)) throw failure('未找到 Git。');
+    let outcome;
+    try { outcome = await runCommand(executable, args, { cwd, env: hostEnv, timeoutMs }); }
+    catch { throw failure(error); }
+    if (outcome?.code === 0 && !outcome.timedOut) return outcome.stdout ?? '';
+    if (missingRef && outcome?.code === 1 && !outcome.timedOut) return '';
+    throw failure(error);
+  }
+
+  async function checkout(cwd) {
+    const branch = textOf(await git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { missingRef: true }));
+    const head = textOf(await git(cwd, ['rev-parse', '--verify', 'HEAD']));
+    const status = await git(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    if (branch && !validBranch(branch) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(head)) throw failure('无法确认任务当前的 Git 分支与提交。');
+    return { branch, head, clean: !status };
+  }
+
+  async function preparePullRequest(cwd) {
+    const repo = await repository(cwd);
+    const current = await checkout(cwd);
+    const branches = (await git(cwd, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', 'refs/heads/']))
+      .split(/\r?\n/).filter(validBranch).slice(0, 200);
+    return { repo, ...current, branches: [...new Set([repo.defaultBranch, ...branches].filter(validBranch))] };
+  }
+
+  async function matchingRemote(cwd, repo) {
+    const names = (await git(cwd, ['remote'])).split(/\r?\n/)
+      .filter(name => /^[A-Za-z0-9][A-Za-z0-9_./-]*$/.test(name));
+    const expected = repo.url.toLowerCase();
+    for (const name of names.includes('origin') ? ['origin', ...names.filter(value => value !== 'origin')] : names) {
+      const urls = (await git(cwd, ['remote', 'get-url', '--push', '--all', name])).split(/\r?\n/).filter(Boolean);
+      if (urls.length === 1 && pushDestination(urls[0])?.toLowerCase() === expected) return name;
+    }
+    throw failure('未找到与此 GitHub 仓库一致的 Git 推送远程。');
+  }
+
+  async function existingPullRequest(cwd, repo, base, branch) {
+    const values = readJson(await gh(cwd, ['pr', 'list', repoArgument(repo), '--state', 'open', '--limit', '30',
+      `--base=${base}`, `--head=${branch}`, '--json', `${PULL_FIELDS},headRefName,baseRefName,isCrossRepository`]));
+    if (!Array.isArray(values)) throw failure(UNEXPECTED);
+    for (const value of values) {
+      if (value?.headRefName !== branch || value.baseRefName !== base || value.isCrossRepository !== false) continue;
+      const pull = asPullRequest(value, repo);
+      if (!pull || !['open', 'draft'].includes(pull.state)) throw failure(UNEXPECTED);
+      return pull;
+    }
+    return null;
+  }
+
+  const creating = new Set();
+
   return {
+    preparePullRequest,
+    async createPullRequest(cwd, input = {}) {
+      const { repoUrl, branch, head, base, confirm, assertCheckout } = input;
+      const title = textOf(input.title);
+      const body = typeof input.body === 'string' ? input.body : '';
+      if (confirm !== true) throw failure('请确认推送当前提交并创建 Pull Request。');
+      if (!title || Array.from(title).length > 256 || /[\r\n\0]/.test(title)) throw failure('请输入不超过 256 个字符的 Pull Request 标题。');
+      if (Buffer.byteLength(body, 'utf8') > 64 * 1024 || body.includes('\0')) throw failure('请缩短 Pull Request 描述。');
+      if (!validBranch(base) || !validBranch(branch) || branch === base) throw failure('请选择不同的源分支和目标分支。');
+      const prepared = await preparePullRequest(cwd);
+      const { repo } = prepared;
+      if (repoUrl !== repo.url || branch !== prepared.branch || head !== prepared.head) throw failure('仓库、分支或提交已更改，请重新打开创建面板。');
+      if (!prepared.clean) throw failure('请先提交或暂存工作区更改。');
+      if (!prepared.branches.includes(base)) throw failure('请选择当前仓库提供的目标分支。');
+      const key = `${repo.url.toLowerCase()}\0${branch}`;
+      if (creating.has(key)) throw failure('此分支的 Pull Request 正在处理。');
+      creating.add(key);
+      let temporary;
+      try {
+        await assertCheckout?.();
+        const existing = await existingPullRequest(cwd, repo, base, branch);
+        if (existing) return existing;
+        const remote = await matchingRemote(cwd, repo);
+        const live = await checkout(cwd);
+        if (!live.clean || live.branch !== branch || live.head !== head) throw failure('分支或工作区已更改，请重新打开创建面板。');
+        await assertCheckout?.();
+        await git(cwd, ['push', '--porcelain', '--', remote, `${head}:refs/heads/${branch}`], {
+          timeoutMs: PUSH_TIMEOUT_MS, error: '无法推送已确认的提交，请检查 Git 权限和远程分支。',
+        });
+        temporary = await mkdtemp(path.join(tmpdir(), 'dsh-github-pr-'));
+        const bodyPath = path.join(temporary, 'body.md');
+        await writeFile(bodyPath, body, { encoding: 'utf8', mode: 0o600 });
+        await assertCheckout?.();
+        const output = await gh(cwd, ['pr', 'create', repoArgument(repo), `--title=${title}`, `--body-file=${bodyPath}`,
+          `--base=${base}`, `--head=${branch}`], CREATE_PULL_TIMEOUT_MS);
+        const resultUrl = String(output).split(/\r?\n/).map(line => line.trim()).reverse().find(line => line.startsWith('https://'));
+        const reference = pullReference(resultUrl);
+        const url = repositoryLink(resultUrl, repo, 'pull', reference.number);
+        if (!url) throw failure('无法确认 GitHub 返回的 Pull Request 链接。');
+        try {
+          const pull = asPullRequest(readJson(await gh(cwd, ['pr', 'view', String(reference.number), repoArgument(repo), '--json', PULL_FIELDS])), repo);
+          if (pull?.number === reference.number) return pull;
+        } catch { /* A confirmed creation URL is sufficient to link the new PR. */ }
+        return { number: reference.number, title, url: url.href, state: 'open', updatedAt: '', author: '' };
+      } finally {
+        creating.delete(key);
+        if (temporary) {
+          await rm(path.join(temporary, 'body.md'), { force: true }).catch(() => {});
+          await rmdir(temporary).catch(() => {});
+        }
+      }
+    },
     async status(cwd) {
       const state = { installed: false, version: '', authenticated: false, repo: null, error: null };
       try {

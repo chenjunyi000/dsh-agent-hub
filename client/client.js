@@ -1526,6 +1526,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       up: icon(h('path', { d: 'm4.5 9.5 3.5-3 3.5 3' })),
       sendNow: icon(h('path', { d: 'M3 8h9m-3-3 3 3-3 3M13.5 4v8' })),
       download: icon(h('path', { d: 'M8 2.5v7m-2.5-2.5L8 9.5 10.5 7M3 10v2.5h10V10' })),
+      upload: icon(h('path', { d: 'M8 10V3m-2.5 2.5L8 3l2.5 2.5M3 10v2.5h10V10' })),
       issue: icon([h('circle', { key: 'r', cx: 8, cy: 8, r: 5.5 }), h('path', { key: 'p', d: 'M8 5.6v2.7m0 1.8v.1' })]),
       pullRequest: icon([h('path', { key: 'stem', d: 'M4 5.5v5M9 4h1a2 2 0 0 1 2 2v4.5M8 5l1-1-1-1' }),
         h('circle', { key: 'top', cx: 4, cy: 4, r: 1.5 }), h('circle', { key: 'bottom', cx: 4, cy: 12, r: 1.5 }), h('circle', { key: 'branch', cx: 12, cy: 12, r: 1.5 })]),
@@ -6410,7 +6411,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }, approval ? '发送下一条' : '继续队列') : null);
     }
 
-    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, pullRef, onLinkPull, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue, onSteer }) {
+    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, pullRef, onLinkPull, createPullRef, onCreatePull, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue, onSteer }) {
       const [storedWorker, setStoredWorker] = useState(null);
       useEffect(() => {
         if (overviewWorker || !task.workerId) return undefined;
@@ -6443,6 +6444,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             h('span', { className: 'ah-board-stage-dot' }),
             stage?.label ?? task.stage),
           h('span', { className: 'ah-board-detail-tools' },
+            onCreatePull && !task.githubPullRequest ? h('button', { type: 'button', className: 'ah-icon-btn', ref: createPullRef, disabled: busy,
+              onClick: () => onCreatePull(task), 'aria-label': '创建 Pull Request', title: '创建 Pull Request', 'aria-haspopup': 'dialog' }, icons.upload) : null,
             onLinkPull ? h('button', { type: 'button', className: 'ah-icon-btn', ref: pullRef, disabled: busy,
               onClick: () => onLinkPull(task), 'aria-label': '关联 Pull Request', title: '关联 Pull Request', 'aria-haspopup': 'dialog' }, icons.pullRequest) : null,
             h('button', { type: 'button', className: 'ah-icon-btn', ref: editRef, disabled: busy || working,
@@ -6927,6 +6930,75 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         (selected?.key ?? '') === project.key ? icons.check : null)) : h('p', { className: 'ah-picker-empty' }, '没有匹配的项目。'))) : null);
     }
 
+    function BoardGithubCreatePullDialog({ task, onClose, onCreated, busyRef }) {
+      const [preparation, setPreparation] = useState(null);
+      const [revision, setRevision] = useState(0);
+      const [title, setTitle] = useState(task.title ?? '');
+      const initialBody = task.description?.trim() ?? '';
+      const [body, setBody] = useState(initialBody);
+      const [base, setBase] = useState('');
+      const [saving, setSaving] = useState(false);
+      const [error, setError] = useState('');
+      const [remotePull, setRemotePull] = useState(null);
+      useEffect(() => {
+        const controller = new AbortController();
+        setPreparation(null);
+        setError('');
+        void api(`/tasks/github/pull/prepare?taskId=${encodeURIComponent(task.id)}`, { signal: controller.signal }).then(answer => {
+          if (controller.signal.aborted) return;
+          const prepared = answer.preparation;
+          setPreparation(prepared);
+          setBase(previous => prepared.branches.includes(previous) ? previous : prepared.repo.defaultBranch);
+          const issue = task.githubIssue;
+          if (issue?.url?.toLowerCase().startsWith(`${prepared.repo.url.toLowerCase()}/issues/`)) {
+            setBody(previous => previous === initialBody ? `${initialBody}\n\nCloses #${issue.number}`.trim() : previous);
+          }
+        }).catch(problem => { if (!controller.signal.aborted) setError(messageOf(problem)); });
+        return () => controller.abort();
+      }, [task.id, revision]);
+      const branch = preparation?.branch;
+      const blocked = preparation && (!preparation.clean ? '工作区有未提交的更改，请先提交或暂存。'
+        : !branch || !preparation.head ? '请先切换到已有提交的分支。' : branch === base ? '源分支与目标分支需要不同。' : '');
+      const submit = async () => {
+        if (busyRef.current || !preparation || blocked || !base || !title.trim() || remotePull) return;
+        busyRef.current = true;
+        setSaving(true);
+        setError('');
+        try {
+          const answer = await api('/tasks/github/pull/create', {
+            method: 'POST', body: { id: task.id, repoUrl: preparation.repo.url, branch, head: preparation.head,
+              base, title: title.trim(), body, confirm: true },
+          });
+          if (answer.task) await onCreated();
+          else setRemotePull(answer.pull);
+        } catch (failure) { setError(messageOf(failure)); }
+        finally { busyRef.current = false; setSaving(false); }
+      };
+      const close = () => { if (!busyRef.current) onClose(); };
+      return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => { if (event.target === event.currentTarget) close(); } },
+        h('form', { className: 'ah-board-dialog ah-board-github', role: 'dialog', 'aria-modal': true, 'aria-label': '创建 Pull Request',
+          onSubmit: event => { event.preventDefault(); void submit(); } },
+        h('div', { className: 'ah-board-dialog-head' }, h('h2', null, '创建 Pull Request'),
+          h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭创建 PR', disabled: saving, onClick: close }, icons.close)),
+        h('p', { className: 'ah-board-github-meta', role: 'status' }, preparation
+          ? `${preparation.repo.nameWithOwner} · ${branch || '分离的 HEAD'}` : error ? '尚未确认推送范围。' : '正在检查仓库和分支…'),
+        h('label', { className: 'ah-board-field' }, h('span', null, 'PR 标题'), h('input', { className: 'ah-input', value: title,
+          maxLength: 256, required: true, autoFocus: true, readOnly: saving || Boolean(remotePull), onChange: event => setTitle(event.target.value) })),
+        h('label', { className: 'ah-board-field' }, h('span', null, 'PR 描述'), h('textarea', { className: 'ah-textarea', value: body,
+          rows: 6, maxLength: 65536, readOnly: saving || Boolean(remotePull), onChange: event => setBody(event.target.value) })),
+        h('label', { className: 'ah-board-field' }, h('span', null, '目标分支'), h('select', { className: 'ah-select', value: base,
+          disabled: saving || !preparation || Boolean(remotePull), onChange: event => setBase(event.target.value) },
+          preparation?.branches.map(name => h('option', { key: name, value: name }, name)))),
+        preparation && branch && !blocked ? h('p', { className: 'ah-board-github-meta' }, `确认后推送 ${branch}，并向 ${base} 开启 PR。`) : null,
+        errorBox(error || blocked),
+        remotePull ? h('div', { role: 'status' }, 'PR 已创建，任务关联未保存。', h(BoardGithubLink, { source: remotePull, pull: true })) : null,
+        h('div', { className: 'ah-board-dialog-foot' },
+          !saving && !remotePull && (error || blocked) ? h('button', { type: 'button', className: 'ah-btn', onClick: () => setRevision(value => value + 1) }, '重新检查') : null,
+          h('button', { type: 'button', className: 'ah-btn', disabled: saving, onClick: close }, remotePull ? '关闭' : '取消'),
+          h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: saving || !preparation || Boolean(blocked || remotePull) || !title.trim() || !base },
+            icons.upload, saving ? '正在创建…' : '推送并创建 PR'))));
+    }
+
     function BoardGithubPullDialog({ task, onClose, onLinked, busyRef }) {
       const [read, setRead] = useState(null);
       const [reference, setReference] = useState(task.githubPullRequest?.url ?? '');
@@ -7130,8 +7202,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [dialogPickerOpen, setDialogPickerOpen] = useState(false);
       const [githubProject, setGithubProject] = useState(null);
       const [pullTask, setPullTask] = useState(null);
+      const [createPullTask, setCreatePullTask] = useState(null);
       const githubTrigger = useRef(null);
       const pullTrigger = useRef(null);
+      const createPullTrigger = useRef(null);
       const githubBusy = useRef(false);
       const [edit, setEdit] = useState(null);
       const editRef = useRef(null);
@@ -7199,6 +7273,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setPullTask(null);
         pullTrigger.current?.focus?.({ preventScroll: true });
       };
+      const closeCreatePull = () => {
+        setCreatePullTask(null);
+        (createPullTrigger.current ?? pullTrigger.current)?.focus?.({ preventScroll: true });
+      };
       useEffect(() => {
         if (edit || busy || !restoreEditFocus.current) return;
         restoreEditFocus.current = false;
@@ -7210,7 +7288,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if (event.key !== 'Escape' || event.defaultPrevented) return;
           // An open model picker consumes Escape on its own.
           if (dialogOpen && dialogPickerOpen) return;
-          if (pullTask) { if (!githubBusy.current) closePull(); }
+          if (createPullTask) { if (!githubBusy.current) closeCreatePull(); }
+          else if (pullTask) { if (!githubBusy.current) closePull(); }
           else if (githubProject) { if (!githubBusy.current) closeGithub(); }
           else if (edit) { if (!busy) closeEdit(); }
           else if (filterOpen) { setFilterOpen(false); filterRef.current?.focus?.(); }
@@ -7220,7 +7299,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [pullTask, githubProject, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [createPullTask, pullTask, githubProject, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -7350,6 +7429,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       const selected = visibleTasks.find((task) => task.id === selectedId) ?? null;
       const projectName = task => projectsByPath.get(projectKey(taskProject(task)))?.name || workspace;
+      const selectedGithubAvailable = selected && hostProjects.some(item => projectKey(item.path) === projectKey(taskProject(selected)));
       const linkProject = selectedProject ?? (selected ? projectsByPath.get(projectKey(taskProject(selected))) : null) ?? defaultProject;
       const refreshProjectPath = linkProject && hostProjects.some(item => projectKey(item.path) === linkProject.key)
         && visibleTasks.some(task => (task.githubIssue || task.githubPullRequest) && projectKey(taskProject(task)) === linkProject.key)
@@ -7496,7 +7576,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             editRef,
             onEdit: openEdit,
             pullRef: pullTrigger,
-            onLinkPull: hostProjects.some(item => projectKey(item.path) === projectKey(taskProject(selected))) ? setPullTask : null,
+            onLinkPull: selectedGithubAvailable ? setPullTask : null,
+            createPullRef: createPullTrigger,
+            onCreatePull: selectedGithubAvailable ? setCreatePullTask : null,
             draft: replyDrafts[selected.id] ?? '',
             onDraft: changeReply,
             onReply: reply,
@@ -7509,7 +7591,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReopen: reopen,
             onDelete: remove,
           }) : null),
-      pullTask ? h(BoardGithubPullDialog, {
+      createPullTask ? h(BoardGithubCreatePullDialog, {
+        key: createPullTask.id, task: createPullTask, onClose: closeCreatePull, busyRef: githubBusy,
+        onCreated: async () => { await reload(); closeCreatePull(); },
+      }) : pullTask ? h(BoardGithubPullDialog, {
         key: pullTask.id, task: pullTask, onClose: closePull, busyRef: githubBusy,
         onLinked: async () => { await reload(); closePull(); },
       }) : githubProject ? h(BoardGithubImport, {

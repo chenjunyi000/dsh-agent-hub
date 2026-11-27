@@ -229,7 +229,7 @@ function queuedReplies(task) {
 
 function githubLinkOf(value, pull = false) {
   const number = value?.number;
-  const title = storedText(value?.title, MAX_TITLE_CHARS);
+  const title = storedText(value?.title, pull ? 256 : MAX_TITLE_CHARS);
   const states = pull ? ['open', 'draft', 'closed', 'merged'] : ['open', 'closed'];
   if (!Number.isSafeInteger(number) || number < 1 || !title || !states.includes(value.state) || typeof value.url !== 'string' || value.url.length > 1024) return null;
   try {

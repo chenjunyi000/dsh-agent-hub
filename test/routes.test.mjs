@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { createStore } from '../src/store.js';
 import { createRouteHandler, isCrossSite, serveHttp, ROUTE_PREFIX } from '../src/routes.js';
 
@@ -200,6 +201,67 @@ test('board PR linking follows the bound worktree and rejects a checkout change 
   delayed.resolve({ ...pull, number: 72, url: `${repoUrl}/pull/72` });
   assert.equal((await requested).status, 409);
   assert.equal(createTasks({ store }).get(id).githubPullRequest.number, 71);
+});
+
+test('board PR creation confirms checkout and returns the remote link even if local association races', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'project');
+  const checkout = path.join(dir, 'checkout');
+  const repo = { nameWithOwner: 'fixture-labs/board-issues', defaultBranch: 'main', url: 'https://github.com/fixture-labs/board-issues' };
+  const head = 'a'.repeat(40);
+  const preparation = { repo, branch: 'feature', branches: ['main', 'feature'], clean: true, head };
+  const pull = { number: 71, title: 'Published change', state: 'open', url: `${repo.url}/pull/71`, updatedAt: '' };
+  const tasks = createTasks({ store });
+  const task = tasks.create({ title: 'Local task', cwd: project, worktreeId: 'tree' });
+  const worktrees = { get: id => id === 'tree' ? { repo: project, path: checkout, status: 'active' } : null };
+  let phase;
+  const calls = [];
+  const boardGithub = {
+    preparePullRequest: cwd => { assert.equal(cwd, checkout); return preparation; },
+    async createPullRequest(cwd, options) {
+      assert.equal(cwd, checkout);
+      options.assertCheckout();
+      if (phase?.beforePush) { await phase.beforePush.promise; options.assertCheckout(); }
+      calls.push(options.body);
+      if (phase?.afterPush) await phase.afterPush.promise;
+      return pull;
+    },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardGithub, workspaceRoots: () => [project] });
+  const data = { id: task.id, confirm: true, title: pull.title, body: 'Draft', repoUrl: repo.url, branch: 'feature', head, base: 'main' };
+  const send = (extra = {}) => handle(request('POST', '/tasks/github/pull/create', { ...data, ...extra }));
+  assert.deepEqual((await handle(request('GET', '/tasks/github/pull/prepare', {}, new URLSearchParams({ taskId: task.id })))).body.preparation, preparation);
+  assert.equal((await send({ confirm: false })).status, 400);
+  phase = { beforePush: Promise.withResolvers() };
+  const stale = send();
+  assert.equal((await send()).status, 409);
+  tasks.update(task.id, { worktreeId: null });
+  phase.beforePush.resolve();
+  assert.equal((await stale).status, 400);
+  assert.deepEqual(calls, []);
+
+  tasks.update(task.id, { worktreeId: 'tree' });
+  phase = { afterPush: Promise.withResolvers() };
+  const orphaned = send();
+  tasks.update(task.id, { worktreeId: null });
+  phase.afterPush.resolve();
+  assert.deepEqual((await orphaned).body, { ok: true, pull, task: null });
+  assert.equal(tasks.get(task.id).githubPullRequest, undefined);
+
+  tasks.update(task.id, { worktreeId: 'tree' });
+  phase = null;
+  const body = '\n'.repeat(65535) + 'x';
+  const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ ...data, body }))]), {
+    url: `${ROUTE_PREFIX}/tasks/github/pull/create`, method: 'POST', headers: { host: '127.0.0.1:3000' },
+  });
+  let response;
+  await serveHttp(req, { writeHead() {}, end(text) { response = JSON.parse(text); } }, handle);
+  assert.equal(calls.at(-1), body);
+  assert.equal(response.task.githubPullRequest.url, pull.url);
+  assert.equal(response.task.stage, 'pending');
+  assert.equal((await send()).status, 409);
 });
 
 test('board GitHub refresh coalesces per project and retains task fields and newer associations', async t => {
