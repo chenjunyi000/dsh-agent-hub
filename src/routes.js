@@ -28,6 +28,7 @@ const LOCAL_SURFACES = new Map([
   ['/conversation-import', '会话导入'],
   ['/progress', '进度快照'],
   ['/project-content-search', '项目内搜索'],
+  ['/skill-inventory', 'CLI 技能总览'],
 ]);
 
 function routePath(value) {
@@ -194,6 +195,7 @@ export function createRouteHandler({
   progressSession,
   searchProjectContent,
   contentSearchRoot,
+  skillInventory,
   githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -604,6 +606,17 @@ export function createRouteHandler({
         return methodNotAllowed(method);
       }
 
+      if (pathname === '/skill-inventory') {
+        if (method !== 'GET') return methodNotAllowed(method);
+        if (!skillInventory) return missing('CLI skill inventory', false);
+        const sessionId = query.get('sessionId');
+        if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)) {
+          return fail(400, 'INVALID_BODY', '请选择一个会话。');
+        }
+        const inventory = await skillInventory(sessionId, request.signal);
+        if (!inventory) return fail(404, 'NOT_FOUND', '找不到此会话的项目目录。');
+        return result(200, { ok: true, ...inventory });
+      }
       if (pathname === '/project-content-search') {
         if (method !== 'POST') return methodNotAllowed(method);
         if (!searchProjectContent || !contentSearchRoot) return missing('project content search', false);
@@ -2386,11 +2399,11 @@ export async function serveHttp(req, res, handler) {
   }
 
   let answer;
-  const searchLifetime = localSurface === '/project-content-search' ? new AbortController() : null;
-  const abortSearch = () => searchLifetime?.abort();
-  if (searchLifetime) {
-    res.once?.('close', abortSearch);
-    if (res.destroyed) abortSearch();
+  const scanLifetime = ['/project-content-search', '/skill-inventory'].includes(localSurface) ? new AbortController() : null;
+  const abortScan = () => scanLifetime?.abort();
+  if (scanLifetime) {
+    res.once?.('close', abortScan);
+    if (res.destroyed) abortScan();
   }
   try {
     answer = await handler({
@@ -2399,13 +2412,13 @@ export async function serveHttp(req, res, handler) {
       query: url.searchParams,
       body,
       headers: req.headers,
-      signal: searchLifetime?.signal,
+      signal: scanLifetime?.signal,
     });
   } catch (error) {
     answer = fail(500, 'INTERNAL', messageOf(error));
   } finally {
-    if (searchLifetime) res.removeListener?.('close', abortSearch);
+    if (scanLifetime) res.removeListener?.('close', abortScan);
   }
-  if (searchLifetime?.signal.aborted) return;
+  if (scanLifetime?.signal.aborted) return;
   sendJson(res, answer?.status ?? 500, answer?.body ?? { ok: false });
 }

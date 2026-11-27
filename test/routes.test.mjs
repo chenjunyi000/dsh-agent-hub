@@ -1579,3 +1579,29 @@ test('content search derives its root from the authorized session and aborts whe
   await response;
   assert.deepEqual(calls, [[dir, 'foo', true], [dir, 'slow', false]]);
 });
+
+test('skill inventory reads only an authorized session from a loopback request', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const inventory = { harnesses: [], skills: [], truncated: false };
+  const handler = createRouteHandler({ store, detector, runner, async skillInventory(id, signal) {
+    assert.ok(signal instanceof AbortSignal);
+    calls.push(id);
+    return id === 'mine' ? inventory : null;
+  } });
+  async function serve({ query = '?sessionId=mine&cwd=outside', origin, address = '127.0.0.1' } = {}) {
+    let status;
+    let body;
+    await serveHttp({ url: ROUTE_PREFIX + '/skill-inventory' + query, method: 'GET',
+      socket: { remoteAddress: address }, headers: { host: '127.0.0.1:3000', origin } },
+    { writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); } }, handler);
+    return { status, body };
+  }
+  assert.deepEqual(await serve(), { status: 200, body: { ok: true, ...inventory } });
+  assert.equal((await serve({ query: '?sessionId=../outside' })).status, 400);
+  assert.equal((await serve({ query: '?sessionId=theirs' })).status, 404);
+  assert.equal((await serve({ origin: 'http://untrusted.example' })).status, 403);
+  assert.equal((await serve({ address: '192.0.2.1' })).status, 403);
+  assert.deepEqual(calls, ['mine', 'theirs']);
+});

@@ -45,6 +45,7 @@ import { createSubagentScheduler } from './subagent-scheduler.js';
 import { createMoodboards } from './moodboards.js';
 import { createVisualProgress } from './visual-progress.js';
 import { searchProjectContent } from './project-content-search.js';
+import { scanSkillInventory } from './skill-inventory.js';
 import { createMoodboardAttachments } from './moodboard-attachments.js';
 import { moodboardToolNames } from './moodboard-tools.js';
 import { createChangeReview } from './change-review.js';
@@ -631,6 +632,15 @@ export function apply(ctx, _config = {}, overrides = {}) {
       async contentSearchRoot(id, signal) {
         const session = await readLocalSession(id, signal);
         return session?.cwd && path.isAbsolute(session.cwd) ? session.cwd : null;
+      },
+      async skillInventory(id, signal) {
+        const session = await readLocalSession(id, signal);
+        if (!session?.cwd || !path.isAbsolute(session.cwd)) return null;
+        return scanSkillInventory(session.cwd, {
+          environmentFor: harnessEnvironment,
+          connectionFor: harness => connections.find(id, harness),
+          signal,
+        });
       },
       detector,
       runner,

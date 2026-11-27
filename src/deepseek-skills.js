@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -49,21 +50,33 @@ function skillMetadata(header) {
   return { name, description, userInvocable };
 }
 
-async function readSkill(dir, entry) {
-  if (entry.name.startsWith('.')) return null;
-  let file = path.join(dir, entry.name);
+export async function readDeepseekSkillMetadata(file, expectedFile) {
   let handle;
   try {
-    const info = entry.isSymbolicLink() ? await fs.stat(file) : entry;
-    if (info.isDirectory()) file = path.join(file, 'SKILL.md');
-    else if (!info.isFile() || !/\.md$/i.test(entry.name)) return null;
-    if (!(await fs.stat(file)).isFile()) return null;
-    handle = await fs.open(file, 'r');
+    const flags = expectedFile && process.platform !== 'win32'
+      ? constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK : 'r';
+    handle = await fs.open(file, flags);
+    if (expectedFile) {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || opened.dev !== expectedFile.dev || opened.ino !== expectedFile.ino) return null;
+    }
     const buffer = Buffer.alloc(8192);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     return skillMetadata(buffer.toString('utf8', 0, bytesRead));
   } catch { return null; }
   finally { await handle?.close(); }
+}
+
+async function readSkill(dir, entry) {
+  if (entry.name.startsWith('.')) return null;
+  let file = path.join(dir, entry.name);
+  try {
+    const info = entry.isSymbolicLink() ? await fs.stat(file) : entry;
+    if (info.isDirectory()) file = path.join(file, 'SKILL.md');
+    else if (!info.isFile() || !/\.md$/i.test(entry.name)) return null;
+    if (!(await fs.stat(file)).isFile()) return null;
+    return await readDeepseekSkillMetadata(file);
+  } catch { return null; }
 }
 
 async function scanSkills(cwd, env = process.env) {

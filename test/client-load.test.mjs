@@ -132,6 +132,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
     'conversation.input.right',
     ...Array(11).fill('conversation.session.header.utilities'),
     'settings.section',
+    'sidebar.right.tab.files.actions',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
   assert.equal(styles[0].dataset.pluginCss, 'dsh-agent-hub');
@@ -876,9 +877,9 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 16, 'slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 17, 'slot registrations through the official slots');
   const slotSetup = apply.slice(apply.indexOf("ctx.inject?.(['shortcuts'"));
-  assert.equal(slotSetup.split('try {').length - 1, 9, 'slot and draft operations have cleanup guards');
+  assert.equal(slotSetup.split('try {').length - 1, 10, 'slot and draft operations have cleanup guards');
 });
 
 /* ---------------------------------------------------- stage 3B: board panels */
@@ -4587,7 +4588,8 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   // told their session: the team dialog shows and changes that conversation.
   assert.deepEqual(
     taken.registered.map((entry) => entry.options.name).filter((name) => name !== 'conversation.input.model'),
-    ['settings.section', ...Array(11).fill('conversation.session.header.utilities'), 'conversation.input.right', 'conversation.input.dock'],
+    ['sidebar.right.tab.files.actions', 'settings.section', ...Array(11).fill('conversation.session.header.utilities'),
+      'conversation.input.right', 'conversation.input.dock'],
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
@@ -4611,11 +4613,11 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(kept.registered.some((entry) => entry.options.name === 'conversation.input.model'), false);
   assert.equal(kept.probe.seatStore.getSnapshot(), false);
   assert.equal(kept.probe.hostServices.conversationFor, null, 'no service, nothing to resolve');
-  assert.equal(kept.registered.length, 14);
+  assert.equal(kept.registered.length, 15);
   const noRemoteSession = run(['slots', 'modelDirectories', 'sessions']);
   assert.equal(noRemoteSession.probe.seatStore.getSnapshot(), false);
   const older = run(false);
-  assert.equal(older.registered.length, 14);
+  assert.equal(older.registered.length, 15);
   assert.equal(older.probe.seatStore.getSnapshot(), false);
 
   // An occupant already shadowing at the same priority makes the host throw: the plugin absorbs it.
@@ -6545,7 +6547,7 @@ test('files toolbar searches its own session and opens a highlighted line in nat
     slots: {
       inject(_name, register) { return register(); },
       register(definition, component) {
-        if (definition.name === 'sidebar.right.tab.files.actions') slot = { definition, component };
+        if (definition.id === 'agent-hub-project-content-search') slot = { definition, component };
         return () => {};
       },
     },
@@ -7070,4 +7072,95 @@ test('active sessions group native interactions and navigate without querying th
   assert.ok(view().texts.includes('当前没有运行中或等待处理的会话。'));
   assert.equal(button('智能体活动')['data-busy'], false);
   assert.equal(calls.length, 0);
+});
+
+test('CLI skill inventory groups sources, filters locally and follows the Files toolbar session', async () => {
+  const runtime = hookRuntime();
+  const stale = Promise.withResolvers();
+  let retryAttempts = 0;
+  const result = JSON.stringify({
+    harnesses: [{ id: 'codex', name: 'Codex' }, { id: 'pi', name: 'Pi' }],
+    skills: [
+      { name: 'review', sources: [
+        { harness: 'codex', scope: 'project', location: '.agents/skills/review' },
+        { harness: 'pi', scope: 'user', location: '~/.pi/agent/skills/review', connection: 'Pi 团队连接' },
+      ] },
+      { name: 'tidy', sources: [{ harness: 'codex', scope: 'project', location: '.agents/skills/tidy' }] },
+    ],
+    truncated: true,
+  });
+  const { api, calls } = probeClient(runtime.hooks, { respond(url) {
+    const sessionId = new URL(url, 'http://fixture').searchParams.get('sessionId');
+    if (sessionId === 'project:old') return stale.promise;
+    if (sessionId === 'project:retry' && ++retryAttempts === 1) {
+      return JSON.stringify({ ok: false, error: { message: '无法读取技能目录。' } });
+    }
+    return result;
+  } });
+  let slot;
+  api.apply({ slots: {
+    inject(_name, register) { return register(); },
+    register(definition, component) {
+      if (definition.id === 'agent-hub-skill-inventory') slot = { definition, component };
+      return () => {};
+    },
+  } });
+  assert.equal(slot.definition.name, 'sidebar.right.tab.files.actions');
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const node = (tag, label) => view().nodes.find(([name, props]) => name === tag && props['aria-label'] === label)?.[1];
+  const trigger = () => node('button', 'CLI 技能总览');
+  runtime.mount(slot.component, slot.definition.inject('project:old'));
+  assert.equal(calls.length, 0);
+  trigger().onClick();
+  assert.ok(view().texts.includes('正在读取 CLI 技能…'));
+  runtime.unmount();
+  assert.equal(calls[0].init.signal.aborted, true);
+
+  const props = slot.definition.inject('project:current');
+  assert.equal(props.key, 'project:current');
+  runtime.mount(slot.component, props);
+  trigger().onClick();
+  assert.match(calls[1].url, /\/skill-inventory\?sessionId=project%3Acurrent$/);
+  assert.equal(calls[1].init.method, 'GET');
+  await flushAsync();
+  stale.resolve(JSON.stringify({
+    harnesses: [{ id: 'codex', name: 'Codex' }],
+    skills: [{ name: 'stale', sources: [{ harness: 'codex', scope: 'project', location: '.agents/skills/stale' }] }],
+  }));
+  await flushAsync();
+  assert.equal(view().texts.includes('stale'), false);
+  assert.equal(view().texts.filter(text => text === 'review').length, 1);
+  assert.ok(view().texts.includes('.agents/skills/review'));
+  assert.ok(view().texts.includes('~/.pi/agent/skills/review'));
+  assert.ok(view().texts.includes('Pi 团队连接'));
+  assert.ok(view().texts.includes('项目'));
+  assert.ok(view().texts.includes('用户'));
+  assert.ok(view().texts.includes('2 项技能 扫描已达到上限，结果可能不完整。'));
+  node('select', '按 CLI 筛选').onChange({ target: { value: 'pi' } });
+  assert.ok(view().texts.includes('review'));
+  assert.equal(view().texts.includes('.agents/skills/review'), false);
+  assert.equal(view().texts.includes('tidy'), false);
+  node('input', '筛选技能').onChange({ target: { value: 'tidy' } });
+  assert.match(view().texts.join(' '), /没有符合筛选条件的技能/);
+  assert.equal(calls.length, 2);
+
+  let restored = false;
+  trigger().ref.current = { focus() { restored = true; } };
+  node('section', 'CLI 技能总览').onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(restored, true);
+  assert.equal(node('section', 'CLI 技能总览'), undefined);
+
+  runtime.unmount();
+  runtime.mount(slot.component, slot.definition.inject('project:retry'));
+  trigger().onClick();
+  await flushAsync();
+  assert.ok(view().texts.includes('无法读取技能目录。'));
+  let filterFocused = false;
+  node('input', '筛选技能').ref.current = { focus() { filterFocused = true; } };
+  const retry = view().nodes.find(item => item[0] === 'button' && textOfNode(item, runtime.run) === '重试');
+  retry[1].onClick();
+  await flushAsync();
+  assert.equal(filterFocused, true);
+  assert.equal(retryAttempts, 2);
+  assert.ok(view().texts.includes('review'));
 });

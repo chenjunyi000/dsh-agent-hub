@@ -616,9 +616,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-thread-find-status{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-thread-find-more{justify-self:end}
 .ah-thread-find :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
-.ah-project-search-trigger.ah-root{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);cursor:pointer}
-.ah-project-search-trigger:hover,.ah-project-search-trigger[aria-expanded=true]{color:var(--ah-text);background:var(--ah-hover)}
-.ah-project-search-trigger svg,.ah-project-search .ah-pop-title svg{width:16px;height:16px}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger).ah-root{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);cursor:pointer}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger):is(:hover,[aria-expanded=true]){color:var(--ah-text);background:var(--ah-hover)}
+:is(.ah-project-search-trigger,.ah-skill-inventory-trigger) svg,.ah-project-search .ah-pop-title svg,.ah-skill-inventory .ah-pop-title svg{width:16px;height:16px}
 .ah-project-search.ah-pop{inset:66px 22px auto auto;margin:0;width:min(530px,calc(100vw - 44px));max-height:calc(100dvh - 86px);box-sizing:border-box;padding:0;overflow:hidden;border-radius:20px;background:linear-gradient(145deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 48%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%)}
 .ah-project-search-inner{display:flex;flex-direction:column;max-height:inherit}
 .ah-project-search .ah-pop-head{margin:0;padding:11px 13px 10px 16px}.ah-project-search .ah-pop-title svg{color:var(--ah-accent)}
@@ -640,6 +640,37 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-project-search :focus-visible,.ah-project-search-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
 .ah-project-search .ah-error{margin:0 14px 10px}
 @media(prefers-reduced-transparency:reduce){.ah-project-search.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-skill-inventory.ah-pop{
+  inset:66px 22px auto auto;margin:0;width:min(550px,calc(100vw - 44px));max-height:calc(100dvh - 86px);
+  box-sizing:border-box;padding:0;overflow:hidden;border-radius:20px;
+  background:linear-gradient(140deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 52%),var(--ah-glass);
+  backdrop-filter:blur(28px) saturate(145%)
+}
+.ah-skill-inventory-inner{display:flex;flex-direction:column;max-height:inherit}
+.ah-skill-inventory .ah-pop-head{margin:0;padding:11px 13px 10px 16px}
+.ah-skill-inventory .ah-pop-title svg{color:var(--ah-accent)}
+.ah-skill-inventory-filters{display:flex;flex-wrap:wrap;gap:8px;padding:0 14px 10px}
+.ah-skill-inventory-filters>.ah-input{flex:1 1 140px;min-width:0;background:var(--ah-card-inner)}
+.ah-skill-inventory-filters>select.ah-input{flex:0 1 155px;color:var(--ah-text)}
+.ah-skill-inventory-filters option{color:var(--ah-text);background:var(--ah-glass-solid)}
+.ah-skill-inventory-status{margin:0;padding:0 16px 10px;color:var(--ah-muted);font-size:12px}
+.ah-skill-inventory-status:empty{display:none}
+.ah-skill-inventory-results{min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 14px 10px}
+.ah-skill-inventory table{width:100%;table-layout:fixed;border-collapse:collapse;text-align:start;font-size:12px}
+.ah-skill-inventory th,.ah-skill-inventory td{padding:8px 5px;vertical-align:top;border-bottom:1px solid var(--ah-line);text-align:start}
+.ah-skill-inventory thead th{padding-block:5px;color:var(--ah-muted);font-size:11px;font-weight:600}
+.ah-skill-inventory thead th:first-child{width:34%}
+.ah-skill-inventory tbody th{font-weight:650;overflow-wrap:anywhere}
+.ah-skill-inventory td ul{display:grid;gap:7px;list-style:none;padding:0;margin:0}
+.ah-skill-inventory-source{min-width:0;overflow-wrap:anywhere}
+.ah-skill-inventory-source-label{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 7px;color:var(--ah-text)}
+.ah-skill-inventory-source-label>small{padding:0 5px;border-radius:5px;background:var(--ah-accent-soft);color:var(--ah-text)}
+.ah-skill-inventory-source-label>span{color:var(--ah-muted)}
+.ah-skill-inventory-source code{display:block;margin-top:2px;color:var(--ah-muted);font:11px/1.45 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-skill-inventory-error{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:0 14px 12px}
+.ah-skill-inventory-error>.ah-error{flex:1 1 180px;margin:0}
+.ah-skill-inventory :focus-visible,.ah-skill-inventory-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+@media(prefers-reduced-transparency:reduce){.ah-skill-inventory.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-active-sessions.ah-root{position:fixed;inset:auto auto 10px 77px;pointer-events:auto;-webkit-app-region:no-drag}
 [data-sidebar-collapsed=true] .ah-active-sessions.ah-root{left:14px}
 .ah-active-sessions-trigger{display:flex;align-items:center;justify-content:center;gap:7px;min-width:36px;height:36px;padding:0 10px;border:1px solid var(--ah-line-2);border-radius:999px;background:var(--ah-glass);color:var(--ah-muted);backdrop-filter:blur(18px) saturate(150%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .26),var(--ah-shadow-raised);cursor:pointer}
@@ -1797,6 +1828,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('path', { key: 'wave', d: 'M3.8 8h2l1.3-2.3L9 10.2l1.2-2.2h2' })]),
       terminal: icon([h('rect', { key: 'frame', x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
         h('path', { key: 'prompt', d: 'm4.5 6 2 2-2 2M8.5 10h3' })]),
+      skillInventory: icon(h('path', { d: 'M2.5 3h4.2L8 4.2 9.3 3h4.2v9.2H9.8L8 13.5l-1.8-1.3H2.5zM8 4.4v8.8M4.4 6.1h1.7m-1.7 2.6h1.7m3.8-2.6h1.7m-1.7 2.6h1.7' })),
       external: icon(h('path', { d: 'M8.5 3H13v4.5M13 3 7 9M6.5 4H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V9.5' })),
       alert: icon([h('path', { d: 'M8 2.5l6 10.5H2L8 2.5z', key: 'a' }), h('path', { d: 'M8 6v3.2M8 11.4v.1', key: 'b' })]),
       team: icon([h('circle', { cx: 6, cy: 5.2, r: 2.1, key: 'a' }), h('path', { d: 'M2.4 13.2c0-2 1.7-3.3 3.6-3.3s3.6 1.3 3.6 3.3', key: 'b' }), h('path', { d: 'M10.5 4.7a1.8 1.8 0 0 1 0 3.5M11.6 10.4c1.3.4 2.2 1.4 2.2 2.8', key: 'c' })]),
@@ -13066,6 +13098,124 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             })) : null)) : null);
     }
 
+    function SkillInventoryAction({ sessionId }) {
+      const [open, setOpen] = useState(false);
+      const [query, setQuery] = useState('');
+      const [harness, setHarness] = useState('');
+      const [inventory, setInventory] = useState({ result: null, error: '' });
+      const trigger = useRef(null);
+      const field = useRef(null);
+      const pending = useRef(null);
+      const showPanel = useCallback(node => {
+        if (!node) return;
+        node.showPopover?.();
+        field.current?.focus();
+      }, []);
+
+      useEffect(() => () => pending.current?.abort(), [sessionId]);
+
+      async function loadInventory() {
+        pending.current?.abort();
+        const request = new AbortController();
+        pending.current = request;
+        setInventory({ result: null, error: '' });
+        try {
+          const result = await api(`/skill-inventory?sessionId=${encodeURIComponent(sessionId)}`, {
+            method: 'GET', signal: request.signal,
+          });
+          if (!request.signal.aborted && pending.current === request) setInventory({ result, error: '' });
+        } catch (failure) {
+          if (!request.signal.aborted && pending.current === request) {
+            setInventory({ result: null, error: messageOf(failure) });
+          }
+        } finally {
+          if (pending.current === request) pending.current = null;
+        }
+      }
+
+      function close() {
+        pending.current?.abort();
+        setOpen(false);
+        trigger.current?.focus();
+      }
+
+      function onPanelKey(event) {
+        if (event.key !== 'Escape' || isImeKey(event.nativeEvent ?? event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }
+
+      if (!sessionId) return null;
+      const { result, error } = inventory;
+      const harnessNames = new Map(result?.harnesses?.map(row => [row.id, row.name]));
+      const needle = query.trim().toLowerCase();
+      const rows = (result?.skills ?? []).filter(row => row.name.toLowerCase().includes(needle))
+        .map(row => harness ? { ...row, sources: row.sources.filter(source => source.harness === harness) } : row)
+        .filter(row => row.sources.length);
+      const loading = !result && !error;
+      let status = '';
+      if (loading) status = '正在读取 CLI 技能…';
+      else if (result) {
+        if (rows.length) status = `${rows.length} 项技能`;
+        else status = query.trim() || harness ? '没有符合筛选条件的技能。' : '当前项目和本机 CLI 配置中未发现技能。';
+        if (result.truncated) status += ' 扫描已达到上限，结果可能不完整。';
+      }
+
+      const contents = rows.length ? h('div', { className: 'ah-skill-inventory-results' },
+        h('table', { 'aria-label': '技能及其来源' },
+          h('thead', null, h('tr', null,
+            h('th', { scope: 'col' }, '技能'), h('th', { scope: 'col' }, 'CLI 与来源'))),
+          h('tbody', null, rows.map(row => {
+            const sources = row.sources.map(({ harness: id, scope, location, connection }) =>
+              h('li', { key: JSON.stringify([id, scope, location, connection]), className: 'ah-skill-inventory-source' },
+                h('div', { className: 'ah-skill-inventory-source-label' },
+                  h('b', null, harnessNames.get(id) ?? id),
+                  h('small', null, scope === 'project' ? '项目' : '用户'),
+                  connection ? h('span', null, connection) : null),
+                h('code', null, location)));
+            return h('tr', { key: row.name },
+              h('th', { scope: 'row' }, row.name),
+              h('td', null, h('ul', null, sources)));
+          })))) : null;
+
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-skill-inventory-trigger',
+          'aria-label': 'CLI 技能总览', title: 'CLI 技能总览', 'aria-haspopup': 'dialog', 'aria-expanded': open,
+          onClick: () => {
+            if (open) close();
+            else {
+              setQuery('');
+              setHarness('');
+              void loadInventory();
+              setOpen(true);
+            }
+          },
+        }, icons.skillInventory),
+        open ? h('section', { ref: showPanel, popover: 'manual', className: 'ah-root ah-pop ah-skill-inventory',
+          role: 'dialog', 'aria-label': 'CLI 技能总览', onKeyDown: onPanelKey,
+        }, h('div', { className: 'ah-skill-inventory-inner' },
+          h('div', { className: 'ah-pop-head' },
+            h('div', { className: 'ah-pop-title' }, icons.skillInventory, h('strong', null, 'CLI 技能总览')),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 CLI 技能总览', onClick: close }, icons.close)),
+          h('div', { className: 'ah-skill-inventory-filters' },
+            h('input', { ref: field, className: 'ah-input', type: 'search', value: query, 'aria-label': '筛选技能',
+              placeholder: '筛选技能', autoComplete: 'off', spellCheck: false,
+              onChange: event => setQuery(event.target.value),
+            }),
+            h('select', { className: 'ah-input', value: harness, 'aria-label': '按 CLI 筛选', disabled: !harnessNames.size,
+              onChange: event => setHarness(event.target.value),
+            }, h('option', { value: '' }, '全部 CLI'),
+            [...harnessNames].map(([id, name]) => h('option', { key: id, value: id }, name)))),
+          h('p', { className: 'ah-skill-inventory-status', role: 'status' }, status),
+          error ? h('div', { className: 'ah-skill-inventory-error' }, errorBox(error),
+            h('button', { type: 'button', className: 'ah-btn', onClick: () => {
+              field.current?.focus();
+              void loadInventory();
+            } }, '重试')) : null,
+          contents)) : null);
+    }
+
     function ThreadFindAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [query, setQuery] = useState('');
@@ -14917,6 +15067,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           scope.effect?.(() => dispose, 'dsh-agent-hub: project content search');
         } catch { /* A host without the Files toolbar still has normal conversation search. */ }
       });
+      try {
+        const dispose = ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
+          name: 'sidebar.right.tab.files.actions', id: 'agent-hub-skill-inventory', order: 21,
+          label: 'CLI 技能总览', inject: sessionId => ({ sessionId, key: sessionId }),
+        }, SkillInventoryAction));
+        ctx.effect?.(() => dispose, 'dsh-agent-hub: CLI skill inventory');
+      } catch { /* Older shells do not have the Files toolbar. */ }
       try {
         const dispose = ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
