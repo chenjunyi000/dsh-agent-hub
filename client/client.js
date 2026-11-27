@@ -639,6 +639,21 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 
 .ah-thread-find.ah-pop{width:min(440px,calc(100vw - 36px));padding:14px;gap:10px;border-radius:20px;background:linear-gradient(150deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 46%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
 @media(prefers-reduced-transparency:reduce){.ah-thread-find.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-cli-handoff{box-sizing:border-box;width:fit-content;max-width:100%;margin:4px 0 6px;border:1px solid var(--ah-line);border-radius:12px;background:var(--ah-glass);backdrop-filter:blur(14px) saturate(1.25);box-shadow:var(--ah-shadow-card);font-size:12px}
+.ah-cli-handoff summary{display:flex;align-items:center;gap:7px;min-height:30px;padding:3px 9px;list-style:none;cursor:pointer}
+.ah-cli-handoff summary::-webkit-details-marker{display:none}
+.ah-cli-handoff summary:focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px;border-radius:10px}
+.ah-cli-handoff summary svg,.ah-cli-handoff summary .ah-logo{flex:none;width:14px;height:14px}
+.ah-cli-handoff .ah-cli-handoff-label{color:var(--ah-muted);white-space:nowrap}
+.ah-cli-handoff .ah-cli-handoff-name{display:inline-flex;align-items:center;gap:5px;min-width:0;font-weight:600}
+.ah-cli-handoff-name strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:inherit}
+.ah-cli-handoff .ah-cli-handoff-chevron{margin-inline-start:2px;color:var(--ah-muted)}
+.ah-cli-handoff[open] .ah-cli-handoff-chevron{transform:rotate(180deg)}
+.ah-cli-handoff-info{display:grid;gap:6px;padding:8px 10px 10px;border-top:1px solid var(--ah-line);overflow-wrap:anywhere}
+.ah-cli-handoff-info dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 8px;margin:0}
+.ah-cli-handoff-info dt{color:var(--ah-muted)}
+.ah-cli-handoff-info dd{margin:0}
+@media(prefers-reduced-transparency:reduce){.ah-cli-handoff{background:var(--ah-glass-solid);backdrop-filter:none;box-shadow:none}}
 .ah-thread-find .ah-pop-head{margin:0}.ah-thread-find .ah-pop-title svg{width:16px;height:16px;color:var(--ah-accent)}
 .ah-thread-find-form{display:flex;align-items:stretch;gap:6px}
 .ah-thread-find-form .ah-input{flex:1;min-width:0}
@@ -14153,6 +14168,85 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       'dsh-agent-hub: design review toolbar');
     }
 
+    const cliHandoffNames = {
+      antigravity: 'Antigravity', claude: 'Claude Code', cline: 'Cline', codex: 'Codex',
+      commandcode: 'Command Code', deepseek: 'DeepSeek', devin: 'Devin', 'github-copilot': 'GitHub Copilot CLI',
+      glm: 'GLM', grok: 'Grok Build', hermes: 'Hermes Agent', kilo: 'Kilo', kimi: 'Kimi Code',
+      mimo: 'MiMo', muse: 'Muse Code', omp: 'Oh My Pi', opencode: 'OpenCode', pi: 'Pi', zcode: 'ZCode',
+    };
+
+    function cliHandoffSource(eventSource) {
+      let items = new Map();
+      let lastSnapshot;
+      function refresh(snapshot) {
+        const replies = new Map();
+        const handoffs = new Map();
+        let previous;
+        for (const { event } of snapshot.entries) {
+          const turn = event.data?.turn;
+          if (event.type === 'assistant/message' && event.data?.interrupted !== true) {
+            const source = event.data?.message?.source;
+            if (source?.kind === 'model') replies.set(turn, source);
+          }
+          if (event.type !== 'turn/end') continue;
+          const reply = replies.get(turn);
+          replies.delete(turn);
+          if (!reply || event.data.reason?.kind !== 'completed') continue;
+          const provider = harnessRouteOf(reply.provider);
+          const next = provider && Object.hasOwn(cliHandoffNames, provider)
+            ? { provider, model: reply.model } : null;
+          if (previous && next && previous.provider !== next.provider) {
+            const cached = items.get(turn);
+            const unchanged = cached?.from.provider === previous.provider && cached.from.model === previous.model
+              && cached.to.provider === next.provider && cached.to.model === next.model;
+            handoffs.set(turn, unchanged ? cached : { from: previous, to: next });
+          }
+          previous = next;
+        }
+        items = handoffs;
+      }
+
+      return {
+        subscribe: listener => eventSource?.subscribe(listener) ?? (() => {}),
+        turn(turn) {
+          const snapshot = eventSource?.getSnapshot();
+          if (snapshot && snapshot !== lastSnapshot) {
+            const straightAppend = lastSnapshot && snapshot.revision === lastSnapshot.revision + 1
+              && snapshot.change?.kind === 'append';
+            if (!straightAppend || snapshot.change.entries.some(({ event }) => event.type === 'turn/end')) refresh(snapshot);
+            lastSnapshot = snapshot;
+          }
+          return items.get(turn);
+        },
+      };
+    }
+
+    const handoffArrow = icon(h('path', { d: 'M3 8h10m-4-4 4 4-4 4' }));
+    const handoffChevron = icon(h('path', { d: 'm4 6 4 4 4-4' }));
+
+    function CliHandoffTail({ turn, handoffs }) {
+      const turnNumber = typeof turn === 'number' ? turn : turn?.turn;
+      const row = useExternalStore(handoffs.subscribe, () => handoffs.turn(turnNumber));
+      if (!row) return null;
+      const fromName = cliHandoffNames[row.from.provider];
+      const toName = cliHandoffNames[row.to.provider];
+      const name = (side, label) => h('span', { className: 'ah-cli-handoff-name' },
+        providerLogo(side.provider), h('strong', null, label));
+      return h('details', { className: 'ah-root ah-cli-handoff' },
+        h('summary', { onKeyDown(event) {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) event.currentTarget.parentElement.open = !event.currentTarget.parentElement.open;
+        } }, h('span', { className: 'ah-cli-handoff-label' }, '续聊'),
+          name(row.from, fromName), handoffArrow, name(row.to, toName),
+          h('span', { className: 'ah-cli-handoff-chevron' }, handoffChevron)),
+        h('div', { className: 'ah-cli-handoff-info' },
+          h('dl', null,
+            h('dt', null, fromName), h('dd', null, row.from.model || '默认模型'),
+            h('dt', null, toName), h('dd', null, row.to.model || '默认模型'))));
+    }
+
     function ThreadFindAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [query, setQuery] = useState('');
@@ -16009,6 +16103,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       ctx.inject?.(['sidebarRight', 'sidebarRightTabs'], scope => {
         registerDesignReview(ctx, scope);
         registerLocalServices(ctx, scope);
+      });
+      ctx.inject?.(['sessions'], scope => {
+        if (typeof scope.sessions?.binding !== 'function') return;
+        try {
+          const dispose = ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+            name: 'conversation.chat.turnTail',
+            id: 'agent-hub-cli-handoff',
+            inject: sessionId => ({ handoffs: cliHandoffSource(scope.sessions.binding(sessionId)?.eventSource) }),
+          }, CliHandoffTail));
+          scope.effect?.(() => dispose, 'dsh-agent-hub: CLI handoff in the conversation');
+        } catch { /* Older hosts can omit the per-turn slot. */ }
       });
       try {
         const dispose = ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({

@@ -140,6 +140,66 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
   assert.match(String(styles[0].textContent), /\.ah-modal/);
 });
 
+test('CLI handoff uses completed model replies at the native session turn tail', () => {
+  const runtime = hookRuntime();
+  const { api, calls } = probeClient(runtime.hooks);
+  const entry = (type, data) => ({ event: { type, data } });
+  const reply = (turn, provider, model) => entry('assistant/message', {
+    turn, message: { source: { kind: 'model', provider: `agent-hub:${provider}`, model } },
+  });
+  const end = (turn, kind = 'completed') => entry('turn/end', { turn, reason: { kind } });
+  let snapshot = { revision: 0, change: { kind: 'replace' }, entries: [
+    reply(1, 'codex', 'gpt-6.2-sol'), end(1),
+    entry('model/selection', { provider: 'agent-hub:pi' }),
+    entry('model/selection', { provider: 'agent-hub:codex' }),
+    reply(2, 'codex', 'gpt-6.2-astra'), end(2),
+    reply(3, 'pi', 'local/failed'), end(3, 'failed'),
+    reply(4, 'pi', 'local/next'), end(4),
+    reply(5, 'pi', 'local/another'), end(5),
+    reply(6, 'claude', 'local/claude'),
+  ] };
+  const eventSource = { subscribe: () => () => {}, getSnapshot: () => snapshot };
+  let slot;
+  api.apply({
+    inject(dependencies, setup) {
+      if (dependencies.join(',') !== 'sessions') return;
+      setup({ effect: install => install(), sessions: {
+        binding: id => id === 'session one' ? { eventSource } : undefined,
+      } });
+    },
+    slots: {
+      inject(_name, install) { return install(); },
+      register(options, component) {
+        if (options.id === 'agent-hub-cli-handoff') slot = { options, component };
+        return () => {};
+      },
+    },
+    effect: install => install(),
+  });
+  assert.equal(slot.options.name, 'conversation.chat.turnTail');
+  const injected = slot.options.inject('session one');
+  const render = turn => runtime.run(slot.component, { ...injected, turn: { turn, status: 'closed' }, seq: 18 });
+  for (const turn of [1, 2, 3, 5, 6]) assert.equal(render(turn), null);
+  const details = render(4);
+  assert.equal(details[0], 'details');
+  const rendered = walkTree(details, runtime.run);
+  const summary = rendered.nodes.find(([tag]) => tag === 'summary');
+  const disclosure = { open: false };
+  summary[1].onKeyDown({ key: 'Enter', currentTarget: { parentElement: disclosure },
+    preventDefault() {}, stopPropagation() {} });
+  assert.equal(disclosure.open, true);
+  assert.ok(rendered.nodes.some(node => node[0] === 'svg'));
+  assert.ok(rendered.texts.includes('gpt-6.2-astra'));
+  assert.ok(rendered.texts.includes('local/next'));
+  assert.equal(runtime.run(slot.component, { ...injected, turn: 4 })[0], 'details');
+  const completed = end(6);
+  snapshot = { revision: 1, change: { kind: 'append', entries: [completed] }, entries: [...snapshot.entries, completed] };
+  assert.ok(textOfNode(render(6), runtime.run).includes('local/another'));
+  assert.equal(runtime.run(slot.component, { ...slot.options.inject('unrelated'), turn: 4 }), null);
+  assert.equal(calls.length, 0);
+  assert.match(cssSource(), /prefers-reduced-transparency:reduce\)\{\.ah-cli-handoff\{[^}]*backdrop-filter:none/);
+});
+
 test('Codex slash suggestions use the exact session and only insert into the draft', async () => {
   const { api, calls } = probeClient(fakeReact(), {
     respond: () => JSON.stringify({ commands: [
@@ -877,9 +937,9 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 17, 'slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 18, 'slot registrations through the official slots');
   const slotSetup = apply.slice(apply.indexOf("ctx.inject?.(['shortcuts'"));
-  assert.equal(slotSetup.split('try {').length - 1, 10, 'slot and draft operations have cleanup guards');
+  assert.equal(slotSetup.split('try {').length - 1, 11, 'slot and draft operations have cleanup guards');
 });
 
 /* ---------------------------------------------------- stage 3B: board panels */
@@ -4586,6 +4646,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
     ['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['sidebarRight'],
     ['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
     ['sidebarRight', 'sidebarRightTabs'],
+    ['sessions'],
     ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'],
     ['slots', 'modelDirectories', 'sessions', 'remote.session'],
   ]);

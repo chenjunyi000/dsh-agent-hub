@@ -96,6 +96,7 @@ PandaCode 的 composer 只有一个模型选择器，选中即 `configure_sessio
 - **项目内搜索**。从右侧「文件」工具栏查找当前会话目录中的文本，支持区分大小写、全字和正则。文件分组保留命中行与高亮片段，选中后用宿主文件预览定位到该行。
 - **CLI 集成配置**。技能总览可切换查看 MCP 服务器、Claude Hook 事件和已启用插件，并显示项目、用户及当前命名连接的来源。[桌面截图](docs/cli-configuration-inventory.png)
 - **CLI 斜杠命令对照**。在技能总览切到「斜杠命令」，按名称或 CLI 比较当前项目公布的命令。表格标明原生命令、已发现项和待发现的目录，滚动时保留命令名和 CLI 表头。[桌面截图](docs/cli-command-matrix.png)
+- **跨 CLI 续聊记录**。切换到另一家 CLI 并成功收到回复后，回合末尾的「续聊」可展开查看前后使用的 CLI 和模型。[桌面截图](docs/cli-handoff.png)
 - **CLI 技能总览**。从右侧「文件」工具栏查看 Codex、Claude Code、Pi、DeepSeek、OpenCode、Kimi Code 和 Cline 的项目与用户技能。按名称或 CLI 筛选，查看同名技能的多个来源。支持当前会话中已配置技能目录的命名连接，技能调用和管理走各 CLI 与宿主的入口。
 - **资源用量**。在「设置 → 智能体 → 资源用量」刷新查看 DSH 后端内存、运行中会话、活动工作智能体、看板终端和插件本地存储。
 - **提示缓存**。在「提供方 → 用量活动」比较各 CLI 的固定指引方式，按最近 7、30 或 365 天查看本机日志已报告的缓存读取和写入量。
@@ -591,7 +592,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1876 项，1873 通过，0 失败，3 跳过（101 个测试文件）
+npm test          # 2026-11-27 本机实测：1883 项，1880 通过，0 失败，3 跳过（101 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -723,7 +724,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1876 项，1873 通过，0 失败，3 跳过**（101 个测试文件，2026-11-27 本机实测）
+- `npm test` **1883 项，1880 通过，0 失败，3 跳过**（101 个测试文件，2026-11-27 本机实测）。`npm run check` 检查了 224 个文件。
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

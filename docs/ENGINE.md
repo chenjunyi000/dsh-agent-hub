@@ -636,6 +636,8 @@ Windows 安装版从 npm 包加载插件，在「提供方 → CLI 程序与环�
 
 **CLI 斜杠命令对照**。对照 `src-tauri/src/slash_commands.rs::catalog` 和 `src-tauri/src/recipes.rs`，技能总览使用现有流程预检的目录发现，进入「斜杠命令」后才加载。服务端按当前会话的项目和连接版本读取，最多并发三项，返回命令名称与可用状态。Windows 安装版在两个隔离工作区核对项目私有命令、命名连接私有技能、原生 `/review` 和目录状态。两个项目浏览期间均为零模型请求。桌面分别滚动两个方向，核对了固定命令列、固定表头及 SVG 状态标记。见 `dsh-cli-command-matrix-desktop-lXI8WU/report.json`。[桌面截图](cli-command-matrix.png)
 
+**跨 CLI 续聊记录**。对照 `src-tauri/src/storage.rs` 的切换记录及 `src/provider-handoff.ts` 的历史归属，使用宿主会话事件和回合尾部扩展位，从已完成的助手回复读取实际 CLI 和模型。回合末尾使用 SVG 磨砂条显示切换，展开只展示两侧模型。宿主加载更早回复时会补齐跨页边界。Windows 安装版从 npm 包载入插件，用真实 Codex、Pi 与本地模型端点验证第一条 Pi 回复旁出现一条 Codex → Pi 记录。单独选模、同 CLI 换模型与连接均无新增记录。Enter 展开为零模型请求，减少透明度时关闭模糊。见 `dsh-cli-handoff-desktop-BaaQMk/report.json`。[桌面截图](cli-handoff.png)
+
 **资源用量快照**。对照 `src/resource-usage-settings.ts` 与 `src-tauri/src/lib.rs::get_metrics`，「设置 → 智能体 → 资源用量」按需采集 DSH 后端常驻内存、运行中的 DSH 会话、活动的插件工作智能体、看板终端和插件数据文件的占用总量。路由只返回合计和采集时间。Windows 安装版验证了刷新时间、真实看板终端打开和关闭时计数变化，以及隔离 Codex 回合运行和完成时的会话计数。查看资源面板及刷新均无模型请求。减少透明度设置会关闭模糊。见 `dsh-resource-usage-desktop-1Xj1Hi/report.json`。[桌面截图](resource-usage.png)
 
 **CLI 提示缓存对照**。对照 `src-tauri/src/capabilities.rs::{cache_alignment,instruction_delivery}` 和 `src/capabilities-panel.ts`，「提供方 → 用量活动 → 提示缓存」按 7、30、365 天汇总本机日志已报告的读取和写入量，并通过框架能力表显示固定指引方式。复用用量日历中已去重的逐请求记录。Windows 安装版以真实 Codex、本地 Responses 端点及隔离 Claude 日志样本核对，30 天分别读取 30,017 和 12,500 Token。两者明确报告写入 0，Pi 显示未报告。切换到近 7 天排除旧记录，按 Claude 筛选只显示该框架，两个操作均未增加模型请求。见 `dsh-usage-cache-desktop-I1nU7m/proof.json`。[桌面截图](usage-cache-alignment.png)
