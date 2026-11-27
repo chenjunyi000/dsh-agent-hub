@@ -634,6 +634,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 **CLI 提示缓存对照**。对照 `src-tauri/src/capabilities.rs::{cache_alignment,instruction_delivery}` 和 `src/capabilities-panel.ts`，「提供方 → 用量活动 → 提示缓存」按 7、30、365 天汇总本机日志已报告的读取和写入量，并通过框架能力表显示固定指引方式。复用用量日历中已去重的逐请求记录。Windows 安装版以真实 Codex、本地 Responses 端点及隔离 Claude 日志样本核对，30 天分别读取 30,017 和 12,500 Token。两者明确报告写入 0，Pi 显示未报告。切换到近 7 天排除旧记录，按 Claude 筛选只显示该框架，两个操作均未增加模型请求。见 `dsh-usage-cache-desktop-I1nU7m/proof.json`。[桌面截图](usage-cache-alignment.png)
 
+**任务流程预览**。对照 `src/recipes.ts::mountRecipes`，选中流程即从现有面板查看说明、原始步骤及当前 CLI 的逐步预检，阻断时隐藏运行入口。界面同时显示原始命令、替代提示和缺少的依赖。Windows 安装版搭配真实 Codex 和本地 Responses 端点，验证检查期间零模型请求、可编辑和取消、阻断流程无法运行，以及通过后依次执行三步。见 `dsh-recipe-preview-desktop-LXhHQD/proof.json`。[桌面截图](recipe-preview.png)
+
 **项目设计批注**。对照原版 `src-tauri/src/design.rs` 和 `src/design-canvas.ts`，插件读取项目中的 `.pandacode/design` 并兼容原版矩形坐标批注。用户在磨砂右栏选择画板、填写 CSS 选择器及可选源码行号，可保存、解决、删除或追加到当前会话草稿。Windows 安装版验证了宿主 HTML 预览、草稿保留、增删、正常重启恢复、减少透明度及纯文本模式下高亮第 256 行，上述操作均无额外模型请求。宿主沙箱隔离渲染 DOM，画板内的元素点选仍需要宿主接口。真实 Codex 0.169.1 通过本地 Responses 端点在同一原生线程读取批注、经原生审批解决，再切到「仅可查看」读取结果，写工具已从只读目录移除。另一个项目的记录保持独立。证据见 `dsh-design-preview-boundary-7WvTp1/report.json`、`dsh-design-review-native-text-MlH9Rc/report.json` 与 `dsh-design-codex-desktop-oJE1cj/report.json`。[桌面截图](design-review.png)
 
 **本地服务入口**。对照原版 `src-tauri/src/local_servers.rs` 和 `src/browser.ts`，右侧「文件」工具栏列出本机 TCP 监听项。Windows 使用 `Get-NetTCPConnection`，macOS 和 Linux 使用 `lsof`，Linux 可回退到 `ss`。窗口打开和刷新只读取系统监听表，点击后才由 DSH 原生浏览器访问。隔离 Windows 安装版验证两个真实服务的 IPv4 和 IPv6 页面、停止后的刷新、Esc 焦点恢复及减少透明度，交互全程零额外模型请求。macOS 和 Linux 由协议输出样本覆盖。证据见 `dsh-local-services-desktop-8fbwDI/report.json`。[原生浏览器截图](local-services-browser.png)
