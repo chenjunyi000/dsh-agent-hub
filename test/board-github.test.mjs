@@ -54,6 +54,72 @@ function createFixture(answer, options) {
 
 const createInput = { repoUrl: repo.url, branch: feature, head: commit, base: 'main', title: 'Board change', body: 'Review text', confirm: true };
 
+test('GitHub PR merge guards the scoped current head and supports exactly the original three methods', async () => {
+  const url = repo.url + '/pull/81';
+  for (const method of ['squash', 'merge', 'rebase']) {
+    let checked = false;
+    const { github, calls } = fixture(args => {
+      if (args[0] === 'repo') return repo;
+      if (args[1] === 'merge') { assert.equal(checked, true); return ''; }
+      if (args[1] === 'view') return args.at(-1).includes('headRefOid')
+        ? pull(81, { headRefOid: commit, mergeable: 'MERGEABLE' }) : pull(81, { state: 'MERGED' });
+      assert.fail(JSON.stringify(args));
+    });
+    const result = await github.mergePullRequest(cwd, url, { method, confirm: true, assertCheckout: () => { checked = true; } });
+    assert.equal(result.pull.state, 'merged');
+    assert.equal(result.pull.url, url);
+    assert.deepEqual(calls.map(call => call.args.slice(0, 2)), [['repo', 'view'], ['pr', 'view'], ['pr', 'merge'], ['pr', 'view']]);
+    assert.deepEqual(calls[2].args, ['pr', 'merge', '81', '--repo=github.com/Tools/Workspace', '--' + method, '--match-head-commit', commit]);
+    assert.equal(calls[2].cwd, cwd);
+    assert.equal(calls[2].timeoutMs, 60_000);
+  }
+});
+
+test('GitHub PR merge refuses invalid, foreign, closed, draft, conflicting or stale requests before writing', async () => {
+  const url = repo.url + '/pull/81';
+  const input = { method: 'squash', confirm: true };
+  let snapshot = pull(81, { headRefOid: commit, mergeable: 'MERGEABLE' });
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    if (args[1] === 'view') return snapshot;
+    assert.fail(JSON.stringify(args));
+  });
+  await assert.rejects(github.mergePullRequest(cwd, url, { method: '--admin', confirm: true }), /选择合并方式/);
+  await assert.rejects(github.mergePullRequest(cwd, url, { ...input, confirm: false }), /请选择/);
+  assert.equal(calls.length, 0);
+  await assert.rejects(github.mergePullRequest(cwd, 'https://github.com/elsewhere/workspace/pull/81', input), /不属于当前项目/);
+  assert.equal(calls.length, 1);
+  await assert.rejects(github.mergePullRequest(cwd, url, { ...input, assertCheckout() { throw new Error('stale binding'); } }), /stale binding/);
+  for (const [metadata, message] of [
+    [{ isDraft: true }, /仅开放/], [{ state: 'CLOSED' }, /仅开放/], [{ mergeable: 'CONFLICTING' }, /合并冲突/], [{ headRefOid: '--admin' }, /源提交/],
+  ]) {
+    snapshot = pull(81, { headRefOid: commit, ...metadata });
+    await assert.rejects(github.mergePullRequest(cwd, url, input), message);
+  }
+  snapshot = pull(81, { state: 'MERGED' });
+  assert.equal((await github.mergePullRequest(cwd, url, input)).pull.state, 'merged');
+  assert.equal(calls.some(call => call.args[1] === 'merge'), false);
+});
+
+test('GitHub PR merge reports a queued merge or unavailable readback without claiming completion', async () => {
+  const url = repo.url + '/pull/81';
+  const input = { method: 'squash', confirm: true };
+  let readback = pull(81);
+  let mergeOutput = '';
+  const { github } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    if (args[1] === 'merge') return mergeOutput;
+    return args.at(-1).includes('headRefOid') ? pull(81, { headRefOid: commit }) : readback;
+  });
+  assert.equal((await github.mergePullRequest(cwd, url, input)).pull.state, 'open');
+  readback = { code: 1, stderr: 'private response' };
+  const result = await github.mergePullRequest(cwd, url, input);
+  assert.equal(result.pull, null);
+  assert.match(result.refreshError, /暂时无法读取/);
+  mergeOutput = { code: 1, stderr: 'the head commit has changed private response' };
+  await assert.rejects(github.mergePullRequest(cwd, url, input), { code: 'AGENT_HUB_CONFLICT', message: /源分支已变更/ });
+});
+
 test('GitHub PR preparation and creation push only the confirmed commit and leave no body file', async () => {
   let bodyPath;
   let bindingChecks = 0;

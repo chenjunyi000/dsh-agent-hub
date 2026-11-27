@@ -8,6 +8,7 @@
  */
 import path from 'node:path';
 import { architectDraftDestination } from './architect.js';
+import { PULL_MERGE_METHODS } from './board-github.js';
 import { CATALOG, publicAgent } from './catalog.js';
 import { MAX_PROMPT_CHARS, PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
 import { providerRows } from './providers.js';
@@ -164,6 +165,7 @@ export function createRouteHandler({
   };
   const githubLinkRefresh = new Map();
   const githubPullWrites = new Set();
+  const githubMergingPulls = new Set();
   const linkKey = (kind, url) => `${kind}:${url.toLowerCase()}`;
   const tasksInProject = key => tasks.list({ limit: 200 }).filter(task => {
     const worktree = task.worktreeId ? worktrees?.get?.(task.worktreeId) : null;
@@ -1341,22 +1343,73 @@ export function createRouteHandler({
         } finally { githubPullWrites.delete(id); }
       }
 
-      if (pathname === '/tasks/github/pull') {
-        if (!boardGithub || !tasks) return missing('GitHub pull request linking', false);
-        if (method !== 'PUT') return methodNotAllowed(method);
+      if (pathname === '/tasks/github/pull/merge') {
+        if (!boardGithub || !tasks) return missing('GitHub pull request merge', false);
+        if (method !== 'POST') return methodNotAllowed(method);
         const id = idIn(body);
-        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        if (!id || body.confirm !== true || !PULL_MERGE_METHODS.includes(body.method)
+          || typeof body.expectedUrl !== 'string' || !body.expectedUrl || body.expectedUrl.length > 1024) {
+          return fail(400, 'INVALID_BODY', '请选择合并方式并确认当前 Pull Request。');
+        }
         const previous = tasks.get(id);
         const cwd = githubTaskCheckout(previous);
         if (!cwd) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
-        if (typeof body.repoUrl !== 'string' || !body.repoUrl || body.repoUrl.length > 1024) return fail(400, 'INVALID_BODY', '请先读取任务的 GitHub 仓库。');
-        const pull = await boardGithub.readPullRequest(cwd, body.reference, { repoUrl: body.repoUrl });
-        const current = tasks.get(id);
-        if (!current || current.worktreeId !== previous.worktreeId || taskProjectPathKey(githubTaskCheckout(current)) !== taskProjectPathKey(cwd)) {
-          return fail(409, 'CONFLICT', '任务目录已变更，请重新打开关联面板。');
+        const reference = previous.githubPullRequest?.url;
+        if (reference !== body.expectedUrl) return fail(409, 'CONFLICT', '任务关联已变更，请重新打开详情。');
+        const key = reference.toLowerCase();
+        if (githubPullWrites.has(id) || githubMergingPulls.has(key)) return fail(409, 'CONFLICT', '此 Pull Request 有正在执行的操作。');
+        const currentBinding = () => {
+          const current = tasks.get(id);
+          return current?.githubPullRequest?.url === reference && current.worktreeId === previous.worktreeId
+            && taskProjectPathKey(githubTaskCheckout(current)) === taskProjectPathKey(cwd) ? current : null;
+        };
+        githubPullWrites.add(id);
+        githubMergingPulls.add(key);
+        try {
+          const { pull, refreshError } = await boardGithub.mergePullRequest(cwd, reference, {
+            method: body.method, confirm: true,
+            assertCheckout() {
+              if (!currentBinding()) throw Object.assign(new Error('任务关联或目录已变更，请重新打开详情。'), { code: 'AGENT_HUB_CONFLICT' });
+            },
+          });
+          let task = currentBinding();
+          if (task && pull) task = attempt(() => tasks.linkGithubPull(id, pull), null);
+          return result(200, { ok: true, task, pull, ...(refreshError ? { refreshError } : {}) });
+        } finally {
+          githubPullWrites.delete(id);
+          githubMergingPulls.delete(key);
         }
-        const task = tasks.linkGithubPull(id, pull);
-        return task ? result(200, { ok: true, task }) : fail(404, 'NOT_FOUND', 'unknown task');
+      }
+
+      if (pathname === '/tasks/github/pull') {
+        if (!tasks || (method === 'PUT' && !boardGithub)) return missing('GitHub pull request linking', false);
+        if (!['PUT', 'DELETE'].includes(method)) return methodNotAllowed(method);
+        const id = idIn(body);
+        if (!id) return fail(400, 'INVALID_BODY', 'id is required');
+        const previous = tasks.get(id);
+        if (!previous) return fail(404, 'NOT_FOUND', 'unknown task');
+        if (githubPullWrites.has(id)) return fail(409, 'CONFLICT', '此任务有正在执行的 Pull Request 操作。');
+        if (method === 'DELETE') {
+          if (typeof body.expectedUrl !== 'string' || !body.expectedUrl || body.expectedUrl.length > 1024) {
+            return fail(400, 'INVALID_BODY', '请指定当前关联的 Pull Request。');
+          }
+          const task = tasks.unlinkGithubPull(id, body.expectedUrl);
+          return task ? result(200, { ok: true, task }) : fail(409, 'CONFLICT', '任务关联已变更，请重新打开详情。');
+        }
+        const cwd = githubTaskCheckout(previous);
+        if (!cwd) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+        if (typeof body.repoUrl !== 'string' || !body.repoUrl || body.repoUrl.length > 1024) return fail(400, 'INVALID_BODY', '请先读取任务的 GitHub 仓库。');
+        githubPullWrites.add(id);
+        try {
+          const pull = await boardGithub.readPullRequest(cwd, body.reference, { repoUrl: body.repoUrl });
+          const current = tasks.get(id);
+          if (!current || current.githubPullRequest?.url !== previous.githubPullRequest?.url
+            || current.worktreeId !== previous.worktreeId || taskProjectPathKey(githubTaskCheckout(current)) !== taskProjectPathKey(cwd)) {
+            return fail(409, 'CONFLICT', '任务关联或目录已变更，请重新打开关联面板。');
+          }
+          const task = tasks.linkGithubPull(id, pull);
+          return task ? result(200, { ok: true, task }) : fail(404, 'NOT_FOUND', 'unknown task');
+        } finally { githubPullWrites.delete(id); }
       }
 
       if (pathname === '/tasks/github/import') {

@@ -23,6 +23,8 @@ const REMOTE_FAILURE = '无法读取此项目的 GitHub 数据。';
 const ISSUE_FIELDS = 'number,title,state,url,labels,assignees,updatedAt';
 const PULL_FIELDS = 'number,title,state,isDraft,url,author,updatedAt';
 const PULL_DETAIL_FIELDS = PULL_FIELDS + ',body,baseRefName,headRefName,additions,deletions,changedFiles,createdAt,mergedAt,mergeable,reviewDecision,labels,statusCheckRollup,files,commits,comments,reviews';
+const PULL_MERGE_FIELDS = PULL_FIELDS + ',mergeable,headRefOid';
+export const PULL_MERGE_METHODS = Object.freeze(['squash', 'merge', 'rebase']);
 // Preserve the original's 50-issue list without overflowing the shared runner's
 // output buffer. Issue bodies and full titles are read individually on import.
 const ISSUE_LIST_JQ = 'if (tojson | utf8bytelength) < 60000 then . else map({number, title:(.title[:140]), state, url:(.url[:350]), updatedAt, labels:(.labels[:3] | map({name:(.name[:14])})), assignees:(.assignees[:2] | map({login:(.login[:30])}))}) end';
@@ -226,7 +228,7 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
   Object.assign(hostEnv, { PATH: dirs.join(path.delimiter), GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1',
     GH_NO_EXTENSION_UPDATE_NOTIFIER: '1', GH_PAGER: 'cat', NO_COLOR: '1', CLICOLOR: '0', GIT_TERMINAL_PROMPT: '0' });
 
-  async function runGh(cwd, args, { timeoutMs = TIMEOUT_MS, acceptPartial, maxStdoutBytes } = {}) {
+  async function runGh(cwd, args, { timeoutMs = TIMEOUT_MS, acceptPartial, maxStdoutBytes, merging = false } = {}) {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.includes('\0')) throw failure(NO_REPOSITORY);
     const executable = resolveProgram('gh', findProgram);
     if (!executable || !path.isAbsolute(executable)) throw failure(NO_CLI);
@@ -236,9 +238,9 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
       if (maxStdoutBytes !== undefined) options.maxStdoutBytes = maxStdoutBytes;
       outcome = await runCommand(executable, args, options);
     }
-    catch { throw failure(REMOTE_FAILURE); }
+    catch { throw failure(merging ? '无法执行 Pull Request 合并。' : REMOTE_FAILURE); }
     if (outcome?.code === 0 && !outcome.timedOut) return outcome;
-    if (outcome?.timedOut) throw failure('读取 GitHub 数据超时。');
+    if (outcome?.timedOut) throw failure(merging ? 'Pull Request 合并请求超时，请刷新确认 GitHub 状态。' : '读取 GitHub 数据超时。');
     // A deleted or transferred issue can make gh exit nonzero while data for
     // the other aliases is still available. Only the GraphQL reader opts in.
     if (acceptPartial?.(outcome?.stdout)) return outcome;
@@ -250,7 +252,10 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
       throw failure(NO_REPOSITORY);
     }
     if (args[0] === '--version' && outcome?.code == null) throw failure(NO_CLI);
-    throw failure(REMOTE_FAILURE);
+    if (merging && /head (?:commit|sha|oid|branch).*(?:match|changed|modified)|head sha is out of date/i.test(stderr)) {
+      throw Object.assign(new Error('Pull Request 的源分支已变更，请刷新后再试。'), { code: 'AGENT_HUB_CONFLICT' });
+    }
+    throw failure(merging ? 'GitHub 未能完成合并，请查看仓库的合并规则和当前 PR 状态。' : REMOTE_FAILURE);
   }
 
   async function gh(cwd, args, timeoutMs, acceptPartial) {
@@ -280,14 +285,20 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     return { number, repo };
   }
 
-  async function viewPull(cwd, reference, repoUrl, details = false) {
-    const { number, repo } = await resolvePullReference(cwd, reference, repoUrl);
-    const args = ['pr', 'view', String(number), repoArgument(repo), '--json', details ? PULL_DETAIL_FIELDS : PULL_FIELDS];
+  async function readScopedPull(cwd, repo, number, fields) {
+    const details = fields === PULL_DETAIL_FIELDS;
+    const args = ['pr', 'view', String(number), repoArgument(repo), '--json', fields];
     const output = details ? await runGh(cwd, args, { maxStdoutBytes: PULL_OUTPUT_LIMIT }) : await runGh(cwd, args);
     if (output.stdoutTruncated) throw failure('Pull Request 详情超出读取上限。');
     const value = readJson(output.stdout ?? '');
     const pull = asPullRequest(value, repo);
     if (!pull || pull.number !== number) throw failure(`无法确认 Pull Request #${number} 属于当前项目。`);
+    return { value, pull };
+  }
+
+  async function viewPull(cwd, reference, repoUrl, details = false) {
+    const { number, repo } = await resolvePullReference(cwd, reference, repoUrl);
+    const { value, pull } = await readScopedPull(cwd, repo, number, details ? PULL_DETAIL_FIELDS : PULL_FIELDS);
     return details ? asPullDetails(value, pull) : pull;
   }
 
@@ -480,6 +491,26 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
       const output = await runGh(cwd, args, { timeoutMs: PULL_COMMAND_TIMEOUT_MS, maxStdoutBytes: PULL_OUTPUT_LIMIT });
       const { text: patch, truncated } = excerpt(output.stdout, PULL_OUTPUT_LIMIT);
       return { patch, truncated: truncated || output.stdoutTruncated === true };
+    },
+
+    async mergePullRequest(cwd, reference, { method, confirm, assertCheckout } = {}) {
+      if (confirm !== true || !PULL_MERGE_METHODS.includes(method)) throw failure('请选择合并方式并确认。');
+      const { number, repo } = await resolvePullReference(cwd, reference);
+      const { value, pull } = await readScopedPull(cwd, repo, number, PULL_MERGE_FIELDS);
+      assertCheckout?.();
+      if (pull.state === 'merged') return { pull };
+      if (pull.state !== 'open') throw failure('仅开放的 Pull Request 可以合并。');
+      if (textOf(value.mergeable).toLowerCase() === 'conflicting') throw failure('请解决合并冲突后重试。');
+      const head = textOf(value.headRefOid);
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(head)) throw failure('无法确认 Pull Request 当前的源提交。');
+      await runGh(cwd, ['pr', 'merge', String(number), repoArgument(repo), `--${method}`, '--match-head-commit', head],
+        { timeoutMs: PULL_COMMAND_TIMEOUT_MS, merging: true });
+      try {
+        const latest = await readScopedPull(cwd, repo, number, PULL_FIELDS);
+        return { pull: latest.pull };
+      } catch {
+        return { pull: null, refreshError: 'GitHub 已接受合并请求，暂时无法读取最新状态。' };
+      }
     },
 
     async readLinkStates(cwd, links) {

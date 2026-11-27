@@ -992,6 +992,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-pull-detail{width:min(860px,100%);gap:12px;border-radius:18px;box-shadow:inset 0 1px 0 var(--ah-line-2),var(--ah-shadow-pop);backdrop-filter:blur(24px) saturate(1.22)}
 @media(prefers-reduced-transparency:reduce){.ah-board-pull-detail{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-board-pull-toolbar,.ah-board-pull-meta,.ah-board-pull-tabs{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.ah-board-pull-merge{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
+.ah-board-pull-merge select{min-height:32px}
+.ah-board-pull-merge p{margin:0}
 .ah-board-pull-meta{color:var(--ah-muted);font-size:13px;overflow-wrap:anywhere}
 .ah-board-pull-meta code{padding:2px 5px;border:1px solid var(--ah-line);border-radius:6px;background:var(--ah-card-inner)}
 .ah-board-pull-tabs{gap:3px;padding:3px;width:fit-content;border:1px solid var(--ah-line-2);border-radius:9px;background:var(--ah-card-inner)}
@@ -1555,6 +1558,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       issue: icon([h('circle', { key: 'r', cx: 8, cy: 8, r: 5.5 }), h('path', { key: 'p', d: 'M8 5.6v2.7m0 1.8v.1' })]),
       pullRequest: icon([h('path', { key: 'stem', d: 'M4 5.5v5M9 4h1a2 2 0 0 1 2 2v4.5M8 5l1-1-1-1' }),
         h('circle', { key: 'top', cx: 4, cy: 4, r: 1.5 }), h('circle', { key: 'bottom', cx: 4, cy: 12, r: 1.5 }), h('circle', { key: 'branch', cx: 12, cy: 12, r: 1.5 })]),
+      merge: icon([h('path', { key: 'stem', d: 'M4 5.5V11m8 0V8a2.5 2.5 0 0 0-2.5-2.5H8m1.5-1.5L8 5.5 9.5 7' }),
+        h('circle', { key: 'top', cx: 4, cy: 4, r: 1.5 }), h('circle', { key: 'left', cx: 4, cy: 12.5, r: 1.5 }), h('circle', { key: 'right', cx: 12, cy: 12.5, r: 1.5 })]),
+      unlink: icon(h('path', { d: 'm6.8 11.9-1.1 1.2a2 2 0 0 1-2.9-2.8l2.3-2.4m4.2-3.8L10.4 3a2 2 0 0 1 2.9 2.8l-2.4 2.4M3 3l10 10' })),
       alert: icon([h('path', { d: 'M8 2.5l6 10.5H2L8 2.5z', key: 'a' }), h('path', { d: 'M8 6v3.2M8 11.4v.1', key: 'b' })]),
       team: icon([h('circle', { cx: 6, cy: 5.2, r: 2.1, key: 'a' }), h('path', { d: 'M2.4 13.2c0-2 1.7-3.3 3.6-3.3s3.6 1.3 3.6 3.3', key: 'b' }), h('path', { d: 'M10.5 4.7a1.8 1.8 0 0 1 0 3.5M11.6 10.4c1.3.4 2.2 1.4 2.2 2.8', key: 'c' })]),
       search: icon([h('circle', { cx: 7, cy: 7, r: 4.4, key: 'c' }), h('path', { d: 'M10.4 10.4L13.6 13.6', key: 'p' })]),
@@ -6961,6 +6967,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     const boardPullCheckLabels = { success: '通过', failure: '失败', pending: '进行中', skipped: '已跳过', neutral: '中性' };
     const boardPullReviewLabels = { approved: '已批准', changes_requested: '要求修改', review_required: '等待审查',
       commented: '审查评论', dismissed: '已撤销的审查', pending: '待提交的审查' };
+    const boardPullMergeMethods = { squash: '压缩并合并', merge: '创建合并提交', rebase: '变基并合并' };
 
     function boardPullFilePatches(patch) {
       const paths = new Map();
@@ -6992,7 +6999,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return value && !Number.isNaN(date.getTime()) ? h('time', { dateTime: value }, date.toLocaleString('zh-CN')) : null;
     }
 
-    function BoardPullOverview({ detail }) {
+    function BoardPullOverview({ detail, mergeControls }) {
       const mergeable = { mergeable: '无合并冲突', conflicting: '存在合并冲突', unknown: '合并状态待确认' }[detail.mergeable];
       return h(React.Fragment, null,
         h('section', { className: 'ah-board-pull-section' }, h('h3', null, '描述'),
@@ -7008,6 +7015,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             : h('p', { className: 'ah-board-pull-meta' }, '没有检查记录。')),
         h('section', { className: 'ah-board-pull-section' }, h('h3', null, '审查和活动'),
           h('div', { className: 'ah-board-pull-meta' }, [boardPullReviewLabels[detail.reviewDecision], mergeable].filter(Boolean).join(' · ')),
+          mergeControls,
           detail.timeline.length ? h('ul', { className: 'ah-board-pull-list' }, detail.timeline.map((entry, index) =>
             h('li', { className: 'ah-board-pull-timeline', key: index },
               h('div', { className: 'ah-board-pull-meta' }, h('strong', null, entry.author || 'GitHub 用户'),
@@ -7033,7 +7041,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : h('p', { className: 'ah-board-pull-meta' }, '没有可显示的文本补丁。'));
     }
 
-    function BoardGithubPullDetail({ task, onClose }) {
+    function BoardGithubPullDetail({ task, onClose, onMerged, onUnlinked, busyRef }) {
       const source = task.githubPullRequest;
       const query = new URLSearchParams({ taskId: task.id, expectedUrl: source.url }).toString();
       const [revision, setRevision] = useState(0);
@@ -7041,8 +7049,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [tab, setTab] = useState('overview');
       const [file, setFile] = useState(null);
       const [diff, setDiff] = useState(null);
+      const [method, setMethod] = useState('squash');
+      const [confirmMerge, setConfirmMerge] = useState(false);
+      const [mergePending, setMergePending] = useState(false);
+      const [staleBinding, setStaleBinding] = useState(false);
+      const [write, setWrite] = useState({ busy: '', error: '', notice: '' });
       const diffRequest = useRef(null);
       const tabRefs = useRef({});
+      const mergeStart = useRef(null);
+      const mergeCancel = useRef(null);
       useEffect(() => {
         const controller = new AbortController();
         void api('/tasks/github/pull/details?' + query, { signal: controller.signal }).then(answer => {
@@ -7053,13 +7068,50 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           diffRequest.current?.abort();
         };
       }, [query, revision]);
-      const refresh = () => {
-        setRead(null);
+      const refresh = (latest = null) => {
+        setRead(latest ? { detail: latest } : null);
         setFile(null);
         setDiff(null);
         diffRequest.current?.abort();
         diffRequest.current = null;
         setRevision(value => value + 1);
+      };
+      useEffect(() => {
+        if (confirmMerge) mergeCancel.current?.focus({ preventScroll: true });
+      }, [confirmMerge]);
+      const detail = read?.detail;
+      const merge = async () => {
+        if (!confirmMerge || busyRef.current || detail?.state !== 'open' || detail.mergeable === 'conflicting') return;
+        busyRef.current = true;
+        setWrite({ busy: 'merge', error: '', notice: '' });
+        try {
+          const answer = await api('/tasks/github/pull/merge', { method: 'POST', body: {
+            id: task.id, expectedUrl: source.url, method, confirm: true,
+          } });
+          const merged = answer.pull?.state === 'merged';
+          setConfirmMerge(false);
+          setMergePending(!merged);
+          setStaleBinding(!answer.task);
+          const notice = merged ? 'PR 已合并。' : answer.refreshError ? 'GitHub 已接受请求，合并状态待确认。'
+            : 'GitHub 已接受合并请求，等待合并。';
+          setWrite({ busy: '', error: answer.task ? '' : '任务关联已变更，请关闭此窗口。', notice });
+          if (answer.task) refresh(answer.pull ? { ...detail, ...answer.pull } : detail);
+          await onMerged(answer.task);
+        } catch (error) {
+          setWrite({ busy: '', error: messageOf(error), notice: '' });
+          requestAnimationFrame(() => mergeCancel.current?.focus({ preventScroll: true }));
+        } finally { busyRef.current = false; }
+      };
+      const unlink = async () => {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setWrite({ busy: 'unlink', error: '', notice: '' });
+        try {
+          const answer = await api('/tasks/github/pull', { method: 'DELETE', body: { id: task.id, expectedUrl: source.url } });
+          await onUnlinked(answer.task);
+        } catch (error) {
+          setWrite({ busy: '', error: messageOf(error), notice: '' });
+        } finally { busyRef.current = false; }
       };
       const loadDiff = () => {
         if (diffRequest.current || diff?.patches) return;
@@ -7080,9 +7132,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setTab(nextTab);
         tabRefs.current[nextTab]?.focus();
       };
-      const detail = read?.detail;
+      const mergeBlocked = detail?.mergeable === 'conflicting';
+      const methodSelect = h('select', { className: 'ah-select', value: method, 'aria-label': '合并方式',
+        disabled: Boolean(write.busy) || mergeBlocked || mergePending, onChange: event => setMethod(event.target.value) },
+      Object.entries(boardPullMergeMethods).map(([id, label]) => h('option', { key: id, value: id }, label)));
+      const mergeControls = detail?.state === 'open' && !staleBinding ? h('div', {
+        className: 'ah-board-pull-merge', role: 'group', 'aria-label': '合并 PR #' + detail.number,
+      }, methodSelect, confirmMerge
+        ? h(React.Fragment, null,
+          h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: merge,
+            disabled: Boolean(write.busy) || mergeBlocked || mergePending }, icons.merge, write.busy === 'merge' ? '正在合并…' : '确认合并'),
+          h('button', { type: 'button', className: 'ah-btn', ref: mergeCancel, disabled: Boolean(write.busy),
+            onClick: () => { setConfirmMerge(false); requestAnimationFrame(() => mergeStart.current?.focus({ preventScroll: true })); } }, '取消'))
+        : h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: () => setConfirmMerge(true), ref: mergeStart,
+          disabled: Boolean(write.busy) || mergeBlocked || mergePending }, icons.merge, boardPullMergeMethods[method]),
+      mergeBlocked ? h('p', { className: 'ah-board-pull-meta' }, '请先解决合并冲突。') : null) : null;
       let content;
-      if (tab === 'overview' && detail) content = h(BoardPullOverview, { detail });
+      if (tab === 'overview' && detail) content = h(BoardPullOverview, { detail, mergeControls });
       if (tab === 'commits' && detail) content = detail.commits.length ? h('ul', { className: 'ah-board-pull-list' }, detail.commits.map((commit, index) =>
         h('li', { className: 'ah-board-pull-row', key: index }, h('code', null, commit.oid), h('span', null, commit.headline),
           h('span', { className: 'ah-board-pull-meta' }, commit.author, h(BoardPullDate, { value: commit.date })))))
@@ -7101,12 +7167,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('div', { className: 'ah-board-dialog ah-board-pull-detail', role: 'dialog', 'aria-modal': true, 'aria-label': 'Pull Request 详情' },
           h('div', { className: 'ah-board-dialog-head' }, h('h2', null, detail?.title || source.title || 'Pull Request #' + source.number),
             h('div', { className: 'ah-board-pull-toolbar' },
-              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新 PR 详情', title: '刷新 PR 详情', onClick: refresh }, icons.refresh),
-              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 PR 详情', title: '关闭 PR 详情', autoFocus: true, onClick: onClose }, icons.close))),
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新 PR 详情', title: '刷新 PR 详情',
+                disabled: Boolean(write.busy) || staleBinding, onClick: () => {
+                  setConfirmMerge(false);
+                  setMergePending(false);
+                  setWrite({ busy: '', error: '', notice: '' });
+                  refresh();
+                } }, icons.refresh),
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '取消关联 PR', title: '取消关联 PR',
+                disabled: Boolean(write.busy) || staleBinding, onClick: unlink }, icons.unlink),
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 PR 详情', title: '关闭 PR 详情',
+                autoFocus: true, disabled: Boolean(write.busy), onClick: onClose }, icons.close))),
           h('div', { className: 'ah-board-pull-meta' }, h(BoardGithubLink, { source: detail ?? source, pull: true }),
             detail?.author ? h('span', null, detail.author) : null,
             detail?.base && detail?.head ? h(React.Fragment, null, h('code', null, detail.base), '←', h('code', null, detail.head)) : null,
-            h(BoardPullDate, { value: detail?.createdAt }), detail?.labels.map(label => h('code', { key: label }, label))),
+            h(BoardPullDate, { value: detail?.mergedAt || detail?.createdAt }), detail?.labels.map(label => h('code', { key: label }, label))),
+          write.notice ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, write.notice) : null,
+          errorBox(write.error),
           !read ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取 Pull Request…') : errorBox(read.error),
           detail ? h(React.Fragment, null,
             h('div', { className: 'ah-board-pull-tabs', role: 'tablist', 'aria-label': 'PR 详情视图' }, boardPullTabs.map(([id, label], index) =>
@@ -7467,8 +7544,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         (createPullTrigger.current ?? pullTrigger.current)?.focus?.({ preventScroll: true });
       };
       const closeViewPull = () => {
+        if (githubBusy.current) return;
         setViewPullTask(null);
         (viewPullTrigger.current ?? pullTrigger.current)?.focus?.({ preventScroll: true });
+      };
+      const unlinkViewedPull = async task => {
+        setViewPullTask(null);
+        setNotice({ taskId: task.id, title: '已取消关联 PR', detail: '任务已保留。' });
+        pullTrigger.current?.focus?.({ preventScroll: true });
+        await reload();
+      };
+      const updateViewedPull = async task => {
+        if (task?.githubPullRequest) setViewPullTask(task);
+        await reload();
       };
       const openLinkedPull = async task => {
         await reload();
@@ -7780,7 +7868,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             createPullRef: createPullTrigger,
             onCreatePull: selectedGithubAvailable ? setCreatePullTask : null,
             viewPullRef: viewPullTrigger,
-            onViewPull: selectedGithubAvailable ? setViewPullTask : null,
+            onViewPull: setViewPullTask,
             draft: replyDrafts[selected.id] ?? '',
             onDraft: changeReply,
             onReply: reply,
@@ -7795,6 +7883,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           }) : null),
       viewPullTask ? h(BoardGithubPullDetail, {
         key: viewPullTask.id + ':' + viewPullTask.githubPullRequest.url, task: viewPullTask, onClose: closeViewPull,
+        onMerged: updateViewedPull, onUnlinked: unlinkViewedPull, busyRef: githubBusy,
       }) : createPullTask ? h(BoardGithubCreatePullDialog, {
         key: createPullTask.id, task: createPullTask, onClose: closeCreatePull, busyRef: githubBusy,
         onCreated: openLinkedPull,

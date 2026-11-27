@@ -114,7 +114,7 @@ Grok Build 和 Hermes Agent 已接入斜杠菜单。Grok 的私有技能和只�
 
 Command Code 项目命令已通过 Windows 安装版斜杠补全及真实 ACP 派发，原生展开命令模板和单行参数。Cline 3.0.75 的真实 ACP 实测未公布目录，收到的斜杠文本进入普通推理。见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
-当前工作区实测 1690 项测试，1687 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 178 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+当前工作区实测 1694 项测试，1691 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 178 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 
@@ -480,6 +480,6 @@ node tools/preview/serve.mjs        # http://127.0.0.1:4173/
 
 正式桌面已验证 Claude、OpenCode ACP、Pi RPC 和 Codex app-server 命令审批的拒绝与允许一次。Claude 快照重放去重及各 CLI 的审批日志与文件核对，见 [ENGINE.md §8.2](./ENGINE.md#82-桌面验收记录) 第 9 项和 §9。
 
-看板 PR 详情已接入概览、提交和文件。关联或创建成功后自动打开，任务工具栏可重开。详情从任务已保存的 PR 和工作树解析仓库，首次展开文件时才读取补丁，切换文件复用补丁。后续对照原版核对 PR 合并、取消关联和 Markdown 正文呈现。
+看板 PR 详情已接入概览、提交和文件。关联或创建成功后自动打开，任务工具栏可重开。详情从任务已保存的 PR 和工作树解析仓库，首次展开文件时才读取补丁，切换文件复用补丁。合并支持三种策略，取消关联保留任务与 Issue。后续补齐 Markdown 正文和评论。宿主当前的 Markdown 组件会自动请求远程图片，原版将图片绘制为链接，接入时需保持原版行为。
 
-最近一次全量结果为 `npm test` **1690 项，1687 通过，0 失败，3 跳过**，`npm run check` **178 个文件**通过。
+最近一次全量结果为 `npm test` **1694 项，1691 通过，0 失败，3 跳过**，`npm run check` **178 个文件**通过。

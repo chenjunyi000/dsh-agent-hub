@@ -500,6 +500,19 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(task);
   }
 
+  function unlinkGithubPull(id, expectedUrl) {
+    const list = readAll();
+    const index = indexOf(list, id);
+    if (index < 0) return null;
+    const current = list[index];
+    if (!current.githubPullRequest || current.githubPullRequest.url !== expectedUrl) return null;
+    const task = { ...current, updatedAt: clock() };
+    delete task.githubPullRequest;
+    list[index] = task;
+    writeAll(list);
+    return clone(task);
+  }
+
   function updateGithubLinkStates(updates) {
     const list = readAll();
     const indices = new Map(list.map((task, index) => [task.id, index]));
@@ -1160,7 +1173,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return clone(next);
   }
 
-  return { create, importGithubIssues, linkGithubPull, updateGithubLinkStates, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
+  return { create, importGithubIssues, linkGithubPull, unlinkGithubPull, updateGithubLinkStates, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
     updateQueuedReply, reorderQueue, steerReply, sendQueuedReply, sendQueuedNow, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

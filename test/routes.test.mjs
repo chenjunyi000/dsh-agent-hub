@@ -241,6 +241,93 @@ test('board PR details and diff use the persisted association and discard a stal
   assert.deepEqual((await read('details', repo + '/pull/72')).body, { ok: true, detail: { body: 'Current details' } });
 });
 
+test('board PR merge and unlink protect task bindings and preserve the task and imported issue', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'project');
+  const checkout = path.join(dir, 'checkout');
+  const repo = 'https://github.com/fixture-labs/project';
+  const pull = { number: 81, title: 'Review this', state: 'open', url: repo + '/pull/81' };
+  const [created] = createTasks({ store }).importGithubIssues(project, [
+    { number: 10, title: 'Imported issue', state: 'open', body: 'Details', url: repo + '/issues/10' },
+  ]).created;
+  const tasks = createTasks({ store });
+  const second = tasks.create({ title: 'Same PR', cwd: project });
+  tasks.update(created.id, { worktreeId: 'tree' });
+  tasks.linkGithubPull(created.id, pull);
+  tasks.linkGithubPull(second.id, pull);
+  const worktrees = { get: id => id === 'tree' ? { repo: project, path: checkout, status: 'active' } : null };
+  let waiting;
+  let phase;
+  let readback = { ...pull, state: 'merged' };
+  let refreshError;
+  const calls = [];
+  const boardGithub = {
+    async mergePullRequest(cwd, reference, options) {
+      calls.push(['preflight', cwd, reference, options.method, options.confirm]);
+      if (phase === 'before') await waiting.promise;
+      options.assertCheckout();
+      calls.push(['remote merge']);
+      if (phase === 'after') await waiting.promise;
+      return { pull: readback, refreshError };
+    },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardGithub, workspaceRoots: () => [project] });
+  const params = { id: created.id, expectedUrl: pull.url };
+  const merge = (extra = {}) => handle(request('POST', '/tasks/github/pull/merge', { ...params, method: 'rebase', confirm: true, ...extra }));
+  const unlink = (extra = {}) => handle(request('DELETE', '/tasks/github/pull', { ...params, ...extra }));
+  assert.equal((await merge({ method: 'admin' })).status, 400);
+  assert.equal((await merge({ confirm: false })).status, 400);
+  assert.equal((await merge({ expectedUrl: repo + '/pull/80' })).status, 409);
+  assert.equal((await unlink({ expectedUrl: repo + '/pull/80' })).status, 409);
+  assert.deepEqual(calls, []);
+
+  phase = 'before';
+  waiting = Promise.withResolvers();
+  const stale = merge();
+  assert.deepEqual(calls, [['preflight', checkout, pull.url, 'rebase', true]]);
+  assert.equal((await merge()).status, 409);
+  assert.equal((await merge({ id: second.id })).status, 409);
+  assert.equal((await unlink()).status, 409);
+  assert.equal((await handle(request('PUT', '/tasks/github/pull', { id: created.id, repoUrl: repo, reference: '#82' }))).status, 409);
+  tasks.update(created.id, { worktreeId: null });
+  waiting.resolve();
+  assert.equal((await stale).status, 409);
+  assert.equal(calls.length, 1);
+
+  tasks.update(created.id, { worktreeId: 'tree' });
+  phase = 'after';
+  waiting = Promise.withResolvers();
+  const remote = merge();
+  tasks.update(created.id, { worktreeId: null });
+  waiting.resolve();
+  assert.deepEqual((await remote).body, { ok: true, task: null, pull: readback });
+  assert.equal(tasks.get(created.id).githubPullRequest.state, 'open');
+
+  phase = null;
+  const merged = (await merge()).body;
+  assert.equal(merged.task.githubPullRequest.state, 'merged');
+  assert.equal(createTasks({ store }).get(created.id).githubPullRequest.state, 'merged');
+  readback = null;
+  refreshError = 'readback unavailable';
+  const unknown = (await merge()).body;
+  assert.equal(unknown.pull, null);
+  assert.equal(unknown.refreshError, refreshError);
+  assert.equal(unknown.task.githubPullRequest.state, 'merged');
+
+  tasks.update(created.id, { worktreeId: 'no-longer-active' });
+  const unlinked = (await unlink()).body.task;
+  assert.equal(unlinked.githubPullRequest, undefined);
+  assert.deepEqual(unlinked.githubIssue, created.githubIssue);
+  assert.equal(unlinked.description, created.description);
+  assert.equal(unlinked.stage, created.stage);
+  assert.equal(unlinked.worktreeId, 'no-longer-active');
+  assert.equal(createTasks({ store }).get(created.id).githubPullRequest, undefined);
+  assert.equal((await unlink()).status, 409);
+  assert.equal((await unlink({ id: 'unknown' })).status, 404);
+});
+
 test('board PR creation confirms checkout and returns the remote link even if local association races', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
