@@ -622,6 +622,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 ## 10. 后续功能候选
 
+**提供方默认额度**。对照原版 `agent_usage.rs` 的提供方额度入口。展开 Claude Code、GLM、OpenCode 或 DeepSeek 的提供方行可读取缓存，单独刷新会使用该 CLI 保存的默认配置。Claude 自定义端点和 API 凭据跳过订阅查询。OpenCode Go 从内联认证、`auth.json` 或只读 SQLite 读取专用凭据。Windows 安装版搭配模拟供应商响应，核对剩余额度 76.6%、40%、15%、66% 与 DeepSeek 余额 37.42 CNY。模拟刷新失败后保留上次成功的窗口及时间。减少透明度时改用实色材质，全程零模型调用。见 `dsh-provider-quota-desktop-WtT3z9/proof.json`。[桌面截图](provider-quota.png)
+
 **项目设计批注**。对照原版 `src-tauri/src/design.rs` 和 `src/design-canvas.ts`，插件读取项目中的 `.pandacode/design` 并兼容原版矩形坐标批注。用户在磨砂右栏选择画板、填写 CSS 选择器及可选源码行号，可保存、解决、删除或追加到当前会话草稿。Windows 安装版验证了宿主 HTML 预览、草稿保留、增删、正常重启恢复、减少透明度及纯文本模式下高亮第 256 行，上述操作均无额外模型请求。宿主沙箱隔离渲染 DOM，画板内的元素点选仍需要宿主接口。真实 Codex 0.169.1 通过本地 Responses 端点在同一原生线程读取批注、经原生审批解决，再切到「仅可查看」读取结果，写工具已从只读目录移除。另一个项目的记录保持独立。证据见 `dsh-design-preview-boundary-7WvTp1/report.json`、`dsh-design-review-native-text-MlH9Rc/report.json` 与 `dsh-design-codex-desktop-oJE1cj/report.json`。[桌面截图](design-review.png)
 
 **本地服务入口**。对照原版 `src-tauri/src/local_servers.rs` 和 `src/browser.ts`，右侧「文件」工具栏列出本机 TCP 监听项。Windows 使用 `Get-NetTCPConnection`，macOS 和 Linux 使用 `lsof`，Linux 可回退到 `ss`。窗口打开和刷新只读取系统监听表，点击后才由 DSH 原生浏览器访问。隔离 Windows 安装版验证两个真实服务的 IPv4 和 IPv6 页面、停止后的刷新、Esc 焦点恢复及减少透明度，交互全程零额外模型请求。macOS 和 Linux 由协议输出样本覆盖。证据见 `dsh-local-services-desktop-8fbwDI/report.json`。[原生浏览器截图](local-services-browser.png)

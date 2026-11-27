@@ -1282,7 +1282,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
+      'window.__probe = { SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -6798,6 +6798,81 @@ test('change review selects up to eight text patches in a saved turn and preview
   click('查看改动 text-5.js');
   await flushAsync();
   assert.deepEqual(checkboxes().map(([, props]) => props.checked), files.map((_, index) => index === 5));
+});
+
+test('provider settings attach default quota only to supported expanded rows', () => {
+  const runtime = hookRuntime();
+  const { probe, calls } = probeClient(runtime.hooks);
+  const providers = ['claude', 'glm', 'deepseek', 'opencode', 'codex', 'pi'].map(id => ({ id, name: id, agent: id, models: [] }));
+  runtime.mount(probe.ProvidersTab, { overview: { data: { providers, agents: [] } } });
+  function expandedQuota() {
+    const slots = [];
+    const run = (component, props) => {
+      if (component === probe.ProviderQuota) slots.push(props.provider.id);
+      return null;
+    };
+    return { slots, buttons: walkTree(runtime.tree, run).nodes.filter(node => classesOfNode(node).includes('ah-provider-head')) };
+  }
+  assert.deepEqual(expandedQuota().slots, []);
+  for (const [index, row] of providers.entries()) {
+    expandedQuota().buttons[index][1].onClick();
+    assert.deepEqual(expandedQuota().slots, index < 4 ? [row.id] : []);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('provider quota reads a default snapshot and refreshes only that provider', async () => {
+  const runtime = hookRuntime();
+  const pending = Promise.withResolvers();
+  const resetsAt = 1990000000000;
+  const checkedAt = 1980000000000;
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (url.endsWith('/usage/refresh')) return pending.promise;
+    const claude = { provider: 'claude', status: 'ready', checkedAt, stale: true, message: 'Service temporarily unavailable.',
+      windows: [{ label: '5 hours', usedPercent: 24.44, resetsAt }, { label: 'Unreported', usedPercent: null }] };
+    return JSON.stringify({ usage: { providers: { claude, deepseek: { provider: 'deepseek', status: 'ready', message: 'Balance 5.00 CNY.' } } } });
+  } });
+  runtime.mount(probe.ProviderQuota, { provider: { id: 'claude', name: 'Claude Code' } });
+  await flushAsync();
+  const view = () => walkTree(runtime.tree, runtime.run);
+  assert.match(calls[0].url, /\/usage$/);
+  assert.equal(calls[0].init.method, undefined);
+  const rendered = view();
+  assert.ok(rendered.texts.includes('默认订阅额度'));
+  assert.ok(rendered.texts.includes('上次查询的额度'));
+  assert.ok(rendered.texts.includes('Service temporarily unavailable.'));
+  assert.equal(rendered.texts.includes('Balance 5.00 CNY.'), false);
+  const meters = rendered.nodes.filter(([tag, props]) => tag === 'svg' && props.role === 'meter');
+  assert.equal(meters.length, 1);
+  assert.equal(meters[0][1]['aria-valuenow'], 75.6);
+  assert.deepEqual(rendered.nodes.filter(([tag]) => tag === 'time').map(([, props]) => props.dateTime),
+    [new Date(resetsAt).toISOString(), new Date(checkedAt).toISOString()]);
+
+  const refresh = rendered.nodes.find(([tag, props]) => tag === 'button' && props['aria-label'].startsWith('刷新'))[1];
+  refresh.onClick();
+  refresh.onClick();
+  assert.equal(calls.length, 2);
+  assert.match(calls[1].url, /\/usage\/refresh$/);
+  assert.equal(calls[1].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[1].init.body), { providers: ['claude'], force: true });
+  pending.resolve(JSON.stringify({ usage: { providers: { claude: { provider: 'claude', status: 'unavailable', checkedAt,
+    windows: [], message: 'This account has no subscription.' } } } }));
+  await flushAsync();
+  assert.ok(view().texts.includes('This account has no subscription.'));
+  assert.equal(view().nodes.some(([, props]) => props?.role === 'meter'), false);
+});
+
+test('DeepSeek shows the default API balance without an invented quota window', async () => {
+  const runtime = hookRuntime();
+  const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify({ usage: { providers: { deepseek: {
+    provider: 'deepseek', status: 'ready', windows: [], message: 'Balance 37.42 CNY.', checkedAt: 1980000000000,
+  } } } }) });
+  runtime.mount(probe.ProviderQuota, { provider: { id: 'deepseek', name: 'DeepSeek' } });
+  await flushAsync();
+  const view = walkTree(runtime.tree, runtime.run);
+  assert.ok(view.texts.includes('默认 API 余额'));
+  assert.ok(view.texts.includes('37.42 CNY'));
+  assert.equal(view.nodes.some(([, props]) => props?.role === 'meter'), false);
 });
 
 test('Codex account quota confirms the specific account, prevents duplicate use and renders returned windows', async () => {

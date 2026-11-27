@@ -30,6 +30,7 @@ import { createModelDiscovery } from './model-discovery.js';
 import { createCodexQuota } from './codex-quota.js';
 import { createAccountQuotaPanel } from './account-quota-panel.js';
 import { createUsage } from './usage.js';
+import { providerEnv } from './providers.js';
 import { createUsageActivity } from './usage-activity.js';
 import { createUsagePrices } from './usage-prices.js';
 import { createUpdates } from './updates.js';
@@ -295,7 +296,12 @@ export function apply(ctx, _config = {}, overrides = {}) {
     env: account => mergeChildEnv(process.platform, harnessEnvironment('codex'), account.launch?.env),
     args: account => account.launch?.args ?? [],
   }) });
-  const usage = overrides.usage ?? createUsage({ store, secrets });
+  const usage = overrides.usage ?? createUsage({
+    store, secrets,
+    environmentFor: id => mergeChildEnv(process.platform,
+      id === 'claude' ? providerEnv(store.get(), secrets, id).env : null,
+      harnessEnvironment(id)),
+  });
   // Release checks read the injected detector (never a private probe) and keep
   // their snapshot in the store's `updates` section.
   const updates = overrides.updates ?? createUpdates({ store, detect: detector });

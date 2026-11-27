@@ -30,6 +30,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { childEnvValue, mergeChildEnv } from './child-env.js';
+import { resolveOpenCodeUsageKey } from './opencode-usage-auth.js';
 
 export const USAGE_TTL_MS = 60_000;
 /** A forced refresh is still coalesced for ten seconds, as PandaCode does. */
@@ -75,7 +77,6 @@ const HTTP_SOURCES = Object.freeze({
 const KEY_ENV = Object.freeze({
   glm: 'ZAI_API_KEY',
   deepseek: 'DEEPSEEK_API_KEY',
-  opencode: 'OPENCODE_API_KEY',
 });
 
 /**
@@ -243,9 +244,35 @@ function readBounded(file, limit = USAGE_MAX_BYTES) {
 }
 
 function claudeConfigDir(env) {
-  const configured = typeof env?.CLAUDE_CONFIG_DIR === 'string' ? env.CLAUDE_CONFIG_DIR.trim() : '';
-  if (configured.length > 0 && path.isAbsolute(configured)) return configured;
+  const configured = childEnvValue(env, 'CLAUDE_CONFIG_DIR')?.trim();
+  if (configured) return path.isAbsolute(configured) ? configured : null;
   return path.join(os.homedir(), '.claude');
+}
+
+function claudeOverride(read) {
+  const value = name => {
+    const entry = read(name);
+    return typeof entry === 'string' ? entry.trim() : '';
+  };
+  return ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS',
+    'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
+    'ANTHROPIC_IDENTITY_TOKEN_FILE'].some(name => value(name))
+    || ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY']
+      .some(name => !['', '0', 'false'].includes(value(name).toLowerCase()))
+    || !['', 'https://api.anthropic.com', 'https://api.anthropic.com/'].includes(value('ANTHROPIC_BASE_URL'));
+}
+
+function claudeSettings(config) {
+  const saved = readBounded(path.join(config, 'settings.json'));
+  if (!saved.ok) {
+    if (saved.status === 'signedOut') return {};
+    throw new Error('Claude settings could not be read.');
+  }
+  const parsed = JSON.parse(saved.text);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Claude settings could not be read.');
+  }
+  return parsed;
 }
 
 /**
@@ -253,8 +280,8 @@ function claudeConfigDir(env) {
  * documented fields, never the refresh token, and only with the `user:profile`
  * scope that can read subscription usage.
  */
-function claudeCredential(env, at) {
-  const file = path.join(claudeConfigDir(env), '.credentials.json');
+function claudeCredential(config, at) {
+  const file = path.join(config, '.credentials.json');
   const read = readBounded(file);
   if (!read.ok) return read;
   let value;
@@ -435,6 +462,7 @@ export function createUsage({
   store = null,
   secrets = null,
   env = process.env,
+  environmentFor = null,
   now = () => Date.now(),
   fetchImpl = globalThis.fetch,
   runCommand = null,
@@ -471,15 +499,23 @@ export function createUsage({
     return [...ids].slice(0, 16);
   }
 
-  function secret(name) {
+  function configuredEnv(provider) {
+    return mergeChildEnv(process.platform, env, environmentFor?.(provider));
+  }
+
+  function secret(name, shell) {
     try {
-      const saved = secrets?.get?.(name);
+      const saved = storedSecret(name);
       if (typeof saved === 'string' && saved.trim().length > 0) return saved.trim();
     } catch {
       // Fall through to the environment.
     }
-    const fromEnv = env?.[name];
+    const fromEnv = childEnvValue(shell, name);
     return typeof fromEnv === 'string' && fromEnv.trim().length > 0 ? fromEnv.trim() : '';
+  }
+
+  function storedSecret(name) {
+    return !secrets?.source || secrets.source(name) === 'saved' ? secrets?.get?.(name) : null;
   }
 
   async function getJson(url, headers) {
@@ -522,9 +558,21 @@ export function createUsage({
     }
   }
 
-  async function claudeUsage() {
+  async function claudeUsage(shell) {
     const at = now();
-    const credential = claudeCredential(env, at);
+    const scope = { known: true, source: 'Claude Code login', dashboardUrl: DASHBOARD.claude, checkedAt: at };
+    const unavailable = message => entry('claude', { ...scope, status: 'unavailable', message });
+    const config = claudeConfigDir(shell);
+    if (!config) return unavailable('Use an absolute CLAUDE_CONFIG_DIR path to read Claude subscription limits.');
+    let settings;
+    try { settings = claudeSettings(config); } catch {
+      return unavailable('Claude’s settings could not be read.');
+    }
+    if ((typeof settings.apiKeyHelper === 'string' && settings.apiKeyHelper.trim())
+      || claudeOverride(name => childEnvValue(shell, name)) || claudeOverride(name => childEnvValue(settings.env, name))) {
+      return unavailable('Claude uses an API key, custom endpoint, or environment credentials. Subscription limits are unavailable for this configuration.');
+    }
+    const credential = claudeCredential(config, at);
     if (!credential.ok) {
       return entry('claude', {
         known: true,
@@ -637,12 +685,28 @@ export function createUsage({
   async function httpUsage(provider) {
     const descriptor = HTTP_SOURCES[provider];
     const at = now();
-    const key = secret(KEY_ENV[provider]);
-    if (key.length === 0) {
+    const shell = configuredEnv(provider);
+    let key;
+    try {
+      key = provider === 'opencode'
+        ? await resolveOpenCodeUsageKey({
+          env: shell, savedKey: storedSecret('OPENCODE_API_KEY'),
+        })
+        : secret(KEY_ENV[provider], shell);
+    } catch (error) {
+      if (error.code !== 'OPENCODE_USAGE_AUTH_UNAVAILABLE') throw error;
+      return entry(provider, {
+        known: true, status: 'unavailable', message: error.message, source: descriptor.label,
+        dashboardUrl: descriptor.dashboardUrl, checkedAt: at,
+      });
+    }
+    if (!key) {
       return entry(provider, {
         known: true,
         status: 'signedOut',
-        message: 'Add this account’s key in Settings → Providers to read its limits.',
+        message: provider === 'opencode'
+          ? 'Sign in to OpenCode Go or Zen to read Go subscription limits.'
+          : 'Add this account’s key in Settings → Providers to read its limits.',
         source: descriptor.label,
         dashboardUrl: descriptor.dashboardUrl,
         checkedAt: at,
@@ -712,7 +776,7 @@ export function createUsage({
   /** Never throws: every adapter failure becomes an entry. */
   async function probe(provider) {
     try {
-      if (provider === 'claude') return await claudeUsage();
+      if (provider === 'claude') return await claudeUsage(configuredEnv(provider));
       if (provider === 'codex') return await codexUsage();
       if (HTTP_SOURCES[provider]) return await httpUsage(provider);
       return uncheckedEntry(provider);
@@ -750,14 +814,15 @@ export function createUsage({
       // A failed refresh keeps the last real numbers, marked stale, rather
       // than replacing them with an empty card.
       if (next.status === 'error' && previous && previous.windows.length > 0) {
-        merged = { ...previous, stale: true, message: next.message, lastError: next.message, checkedAt: now() };
+        merged = { ...previous, stale: true, observedAt: previous.observedAt ?? previous.checkedAt,
+          message: next.message, lastError: next.message, checkedAt: now() };
       }
       merged.fromCache = false;
       merged.fresh = true;
-      cache.set(id, merged);
+      if (inflight.get(id) === promise) cache.set(id, merged);
       return merged;
     })().catch(() => entry(id, { status: 'error', message: 'The usage check failed.', known: id in HTTP_SOURCES || id === 'claude' || id === 'codex', checkedAt: now() }))
-      .finally(() => { inflight.delete(id); });
+      .finally(() => { if (inflight.get(id) === promise) inflight.delete(id); });
     inflight.set(id, promise);
     return promise;
   }
@@ -821,7 +886,10 @@ export function createUsage({
   function invalidate(provider) {
     if (typeof provider !== 'string') return;
     const id = provider.trim().toLowerCase();
-    if (id.length > 0) cache.delete(id);
+    if (id.length > 0) {
+      cache.delete(id);
+      inflight.delete(id);
+    }
   }
 
   function dispose() {

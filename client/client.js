@@ -407,6 +407,11 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-quota-reset svg{flex:none}.ah-account-quota>small{color:var(--ah-muted)}
 @media(prefers-reduced-transparency:reduce){.ah-account-panel,.ah-account-row,.ah-account-row.is-active{backdrop-filter:none;background:var(--ah-glass-solid);box-shadow:none}.ah-account-row.is-active::before{display:none}}
 @media(forced-colors:active){.ah-account-panel,.ah-account-row,.ah-quota-meter{border:1px solid CanvasText}.ah-quota-meter-track{fill:Canvas}.ah-quota-meter-fill,.ah-quota-window.is-low .ah-quota-meter-fill{fill:Highlight}.ah-quota-unknown{border:1px dashed CanvasText}}
+.ah-provider-quota.ah-account-quota{padding:12px 14px;border:1px solid var(--ah-line);border-radius:12px;background:linear-gradient(130deg,var(--ah-accent-soft),transparent 60%),var(--ah-glass);backdrop-filter:blur(16px) saturate(135%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .2)}
+.ah-provider-quota-status,.ah-provider-quota-details{margin:0;color:var(--ah-muted);line-height:1.45;overflow-wrap:anywhere}
+.ah-provider-quota-details{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;font-size:11px}
+.ah-provider-quota-balance{margin:0;font-size:17px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+@media(prefers-reduced-transparency:reduce){.ah-provider-quota.ah-account-quota{backdrop-filter:none;background:var(--ah-glass-solid);box-shadow:none}}
 .ah-account-main{display:flex;flex-direction:column;min-width:0;flex:1}
 .ah-account-main strong{font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ah-account-main small{font-size:12px;color:var(--ah-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -4616,6 +4621,72 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           ? h('time', { dateTime: date.toISOString(), title: date.toLocaleString() }, when + ' 重置') : '重置时间未知'));
     }
 
+    const PROVIDER_QUOTA_LABELS = Object.freeze({
+      claude: '默认订阅额度', glm: '默认 Coding Plan 额度', deepseek: '默认 API 余额', opencode: '默认 OpenCode Go 额度',
+    });
+    const PROVIDER_QUOTA_STATUS = Object.freeze({
+      unchecked: '尚未读取。', signedOut: '需要登录或配置密钥。', unavailable: '当前账号未返回可读的额度或余额。',
+      unsupported: '此配置没有可用的额度查询。', error: '额度查询失败，可重试。',
+    });
+
+    function ProviderQuota({ provider }) {
+      const [state, setState] = useState({ loading: true, quota: null, error: '' });
+      const pending = useRef(null);
+      const { id, name } = provider;
+      const label = PROVIDER_QUOTA_LABELS[id];
+
+      async function load(refresh) {
+        if (pending.current) return;
+        const request = new AbortController();
+        pending.current = request;
+        setState(previous => ({ ...previous, loading: true, error: '' }));
+        try {
+          const options = { signal: request.signal };
+          if (refresh) Object.assign(options, { method: 'POST', body: { providers: [id], force: true } });
+          const answer = await api(refresh ? '/usage/refresh' : '/usage', options);
+          const quota = answer.usage?.providers?.[id];
+          if (!request.signal.aborted) setState({ loading: false, quota: quota?.provider === id ? quota : null, error: '' });
+        } catch (failure) {
+          if (!request.signal.aborted) setState(previous => ({ ...previous, loading: false, error: messageOf(failure) }));
+        } finally {
+          if (pending.current === request) pending.current = null;
+        }
+      }
+
+      useEffect(() => {
+        void load(false);
+        return () => {
+          pending.current?.abort();
+          pending.current = null;
+        };
+      }, [id]);
+
+      const { loading, quota, error } = state;
+      const windows = Array.isArray(quota?.windows) ? quota.windows.filter(window => Number.isFinite(window?.usedPercent)) : [];
+      const observedAt = quota?.status === 'ready' ? (quota.observedAt ?? quota.checkedAt) : null;
+      const checkedAt = observedAt > 0 && Number.isFinite(observedAt) ? new Date(observedAt) : null;
+      const cached = quota?.status === 'ready' && (quota.stale || quota.fromCache && quota.fresh === false || Boolean(error));
+      const balance = id === 'deepseek' && quota?.status === 'ready' && quota.message;
+      const status = loading ? '正在读取…' : error ? '' : cached ? '上次查询的额度' : PROVIDER_QUOTA_STATUS[quota?.status ?? 'unchecked'];
+      return h('section', { className: 'ah-account-quota ah-provider-quota', 'aria-label': name + ' · ' + label },
+        h('div', { className: 'ah-quota-actions' },
+          h('strong', { className: 'ah-quota-credits' }, activityGlyph, label),
+          h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: loading,
+            'aria-label': '刷新 ' + name + ' 默认配置额度', onClick: () => void load(true) }, icons.refresh, '刷新额度')),
+        status ? h('p', { className: 'ah-provider-quota-status', role: 'status' }, status) : null,
+        balance ? h('p', { className: 'ah-provider-quota-balance' }, balance.replace(/^Balance\s+|\.$/g, '')) : null,
+        windows.length ? h('div', { className: 'ah-quota-windows' }, windows.map((window, index) => {
+          const used = Math.max(0, Math.min(100, window.usedPercent));
+          return quotaWindow({ ...window, remainingPercent: Math.round((100 - used) * 10) / 10 }, index);
+        })) : null,
+        quota?.message && !balance && quota.status !== 'unchecked'
+          ? h('small', { className: 'ah-provider-quota-status' }, quota.message) : null,
+        checkedAt && Number.isFinite(checkedAt.getTime()) ? h('p', { className: 'ah-provider-quota-details' },
+          quota?.plan ? h('span', null, quota.plan) : null,
+          h('span', null, '最近成功查询 ', h('time', { dateTime: checkedAt.toISOString() }, checkedAt.toLocaleString('zh-CN')))) : null,
+        errorBox(error));
+    }
+
     function CodexAccountQuota({ account }) {
       const [quota, setQuota] = useState(null);
       const [phase, setPhase] = useState('loading');
@@ -5233,6 +5304,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       const [expanded, setExpanded] = useState('');
       const [showActivity, setShowActivity] = useState(false);
+      const [quotaVersion, setQuotaVersion] = useState(0);
       const [baseDrafts, setBaseDrafts] = useState({});
       const [keyDrafts, setKeyDrafts] = useState({});
       const [busy, setBusy] = useState('');
@@ -5263,6 +5335,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             enabled: item.enabled,
           }));
           await api('/providers', { method: 'PUT', body: { providers } });
+          setQuotaVersion(version => version + 1);
           await overview.reload();
         } catch (failure) {
           setError(messageOf(failure));
@@ -5278,6 +5351,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setError('');
         try {
           await api('/providers/key', { method: 'POST', body: { id: provider.id, key } });
+          setQuotaVersion(version => version + 1);
           setKeyDrafts((previous) => ({ ...previous, [provider.id]: '' }));
           await overview.reload();
         } catch (failure) {
@@ -5292,6 +5366,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setError('');
         try {
           await api('/providers/key', { method: 'DELETE', body: { id: provider.id } });
+          setQuotaVersion(version => version + 1);
           await overview.reload();
         } catch (failure) {
           setError(messageOf(failure));
@@ -5382,6 +5457,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 h('div', { className: 'ah-provider-models' },
                   models.slice(0, 6).map((model) => h('span', { className: 'ah-chip', key: model }, model)),
                   provider.installed ? h('span', { className: 'ah-chip is-ok' }, '已安装') : h('span', { className: 'ah-chip' }, '未安装')),
+                Object.hasOwn(PROVIDER_QUOTA_LABELS, provider.id)
+                  ? h(ProviderQuota, { provider, key: provider.id + ':' + quotaVersion }) : null,
                 h('div', { className: 'ah-provider-discovered' },
                   h('div', { className: 'ah-provider-actions' },
                     h('button', {

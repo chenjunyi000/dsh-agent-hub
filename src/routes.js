@@ -410,6 +410,7 @@ export function createRouteHandler({
     const refreshEnvironment = (ids, configuration) => {
       models?.invalidateAgents?.(ids);
       engine?.refresh?.();
+      for (const id of ids) usage?.invalidate?.(id);
       return configuration;
     };
     if (writes.includes(method) && pathname === '/harness-settings/environment') {
@@ -1394,6 +1395,7 @@ export function createRouteHandler({
       if (pathname === '/providers') {
         if (!Array.isArray(body.providers)) return fail(400, 'INVALID_BODY', 'providers must be an array');
         store.saveProviders(body.providers);
+        for (const id of usage?.providers?.() ?? []) usage.invalidate?.(id);
         const snapshot = await detector.snapshot();
         return result(200, { ok: true, providers: providerRows(store.get(), secrets, snapshot) });
       }
@@ -1410,6 +1412,9 @@ export function createRouteHandler({
           }
           if (body.key.length > 16_384) return fail(400, 'INVALID_BODY', 'key is too long');
           secrets.set(provider.keyEnv, body.key.trim());
+        }
+        for (const row of state.providers) {
+          if (row.keyEnv === provider.keyEnv) usage?.invalidate?.(row.id);
         }
         const snapshot = await detector.snapshot();
         return result(200, { ok: true, providers: providerRows(store.get(), secrets, snapshot) });

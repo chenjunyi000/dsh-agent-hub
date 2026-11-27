@@ -1285,6 +1285,39 @@ test('usage reports known:false when a provider has no source and never invents 
   assert.match(snapshot.providers.grok.message, /dashboard/i);
 });
 
+test('usage respects the default harness configuration and drops an invalidated in-flight Claude snapshot', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-usage-config-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const config = claudeConfig(dir, claudeCredential());
+  const fetchStarted = Promise.withResolvers();
+  const oldResult = Promise.withResolvers();
+  let calls = 0;
+  const usage = createUsage({
+    env: { CLAUDE_CONFIG_DIR: path.join(dir, 'unused') },
+    environmentFor: () => ({ CLAUDE_CONFIG_DIR: config }),
+    now: () => 1_000_000,
+    providers: ['claude'],
+    fetchImpl: async () => {
+      calls += 1;
+      fetchStarted.resolve();
+      return oldResult.promise;
+    },
+  });
+  const previous = usage.get('claude');
+  await fetchStarted.promise;
+  fs.writeFileSync(path.join(config, 'settings.json'), JSON.stringify({ env: {
+    ANTHROPIC_BASE_URL: 'https://configured.example.invalid',
+  } }));
+  usage.invalidate('claude');
+  const replacement = await usage.get('claude');
+  assert.equal(replacement.status, 'unavailable');
+  assert.deepEqual(replacement.windows, []);
+  oldResult.resolve({ status: 200, text: async () => '{"five_hour":{"utilization":85}}' });
+  assert.equal((await previous).windows[0].usedPercent, 85);
+  assert.equal(usage.cached().providers.claude.status, 'unavailable');
+  assert.equal(calls, 1);
+});
+
 test('usage reads Codex through the injected probe and omits what it did not report', async () => {
   const requests = [];
   const stdout = [
