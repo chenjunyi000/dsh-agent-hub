@@ -1400,6 +1400,42 @@ export function createRouteHandler({
         return result(200, { ok: true, ...await refreshGithubLinks(cwd, body.force === true) });
       }
 
+      if (pathname === '/tasks/changes/stage' || pathname === '/tasks/changes/commit') {
+        if (!boardChanges || !tasks) return missing('Task working tree changes', false);
+        if (method !== 'POST') return methodNotAllowed(method);
+        const id = idIn(body);
+        const expected = taskProjectPathKey(body.expectedCheckout);
+        const { expectedHead, expectedBranch } = body;
+        if (!id || !expected || typeof expectedHead !== 'string' || typeof expectedBranch !== 'string'
+          || (expectedHead && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(expectedHead)) || expectedBranch.length > 4096
+          || expectedBranch.includes('\0')) return fail(400, 'INVALID_BODY', '请先读取当前工作区。');
+        const task = tasks.get(id);
+        const checkout = githubTaskCheckout(task);
+        if (!checkout) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+        const currentScope = () => {
+          const latest = tasks.get(id);
+          return latest && latest.worktreeId === task.worktreeId && taskProjectPathKey(githubTaskCheckout(latest)) === expected;
+        };
+        const assertCheckout = () => {
+          if (!currentScope()) {
+            throw Object.assign(new Error('工作树已变更，请刷新更改列表。'), { code: 'AGENT_HUB_CONFLICT' });
+          }
+        };
+        assertCheckout();
+        const binding = { expectedHead, expectedBranch, assertCheckout };
+        let payload;
+        if (pathname.endsWith('/stage')) {
+          const { paths, all, staged } = body;
+          if (typeof staged !== 'boolean' || (all === true ? paths !== undefined : all !== undefined || !Array.isArray(paths))) {
+            return fail(400, 'INVALID_BODY', '请选择要暂存或取消暂存的文件。');
+          }
+          payload = await boardChanges.stage(checkout, { ...binding, ...(all === true ? { all: true } : { paths }), staged });
+        } else {
+          payload = await boardChanges.commit(checkout, { ...binding, message: body.message });
+        }
+        return result(200, { ok: true, ...payload, ...(!currentScope() ? { scopeChanged: true, changes: null } : {}) });
+      }
+
       if (pathname === '/tasks/github/pull/create') {
         if (!boardGithub || !tasks) return missing('GitHub pull request creation', false);
         if (method !== 'POST') return methodNotAllowed(method);

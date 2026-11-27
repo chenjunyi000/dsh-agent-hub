@@ -137,3 +137,74 @@ test('board Git changes keep submodule commit changes within the parent reposito
   assert.match(patch.patch, /^\+Subproject commit [a-f0-9]+$/m);
   assert.doesNotMatch(patch.patch, /^\+two$/m);
 });
+
+test('board Git writes stage and unstage selected files and commit only the Git index', async t => {
+  const { repo, git, write, changes } = await fixture(t);
+  await write('mixed.txt', 'base\n');
+  await write('old [name].txt', 'rename me\n');
+  git('add', '--all');
+  git('commit', '-qm', 'base');
+  const expected = { expectedHead: git('rev-parse', 'HEAD'), expectedBranch: 'main' };
+  await write('mixed.txt', 'staged layer\n');
+  await write('--new [file].txt', 'literal path\n');
+  git('mv', '--', 'old [name].txt', 'new 名字.txt');
+  let callbacks = 0;
+  const assertCheckout = () => { callbacks++; };
+
+  await assert.rejects(changes.stage(repo, { ...expected, staged: true, paths: ['../outside'] }), { code: 'AGENT_HUB_INVALID' });
+  await assert.rejects(changes.stage(repo, { ...expected, staged: true, paths: ['mixed.txt', 'missing.txt'] }), { code: 'AGENT_HUB_CONFLICT' });
+  await assert.rejects(changes.stage(repo, { ...expected, expectedBranch: 'older', staged: true, all: true }), { code: 'AGENT_HUB_CONFLICT' });
+  assert.match(git('diff', '--cached', '--name-status'), /^R100\told \[name\]\.txt\t/m);
+
+  const unstaged = await changes.stage(repo, { ...expected, paths: ['new 名字.txt'], staged: false, assertCheckout });
+  assert.equal(git('diff', '--cached', '--name-only'), '');
+  assert.equal(unstaged.changes.files.find(item => item.path === 'old [name].txt').unstaged, 'D');
+  assert.equal(unstaged.changes.files.find(item => item.path === 'new 名字.txt').untracked, true);
+  assert.equal(await readFile(path.join(repo, 'new 名字.txt'), 'utf8'), 'rename me\n');
+
+  const all = await changes.stage(repo, { ...expected, all: true, staged: true, assertCheckout });
+  assert.equal(all.changes.files.find(item => item.path === '--new [file].txt').staged, 'A');
+  await changes.stage(repo, { ...expected, all: true, staged: false, assertCheckout });
+  assert.equal(git('diff', '--cached', '--name-only'), '');
+  await changes.stage(repo, { ...expected, staged: true, paths: ['mixed.txt', '--new [file].txt'], assertCheckout });
+  await write('mixed.txt', 'worktree layer\n');
+  const committed = await changes.commit(repo, { ...expected, message: 'snapshot\n\nsecond line', assertCheckout });
+  assert.notEqual(committed.head, expected.expectedHead);
+  assert.equal(committed.head, committed.changes.head);
+  assert.equal(git('show', 'HEAD:mixed.txt'), 'staged layer');
+  assert.equal(git('show', 'HEAD:--new [file].txt'), 'literal path');
+  assert.equal(git('log', '-1', '--format=%B'), 'snapshot\n\nsecond line');
+  assert.equal(committed.changes.files.find(item => item.path === 'mixed.txt').unstaged, 'M');
+  assert.equal(git('remote'), '');
+  assert.equal(callbacks, 5);
+  await assert.rejects(changes.commit(repo, { ...expected, message: 'do not repeat' }), { code: 'AGENT_HUB_CONFLICT' });
+});
+
+test('board Git writes support an unborn branch and serialize writes to the same checkout', async t => {
+  const { repo, git, write, changes } = await fixture(t);
+  await write('first.txt', 'first index content\n');
+  const expected = { expectedHead: '', expectedBranch: 'main' };
+  const entering = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const first = changes.stage(repo, { ...expected, staged: true, paths: ['first.txt'], assertCheckout() {
+    entering.resolve();
+    return release.promise;
+  } });
+  try {
+    await entering.promise;
+    await assert.rejects(changes.stage(repo, { ...expected, staged: true, paths: ['first.txt'] }), { code: 'AGENT_HUB_CONFLICT' });
+  } finally {
+    release.resolve();
+  }
+  await first;
+  await write('first.txt', 'new unstaged content\n');
+  const unstaged = await changes.stage(repo, { ...expected, staged: false, paths: ['first.txt'] });
+  assert.equal(unstaged.changes.files[0].untracked, true);
+  assert.equal(await readFile(path.join(repo, 'first.txt'), 'utf8'), 'new unstaged content\n');
+  await assert.rejects(changes.commit(repo, { ...expected, message: 'empty index' }), { code: 'AGENT_HUB_INVALID' });
+  await changes.stage(repo, { ...expected, staged: true, paths: ['first.txt'] });
+  const committed = await changes.commit(repo, { ...expected, message: 'first commit' });
+  assert.equal(git('rev-parse', 'HEAD'), committed.head);
+  assert.deepEqual(committed.changes.files, []);
+  assert.equal(git('show', 'HEAD:first.txt'), 'new unstaged content');
+});

@@ -142,6 +142,43 @@ test('board workspace changes are scoped to the current registered task checkout
   assert.equal((await old).status, 409);
 });
 
+test('board workspace writes require the current checkout snapshot and discard a replaced scope', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const project = path.join(dir, 'project');
+  const checkout = path.join(dir, 'tree');
+  const changes = { branch: 'topic', head: 'a'.repeat(40), files: [] };
+  const task = { id: 'task', cwd: project, worktreeId: 'tree' };
+  const tasks = { get: id => id === task.id ? task : null };
+  const calls = [];
+  let worktreePath = checkout;
+  const worktrees = { get: id => id === 'tree' ? { repo: project, path: worktreePath, status: 'active' } : null };
+  const boardChanges = {
+    stage: (cwd, { assertCheckout, ...data }) => { assertCheckout(); calls.push(['stage', cwd, data]); return { changes }; },
+    commit: (cwd, { assertCheckout, ...data }) => {
+      assertCheckout();
+      calls.push(['commit', cwd, data]);
+      worktreePath = path.join(dir, 'replacement');
+      return { changes, head: 'b'.repeat(40) };
+    },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardChanges, workspaceRoots: () => [project] });
+  const send = (operation, data) => handle(request('POST', '/tasks/changes/' + operation, {
+    id: task.id, expectedCheckout: checkout, expectedHead: changes.head, expectedBranch: changes.branch, ...data,
+  }));
+  assert.equal((await send('stage', { expectedCheckout: project, staged: true, all: true })).status, 409);
+  assert.equal((await send('stage', { staged: true, all: true, paths: ['a'] })).status, 400);
+  assert.equal((await send('commit', { expectedHead: 'short', message: 'message' })).status, 400);
+  assert.deepEqual(calls, []);
+  assert.deepEqual((await send('stage', { staged: false, all: true })).body, { ok: true, changes });
+  const commit = await send('commit', { message: 'Commit selected changes' });
+  assert.deepEqual(commit.body, { ok: true, changes: null, head: 'b'.repeat(40), scopeChanged: true });
+  assert.deepEqual(calls, [
+    ['stage', checkout, { expectedHead: changes.head, expectedBranch: 'topic', all: true, staged: false }],
+    ['commit', checkout, { expectedHead: changes.head, expectedBranch: 'topic', message: 'Commit selected changes' }],
+  ]);
+});
+
 test('board Actions reads only a registered project and validates the scoped run reference', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

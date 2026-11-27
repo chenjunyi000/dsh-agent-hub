@@ -1085,6 +1085,11 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-change-list .ah-btn>span{min-width:0}
 .ah-board-change-list .ah-btn small{display:block;color:var(--ah-muted);font-size:11px;font-weight:400}
 .ah-board-change-preview p{margin:0}
+.ah-board-change-preview-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ah-board-change-preview-head .ah-btn{flex:none}
+.ah-board-change-commit{display:flex;align-items:end;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--ah-line)}
+.ah-board-change-commit label{flex:1 1 300px;min-width:0}
+.ah-board-change-commit textarea{min-height:48px}
 @media(max-width:660px){.ah-board-workspace-changes{grid-template-columns:minmax(0,1fr)}.ah-board-change-list{max-height:200px}}
 .ah-board-panel-btn{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:0 12px;border:1px solid var(--ah-line);border-radius:8px;background:transparent;color:var(--ah-muted);font-size:14px;cursor:pointer}
 .ah-board-panel-btn:hover{border-color:var(--ah-line-2);color:var(--ah-text)}
@@ -7184,13 +7189,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
     const boardChangeLabels = { A: '新增', M: '修改', D: '删除', R: '重命名', C: '复制', T: '类型变化', U: '冲突' };
 
-    function BoardWorkspaceChanges({ task, onClose }) {
+    function BoardWorkspaceChanges({ task, onClose, busyRef }) {
       const [state, setState] = useState(null);
       const [revision, setRevision] = useState(0);
       const [selection, setSelection] = useState(null);
       const [patch, setPatch] = useState(null);
       const [patchRevision, retryPatch] = useState(0);
       const [query, setQuery] = useState('');
+      const [busy, setBusy] = useState(false);
+      const [writeError, setWriteError] = useState('');
+      const [notice, setNotice] = useState('');
+      const [commitMessage, setCommitMessage] = useState('');
       const taskQuery = new URLSearchParams({ taskId: task.id }).toString();
       useEffect(() => {
         const controller = new AbortController();
@@ -7217,7 +7226,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const status = file.conflicted ? '冲突' : file.untracked ? '未跟踪' : (boardChangeLabels[file[side]] ?? file[side]);
         const label = side === 'staged' ? '查看已暂存更改' : file.untracked ? '查看未跟踪文件' : '查看未暂存更改';
         const active = selection?.path === file.path && selection.side === side;
-        return h('button', { type: 'button', className: 'ah-btn', key: side + ':' + file.path,
+        return h('button', { type: 'button', className: 'ah-btn', key: side + ':' + file.path, disabled: busy,
           'aria-label': label + ' ' + file.path, 'aria-pressed': active, onClick: () => {
             if (active) return;
             setPatch(null);
@@ -7227,28 +7236,69 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       };
       const staged = visible.filter(file => file.staged && !file.conflicted).map(file => button(file, 'staged'));
       const unstaged = visible.filter(file => file.unstaged || file.untracked || file.conflicted).map(file => button(file, 'unstaged'));
+      const stagedCount = files.filter(file => file.staged && !file.conflicted).length;
+      const canStageAll = files.some(file => (file.unstaged || file.untracked) && !file.conflicted);
+      const canCommit = stagedCount > 0 && !files.some(file => file.conflicted);
       const refresh = () => {
+        setWriteError('');
         setSelection(null);
         setPatch(null);
         setState(null);
         setRevision(current => current + 1);
       };
+      const mutate = async (kind, body, success) => {
+        if (busyRef.current || !changes || !checkout) return;
+        busyRef.current = true;
+        setBusy(true);
+        setWriteError('');
+        setNotice('');
+        try {
+          const answer = await api('/tasks/changes/' + kind, { method: 'POST', body: {
+            id: task.id, expectedCheckout: checkout, expectedHead: changes.head, expectedBranch: changes.branch, ...body,
+          } });
+          setSelection(null);
+          setPatch(null);
+          if (answer.changes) setState({ checkout, changes: answer.changes });
+          else refresh();
+          const status = kind === 'commit' && answer.head ? '已创建本地提交 ' + answer.head.slice(0, 7) + '。' : success;
+          setNotice(answer.scopeChanged ? status + ' 任务工作树已变更，正在重新读取。' : status);
+          if (answer.refreshError) setWriteError(answer.refreshError);
+          if (kind === 'commit') setCommitMessage('');
+        } catch (error) {
+          setWriteError(messageOf(error));
+        } finally {
+          setBusy(false);
+          busyRef.current = false;
+        }
+      };
+      const submit = event => {
+        event.preventDefault();
+        const message = commitMessage.trim();
+        if (canCommit && message) void mutate('commit', { message }, '已创建本地提交。');
+      };
       return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => { if (event.target === event.currentTarget) onClose(); } },
         h('div', { className: 'ah-board-dialog ah-board-actions-dialog', role: 'dialog', 'aria-modal': true, 'aria-label': '工作区更改' },
           h('div', { className: 'ah-board-dialog-head' }, h('h2', null, '工作区更改'),
             h('div', { className: 'ah-board-pull-toolbar' },
-              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新工作区更改', title: '刷新工作区更改', onClick: refresh }, icons.refresh),
-              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭工作区更改', title: '关闭工作区更改', autoFocus: true, onClick: onClose }, icons.close))),
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新工作区更改', title: '刷新工作区更改', disabled: busy, onClick: refresh }, icons.refresh),
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭工作区更改', title: '关闭工作区更改', autoFocus: true, disabled: busy, onClick: onClose }, icons.close))),
           h('div', { className: 'ah-board-pull-meta' }, task.title, changes
             ? h(React.Fragment, null, h('code', null, changes.branch || '分离的 HEAD'), changes.head ? h('code', null, changes.head.slice(0, 7)) : null) : null),
           checkout ? h('div', { className: 'ah-board-pull-meta' }, checkout) : null,
           errorBox(state?.error),
+          errorBox(writeError),
+          notice ? h('div', { className: 'ah-board-pull-meta', role: 'status' }, notice) : null,
           !state ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取工作区…') : null,
           changes?.truncated ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '更改较多，部分路径未显示。') : null,
           changes && !files.length ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '工作区没有未提交的更改。') : null,
           files.length ? h(React.Fragment, null,
-            h('input', { type: 'search', className: 'ah-input', value: query, 'aria-label': '搜索更改文件',
-              placeholder: '搜索更改文件', onChange: event => setQuery(event.target.value) }),
+            h('div', { className: 'ah-board-actions-filter' },
+              h('input', { type: 'search', className: 'ah-input', value: query, 'aria-label': '搜索更改文件',
+                placeholder: '搜索更改文件', onChange: event => setQuery(event.target.value) }),
+              h('button', { type: 'button', className: 'ah-btn', disabled: busy || !canStageAll || changes.truncated,
+                onClick: () => void mutate('stage', { all: true, staged: true }, '已暂存所有可暂存文件。') }, icons.plus, '暂存全部'),
+              h('button', { type: 'button', className: 'ah-btn', disabled: busy || !stagedCount || changes.truncated,
+                onClick: () => void mutate('stage', { all: true, staged: false }, '已取消所有暂存。') }, '取消全部暂存')),
             h('div', { className: 'ah-board-workspace-changes' },
               h('div', { className: 'ah-board-change-list', role: 'group', 'aria-label': '更改文件' },
                 staged.length ? h(React.Fragment, null, h('h3', null, '已暂存'), staged) : null,
@@ -7256,13 +7306,24 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 !visible.length ? h('span', { className: 'ah-board-pull-meta' }, '没有匹配的文件。') : null),
               h('div', { className: 'ah-board-change-preview', role: 'region', 'aria-label': '文件差异' },
                 selection ? h(React.Fragment, null,
-                  h('h3', null, selection.path),
+                  h('div', { className: 'ah-board-change-preview-head' }, h('h3', null, selection.path),
+                    h('button', { type: 'button', className: 'ah-btn', disabled: busy,
+                      onClick: () => {
+                        const stage = selection.side !== 'staged';
+                        void mutate('stage', { paths: [selection.path], staged: stage }, stage ? '已暂存文件。' : '已取消暂存。');
+                      } }, selection.side === 'staged' ? '取消暂存此文件' : '暂存此文件')),
                   h('span', { className: 'ah-board-pull-meta' }, (selection.side === 'staged' ? '已暂存' : '未暂存') + ' · ' + selection.status),
                   !patch ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取补丁…')
                     : patch.error ? h(React.Fragment, null, errorBox(patch.error),
                       h('button', { type: 'button', className: 'ah-btn', onClick: () => { setPatch(null); retryPatch(current => current + 1); } }, '重试读取补丁'))
                       : h(BoardUnifiedPatch, { ...patch, label: '工作区补丁' }))
-                  : h('p', { className: 'ah-board-pull-meta' }, '选择文件以查看补丁。')))) : null));
+                  : h('p', { className: 'ah-board-pull-meta' }, '选择文件以查看补丁。')))) : null,
+          stagedCount ? h('form', { className: 'ah-board-change-commit', onSubmit: submit },
+            h('label', { className: 'ah-board-field' }, h('span', null, '提交说明'),
+              h('textarea', { className: 'ah-textarea', value: commitMessage, maxLength: 16384, readOnly: busy,
+                placeholder: '填写提交说明', onChange: event => setCommitMessage(event.target.value) })),
+            h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: busy || !canCommit || !commitMessage.trim() },
+              icons.check, '提交已暂存更改')) : null));
     }
 
     function BoardGithubPullDetail({ task, projectPull, onClose, onMerged, onUnlinked, onTask, suspended, busyRef }) {
@@ -8057,6 +8118,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [viewPullTask, setViewPullTask] = useState(null);
       const [changesTask, setChangesTask] = useState(null);
       const changesTrigger = useRef(null);
+      const changesBusy = useRef(false);
       const viewPullProject = viewPullTask ? projectsByPath.get(projectKey(taskProject(viewPullTask))) : listedPull?.project;
       const canOpenPullTask = viewPullProject && hostProjects.some(item => projectKey(item.path) === viewPullProject.key);
       const githubTrigger = useRef(null);
@@ -8185,6 +8247,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         (viewPullTrigger.current ?? pullTrigger.current)?.focus?.({ preventScroll: true });
       };
       const closeWorkspaceChanges = () => {
+        if (changesBusy.current) return;
         setChangesTask(null);
         changesTrigger.current?.focus?.({ preventScroll: true });
       };
@@ -8564,7 +8627,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReopen: reopen,
             onDelete: remove,
           }) : null),
-      changesTask ? h(BoardWorkspaceChanges, { key: changesTask.id, task: changesTask, onClose: closeWorkspaceChanges }) : null,
+      changesTask ? h(BoardWorkspaceChanges, { key: changesTask.id, task: changesTask, onClose: closeWorkspaceChanges, busyRef: changesBusy }) : null,
       projectPulls ? h(BoardGithubProjectPulls, {
         key: projectPulls.key, project: projectPulls, onClose: closeProjectPulls, onView: setListedPull,
         onRuns: ({ project, pull }) => { setActionsPull(pull.number); setActionsProject(project); },
