@@ -7223,6 +7223,13 @@ test('CLI skill inventory groups sources, filters locally and follows the Files 
       { name: 'tidy', sources: [{ harness: 'codex', scope: 'project', location: '.agents/skills/tidy' }] },
     ],
     truncated: true,
+    integrations: {
+      harnesses: [{ id: 'codex', name: 'Codex' }, { id: 'claude', name: 'Claude Code' }],
+      entries: [
+        { name: 'search', kind: 'mcp', sources: [{ harness: 'codex', scope: 'user', location: 'CODEX_HOME/config.toml', connection: 'Codex 私有配置' }] },
+        { name: 'PreToolUse', kind: 'hook', sources: [{ harness: 'claude', scope: 'project', location: '.claude/settings.json' }] },
+      ],
+    },
   });
   const { api, calls } = probeClient(runtime.hooks, { respond(url) {
     const sessionId = new URL(url, 'http://fixture').searchParams.get('sessionId');
@@ -7277,6 +7284,15 @@ test('CLI skill inventory groups sources, filters locally and follows the Files 
   assert.equal(view().texts.includes('tidy'), false);
   node('input', '筛选技能').onChange({ target: { value: 'tidy' } });
   assert.match(view().texts.join(' '), /没有符合筛选条件的技能/);
+  node('input', '筛选技能').onChange({ target: { value: '' } });
+  node('select', '查看内容').onChange({ target: { value: 'integrations' } });
+  assert.ok(node('table', 'CLI 配置及其来源'));
+  assert.ok(view().texts.includes('Codex 私有配置'));
+  assert.ok(view().texts.includes('PreToolUse'));
+  assert.equal(view().texts.includes('review'), false);
+  node('select', '按 CLI 筛选').onChange({ target: { value: 'codex' } });
+  assert.ok(view().texts.includes('search'));
+  assert.equal(view().texts.includes('PreToolUse'), false);
   assert.equal(calls.length, 2);
 
   let restored = false;

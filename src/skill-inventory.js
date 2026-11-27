@@ -4,6 +4,7 @@ import path from 'node:path';
 import { childEnvValue, mergeChildEnv } from './child-env.js';
 import { CONNECTION_CONFIG_DIR } from './connections.js';
 import { readDeepseekSkillMetadata } from './deepseek-skills.js';
+import { scanIntegrationInventory } from './cli-inventory.js';
 
 // The file surfaces in PandaCode's capabilities.rs and skills/adapter.rs.
 const HARNESSES = [
@@ -186,7 +187,9 @@ export async function scanSkillInventory(cwd, {
     }
     truncated ||= budget.truncated;
   }
+  const integrations = await scanIntegrationInventory(ancestors.at(-1), { baseEnv, environmentFor, connectionFor, home, signal });
   return {
+    integrations,
     harnesses: HARNESSES.map(({ id, name }) => ({ id, name })),
     skills: [...skills].sort(([a], [b]) => compare(a, b)).map(([name, sources]) => ({
       name, sources: [...sources].sort(([a], [b]) => compare(a, b)).map(([, source]) => source),

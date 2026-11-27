@@ -32,6 +32,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
+import { visitTomlKeys } from './toml-config.js';
 import { childEnvValue, mergeChildEnv } from './child-env.js';
 
 /* ------------------------------------------------------------------ limits */
@@ -291,163 +292,15 @@ function contentPreview(value, limit) {
 /* -------------------------------------------------- the launch (argv) */
 
 const THREAD_LIMIT_KEYS = new Set(['max_concurrent_threads_per_session', 'max_threads']);
-const TOML_SCALAR = /^(?:true|false|[+-]?(?:inf|nan)|0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9]+)?|\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
 
-/**
- * Whether a Codex `config.toml` sets the thread limit under `[agents]` (as a
- * table, dotted keys or an inline table). A file that does not parse reads as
- * "not set": `codex_user_limits_threads` wants a `toml::Table`, and Codex
- * reports a broken config itself.
- */
+// Only the [agents] table supplies a thread limit. Invalid config is still
+// reported by Codex itself, so the launcher continues to treat it as unset.
 function tomlLimitsThreads(text) {
-  let answer = false;
-  let index = 0;
-  const end = text.length;
-  const broken = () => { throw new Error('config.toml'); };
-  const skip = (newlines) => {
-    while (index < end) {
-      const ch = text[index];
-      if (ch === ' ' || ch === '\t' || ch === '\r' || (newlines && ch === '\n')) index += 1;
-      else if (ch === '#') {
-        while (index < end && text[index] !== '\n') index += 1;
-      } else break;
-    }
-  };
-  const bare = () => {
-    const match = /^[A-Za-z0-9_-]+/.exec(text.slice(index, index + 512));
-    if (!match) broken();
-    index += match[0].length;
-    return match[0];
-  };
-  const string = (quote) => {
-    const long = text.startsWith(quote.repeat(3), index);
-    index += long ? 3 : 1;
-    for (;;) {
-      if (index >= end) broken();
-      if (long && text.startsWith(quote.repeat(3), index)) {
-        index += 3;
-        return;
-      }
-      const ch = text[index];
-      if (long) index += 1;
-      else if (quote === '"' && ch === '\\') index += 2;
-      else if (ch === quote) {
-        index += 1;
-        return;
-      } else if (ch === '\n') broken();
-      else index += 1;
-    }
-  };
-  const keyPart = () => {
-    const quote = text[index];
-    if (quote !== '"' && quote !== "'") return bare();
-    const start = index;
-    string(quote);
-    return text.slice(start + 1, index - 1);
-  };
-  const keyPath = () => {
-    const parts = [keyPart()];
-    for (;;) {
-      const mark = index;
-      skip(false);
-      if (text[index] !== '.') {
-        index = mark;
-        return parts;
-      }
-      index += 1;
-      skip(false);
-      parts.push(keyPart());
-    }
-  };
-  const check = (parts) => {
-    if (parts.length === 2 && parts[0] === 'agents' && THREAD_LIMIT_KEYS.has(parts[1])) answer = true;
-  };
-  const endOfLine = () => {
-    if (index >= end) return;
-    if (text[index] === '#') {
-      while (index < end && text[index] !== '\n') index += 1;
-    } else if (text[index] === '\n') {
-      index += 1;
-    } else broken();
-  };
-  const value = (owner) => {
-    const ch = text[index];
-    if (ch === '"' || ch === "'") {
-      string(ch);
-    } else if (ch === '[') {
-      index += 1;
-      for (;;) {
-        skip(true);
-        if (text[index] === ']') {
-          index += 1;
-          return;
-        }
-        value(owner);
-        skip(true);
-        if (text[index] === ',') index += 1;
-        else if (text[index] === ']') {
-          index += 1;
-          return;
-        } else broken();
-      }
-    } else if (ch === '{') {
-      index += 1;
-      skip(false);
-      if (text[index] === '}') {
-        index += 1;
-        return;
-      }
-      for (;;) {
-        const parts = owner.concat(keyPath());
-        skip(false);
-        if (text[index] !== '=') broken();
-        index += 1;
-        skip(false);
-        check(parts);
-        value(parts);
-        skip(false);
-        if (text[index] === ',') {
-          index += 1;
-          skip(false);
-        } else if (text[index] === '}') {
-          index += 1;
-          return;
-        } else broken();
-      }
-    } else {
-      const line = /^[^\n\r]*/.exec(text.slice(index, index + 4096))[0];
-      // Inside an inline table or an array, a value ends at the next comma or closing bracket.
-      const ends = ['#', ',', '}', ']'].map((mark) => line.indexOf(mark)).filter((at) => at >= 0);
-      const end = ends.length > 0 ? Math.min(...ends) : line.length;
-      const scalar = line.slice(0, end).trim();
-      if (!TOML_SCALAR.test(scalar)) broken();
-      index += end;
-    }
-  };
-  let table = [];
-  for (;;) {
-    skip(true);
-    if (index >= end) return answer;
-    if (text[index] === '[') {
-      const array = text.startsWith('[[', index);
-      index += array ? 2 : 1;
-      skip(false);
-      table = array ? ['[['] : keyPath();
-      skip(false);
-      if (!text.startsWith(array ? ']]' : ']', index)) broken();
-      index += array ? 2 : 1;
-    } else {
-      const keys = table.concat(keyPath());
-      skip(false);
-      if (text[index] !== '=') broken();
-      index += 1;
-      skip(false);
-      check(keys);
-      value(keys);
-    }
-    skip(false);
-    endOfLine();
-  }
+  let configured = false;
+  visitTomlKeys(text, (parts, kind) => {
+    if (kind === 'value' && parts.length === 2 && parts[0] === 'agents' && THREAD_LIMIT_KEYS.has(parts[1])) configured = true;
+  });
+  return configured;
 }
 
 /** `agent_usage_providers.rs` `home`: the user's home directory, by the names the platform uses. */

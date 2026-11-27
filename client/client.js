@@ -657,6 +657,7 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-skill-inventory-filters{display:flex;flex-wrap:wrap;gap:8px;padding:0 14px 10px}
 .ah-skill-inventory-filters>.ah-input{flex:1 1 140px;min-width:0;background:var(--ah-card-inner)}
 .ah-skill-inventory-filters>select.ah-input{flex:0 1 155px;color:var(--ah-text)}
+.ah-skill-inventory-kind{display:block;margin-top:3px;color:var(--ah-muted);font-size:11px;font-weight:500}
 .ah-skill-inventory-filters option{color:var(--ah-text);background:var(--ah-glass-solid)}
 .ah-skill-inventory-status{margin:0;padding:0 16px 10px;color:var(--ah-muted);font-size:12px}
 .ah-skill-inventory-status:empty{display:none}
@@ -13478,6 +13479,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [open, setOpen] = useState(false);
       const [query, setQuery] = useState('');
       const [harness, setHarness] = useState('');
+      const [view, setView] = useState('skills');
       const [inventory, setInventory] = useState({ result: null, error: '' });
       const trigger = useRef(null);
       const field = useRef(null);
@@ -13524,24 +13526,30 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       if (!sessionId) return null;
       const { result, error } = inventory;
-      const harnessNames = new Map(result?.harnesses?.map(row => [row.id, row.name]));
+      const showingSkills = view === 'skills';
+      const integrationKinds = { mcp: 'MCP', hook: 'Hook', plugin: '插件' };
+      const integrationInventory = result?.integrations;
+      const harnessNames = new Map((showingSkills ? result?.harnesses : integrationInventory?.harnesses)?.map(row => [row.id, row.name]));
+      const filterLabel = showingSkills ? '筛选技能' : '筛选配置';
       const needle = query.trim().toLowerCase();
-      const rows = (result?.skills ?? []).filter(row => row.name.toLowerCase().includes(needle))
+      const items = showingSkills ? result?.skills : integrationInventory?.entries;
+      const rows = (items ?? []).filter(row => row.name.toLowerCase().includes(needle))
         .map(row => harness ? { ...row, sources: row.sources.filter(source => source.harness === harness) } : row)
         .filter(row => row.sources.length);
       const loading = !result && !error;
       let status = '';
       if (loading) status = '正在读取 CLI 技能…';
       else if (result) {
-        if (rows.length) status = `${rows.length} 项技能`;
-        else status = query.trim() || harness ? '没有符合筛选条件的技能。' : '当前项目和本机 CLI 配置中未发现技能。';
-        if (result.truncated) status += ' 扫描已达到上限，结果可能不完整。';
+        const kind = showingSkills ? '技能' : '配置';
+        if (rows.length) status = rows.length + ' 项' + kind;
+        else status = query.trim() || harness ? '没有符合筛选条件的' + kind + '。' : '当前项目和本机 CLI 中未发现' + kind + '。';
+        if (showingSkills ? result.truncated : integrationInventory?.truncated) status += ' 扫描已达到上限，结果可能不完整。';
       }
 
       const contents = rows.length ? h('div', { className: 'ah-skill-inventory-results' },
-        h('table', { 'aria-label': '技能及其来源' },
+        h('table', { 'aria-label': showingSkills ? '技能及其来源' : 'CLI 配置及其来源' },
           h('thead', null, h('tr', null,
-            h('th', { scope: 'col' }, '技能'), h('th', { scope: 'col' }, 'CLI 与来源'))),
+            h('th', { scope: 'col' }, showingSkills ? '技能' : '配置'), h('th', { scope: 'col' }, 'CLI 与来源'))),
           h('tbody', null, rows.map(row => {
             const sources = row.sources.map(({ harness: id, scope, location, connection }) =>
               h('li', { key: JSON.stringify([id, scope, location, connection]), className: 'ah-skill-inventory-source' },
@@ -13550,8 +13558,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                   h('small', null, scope === 'project' ? '项目' : '用户'),
                   connection ? h('span', null, connection) : null),
                 h('code', null, location)));
-            return h('tr', { key: row.name },
-              h('th', { scope: 'row' }, row.name),
+            return h('tr', { key: [row.kind, row.name].join('/') },
+              h('th', { scope: 'row' }, row.name,
+                row.kind ? h('small', { className: 'ah-skill-inventory-kind' }, integrationKinds[row.kind]) : null),
               h('td', null, h('ul', null, sources)));
           })))) : null;
 
@@ -13563,6 +13572,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             else {
               setQuery('');
               setHarness('');
+              setView('skills');
               void loadInventory();
               setOpen(true);
             }
@@ -13572,17 +13582,20 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           role: 'dialog', 'aria-label': 'CLI 技能总览', onKeyDown: onPanelKey,
         }, h('div', { className: 'ah-skill-inventory-inner' },
           h('div', { className: 'ah-pop-head' },
-            h('div', { className: 'ah-pop-title' }, icons.skillInventory, h('strong', null, 'CLI 技能总览')),
+            h('div', { className: 'ah-pop-title' }, icons.skillInventory, h('strong', null, 'CLI 技能与配置')),
             h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 CLI 技能总览', onClick: close }, icons.close)),
           h('div', { className: 'ah-skill-inventory-filters' },
-            h('input', { ref: field, className: 'ah-input', type: 'search', value: query, 'aria-label': '筛选技能',
-              placeholder: '筛选技能', autoComplete: 'off', spellCheck: false,
+            h('input', { ref: field, className: 'ah-input', type: 'search', value: query, 'aria-label': filterLabel,
+              placeholder: filterLabel, autoComplete: 'off', spellCheck: false,
               onChange: event => setQuery(event.target.value),
             }),
             h('select', { className: 'ah-input', value: harness, 'aria-label': '按 CLI 筛选', disabled: !harnessNames.size,
               onChange: event => setHarness(event.target.value),
             }, h('option', { value: '' }, '全部 CLI'),
-            [...harnessNames].map(([id, name]) => h('option', { key: id, value: id }, name)))),
+            [...harnessNames].map(([id, name]) => h('option', { key: id, value: id }, name))),
+            integrationInventory ? h('select', { className: 'ah-input', value: view, 'aria-label': '查看内容',
+              onChange: event => { setView(event.target.value); setHarness(''); },
+            }, h('option', { value: 'skills' }, '技能'), h('option', { value: 'integrations' }, '集成配置')) : null),
           h('p', { className: 'ah-skill-inventory-status', role: 'status' }, status),
           error ? h('div', { className: 'ah-skill-inventory-error' }, errorBox(error),
             h('button', { type: 'button', className: 'ah-btn', onClick: () => {
