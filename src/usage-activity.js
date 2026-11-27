@@ -103,7 +103,7 @@ export function createUsageActivity({
     active = (async () => {
       const book = prices?.load();
       const [native, prompts, pricing] = await Promise.all([
-        Promise.resolve(book).then(pricing => readNative({ ...locations, since, now: time, pricing })),
+        Promise.resolve(book).then(pricing => readNative({ ...locations, since, now: time, pricing, includeCache: true })),
         readPromptActivity(ctx, since, time),
         book,
       ]);

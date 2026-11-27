@@ -289,6 +289,8 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-activity-readout strong{color:var(--ah-text);font-weight:600}
 .ah-activity-breakdown{margin-top:12px;border-top:1px solid var(--ah-line);padding-top:9px}
 .ah-activity-breakdown summary{width:fit-content;padding:4px 2px;color:var(--ah-text);font-weight:600;cursor:pointer}
+.ah-activity-cache summary>svg{width:14px;height:14px;margin-inline:4px 6px;vertical-align:-2px;color:var(--ah-accent)}
+.ah-activity-cache .ah-activity-breakdown-table :is(th,td):nth-child(2){text-align:start}
 .ah-activity-breakdown-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin:8px 0}
 .ah-activity-breakdown-head h5{margin:0;font-size:13px}
 .ah-activity-trend{margin:8px 0 12px;padding:10px 12px;border:1px solid var(--ah-line);border-radius:11px;background:var(--ah-card)}
@@ -5229,6 +5231,53 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : h('p', { className: 'ah-activity-meta', role: 'status' }, '这段时间没有可用的 Token 记录。'));
     }
 
+    const cacheGlyph = icon(h('path', { d: 'M3 5.5 8 3l5 2.5L8 8zm0 3L8 11l5-2.5m-10 3L8 14l5-2.5' }));
+    const cacheColumns = [
+      ['cacheReadTokens', '缓存读取 Token'],
+      ['cacheWriteTokens', '缓存写入 Token'],
+    ];
+
+    function UsageCacheAlignment({ rows, today, agents, filter }) {
+      const [days, setDays] = useState(30);
+      const end = activityDay(today);
+      const start = end && new Date(end.getTime() - (days - 1) * activityDayMs).toISOString().slice(0, 10);
+      const totals = new Map();
+      for (const row of rows) {
+        if (!start || row.date < start || row.date > today) continue;
+        const observed = totals.get(row.provider) ?? {};
+        for (const [field] of cacheColumns) {
+          if (!Number.isSafeInteger(row[field]) || row[field] < 0) continue;
+          observed[field] = Math.min(Number.MAX_SAFE_INTEGER, (observed[field] ?? 0) + row[field]);
+        }
+        if (Object.keys(observed).length) totals.set(row.provider, observed);
+      }
+      const listed = agents.filter(agent => (!filter || filter === agent.id)
+        && (agent.installed || totals.has(agent.id)));
+      return h('details', { className: 'ah-activity-breakdown ah-activity-cache' },
+        h('summary', null, cacheGlyph, '提示缓存'),
+        h('header', { className: 'ah-activity-breakdown-head' },
+          h('p', { className: 'ah-activity-meta' }, '读取与写入量来自本机 CLI 日志。'),
+          h('select', { className: 'ah-select', 'aria-label': '提示缓存时间范围', value: days,
+            onChange: event => setDays(Number(event.target.value)) },
+          [7, 30, 365].map(length => h('option', { key: length, value: length }, `最近 ${length} 天`)))),
+        listed.length ? h('div', { className: 'ah-activity-breakdown-table', tabIndex: 0, role: 'region', 'aria-label': '提示缓存对照' },
+          h('table', { 'aria-label': '按 CLI 的提示缓存' },
+            h('thead', null, h('tr', null,
+              h('th', { scope: 'col' }, 'CLI'),
+              h('th', { scope: 'col' }, '固定指引'),
+              cacheColumns.map(([id, label]) => h('th', { key: id, scope: 'col' }, label)))),
+            h('tbody', null, listed.map(agent => {
+              const counts = totals.get(agent.id);
+              const delivery = agent.capabilities?.systemInstructions;
+              return h('tr', { key: agent.id },
+                h('th', { scope: 'row' }, agent.name),
+                h('td', null, delivery == null ? '未知' : delivery ? '系统提示' : '消息注入'),
+                cacheColumns.map(([id]) => h('td', { key: id },
+                  counts?.[id] == null ? '未报告' : activityNumber.format(counts[id]))));
+            }))))
+          : h('p', { className: 'ah-activity-meta', role: 'status' }, '没有可显示的 CLI。'));
+    }
+
     const activityGlyph = icon(h('path', { d: 'M2.5 4.5h11v9h-11zM2.5 7h11M5 2.5v3.2M11 2.5v3.2M5 10h1M8 10h1M11 10h.1' }));
     let activityInstance = 0;
 
@@ -5346,7 +5395,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               shown.reportedTurns ? h('span', null, '输入 ' + activityNumber.format(shown.inputTokens) + ' · 输出 ' + activityNumber.format(shown.outputTokens)) : null),
             active ? h('span', { className: 'ah-activity-legend', 'aria-hidden': true }, '少',
               [0, 1, 2, 3, 4].map(level => h('i', { key: level, className: 'ah-activity-cell', 'data-level': level })), '多') : null),
-          hasTokens ? h(UsageBreakdown, { rows: filteredRows, today: activity.today, providerName, pricing: activity.pricing }) : null) : null);
+          hasTokens ? h(UsageBreakdown, { rows: filteredRows, today: activity.today, providerName, pricing: activity.pricing }) : null) : null,
+        activity?.available ? h(UsageCacheAlignment, { rows: filteredRows, today: activity.today, agents, filter: currentFilter }) : null);
     }
 
     const readinessGlyph = icon(h('path', { d: 'M2 8h3l2-4 2 8 2-4h3' }));

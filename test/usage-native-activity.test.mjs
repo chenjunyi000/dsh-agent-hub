@@ -81,6 +81,8 @@ test('modern Codex rollouts prefer explicit API records and suppress copied lega
     { date: day(200), provider: 'codex', inputTokens: 12, outputTokens: 8, totalTokens: 20, reportedTurns: 2,
       models: [modelUsage('reported-model', 7, 3), modelUsage(null, 5, 5)] },
   ]);
+  const withCache = await readNativeActivity({ codexHomes: [root], since, now, includeCache: true });
+  assert.ok(withCache.every(row => !Object.hasOwn(row, 'cacheReadTokens') && !Object.hasOwn(row, 'cacheWriteTokens')));
 });
 
 const claudeTokens = (offset, requestId, id, output, model) => ({
@@ -131,13 +133,15 @@ test('native price estimates use winning request cache buckets and omit unpriced
     calls.push({ provider, model, buckets });
     return model ? 0.001 : null;
   } };
-  const rows = await readNativeActivity({ codexHomes: [root], claudeHomes: [root], since, now, pricing });
+  const rows = await readNativeActivity({ codexHomes: [root], claudeHomes: [root], since, now, pricing, includeCache: true });
   assert.deepEqual(calls.filter(call => call.model).sort((a, b) => a.provider.localeCompare(b.provider)), [
     { provider: 'claude', model: 'priced-claude', buckets: { uncachedInput: 7, cacheRead: 4, cacheWrite: 1, cacheWriteLong: 1, output: 4 } },
     { provider: 'codex', model: 'priced-model', buckets: { uncachedInput: 7, cacheRead: 3, cacheWrite: 2, cacheWriteLong: 0, output: 4 } },
   ]);
   const codex = rows.find(row => row.provider === 'codex');
+  const claude = rows.find(row => row.provider === 'claude');
   assert.deepEqual([codex.totalTokens, codex.reportedTurns, codex.pricedRequests, codex.estimatedUsd], [25, 2, 1, 0.001]);
+  assert.deepEqual([codex.cacheReadTokens, codex.cacheWriteTokens, claude.cacheReadTokens, claude.cacheWriteTokens], [5, 2, 4, 2]);
   assert.deepEqual(codex.models.find(row => row.model === null), {
     model: null, inputTokens: 8, outputTokens: 1, totalTokens: 9, reportedTurns: 1, pricedRequests: 0, estimatedUsd: null,
   });
