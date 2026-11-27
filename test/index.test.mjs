@@ -210,6 +210,7 @@ test('the round check hooks only run after a completed project turn when enabled
     ctx: { get(name) {
       if (name === 'sandboxPolicy') return { resolve: () => ({ mode: 'workspace-write', workspaceRoot: project }) };
       if (name === 'shell') return { resolve() {}, execute() {} };
+      if (name === 'workspaceRegistry') return { resolveByPath: async cwd => cwd === project ? { id: 'project', path: project } : null };
       return undefined;
     } },
   };

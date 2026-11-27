@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { teamOf } from './team.js';
 import { ENGINE_PROVIDER_PREFIX } from './engine.js';
+import { taskProjectPathKey } from './tasks.js';
 
 const REPAIR_PREFIX = 'agent-hub-project-repair-';
 const CHECK_TIMEOUT = 120_000;
@@ -51,11 +52,37 @@ export async function runProjectCheck({ root, shell, policy, signal }) {
 const queueEmpty = (agent) => agent.inbox?.nextTurn?.length === 0 && agent.inbox?.nextStep?.length === 0;
 
 /** Uses the native DSH inbox so the same queue controls can edit or remove a repair. */
-export function createTurnChecks({ ctx, store, run = runProjectCheck, wait = delay, onError = () => {} }) {
+export function createTurnChecks({ ctx, store, worktrees, run = runProjectCheck, wait = delay, onError = () => {} }) {
   const turns = new WeakMap();
   const active = new Map();
 
   const service = (agent, name) => agent.ctx?.get?.(name) ?? ctx.get?.(name);
+  async function checkoutFor(agent, root) {
+    const registry = service(agent, 'workspaceRegistry');
+    const registered = async (directory) => {
+      if (typeof registry?.resolveByPath === 'function') {
+        try { return await registry.resolveByPath(directory); }
+        catch (error) {
+          if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+          throw error;
+        }
+      }
+      const wanted = taskProjectPathKey(directory);
+      return wanted && registry?.list?.().find(workspace => taskProjectPathKey(workspace.path) === wanted);
+    };
+    const project = await registered(root);
+    if (project) return { workspaceId: project.id, root: project.path, worktreeId: null };
+    const wanted = taskProjectPathKey(root);
+    const tree = worktrees?.list?.().find(item => item.status === 'active' && wanted === taskProjectPathKey(item.path));
+    if (!tree) return null;
+    if (!(await fs.stat(path.join(tree.path, '.git')).catch(() => null))?.isFile()) return null;
+    const parent = await registered(tree.repo);
+    const current = worktrees.get(tree.id);
+    if (!parent || current?.status !== 'active' || taskProjectPathKey(current.path) !== wanted
+      || taskProjectPathKey(current.repo) !== taskProjectPathKey(tree.repo)) return null;
+    return { workspaceId: parent.id, root: tree.path, worktreeId: tree.id };
+  }
+
   function policyFor(agent) {
     const state = store.get();
     if (!state.defaults?.checkAfterEachRound || agent.session?.header?.origin === 'subagent') return null;
@@ -91,10 +118,19 @@ export function createTurnChecks({ ctx, store, run = runProjectCheck, wait = del
     active.set(agent, current);
     const { signal } = current.controller;
     const stillCurrent = () => !signal.aborted
-      && agent.status === 'idle' && turns.get(session) === turn && policyFor(agent)?.mode === policy.mode;
+      && agent.status === 'idle' && agent.session === session && session.header.cwd === root
+      && turns.get(session) === turn && policyFor(agent)?.mode === policy.mode;
     try {
-      const report = await run({ root, shell, policy, signal });
-      if (!report || report.ok || turn.kind === 'repair' || !stillCurrent() || !queueEmpty(agent)) return;
+      const scope = await checkoutFor(agent, root);
+      if (!scope || !stillCurrent() || !queueEmpty(agent)) return;
+      const authorized = async () => {
+        if (!stillCurrent()) return false;
+        const live = await checkoutFor(agent, root);
+        return live?.workspaceId === scope.workspaceId && live?.worktreeId === scope.worktreeId
+          && live?.root === scope.root && stillCurrent();
+      };
+      const report = await run({ root: scope.root, shell, policy, signal });
+      if (!report || report.ok || turn.kind === 'repair' || !await authorized() || !queueEmpty(agent)) return;
       if (typeof agent.send !== 'function' || typeof agent.followup !== 'function' || typeof agent.inbox.remove !== 'function') return;
 
       // The native loop claims waking input at once. Park the repair briefly to give its edit and cancel controls time to work.
@@ -104,8 +140,9 @@ export function createTurnChecks({ ctx, store, run = runProjectCheck, wait = del
       current.pendingId = id;
       agent.send({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] }, 'next-turn', false);
       await wait(REVIEW_MS, undefined, { signal });
+      if (!await authorized()) return;
       const pending = agent.inbox.nextTurn.find((message) => message.id === id);
-      if (pending && stillCurrent() && agent.inbox.nextTurn.length === 1 && agent.inbox.nextStep.length === 0) {
+      if (pending && agent.inbox.nextTurn.length === 1 && agent.inbox.nextStep.length === 0) {
         current.pendingId = null;
         if (agent.inbox.remove(id)) agent.followup(pending);
       }

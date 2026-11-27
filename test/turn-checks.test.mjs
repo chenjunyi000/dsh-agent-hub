@@ -35,10 +35,11 @@ test('project check selects npm before Cargo and reports only actual command fai
   assert.deepEqual(await run(), { name: 'npm test', ok: true, output: '' });
 });
 
-function fixture(report = async () => ({ name: 'npm test', ok: false, output: 'one assertion failed' })) {
+function fixture(report = async () => ({ name: 'npm test', ok: false, output: 'one assertion failed' }), { worktrees, onProjectLookup } = {}) {
   const settings = { defaults: { checkAfterEachRound: true }, teamEnabled: false };
   let mode = 'workspace-write';
   let roster;
+  let projects = [];
   let release;
   const codexSettings = {};
   const followed = [];
@@ -62,15 +63,20 @@ function fixture(report = async () => ({ name: 'npm test', ok: false, output: 'o
     followup(message) { followed.push(message); },
   };
   const shell = { resolve() {}, execute() {} };
+  projects = [{ id: 'project', path: agent.session.header.cwd }];
   const services = {
     shell,
     sandboxPolicy: { resolve: () => ({ mode }) },
     agentTeams: { listMembers: (owner) => { assert.equal(owner, agent); return roster; } },
+    workspaceRegistry: { async resolveByPath(cwd) {
+      onProjectLookup?.(cwd);
+      return projects.find(project => project.path === cwd);
+    } },
   };
   const checks = createTurnChecks({
     store: { get: () => settings, getSection: () => codexSettings },
     ctx: { get: (name) => services[name] },
-    run: report,
+    run: report, worktrees,
     wait: () => new Promise((resolve) => { release = resolve; }),
   });
   function finish(id = 'prompt') {
@@ -80,7 +86,8 @@ function fixture(report = async () => ({ name: 'npm test', ok: false, output: 'o
     checks.status({ agent, status: 'idle' });
   }
   return { agent, checks, finish, followed, nextTurn, settings, codexSettings,
-    mode: (value) => { mode = value; }, members: (value) => { roster = value; }, release: () => release?.() };
+    mode: (value) => { mode = value; }, members: (value) => { roster = value; },
+    projects: (value) => { projects = value; }, release: () => release?.() };
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -124,12 +131,14 @@ test('a manual send supersedes a running check and queued repairs are dropped wh
   assert.equal(calls, 0);
   q.mode('workspace-write');
   q.finish();
+  await tick();
   q.checks.inserted({ agent: q.agent, message: { id: 'new-input' } });
   assert.equal(signal.aborted, true);
   finishCheck({ name: 'npm test', ok: false });
   await tick();
   assert.deepEqual(q.nextTurn, []);
   q.finish('new-input');
+  await tick();
   finishCheck({ name: 'npm test', ok: false });
   await tick();
   assert.equal(q.nextTurn.length, 1);
@@ -175,6 +184,7 @@ test('native teammates suppress project checks and prevent late or queued repair
 
   q.members(solo);
   q.finish();
+  await tick();
   assert.equal(calls, 1);
   q.members(team);
   complete(failure);
@@ -183,6 +193,7 @@ test('native teammates suppress project checks and prevent late or queued repair
 
   q.members(solo);
   q.finish();
+  await tick();
   complete(failure);
   await tick();
   assert.equal(q.nextTurn.length, 1);
@@ -191,4 +202,62 @@ test('native teammates suppress project checks and prevent late or queued repair
   await tick();
   assert.deepEqual(q.nextTurn, []);
   assert.deepEqual(q.followed, []);
+});
+
+test('unregistered folders are skipped and replacing a workspace discards its outstanding repair', async () => {
+  let complete;
+  const checked = [];
+  const q = fixture(({ root }) => {
+    checked.push(root);
+    return new Promise((resolve) => { complete = resolve; });
+  });
+  const root = q.agent.session.header.cwd;
+  q.projects([]);
+  q.finish();
+  await tick();
+  assert.deepEqual(checked, []);
+
+  q.projects([{ id: 'registered', path: root }]);
+  q.finish();
+  await tick();
+  assert.deepEqual(checked, [root]);
+  complete({ name: 'npm test', ok: false });
+  await tick();
+  assert.equal(q.nextTurn.length, 1);
+  q.projects([{ id: 'replacement', path: root }]);
+  q.release();
+  await tick();
+  assert.deepEqual(q.nextTurn, []);
+  assert.deepEqual(q.followed, []);
+});
+
+test('an active managed worktree uses its own checkout and revalidates its registered project', async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-hub-check-scope-'));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const project = path.join(parent, 'project');
+  const checkout = path.join(parent, 'linked');
+  await fs.mkdir(checkout);
+  await fs.writeFile(path.join(checkout, '.git'), 'gitdir: fixture');
+  const tree = { id: 'worktree', path: checkout, repo: project, status: 'active' };
+  const worktrees = { list: () => [tree], get: id => id === tree.id ? tree : null };
+  const started = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  const rechecked = Promise.withResolvers();
+  let removing = false;
+  const q = fixture(({ root }) => {
+    started.resolve(root);
+    return complete.promise;
+  }, { worktrees, onProjectLookup: (cwd) => { if (removing && cwd === project) rechecked.resolve(); } });
+  q.projects([{ id: 'registered', path: project }]);
+  q.agent.session.header.cwd = checkout;
+  q.finish();
+  assert.equal(await started.promise, checkout);
+  removing = true;
+  q.projects([]);
+  complete.resolve({ name: 'npm test', ok: false });
+  await rechecked.promise;
+  await tick();
+  assert.deepEqual(q.nextTurn, []);
+  assert.deepEqual(q.followed, []);
+  q.checks.dispose();
 });

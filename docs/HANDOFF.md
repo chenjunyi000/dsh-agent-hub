@@ -116,7 +116,7 @@ Grok Build 和 Hermes Agent 已接入斜杠菜单。Grok 的私有技能和只�
 
 Command Code 项目命令已通过 Windows 安装版斜杠补全及真实 ACP 派发，原生展开命令模板和单行参数。Cline 3.0.75 的真实 ACP 实测未公布目录，收到的斜杠文本进入普通推理。见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
-当前工作区实测 1743 项测试，1740 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 191 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+当前工作区实测 1745 项测试，1742 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 191 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 
@@ -500,4 +500,4 @@ Actions 已可在 GitHub 缺少 PR 关联时匹配 fork 的开放 PR。只补齐
 
 任务详情的工作区更改面板支持分层补丁、暂存、取消暂存及本地提交。看板项目和任务终端使用宿主 subprocess 服务的 `spawnTerminal` 和 xterm。看板项目终端在已登记项目根目录运行，任务终端可绑定受管工作树，收起面板保留进程，关闭标签页、撤销绑定或卸载插件时清理。项目根目录、受管工作树和任务各自隔离。尝试关闭活动或无法确认状态的终端时，界面提供收起保留和确认关闭两种操作。项目和任务都可直接运行当前检出的 `pandacode-run.sh`，复用运行标签，并按脚本声明打开预览。已安装的实验性 Agent Teams 能读取原生名单并创建由 DSH 管理的子会话，尚无接口可把现有外部 CLI worker 注册为同一个原生成员。
 
-最近一次全量结果为 `npm test` **1743 项，1740 通过，0 失败，3 跳过**，`npm run check` **191 个文件**通过。
+最近一次全量结果为 `npm test` **1745 项，1742 通过，0 失败，3 跳过**，`npm run check` **191 个文件**通过。

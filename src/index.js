@@ -672,7 +672,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   });
 
   const turnChecks = createTurnChecks({
-    ctx, store, ...overrides.turnChecks,
+    ctx, store, worktrees, ...overrides.turnChecks,
     onError: (error) => warn(ctx, `project check failed to run: ${error?.message ?? error}`),
   });
   ctx.on('session/event', (session, event) => {
