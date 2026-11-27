@@ -128,7 +128,7 @@ test('apply wires tools, prompt, routes and disposal', () => {
   assert.ok(fixture.events.has('dispose'));
   // The session engine: one registration on the host's `llm` service, and one
   // listener on the waterfall every model call passes through.
-  assert.deepEqual(fixture.injected.map((names) => [...names]), [['commands'], ['webServer'], ['llm']]);
+  assert.deepEqual(fixture.injected.map((names) => [...names]), [['commands'], ['webServer'], ['workspaceRegistry'], ['llm']]);
   assert.equal(fixture.adapters.length, 1, 'the provider routes are registered once');
   // Every harness whose stdout can be read, then every harness with a driver (the plans that run
   // through Claude Code, Pi and omp, the eleven ACP harnesses), then the text-only ones.

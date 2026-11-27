@@ -778,6 +778,7 @@ export function auxiliaryPrompt(options = {}) {
  */
 export function createEngine({
   tokenSaverContext,
+  beforeCodexResume,
   store,
   detector,
   runner,
@@ -968,6 +969,26 @@ export function createEngine({
       && (binding.connectionEpoch ?? null) === epoch ? binding : null;
   }
 
+  function codexLaunchHome(connection) {
+    return usageHome('codex', mergeChildEnv(process.platform, process.env, harnessEnvironment('codex').env, connection?.env));
+  }
+
+  function codexMetadataTarget(sessionId) {
+    const assigned = connections?.find(sessionId, 'codex');
+    const binding = savedCodexBinding(sessionId, assigned);
+    if (!binding?.cliSessionId) return null;
+    const connection = connections?.launch(assigned);
+    const home = codexHomeKey(codexLaunchHome(connection));
+    if (!home || (binding.codexMetadataHome && binding.codexMetadataHome !== home)) return null;
+    if (!binding.codexMetadataHome && !assigned) {
+      const observed = usageLinks.get(sessionId)?.findLast(link => link.provider === 'codex' && link.id === binding.cliSessionId && link.home);
+      if (observed && codexHomeKey(observed.home) !== home) return null;
+    }
+    const key = createHash('sha256').update(JSON.stringify([binding.cliSessionId, binding.connectionKey ?? null,
+      binding.connectionEpoch ?? null, home])).digest('hex');
+    return { key, threadId: binding.cliSessionId, connection };
+  }
+
   function activeCodexDriver(sessionId) {
     const turn = activeCodex.get(sessionId);
     return turn && turn.epoch === (connections?.contextEpoch?.(sessionId) ?? null) ? turn.driver : null;
@@ -1011,6 +1032,7 @@ export function createEngine({
       if (!source) throw conflict('原会话已变更，请刷新后再派生。');
       const { choice, cwd, connection, binding, seq } = source;
       const launch = connections?.launch(connection);
+      const metadataHome = codexHomeKey(codexLaunchHome(launch));
       const mode = sessionSandbox(sessionId);
       const title = scope?.get?.('sessionTitle')?.get?.(agent.session)?.title ?? 'Codex 会话';
       const verifySource = () => {
@@ -1039,6 +1061,7 @@ export function createEngine({
         requireBinding(childId, {
           adapter: 'codex', cliSessionId: native.threadId, model: choice.model, lastMessageId,
           connectionKey: binding.connectionKey ?? null, connectionEpoch: connections?.contextEpoch?.(childId) ?? null,
+          codexMetadataHome: metadataHome,
           ...(lastMessageId === null ? { importedHistoryWithoutUser: true } : {}),
           ...(Object.hasOwn(native, 'goal') ? { goal: native.goal } : {}),
         }, '无法保存派生会话的续接信息。');
@@ -1856,6 +1879,13 @@ export function createEngine({
       || (binding.connectionKey ?? null) !== connectionKey || (binding.connectionEpoch ?? null) !== connectionEpoch
       || legacyClaudeBriefing || restoreDeepseek));
     const known = retry ? retry.known : recovering ? null : binding;
+    if (harness === 'codex' && sessionId && known?.cliSessionId && beforeCodexResume) {
+      const error = await beforeCodexResume(sessionId, signal);
+      if (error) {
+        yield* turn.finish({ kind: 'error', failure: failureOf(error, 'AGENT_HUB_ENGINE_CONNECTION') });
+        return;
+      }
+    }
     const delivery = known ?? (legacyClaudeBriefing || restoreDeepseek ? binding : null);
     const restoreHistory = recovering && !retry?.resumeId;
     const input = turnInput(options.messages, delivery, restoreHistory, restoreHistory ? hostSession(sessionId) : null);
@@ -2054,6 +2084,7 @@ export function createEngine({
     const tracking = nativeCommand ? null : createTurnTracking(turnChanges, { sessionId, cwd, turn: activeStep(hostSession(sessionId))?.turn });
     let claudeTurnBriefing = known?.claudeTurnBriefing === true;
     let cliHome;
+    let metadataHome;
     try {
       if (signal?.aborted) {
         if (sessionId) active.delete(sessionId);
@@ -2062,7 +2093,9 @@ export function createEngine({
         return;
       }
       const savedEnvironment = harnessEnvironment(harness);
-      cliHome = usageHome(harness, mergeChildEnv(process.platform, process.env, savedEnvironment.env, connection?.env), connection?.secrets);
+      const cliEnvironment = mergeChildEnv(process.platform, process.env, savedEnvironment.env, connection?.env);
+      cliHome = usageHome(harness, cliEnvironment, connection?.secrets);
+      if (harness === 'codex') metadataHome = codexHomeKey(usageHome('codex', cliEnvironment));
       let hub = { extraArgs: [], tools: [] };
       // Every team turn loads only the host tools attached to this invocation.
       const team = teamState();
@@ -2315,6 +2348,7 @@ export function createEngine({
           ...(harness === 'deepseek' && state.sessionId ? { deepseekSandboxVerified: true } : {}),
           ...(scopedClaude ? { claudeTurnBriefing: claudeTurnBriefing || (!ok && delivery?.claudeTurnBriefing === true) } : {}),
           ...(harness === 'codex' ? {
+            ...((ok || !known) ? { codexMetadataHome: metadataHome } : {}),
             ...(Object.hasOwn(state, 'goal') ? { goal: state.goal } : {}),
             // `subagent_state.rs::finish`: a settled parent leaves no children or tools running.
             childThreads: persistCodexChildren(
@@ -2678,6 +2712,7 @@ export function createEngine({
     isActive: (sessionId) => active.has(sessionId),
     codexTaskState,
     codexGoalAction,
+    codexMetadataTarget,
     scopedModels,
     selectConnectionModel,
     isSelectingConnection: sessionId => selectingConnections.has(sessionId),
@@ -2810,6 +2845,7 @@ export function createEngine({
       requireBinding(sessionId, {
         adapter: harness, cliSessionId, model, lastMessageId, connectionKey: null,
         connectionEpoch,
+        ...(harness === 'codex' ? { codexMetadataHome: codexHomeKey(codexLaunchHome()) } : {}),
         ...(lastMessageId === null ? { importedHistoryWithoutUser: true } : {}),
         ...(harness === 'claude' ? { claudeTurnBriefing: false } : {}),
       }, '无法保存导入会话的续接信息。');
@@ -2843,6 +2879,10 @@ function usageHome(harness, env, secrets) {
   if (configured) return secrets?.includes(configured) ? null : usageHomePath(configured);
   const home = homeDirectory({ env }) ?? os.homedir();
   return usageHomePath(path.join(home, provider === 'codex' ? '.codex' : '.claude'));
+}
+
+function codexHomeKey(home) {
+  return home ? createHash('sha256').update(process.platform === 'win32' ? home.toLowerCase() : home).digest('hex') : null;
 }
 
 /** The harness whose form a family shares: GLM and MiMo are Claude Code. */

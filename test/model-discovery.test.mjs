@@ -1087,6 +1087,97 @@ test('codex: saved fork cancels before mutation and retains its native ID after 
   assert.deepEqual(writes.slice(1), ['initialize', 'initialized', 'thread/fork', 'thread/goal/get']);
 });
 
+test('codex: saved thread metadata uses native rename, archive and restore on the selected profile without a turn', async () => {
+  const methods = [];
+  const requests = [];
+  const script = scriptedSpawn({ 'named-codex': () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    methods.push(frame.method);
+    if (frame.method === 'initialize') emit({ id: frame.id, result: {} });
+    if (frame.method === 'thread/name/set' || frame.method === 'thread/archive' || frame.method === 'thread/unarchive') {
+      requests.push([frame.method, frame.params]);
+      const result = frame.method === 'thread/unarchive' ? { thread: { id: forkParentId.toUpperCase() } } : {};
+      emit({ id: frame.id, result });
+    }
+  } }) });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const cwd = path.resolve('project');
+  const env = { CODEX_HOME: 'isolated' };
+  const options = { cwd, connection: { executable: 'named-codex', args: ['-c', 'model="gpt-6.2-sol"'], env } };
+  assert.deepEqual(await models.renameSavedCodexThread(forkParentId, '  我的 Codex 会话  ', options), { ok: true });
+  assert.deepEqual(await models.setSavedCodexArchive(forkParentId, true, options), { ok: true });
+  assert.deepEqual(await models.setSavedCodexArchive(forkParentId, false, options), { ok: true });
+  assert.deepEqual(requests, [
+    ['thread/name/set', { threadId: forkParentId, name: '我的 Codex 会话' }],
+    ['thread/archive', { threadId: forkParentId }],
+    ['thread/unarchive', { threadId: forkParentId }],
+  ]);
+  assert.deepEqual(methods, requests.flatMap(([method]) => ['initialize', 'initialized', method]));
+  assert.deepEqual(script.calls, requests.map(() => ({ command: 'named-codex', args: ['-c', 'model="gpt-6.2-sol"', 'app-server'], options: { cwd, env } })));
+});
+
+test('codex: saved thread metadata validates before launch and bounds errors from the native process', async () => {
+  const privateMarker = 'SYNTHETIC_PRIVATE_MARKER';
+  const titleError = { ok: false, error: 'Choose a Codex thread title of 1–256 UTF-8 bytes.' };
+  const script = scriptedSpawn({ codex: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'initialize') emit({ id: frame.id, result: {} });
+    if (frame.method === 'thread/name/set') emit({ id: frame.id, error: { message: privateMarker } });
+    if (frame.method === 'thread/unarchive') emit({ id: frame.id, result: { thread: { id: forkChildId } } });
+  } }) });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const options = { cwd: path.resolve('project') };
+  for (const title of [null, '', ' ', 'control\n', '题'.repeat(86)]) {
+    assert.deepEqual(await models.renameSavedCodexThread(forkParentId, title, options), titleError);
+  }
+  assert.deepEqual(await models.renameSavedCodexThread('invalid', 'Title', options), { ok: false, error: 'Invalid Codex thread identifier.' });
+  assert.deepEqual(await models.setSavedCodexArchive(forkParentId, 'archive', options), { ok: false, error: 'Choose whether to archive or restore the Codex thread.' });
+  assert.deepEqual(await models.setSavedCodexArchive(forkParentId, true, { cwd: 'relative' }), { ok: false, error: 'Invalid Codex project directory.' });
+  const signal = AbortSignal.abort();
+  assert.deepEqual(await models.renameSavedCodexThread(forkParentId, 'Title', { ...options, signal }), { ok: false, error: 'Codex thread rename was cancelled' });
+  assert.equal(script.calls.length, 0);
+  assert.deepEqual(await models.renameSavedCodexThread(forkParentId, 'Valid title', options), { ok: false, error: 'Codex thread rename was rejected' });
+  assert.deepEqual(await models.setSavedCodexArchive(forkParentId, false, options), { ok: false, error: 'Codex returned an invalid restored thread identifier.' });
+});
+
+test('codex: replaying a native archive transition succeeds only with the same thread in the intended store', async () => {
+  const methods = [];
+  const codexHome = path.resolve('selected-profile');
+  const archivedPath = path.join(codexHome, 'archived_sessions', `rollout-${forkParentId}.jsonl`);
+  const activePath = path.join(codexHome, 'sessions', '2026', '11', '27', `rollout-${forkParentId}.jsonl`);
+  let readThread = { id: forkParentId, path: archivedPath };
+  let transientFailure = false;
+  const script = scriptedSpawn({ codex: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    methods.push(frame.method);
+    if (frame.method === 'initialize') emit({ id: frame.id, result: { codexHome } });
+    if (frame.method === 'thread/archive' || frame.method === 'thread/unarchive') {
+      const kind = frame.method === 'thread/archive' ? 'rollout' : 'archived rollout';
+      emit({ id: frame.id, error: { code: -32600, message: transientFailure ? 'try again' : `no ${kind} found for thread id ${forkParentId}` } });
+    }
+    if (frame.method === 'thread/read') {
+      assert.deepEqual(frame.params, { threadId: forkParentId, includeTurns: false });
+      emit(readThread ? { id: frame.id, result: { thread: readThread } } : { id: frame.id, error: { code: -32600, message: 'thread not loaded' } });
+    }
+  } }) });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: script.spawnProcess });
+  const opts = { cwd: path.resolve('project') };
+  const archiveError = { ok: false, error: 'Codex thread archive was rejected' };
+  assert.deepEqual(await models.setSavedCodexArchive(forkParentId, true, opts), { ok: true });
+  assert.deepEqual(methods.splice(0), ['initialize', 'initialized', 'thread/archive', 'thread/read']);
+  readThread = { ...readThread, path: activePath };
+  assert.deepEqual(await models.setSavedCodexArchive(forkParentId, false, opts), { ok: true });
+  assert.deepEqual(methods.splice(0), ['initialize', 'initialized', 'thread/unarchive', 'thread/read']);
+  for (const thread of [readThread, { id: forkChildId, path: archivedPath }, { id: forkParentId, path: path.join(path.dirname(codexHome), 'other-profile', 'archived_sessions', 'rollout.jsonl') }, null]) {
+    readThread = thread;
+    assert.deepEqual(await models.setSavedCodexArchive(forkParentId, true, opts), archiveError);
+    assert.deepEqual(methods.splice(0), ['initialize', 'initialized', 'thread/archive', 'thread/read']);
+  }
+  transientFailure = true;
+  assert.deepEqual(await models.setSavedCodexArchive(forkParentId, true, opts), archiveError);
+  assert.deepEqual(methods, ['initialize', 'initialized', 'thread/archive']);
+});
+
 test('codex: a JSON-RPC error and an invalid frame are short failures', async () => {
   const errored = scriptedSpawn({
     codex: () => ({ onWrite: (line, emit) => { if (JSON.parse(line).id === 1) emit({ id: 1, error: { message: 'boom' } }); } }),

@@ -1577,7 +1577,8 @@ export function createModelDiscovery(options = {}) {
     const readSkills = request.method === 'skills/list';
     const label = control?.label ?? (readGoal ? 'Codex goal refresh' : readSkills ? 'Codex skill discovery' : 'Codex model discovery');
     let requested = false;
-    return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(readGoal || control?.onNextReply ? ['--enable', 'goals'] : [])], {
+    let serverInfo;
+    return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(readGoal || request.method === 'thread/fork' ? ['--enable', 'goals'] : [])], {
       label,
       timeoutMs: CODEX_TIMEOUT_MS,
       ...(control ? { signal: control.signal, canCancel: () => !requested, expectedReply: 'a response' } : {}),
@@ -1601,6 +1602,7 @@ export function createModelDiscovery(options = {}) {
             return { error: `${label} could not initialize` };
           }
           if (frame.error) return { error: readGoal ? 'Codex refused the goal refresh' : readSkills ? 'Codex refused skill discovery' : 'Codex refused model discovery' };
+          serverInfo = frame.result;
           if (!handle.write(jsonLine({ method: 'initialized', params: {} })) || control?.signal?.aborted) return undefined;
           // Once a native mutation was sent, return its bounded reply even if the UI closed.
           requested = true;
@@ -1608,11 +1610,12 @@ export function createModelDiscovery(options = {}) {
           return undefined;
         }
         if (requested && frame.id === 2 && frame.method === undefined) {
-          if (frame.error && control) return { error: `${label} was rejected` };
+          if (frame.error && control) return control.onRejected
+            ? control.onRejected(frame.error, handle, serverInfo) : { error: `${label} was rejected` };
           if (frame.error) return { error: readGoal ? 'Codex could not read the saved goal' : readSkills ? 'Codex could not list its skills' : 'Codex could not list its models' };
           return onReply(frame.result, handle);
         }
-        if (requested && frame.id === 3 && frame.method === undefined) return control?.onNextReply?.(frame);
+        if (requested && frame.id === 3 && frame.method === undefined) return control?.onNextReply?.(frame, serverInfo);
         return undefined;
       },
     });
@@ -1692,7 +1695,7 @@ export function createModelDiscovery(options = {}) {
     return exchange.error ? { ok: false, error: exchange.error } : { ok: true, goal: exchange.goal };
   }
 
-  async function mutateSavedCodexThread(threadId, { cwd, connection, signal } = {}, fork) {
+  async function mutateSavedCodexThread(threadId, { method, label, name }, { cwd, connection, signal } = {}) {
     if (typeof threadId !== 'string' || !CODEX_THREAD_ID.test(threadId)) {
       return { ok: false, error: 'Invalid Codex thread identifier.' };
     }
@@ -1701,20 +1704,46 @@ export function createModelDiscovery(options = {}) {
     }
     cwd = externalPath(cwd);
     const executable = connection?.executable ?? pathOfProbe('codex') ?? 'codex';
-    const request = fork
-      ? { method: 'thread/fork', params: { threadId, cwd, excludeTurns: true, deferGoalContinuation: true } }
-      : { method: 'thread/archive', params: { threadId } };
+    const fork = method === 'thread/fork';
+    const archive = method === 'thread/archive';
+    const updateArchive = archive || method === 'thread/unarchive';
+    const params = { threadId };
+    if (fork) Object.assign(params, { cwd, excludeTurns: true, deferGoalContinuation: true });
+    if (name !== undefined) params.name = name;
     let forked;
-    const onNextReply = fork ? frame => {
-      if (!forked) return undefined;
-      try {
-        const goal = readGoalState(frame.result?.goal, forked.threadId);
-        return goal ? { ...forked, goal } : forked;
-      } catch { return forked; }
+    let checkingArchive = false;
+    const rejected = { error: `Codex thread ${label} was rejected` };
+    const onRejected = updateArchive ? (error, handle, serverInfo) => {
+      if (checkingArchive) return undefined;
+      const missing = archive ? 'no rollout found' : 'no archived rollout found';
+      // Codex reports the same error for an already-set state and a missing thread.
+      if (error.code !== -32600 || error.message !== `${missing} for thread id ${threadId.toLowerCase()}`
+        || typeof serverInfo.codexHome !== 'string' || !path.isAbsolute(serverInfo.codexHome)) return rejected;
+      checkingArchive = true;
+      handle.write(jsonLine({ id: 3, method: 'thread/read', params: { threadId, includeTurns: false } }));
+      return undefined;
     } : undefined;
-    const result = await probing.run({ harness: 'codex', executable }, () => exchangeCodex(request, (reply, handle) => {
-      if (forked) return undefined;
+    const onNextReply = (frame, serverInfo) => {
+      if (forked) {
+        try {
+          const goal = readGoalState(frame.result?.goal, forked.threadId);
+          return goal ? { ...forked, goal } : forked;
+        } catch { return forked; }
+      }
+      if (!checkingArchive) return undefined;
+      const thread = frame.result?.thread;
+      if (frame.error || typeof thread?.id !== 'string' || thread.id.toLowerCase() !== threadId.toLowerCase()
+        || typeof thread.path !== 'string' || !path.isAbsolute(thread.path)) return rejected;
+      const expectedRoot = path.join(externalPath(serverInfo.codexHome), archive ? 'archived_sessions' : 'sessions');
+      const relative = path.relative(expectedRoot, externalPath(thread.path));
+      return relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep) ? {} : rejected;
+    };
+    const result = await probing.run({ harness: 'codex', executable }, () => exchangeCodex({ method, params }, (reply, handle) => {
+      if (forked || checkingArchive) return undefined;
       if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return { error: 'Codex returned an invalid thread response.' };
+      if (method === 'thread/unarchive' && (typeof reply.thread?.id !== 'string' || reply.thread.id.toLowerCase() !== threadId.toLowerCase())) {
+        return { error: 'Codex returned an invalid restored thread identifier.' };
+      }
       if (!fork) return {};
       const childId = reply.thread?.id;
       if (typeof childId !== 'string' || !CODEX_THREAD_ID.test(childId) || childId.toLowerCase() === threadId.toLowerCase()) {
@@ -1731,15 +1760,31 @@ export function createModelDiscovery(options = {}) {
       return undefined;
     }, {
       command: executable, args: connection?.args, cwd, env: connection?.env,
-      control: { label: fork ? 'Codex thread fork' : 'Codex thread archive', signal, onNextReply },
+      control: { label: `Codex thread ${label}`, signal, onNextReply, onRejected },
     }));
     return result.error ? { ok: false, error: result.error } : { ok: true, ...result };
   }
 
   /** `command_operations.rs::fork_thread`: copy native state without starting an inherited goal. */
-  const forkSavedCodexThread = (threadId, options) => mutateSavedCodexThread(threadId, options, true);
+  const forkSavedCodexThread = (threadId, options) => mutateSavedCodexThread(threadId, { method: 'thread/fork', label: 'fork' }, options);
+
+  /** `command_operations.rs::mutate_thread`: update the native title without loading the thread. */
+  async function renameSavedCodexThread(threadId, title, options) {
+    if (typeof title !== 'string' || !title.trim() || Buffer.byteLength(title) > 256 || /\p{Cc}/u.test(title)) {
+      return { ok: false, error: 'Choose a Codex thread title of 1–256 UTF-8 bytes.' };
+    }
+    return mutateSavedCodexThread(threadId, { method: 'thread/name/set', label: 'rename', name: title.trim() }, options);
+  }
+
+  /** Use the native archived-thread store and keep restoration scoped to the same thread. */
+  async function setSavedCodexArchive(threadId, archived, options) {
+    if (typeof archived !== 'boolean') return { ok: false, error: 'Choose whether to archive or restore the Codex thread.' };
+    return mutateSavedCodexThread(threadId, archived ? { method: 'thread/archive', label: 'archive' }
+      : { method: 'thread/unarchive', label: 'restore' }, options);
+  }
+
   /** Cleanup for a newly forked native thread the Host could not attach. */
-  const archiveForkedCodexThread = (threadId, options) => mutateSavedCodexThread(threadId, options, false);
+  const archiveForkedCodexThread = (threadId, options) => setSavedCodexArchive(threadId, true, options);
 
   /* ------------------------------------------- plain-stdout / JSON probes */
 
@@ -2731,5 +2776,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexSkills, readSavedCodexGoal, forkSavedCodexThread, archiveForkedCodexThread, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexSkills, readSavedCodexGoal, forkSavedCodexThread, renameSavedCodexThread, setSavedCodexArchive, archiveForkedCodexThread, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
 }

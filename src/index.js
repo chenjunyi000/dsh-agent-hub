@@ -66,6 +66,7 @@ import { createTurnChecks } from './turn-checks.js';
 import { recipeCommand, recipeEditor } from './recipes.js';
 import { createBtw } from './btw.js';
 import { createPromptRewind } from './rewind.js';
+import { createCodexMetadata } from './codex-metadata.js';
 import { createThreadFind } from './thread-find.js';
 import { createSessionExport } from './session-export.js';
 import { createConversationImport } from './conversation-import.js';
@@ -507,8 +508,14 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const taskLimits = createTaskLimits({ ctx, store, connections, isActive: (id) => engine.isActive?.(id),
     isSelectingModel: (id) => engine.isSelectingConnection?.(id),
     onError: (error) => warn(ctx, `task limit recovery: ${error?.message ?? error}`) });
+  const codexMetadata = createCodexMetadata({ ctx, store, models,
+    target: id => engine.codexMetadataTarget?.(id),
+    busy: (id, resuming) => engine.isActive?.(id) || engine.isSelectingConnection?.(id)
+      || (!resuming && ctx.get?.('agents')?.get?.(id)?.status === 'running'),
+    onError: error => warn(ctx, `Codex 会话元数据同步: ${error?.message ?? error}`),
+  });
   const engine = overrides.engine ?? createEngine({
-    taskLimits, turnChanges, tokenSaverContext,
+    taskLimits, turnChanges, tokenSaverContext, beforeCodexResume: codexMetadata.beforeResume,
     onWarn: message => warn(ctx, message),
     store,
     detector,
@@ -678,8 +685,15 @@ export function apply(ctx, _config = {}, overrides = {}) {
     ctx, store, worktrees, ...overrides.turnChecks,
     onError: (error) => warn(ctx, `project check failed to run: ${error?.message ?? error}`),
   });
+  ctx.inject(['workspaceRegistry'], workspaceCtx => {
+    const registry = workspaceCtx.workspaceRegistry;
+    if (!registry) return;
+    codexMetadata.start(registry);
+    workspaceCtx.on('domain/changed', codexMetadata.workspaceChanged);
+  });
   ctx.on('session/event', (session, event) => {
     const provisionalModelSelection = engine.observeModelSelection?.(session, event);
+    codexMetadata.titleChanged(session, event);
     boardAttachments.event(session, event);
     if (!provisionalModelSelection) taskLimits.event(session, event);
     turnChecks.event(session, event);
@@ -714,7 +728,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   });
   ctx.on('agent/request', engine.trackModelRequest);
   ctx.on('agent/created', workerReviews.created);
-  ctx.on('agent/status', (event) => { turnChecks.status(event); workerReviews.status(event); });
+  ctx.on('agent/status', (event) => { turnChecks.status(event); workerReviews.status(event); codexMetadata.wake(); });
   ctx.on('agent/inbox/inserted', turnChecks.inserted);
   ctx.on('agent/disposed', (event) => { turnChecks.remove(event); workerReviews.remove(event); });
 
@@ -753,6 +767,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     architectDrafts.close();
     void moodboards.close();
     boardAttachments.close?.();
+    codexMetadata.dispose();
     taskLimits.dispose();
     turnChecks.dispose();
     void Promise.resolve(boardTerminal.dispose?.()).catch(() => {});

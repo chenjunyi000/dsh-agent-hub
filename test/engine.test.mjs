@@ -115,7 +115,7 @@ function fakeSession() {
   };
 }
 
-function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, turnChanges, mcp, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, taskLimits, services: extra } = {}) {
+function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, turnChanges, mcp, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, taskLimits, beforeCodexResume, environmentFor, services: extra } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-'));
   const state = store ?? (() => {
     // Only `get()` and `file` are read; a tiny stand-in keeps the test independent of the store.
@@ -123,7 +123,7 @@ function makeEngine({ runner = fakeRunner(async () => []), installed, session, s
     fs.writeFileSync(file, '{}');
     return { file, get: () => ({ profiles: [{ id: 'default', name: 'Core', maxParallel: 2, workers: [{ name: 'Reviewer', provider: 'codex', model: 'gpt' }] }], activeProfileId: 'default' }) };
   })();
-  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, taskLimits, turnChanges, mcp, sessionFile: path.join(dir, 'engine-sessions.json') });
+  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, taskLimits, beforeCodexResume, environmentFor, turnChanges, mcp, sessionFile: path.join(dir, 'engine-sessions.json') });
   const services = { sessions: session ? { get: (id) => (id === 'sess-1' ? session : undefined) } : undefined };
   if (sandbox) services.sandboxPolicy = { resolve: () => ({ mode: sandbox }) };
   // Any other host service a test stands in (`agents`, `userQuestions`, …).
@@ -1294,6 +1294,54 @@ test('Codex native fork archives the created child if configuring its host branc
   await assert.rejects(engine.forkCodex(parentId), /host rename failed/);
   assert.deepEqual(calls.slice(-2), [['host cleanup', childId], ['native cleanup', nativeChild, launch]]);
   assert.equal(engine.bindingOf(childId), null);
+});
+
+test('Codex refuses a resume before the native restore acknowledgement and keeps its saved history', async () => {
+  const sessionId = 'sess-1';
+  const nativeId = '019a0000-0000-7000-8000-000000000001';
+  const blocked = 'Codex 原生会话尚未恢复，请稍后重试。';
+  let pending = blocked;
+  const probes = [];
+  const launches = [];
+  const { engine } = makeEngine({ session: fakeSession(), beforeCodexResume(id, signal) {
+    probes.push([id, signal]);
+    return pending;
+  }, drivers: { codex(options) {
+    launches.push(options);
+    return { state: { decoded: 1, sessionId: nativeId }, stdout: () => '', cancel() {},
+      events: { next: async () => ({ done: true, value: { result: { ok: true } } }) } };
+  } } });
+  engine.adoptImportedConversation(sessionId, { harness: 'codex', cliSessionId: nativeId, model: 'gpt', lastMessageId: 'old' });
+  const signal = new AbortController().signal;
+  const input = { provider: engineProviderId('codex'), model: 'gpt', sessionId, signal,
+    messages: [user('old', 'Former prompt'), user('new', 'Continue')] };
+  const refused = (await collect(engine.stream(input))).at(-1).reason;
+  assert.equal(refused.failure.message, blocked);
+  assert.deepEqual(launches, []);
+  assert.equal(engine.bindingOf(sessionId).lastMessageId, 'old');
+  pending = null;
+  assert.equal((await collect(engine.stream(input))).at(-1).reason.kind, 'stop');
+  assert.deepEqual(probes, [[sessionId, signal], [sessionId, signal]]);
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].resumeSessionId, nativeId);
+  assert.equal(launches[0].prompt, 'Continue');
+});
+
+test('Codex metadata stays on the profile that owns the bound thread', () => {
+  const sessionId = 'sess-1';
+  const threadId = '019a0000-0000-7000-8000-000000000001';
+  const original = path.join(os.tmpdir(), 'codex-primary-profile');
+  const other = path.join(os.tmpdir(), 'codex-other-profile');
+  let home = original;
+  const { engine } = makeEngine({ environmentFor: () => ({ CODEX_HOME: home }) });
+  engine.adoptImportedConversation(sessionId, { harness: 'codex', cliSessionId: threadId, model: 'gpt', lastMessageId: 'old' });
+  const first = engine.codexMetadataTarget(sessionId);
+  assert.equal(first.threadId, threadId);
+  home = other;
+  assert.equal(engine.codexMetadataTarget(sessionId), null);
+  assert.equal(engine.bindingOf(sessionId).cliSessionId, threadId);
+  home = original;
+  assert.deepEqual(engine.codexMetadataTarget(sessionId), first);
 });
 
 test('Codex goal refresh reads and persists the saved thread without queuing another turn', async () => {
