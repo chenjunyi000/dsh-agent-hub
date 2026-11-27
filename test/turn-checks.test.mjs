@@ -38,6 +38,7 @@ test('project check selects npm before Cargo and reports only actual command fai
 function fixture(report = async () => ({ name: 'npm test', ok: false, output: 'one assertion failed' })) {
   const settings = { defaults: { checkAfterEachRound: true }, teamEnabled: false };
   let mode = 'workspace-write';
+  let roster;
   let release;
   const codexSettings = {};
   const followed = [];
@@ -61,9 +62,14 @@ function fixture(report = async () => ({ name: 'npm test', ok: false, output: 'o
     followup(message) { followed.push(message); },
   };
   const shell = { resolve() {}, execute() {} };
+  const services = {
+    shell,
+    sandboxPolicy: { resolve: () => ({ mode }) },
+    agentTeams: { listMembers: (owner) => { assert.equal(owner, agent); return roster; } },
+  };
   const checks = createTurnChecks({
     store: { get: () => settings, getSection: () => codexSettings },
-    ctx: { get: (name) => name === 'shell' ? shell : { resolve: () => ({ mode }) } },
+    ctx: { get: (name) => services[name] },
     run: report,
     wait: () => new Promise((resolve) => { release = resolve; }),
   });
@@ -73,7 +79,8 @@ function fixture(report = async () => ({ name: 'npm test', ok: false, output: 'o
     checks.event(agent.session, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
     checks.status({ agent, status: 'idle' });
   }
-  return { agent, checks, finish, followed, nextTurn, settings, codexSettings, mode: (value) => { mode = value; }, release: () => release?.() };
+  return { agent, checks, finish, followed, nextTurn, settings, codexSettings,
+    mode: (value) => { mode = value; }, members: (value) => { roster = value; }, release: () => release?.() };
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -149,4 +156,39 @@ test('team mode and Codex plan mode do not suppress ordinary turns on another pr
   q.finish();
   await tick();
   assert.equal(calls, 1);
+});
+
+test('native teammates suppress project checks and prevent late or queued repairs', async () => {
+  let calls = 0;
+  let complete;
+  const q = fixture(() => {
+    calls += 1;
+    return new Promise((resolve) => { complete = resolve; });
+  });
+  q.agent.options = { provider: 'native-provider' };
+  const solo = [{ role: 'lead' }];
+  const team = [...solo, { role: 'teammate' }];
+  const failure = { name: 'npm test', ok: false };
+  q.members(team);
+  q.finish();
+  assert.equal(calls, 0);
+
+  q.members(solo);
+  q.finish();
+  assert.equal(calls, 1);
+  q.members(team);
+  complete(failure);
+  await tick();
+  assert.deepEqual(q.nextTurn, []);
+
+  q.members(solo);
+  q.finish();
+  complete(failure);
+  await tick();
+  assert.equal(q.nextTurn.length, 1);
+  q.members(team);
+  q.release();
+  await tick();
+  assert.deepEqual(q.nextTurn, []);
+  assert.deepEqual(q.followed, []);
 });

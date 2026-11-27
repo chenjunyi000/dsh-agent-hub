@@ -245,7 +245,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
     - 中文关键词是插件加的扩展，原版只有英文。原版按空白分词，中文没有空格，所以中文短句会被判成“需求模糊”，难度混向先验：24 个中文样例里有 4 个比对应的英文样例难度差一档（`test/keyword-router.test.mjs` 里有一条固定这个已知界限的测试）。
     - GLM 和 MiMo 使用各自的原版模型目录参与路由，执行时共用 Claude Code 程序。自动选模要求 Claude Code 可用、计划已启用且已配置密钥，MiMo 还须配置有效集群。
     - 繁体中文关键词没有收录。
-11. **每轮结束后检查项目**。开关已连接到宿主 shell 和会话权限。DSH 会在队列里保留修复消息五秒，随后发送；这是给原生编辑和删除控件留的操作时间。桌面验收见 §9。
+11. **每轮结束后检查项目**。开关连接宿主 shell 和会话权限。插件团队及有队友的 DSH 原生团队跳过检查。DSH 会在队列里保留修复消息五秒，随后发送，期间可用原生控件编辑或删除。桌面验收见 §9。
 
 ## 8. 人来验证的清单
 
@@ -517,6 +517,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **按命名连接选择模型**。模型选择器可从左栏浏览连接，选中模型时一并应用连接。Pi 按候选连接读取可用模型，其他 CLI 当前使用宿主模型目录。安装版 Windows 桌面通过隔离配置与本地测试端点验证默认 Pi → 两个命名 Pi 连接 → 默认 Pi，覆盖目录隔离、浏览时保留原选择、选中后正确勾选和连续回合的上下文（`dsh-named-picker-direct-pwE93R/report.json`）。
 - **搜索命名连接的模型**。对照原版 `src/model-picker.ts` 的分组匹配及 `data-connection`，模型名称和 ID 在连接分组中分别匹配，选中后同时应用连接和模型。Pi 查询复用弹层内的连接目录缓存，最多两项并行。安装版 Windows 桌面复验同一会话的真实 Codex → 北连接专属 Pi 模型 → 南连接的同 ID Pi 模型。各实际回合只发送一次并保留前文，浏览时保留选择，重开后显示南连接对应结果的勾选（`dsh-named-picker-search-94WIpQ/report.json`）。
 - **Codex Windows 原生沙箱复验**。直接运行 `codex sandbox -P :workspace`，用系统的 `whoami.exe` 或 `cmd.exe` 以及绝对路径的 `node.exe` 进行最小复验。`whoami.exe` 在 `:read-only` 返回成功，在 `:workspace` 等待超时。`cmd.exe` 和 Node 的项目文件写入也超时，文件未生成。隔离的 C、D 盘项目都复现。将 `CODEX_HOME` 放在系统临时目录外时，npm CLI 0.169.1 与桌面自带 CLI 0.171.0-alpha.13.2 仍复现。插件发给 Codex 的 `sandboxPolicy`、审批策略和审批人取值与 PandaCode `providers.rs::codex_permissions` 一致。默认工作区内修改仍需完成真机验收。
+- **Codex Windows App Server 就绪度**。以全新隔离 `CODEX_HOME` 分别运行 npm 0.169.1 和桌面自带 0.171.0-alpha.13.2。两者的 `windowsSandbox/readiness` 都返回 `notConfigured`。通过原生 `command/exec` 传入两种权限，均能运行无写入的标准输出探针。未执行沙箱配置，本次证据只覆盖标准输出，默认模式下的实际文件写入仍待验收（`dsh-codex-readiness-1H35iB/proof.json`）。
 - **Codex 输入框斜杠补全**。对照 `src/slash-commands.ts` 的当前会话发现与草稿插入，使用宿主 `inputTriggers` 为 `/` 补充 Codex 已接通的原生命令及技能。保留宿主已有同名命令和技能。技能目录按会话、目录和连接版本缓存，显式发送时仍重新解析技能身份。安装版 Windows 桌面分别验证普通项目技能去重、两个隔离项目的技能目录，以及 `CODEX_HOME` 专属技能。三组 Tab 补全均未发出模型请求，显式发送后真实 Codex 各以原生技能文件与参数发送一次。宿主 `/export` 与插件 `/export-md` 均可见（`dsh-codex-slash-desktop-{m2sQlS,1jxa2u,kPH8aG}/proof.json`）。
 - **Pi 与 Oh My Pi 输入框斜杠补全**。按 `slash_commands/pi.rs` 查询原生目录，候选保留可经 RPC prompt 执行的模板、技能、扩展及 Oh My Pi 的自定义和 MCP 提示。任务流程预检继续读取完整目录。发送已公布命令时，保留开头及参数供 CLI 原生解析，团队指引通过系统提示文件传入。按 `lib.rs` 的历史恢复规则，带前文切换连接时先要求普通消息恢复。Oh My Pi 本地处理结果可消费输出并正常结束。安装版 Windows 验证 Pi 空白会话、Pi 命名切换后的恢复和 Oh My Pi 已运行会话。三组 Tab 补全均为零模型请求，显式发送后真实 CLI 展开模板及参数（`dsh-pi-slash-desktop-{9GHseh,LjqMbY}/proof.json`、`dsh-omp-slash-desktop-ACzQWo/proof.json`）。
 - **Claude 系列输入框斜杠补全**。按 `slash_commands/claude.rs` 读取 Claude Code、GLM 和 MiMo 的流式初始化目录，保留可在对话执行的名称和别名。终端与控制类条目留给各自入口。发送时用本次流式初始化结果复核命令，团队指引通过系统提示文件发送，图片排在命令文本之前。维护命令需要单独发送。隔离 Windows 安装版验证 Claude 私有技能、Tab 零推理、显式发送一次，真实 CLI 在本地模型端点的同一个请求中保留技能、参数、原始 PNG 字节及团队指引（`dsh-claude-slash-desktop-XG698m/proof.json`）。
@@ -570,7 +571,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **项目终端**。对照 `src/main.ts` 与 `src/terminal-panel.ts::select`、`toggle`。项目看板可从根目录打开终端，首次进入时创建一个标签。收起时保留终端与选中标签。项目根目录、受管工作树和任务分属独立终端组。Windows 安装版实测根目录、无任务项目、隔离读取、切换项目后恢复输出和焦点（`dsh-board-project-terminal-BJvbKn/report.json`）。
 - **关闭活动终端**。对照 `src/terminal-panel.ts::requestClose` 与 `terminal.rs::activity`。关闭时验证本地终端进程身份，只查询进程名与父子关系。Windows ConPTY 在连接后才公布 shell PID，检查读取同一终端的实时 PID 并在查询后复核。Windows 安装版以空闲 CMD 和真实 PowerShell 子进程验证直接关闭、Escape、收起保留和确认后回收。项目终端的未知状态提示使用替身响应验证（`dsh-board-terminal-close-JaZ9ax/report.json`）。
 - **运行脚本和预览**。对照 `src/run-project.ts`、`src-tauri/src/run_script.rs` 和 `file_preview.rs`。项目工具栏和任务详情可运行当前检出的 `pandacode-run.sh`。有效脚本才显示入口，重复启动复用运行中的标签，退出后可重跑。静态文件预览和其相对资源使用独立本机来源，关闭运行标签后链接失效。Windows 安装版以真实 Git Bash 验证工作树执行、退出后重跑和项目标签复用。验收截获预览按钮的打开动作，再以独立 Chromium 加载生成的 HTML（`dsh-board-run-THvZXX/report.json`）。
-- 本轮全量测试 1742 项，1739 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 191 个文件。
+- **原生团队跳过回合后检查**。按 PandaCode `src/turn-checks.ts::afterRun` 的团队判定，插件借用已安装 DSH 的 `agentTeams.listMembers(agent)`。普通会话照常检查。宿主名单出现队友时，检查在启动前跳过，已完成的结果也不会追加或派发自动修复。Windows 隔离验收加载安装包的 AgentLoop 和 Agent Teams，使用内存模型创建实际队友。普通会话在修复前后均运行一次检查，原生领队仅在修复前额外运行一次（`dsh-real-team-check-proof-{ggexpC,5x7nje}/proof.json`）。
+- 本轮全量测试 1743 项，1740 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 191 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。

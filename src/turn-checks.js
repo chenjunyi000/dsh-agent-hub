@@ -61,6 +61,8 @@ export function createTurnChecks({ ctx, store, run = runProjectCheck, wait = del
     if (!state.defaults?.checkAfterEachRound || agent.session?.header?.origin === 'subagent') return null;
     const provider = agent.session.requestHeader?.()?.config?.provider ?? agent.options?.provider;
     if (provider?.startsWith(ENGINE_PROVIDER_PREFIX) && teamOf(state)) return null;
+    const members = service(agent, 'agentTeams')?.listMembers?.(agent);
+    if (Array.isArray(members) && members.some(member => member.role === 'teammate')) return null;
     if (provider === `${ENGINE_PROVIDER_PREFIX}codex` && store.getSection?.('codexSettings')?.[agent.id]?.plan === true) return null;
     const policy = service(agent, 'sandboxPolicy')?.resolve?.({ session: agent.session });
     return ['workspace-write', 'danger-full-access'].includes(policy?.mode) ? policy : null;
