@@ -1606,6 +1606,42 @@ test('skill inventory reads only an authorized session from a loopback request',
   assert.deepEqual(calls, ['mine', 'theirs']);
 });
 
+test('resource usage aggregates owned files and serves only a local read', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { readResourceUsage } = await import('../src/resource-usage.js');
+  const stateFile = path.join(dir, 'state.json');
+  fs.writeFileSync(stateFile, '{}');
+  fs.writeFileSync(path.join(dir, 'visual-progress.sqlite'), 'fixture');
+  fs.writeFileSync(path.join(dir, 'visual-progress.sqlite-wal'), '12345');
+  fs.writeFileSync(path.join(dir, 'secrets.json'), 'excluded');
+  let reads = 0;
+  const handler = createRouteHandler({ store, detector, runner, resourceUsage() {
+    reads++;
+    return readResourceUsage({ stateFile, stateDir: dir,
+      agents: { list: () => [{ status: 'idle' }, { status: 'running' }] },
+      workers: { activeCount: () => 0 }, boardTerminal: { openCount: () => 2 },
+    });
+  } });
+  async function request(headers = {}, remoteAddress = '127.0.0.1') {
+    let status;
+    let body;
+    await serveHttp({ url: ROUTE_PREFIX + '/resource-usage', method: 'GET',
+      socket: { remoteAddress }, headers: { host: '127.0.0.1:3000', ...headers } },
+    { writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); } }, handler);
+    return { status, body };
+  }
+  const { status, body } = await request({ origin: 'http://127.0.0.1:3000' });
+  assert.equal(status, 200);
+  const { sampledAt, backendMemoryBytes, ...counts } = body.snapshot;
+  assert.ok(sampledAt > 0 && backendMemoryBytes > 0);
+  assert.deepEqual(counts, { activeSessions: 1, activeWorkers: 0, boardTerminals: 2, pluginStorageBytes: 14 });
+  assert.equal((await request({ origin: 'https://example.invalid' })).status, 403);
+  assert.equal((await request({ 'x-forwarded-for': '192.0.2.1' })).status, 403);
+  assert.equal((await request({}, '192.0.2.1')).status, 403);
+  assert.equal(reads, 1);
+});
+
 test('design review anchors comment writes to the authorized session checkout', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

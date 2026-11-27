@@ -282,6 +282,9 @@ export function createBoardTerminal({ subprocess } = {}) {
       return [...records.values()].filter(record => record.ownerKey === key && record.handle && !record.closing)
         .map(replaySnapshot);
     },
+    openCount() {
+      return [...records.values()].filter(record => record.handle && !record.closing && current(record)).length;
+    },
     read(owner, id, after) {
       if (!Number.isSafeInteger(after) || after < 0) throw invalid('终端输出位置无效。');
       const record = recordFor(owner, id);

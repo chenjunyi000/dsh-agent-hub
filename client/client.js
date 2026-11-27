@@ -44,6 +44,23 @@ body[data-ds-dark-theme] .ah-root{--ah-faint:color-mix(in srgb,var(--ah-text) 55
 .ah-root input,.ah-root select,.ah-root textarea{font:inherit;color:inherit}
 .ah-root :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px;border-radius:7px}
 .ah-settings{width:min(720px,calc(100% - 48px));margin:0 auto;padding:36px 0 64px}
+.ah-resources{padding:22px;border:1px solid var(--ah-line-2);border-radius:20px;background:radial-gradient(ellipse at 0 0,var(--ah-accent-soft),transparent 64%),var(--ah-glass);backdrop-filter:blur(24px) saturate(140%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .2),var(--ah-shadow-card)}
+.ah-resources-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px}
+.ah-resources-head h3{margin:0;font-size:17px}
+.ah-resources-head .ah-btn{gap:6px}
+.ah-resources-memory{display:grid;grid-template-columns:32px minmax(0,1fr);gap:12px;align-items:start;margin:20px 0 0;padding:15px 0 18px;border-block:1px solid var(--ah-line)}
+.ah-resources-memory>svg{width:28px;height:28px;color:var(--ah-accent)}
+.ah-resources-memory dl,.ah-resources-details,.ah-resources dd{margin:0}
+.ah-resources dt{font-size:13px;color:var(--ah-muted)}
+.ah-resources dd{font-size:19px;font-weight:650;font-variant-numeric:tabular-nums}
+.ah-resources-memory dd{font-size:32px;line-height:1.18;letter-spacing:-.025em}
+.ah-resources-memory p{margin:5px 0 0;font-size:12px;color:var(--ah-muted)}
+.ah-resources-details{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,128px),1fr));gap:14px 20px;padding:16px 0 0}
+.ah-resources-details dt{display:flex;align-items:center;gap:6px}
+.ah-resources-details dt>svg{flex:none;width:14px;height:14px;color:var(--ah-accent)}
+.ah-resources-details dd{margin-top:4px}
+.ah-resources-status{margin:16px 0 0;min-height:1.5em;font-size:12px;color:var(--ah-muted)}
+@media(prefers-reduced-transparency:reduce){.ah-resources{background:var(--ah-glass-solid);backdrop-filter:none;box-shadow:none}}
 .ah-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;min-height:28px;margin:0 0 18px}
 .ah-head h2{margin:0;font-size:19px;line-height:1.3;font-weight:600;letter-spacing:-.015em}
 .ah-head p{margin:4px 0 0;color:var(--ah-muted);font-size:13px}
@@ -4564,7 +4581,76 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       { id: 'providers', label: '提供方' },
       { id: 'teams', label: '智能体团队' },
       { id: 'routing', label: '模型路由' },
+      { id: 'resources', label: '资源用量' },
     ];
+
+    const resourceMemoryGlyph = icon(h('path', {
+      d: 'M4 4h8v8H4zM6.5 6.5h3v3h-3zM6 2v2m4-2v2M2 6h2m-2 4h2m8-4h2m-2 4h2m-8 2v2m4-2v2',
+    }));
+    const resourceStorageGlyph = icon(h('path', { d: 'M3 4.5v7c0 1.1 2.2 2 5 2s5-.9 5-2v-7m0 0c0 1.1-2.2 2-5 2s-5-.9-5-2 2.2-2 5-2 5 .9 5 2zm0 3.5c0 1.1-2.2 2-5 2s-5-.9-5-2' }));
+    const resourceDetails = [
+      ['activeSessions', '运行中会话', icons.workflow],
+      ['activeWorkers', '活动工作智能体', icons.team],
+      ['boardTerminals', '看板终端', icons.terminal],
+      ['pluginStorageBytes', '插件本地存储', resourceStorageGlyph],
+    ];
+
+    function resourceValue(value, bytes = false) {
+      if (!Number.isSafeInteger(value) || value < 0) return '—';
+      if (!bytes) return value.toLocaleString('zh-CN');
+      if (value < 1024) return `${value} B`;
+      if (value < 1048576) return `${(value / 1024).toFixed(1)} KiB`;
+      return `${(value / 1048576).toFixed(1)} MiB`;
+    }
+
+    function ResourceUsageTab() {
+      const [snapshot, setSnapshot] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState('');
+      const pending = useRef(null);
+
+      async function refresh() {
+        if (pending.current) return;
+        const request = new AbortController();
+        pending.current = request;
+        setLoading(true);
+        setError('');
+        try {
+          const answer = await api('/resource-usage', { signal: request.signal });
+          if (!request.signal.aborted) setSnapshot(answer.snapshot);
+        } catch (failure) {
+          if (!request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (pending.current === request) {
+            pending.current = null;
+            setLoading(false);
+          }
+        }
+      }
+
+      useEffect(() => {
+        void refresh();
+        return () => {
+          pending.current?.abort();
+          pending.current = null;
+        };
+      }, []);
+
+      const sampled = Number.isFinite(snapshot?.sampledAt) ? new Date(snapshot.sampledAt) : null;
+      return h('section', { className: 'ah-resources', 'aria-label': '资源快照', 'aria-busy': loading },
+        h('header', { className: 'ah-resources-head' }, h('h3', null, '资源快照'),
+          h('button', { type: 'button', className: 'ah-btn', disabled: loading, onClick: () => void refresh() },
+            icons.refresh, '刷新用量')),
+        h('div', { className: 'ah-resources-memory' }, resourceMemoryGlyph, h('div', null,
+          h('dl', null, h('dt', null, 'DSH 后端内存'), h('dd', null, resourceValue(snapshot?.backendMemoryBytes, true))),
+          h('p', null, '采集 DSH 服务进程的常驻内存。'))),
+        h('dl', { className: 'ah-resources-details' }, resourceDetails.map(([key, label, glyph]) =>
+          h('div', { key }, h('dt', null, glyph, label), h('dd', null, resourceValue(snapshot?.[key], key === 'pluginStorageBytes'))))),
+        h('p', { className: 'ah-resources-status', role: 'status' }, loading ? '正在读取资源用量…' : sampled && !error
+          ? h(React.Fragment, null, '采集于 ', h('time', { dateTime: sampled.toISOString() }, sampled.toLocaleTimeString('zh-CN', { hour12: false })))
+          : null),
+        errorBox(error));
+    }
 
     function SettingsPage() {
       const overview = useOverview();
@@ -4582,7 +4668,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           ? h(ProvidersTab, { overview })
           : tab === 'teams'
             ? h(TeamsTab, { overview })
-            : h(RoutingTab, { overview });
+            : tab === 'routing'
+              ? h(RoutingTab, { overview })
+              : h(ResourceUsageTab);
 
       return h('div', { className: 'ah-root ah-settings' },
         h('header', { className: 'ah-head' },

@@ -49,6 +49,7 @@ import { searchProjectContent } from './project-content-search.js';
 import { scanSkillInventory } from './skill-inventory.js';
 import { createDesignReview } from './design-review.js';
 import { listLocalServices } from './local-services.js';
+import { readResourceUsage } from './resource-usage.js';
 import { createMoodboardAttachments } from './moodboard-attachments.js';
 import { moodboardToolNames } from './moodboard-tools.js';
 import { createChangeReview } from './change-review.js';
@@ -637,6 +638,9 @@ export function apply(ctx, _config = {}, overrides = {}) {
   ctx.inject(['webServer'], (webCtx) => {
     const handler = createRouteHandler({
       store, accountQuota, moodboards, boardSession, boardAttachments, visualProgress, progressSession: readLocalSession,
+      resourceUsage: () => readResourceUsage({
+        stateFile: store.file || stateFile, stateDir, agents: ctx.get('agents'), workers, boardTerminal,
+      }),
       async localServices(id, signal) {
         if (!await readLocalSession(id, signal)) return null;
         return (overrides.listLocalServices ?? listLocalServices)({ signal });

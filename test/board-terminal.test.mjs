@@ -151,6 +151,7 @@ test('project terminals isolate registered projects, managed worktrees and task 
   const project = { projectPath: parent };
   const managed = { ...project, worktreeId: 'tree' };
   const task = { taskId: 'task' };
+  assert.equal(boardTerminal.openCount(), 0);
   assert.equal((await route('POST', '', { projectPath: '.', ...size })).status, 400);
   assert.equal((await route('POST', '', { projectPath: checkout, ...size })).status, 404);
   assert.equal((await route('POST', '', { projectPath: otherProject, worktreeId: 'tree', ...size })).status, 404);
@@ -163,6 +164,7 @@ test('project terminals isolate registered projects, managed worktrees and task 
   assert.equal(rootResult.status, 200);
   assert.equal(managedResult.status, 200);
   assert.equal(taskResult.status, 200);
+  assert.equal(boardTerminal.openCount(), 3);
   const rootTerminal = rootResult.body.terminal;
   const worktreeTerminal = managedResult.body.terminal;
   const taskTerminal = taskResult.body.terminal;
@@ -190,6 +192,7 @@ test('project terminals isolate registered projects, managed worktrees and task 
   assert.deepEqual(ptys[1].operations, [['input', 'allowed']]);
 
   tree.status = 'deleted';
+  assert.equal(boardTerminal.openCount(), 1);
   assert.equal((await route('GET', '', managed)).status, 404);
   assert.equal(specs[1].signal.aborted, true);
   assert.equal(specs[0].signal.aborted, false);
@@ -197,6 +200,7 @@ test('project terminals isolate registered projects, managed worktrees and task 
   assert.equal((await route('GET', '', project)).status, 404);
   assert.equal(specs[0].signal.aborted, true);
   await boardTerminal.dispose();
+  assert.equal(boardTerminal.openCount(), 0);
   assert.deepEqual(ptys[1].operations, [['input', 'allowed'], ['terminate']]);
   assert.deepEqual(ptys[0].operations, [['terminate']]);
 });

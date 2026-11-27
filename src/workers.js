@@ -847,6 +847,7 @@ export function createWorkers({
     start,
     followup,
     cancel,
+    activeCount: () => active.size,
     steer(id, message) {
       const worker = store.getWorker(id);
       return worker?.status === 'running' && Boolean(worker.runId) && runner.steer?.(worker.runId, message) === true;

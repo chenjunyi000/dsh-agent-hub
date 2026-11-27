@@ -32,6 +32,7 @@ const LOCAL_SURFACES = new Map([
   ['/design-review', '设计批注'],
   ['/design-review/comment', '设计批注'],
   ['/local-services', '本地服务'],
+  ['/resource-usage', '资源用量'],
 ]);
 
 function routePath(value) {
@@ -202,6 +203,7 @@ export function createRouteHandler({
   designReview,
   designReviewRoot,
   localServices,
+  resourceUsage,
   githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -632,6 +634,15 @@ export function createRouteHandler({
           if (error?.code === 'AGENT_HUB_DESIGN_NOT_FOUND') return fail(404, 'NOT_FOUND', messageOf(error));
           if (error?.code === 'AGENT_HUB_INVALID_DESIGN') return fail(400, 'INVALID_BODY', messageOf(error));
           return fail(500, 'INTERNAL', '无法读取或保存项目设计批注。');
+        }
+      }
+      if (pathname === '/resource-usage') {
+        if (method !== 'GET') return methodNotAllowed(method);
+        if (!resourceUsage) return missing('resource usage', false);
+        try {
+          return result(200, { ok: true, snapshot: await resourceUsage() });
+        } catch {
+          return fail(503, 'RESOURCE_USAGE_UNAVAILABLE', '暂时无法读取资源用量，请刷新重试。');
         }
       }
       if (pathname === '/local-services') {
@@ -2428,7 +2439,7 @@ export async function serveHttp(req, res, handler) {
     const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host ?? '');
     const forwarded = req.headers.forwarded !== undefined || req.headers['x-forwarded-for'] !== undefined
       || req.headers['x-forwarded-host'] !== undefined;
-    const remoteServiceRequest = localSurface === '/local-services'
+    const remoteServiceRequest = (localSurface === '/local-services' || localSurface === '/resource-usage')
       && (forwarded || (origin !== undefined && origin !== `http://${host}` && origin !== `https://${host}`));
     if (!loopback || !localHost || origin === 'null' || origin?.startsWith('file:') || isCrossSite({ origin, host })
       || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']) || remoteServiceRequest) {
