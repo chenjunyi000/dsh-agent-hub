@@ -85,6 +85,21 @@ test('start runs a turn, keeps the native session and followup resumes it', asyn
   assert.equal(persisted.status, 'idle');
 });
 
+test('a worker sends the same native reasoning ID on the initial and resumed turns', async (t) => {
+  const detector = { get: id => id === 'opencode' ? { installed: true, path: 'opencode' } : null };
+  const { dir, workers, calls, store } = fixture({ detector });
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  const worker = await workers.start({ agent: 'opencode', effort: 'Vendor_Turbo', prompt: 'Start' });
+  assert.equal(worker.effort, 'Vendor_Turbo');
+
+  const recovered = createStore({ file: store.file });
+  assert.equal(recovered.getWorker(worker.id).effort, 'Vendor_Turbo');
+  await workers.followup({ id: worker.id, prompt: 'Continue' });
+  assert.deepEqual(calls.map(call => [call.effort, call.resumeSessionId]), [
+    ['Vendor_Turbo', null], ['Vendor_Turbo', 'native-session-1'],
+  ]);
+});
+
 test('a restarted worker stays interrupted until a native followup completes', async (t) => {
   const { dir, store, workers, runner, detector, calls } = fixture();
   t.after(() => fs.rmSync(dir, { force: true, recursive: true }));

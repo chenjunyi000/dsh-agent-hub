@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { getAgent, CATALOG } from './catalog.js';
-import { normalizeEffort } from './adapters.js';
+import { normalizeConfiguredEffort } from './adapters.js';
 import { DEFAULT_PROVIDERS, normalizeProviders, resolveProviderId } from './providers.js';
 import {
   ROUTING_DEFAULTS,
@@ -154,6 +154,11 @@ function text(value, label, max) {
   return trimmed;
 }
 
+function architectEffort(agent, value) {
+  const hint = text(value, 'architect effort', agent ? 64 : 40);
+  return agent ? normalizeConfiguredEffort(agent, value) : hint || null;
+}
+
 function model(value) {
   const result = text(value, 'model', 200);
   return result.length === 0 ? DEFAULT_MODEL : result;
@@ -191,8 +196,7 @@ export function normalizeDefaults(input = {}, providers = null) {
     // unknown id from an older state file) clears the choice instead of failing.
     providerId: resolveProviderId(rows, agent.id, input.providerId ?? base.providerId),
     model: model(input.model ?? base.model),
-    // Reasoning effort: one of `EFFORT_LEVELS` or null (let the CLI decide).
-    effort: normalizeEffort(input.effort ?? base.effort),
+    effort: normalizeConfiguredEffort(agent.id, input.effort ?? base.effort),
     autoCheckUpdates: bool(input.autoCheckUpdates, base.autoCheckUpdates),
     checkAfterEachRound: bool(input.checkAfterEachRound, base.checkAfterEachRound),
     classicTeamSetup: bool(input.classicTeamSetup, base.classicTeamSetup),
@@ -218,7 +222,7 @@ export function normalizeWorker(input, index, taken, providers = null) {
     // `provider` is the agent id; `providerId` is the settings row (GLM/MiMo …).
     providerId: resolveProviderId({ providers: providerRowsOr(providers) }, provider.id, input.providerId),
     model: model(input.model),
-    effort: normalizeEffort(input.effort),
+    effort: normalizeConfiguredEffort(provider.id, input.effort),
     enabled: bool(input.enabled, true),
   };
 }
@@ -250,7 +254,7 @@ export function normalizeProfile(input, now = Date.now(), providers = null) {
       agent: agent.id,
       providerId: resolveProviderId(rows, agent.id, architectInput.providerId),
       model: model(architectInput.model),
-      effort: text(architectInput.effort, 'architect effort', 40) || null,
+      effort: architectEffort(agent.id, architectInput.effort),
     };
   } else {
     // Session mode runs inside the host, so the agent is only metadata: keep a
@@ -262,7 +266,7 @@ export function normalizeProfile(input, now = Date.now(), providers = null) {
       // Without a known agent the row only has to exist, never belong to it.
       providerId: resolveProviderId(rows, known ? known.id : null, architectInput.providerId),
       model: text(architectInput.model, 'architect model', 200) || null,
-      effort: text(architectInput.effort, 'architect effort', 40) || null,
+      effort: architectEffort(known?.id, architectInput.effort),
     };
   }
   const workersInput = Array.isArray(input.workers) ? input.workers : [];
@@ -489,7 +493,7 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
     name: typeof input.name === 'string' ? input.name.slice(0, 80) : 'Worker',
     agent: typeof input.agent === 'string' ? input.agent.slice(0, 40) : '',
     model: typeof input.model === 'string' ? input.model.slice(0, 200) : 'default',
-    effort: normalizeEffort(input.effort),
+    effort: normalizeConfiguredEffort(input.agent, input.effort),
     providerId: typeof input.providerId === 'string' ? input.providerId.slice(0, 80) : null,
     accountId: typeof input.accountId === 'string' ? input.accountId.slice(0, 80) : null,
     ...(input.connectionManaged === true ? { connectionManaged: true } : {}),
@@ -560,7 +564,7 @@ function normalizeArchitectRuns(input, now = Date.now()) {
       // What led the run and why it stopped: the panel offers 继续 for a paused
       // or silent run, and names the CLI, model and effort that ran.
       agent: typeof run.agent === 'string' ? run.agent.slice(0, 80) : null,
-      effort: typeof run.effort === 'string' ? run.effort.slice(0, 40) : null,
+      effort: typeof run.effort === 'string' ? run.effort.slice(0, 64) : null,
       providerId: typeof run.providerId === 'string' ? run.providerId.slice(0, 80) : null,
       paused: run.paused === true,
       pauseReason: typeof run.pauseReason === 'string' ? run.pauseReason.slice(0, 500) : null,

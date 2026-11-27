@@ -159,6 +159,31 @@ test('saveProfiles normalizes, activates and survives a reload', () => {
   assert.throws(() => store.saveProfiles([], 'x'), /at least one/);
 });
 
+test('profiles, defaults and architect history retain their native reasoning IDs', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 100 });
+  const leadEffort = 'Vendor_Turbo_' + 'A'.repeat(51);
+  store.saveProfiles([{
+    ...sampleProfile(),
+    architect: { mode: 'cli', agent: 'opencode', model: 'vendor/lead', effort: leadEffort },
+    workers: [
+      { provider: 'codex', model: 'default', effort: 'Custom_Max' },
+      { provider: 'pi', model: 'default', effort: 'off' },
+    ],
+  }], 'default');
+  store.setDefaults({ agent: 'opencode', effort: 'Vendor_Standard' });
+  store.recordArchitectRun({ goal: 'Preserve the previous selection', agent: 'opencode', effort: leadEffort, ok: true });
+
+  const loaded = createStore({ file, now: () => 200 });
+  assert.equal(loaded.get().defaults.effort, 'Vendor_Standard');
+  assert.equal(loaded.activeProfile().architect.effort, leadEffort);
+  assert.deepEqual(loaded.activeProfile().workers.map(worker => worker.effort), ['Custom_Max', 'off']);
+  assert.equal(loaded.get().architectRuns.at(-1).effort, leadEffort);
+  assert.equal(normalizeProfile({
+    architect: { mode: 'cli', agent: 'opencode', effort: ' Vendor_Turbo ' },
+  }).architect.effort, null);
+});
+
 test('normalizeProfile rejects unknown or detect-only workers and caps fields', () => {
   const base = sampleProfile();
   assert.throws(() => normalizeProfile({ ...base, workers: [{ provider: 'not-real' }] }), /unknown agent/);
@@ -182,7 +207,7 @@ test('profile workers carry an optional normalized effort', () => {
     ...base,
     workers: [
       { provider: 'claude', model: 'default', effort: '  XHIGH ' },
-      { provider: 'codex', model: 'gpt-5.4', effort: 'turbo' },
+      { provider: 'codex', model: 'gpt-5.4', effort: 'turbo!' },
     ],
   }, 500);
   assert.equal(normalized.workers[0].effort, 'xhigh');

@@ -244,6 +244,16 @@ test('spawn resolves the harness behind a GLM/MiMo row and the saved default', (
   assert.equal(sub.spawn('worker-1', { name: 'Bad row', providerId: 'kimi' }).providerId, null);
 });
 
+test('subagent reasoning IDs remain exact after reloading the roster', () => {
+  const store = makeStore();
+  const sub = createSubagents({ store });
+  const row = sub.spawn('worker-1', { name: 'Native', agent: 'opencode', effort: 'Vendor_Turbo' });
+  assert.equal(row.effort, 'Vendor_Turbo');
+  const padded = sub.spawn('worker-1', { name: 'Invalid', agent: 'opencode', effort: ' Vendor_Turbo ' });
+  assert.equal(padded.effort, null);
+  assert.deepEqual(createSubagents({ store }).roster('worker-1').map(worker => worker.effort), ['Vendor_Turbo', null]);
+});
+
 test('spawn validates the spec: name, agent, harness, deps, depth and caps', () => {
   const sub = createSubagents({ store: makeStore(), now: makeClock().now });
 

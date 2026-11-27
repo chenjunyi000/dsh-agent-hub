@@ -40,7 +40,7 @@ import path from 'node:path';
 import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file-tools.js';
 import { randomUUID } from 'node:crypto';
 import { getAgent } from './catalog.js';
-import { adapterSupports, normalizeEffort, supportsResume } from './adapters.js';
+import { adapterSupports, normalizeConfiguredEffort, supportsResume } from './adapters.js';
 import { APPROVAL_MODES, permissionSupported } from './approvals.js';
 import { providerEnv, resolveProviderId } from './providers.js';
 import { namedTeamOf, ownModelOf, staffNamedTeam } from './store.js';
@@ -512,7 +512,7 @@ export function createWorkers({
         prompt: recovering || worker.failoverPending ? contextRecoveryPrompt(history, task) : task,
         model: worker.model,
         // The stored reasoning effort is reused on every turn; unknown -> null.
-        effort: normalizeEffort(worker.effort),
+        effort: normalizeConfiguredEffort(entry.id, worker.effort),
         cwd: worker.cwd,
         timeoutMs,
         signal,
@@ -732,7 +732,7 @@ export function createWorkers({
       name: typeof name === 'string' && name.trim().length > 0 ? name.trim() : (pick ? pick.name : `${entry.name} worker`),
       agent: entry.id,
       model: pick ? pick.model : modelFor(state, entry, model),
-      effort: pick ? pick.effort : normalizeEffort(effort),
+      effort: normalizeConfiguredEffort(entry.id, pick ? pick.effort : effort),
       // The Settings → Providers row (GLM/MiMo …); null means the agent's own
       // row and an unknown/mismatched id is nulled, never an error.
       providerId: chosenProviderId,

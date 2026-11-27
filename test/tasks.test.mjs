@@ -160,6 +160,15 @@ test('effort is optional, validated and persisted on create and update', () => {
   assert.equal(tasks.get(raised.id).effort, null, 'a rejected update writes nothing');
 });
 
+test('a board task retains its exact effort and clears an incompatible effort when changing CLI', () => {
+  const { tasks } = fixture();
+  const task = tasks.create({ title: 'Native effort', agent: 'opencode', effort: 'Vendor_Turbo' });
+  assert.equal(tasks.get(task.id).effort, 'Vendor_Turbo');
+  assert.equal(tasks.update(task.id, { title: 'Renamed' }).effort, 'Vendor_Turbo');
+  assert.equal(tasks.update(task.id, { agent: 'claude' }).effort, null);
+  assert.equal(tasks.update(task.id, { agent: 'pi', effort: 'off' }).effort, 'off');
+});
+
 test('create applies store defaults and persists the board', () => {
   const { store, tasks } = fixture();
   assert.equal(store.getSection('tasks'), undefined);

@@ -27,7 +27,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CATALOG, capabilitiesOf, getAgent } from './catalog.js';
-import { adapterSupports, capable, normalizeEffort } from './adapters.js';
+import { adapterSupports, capable, normalizeConfiguredEffort } from './adapters.js';
 import { providerEnv, resolveProviderId, selectProvider } from './providers.js';
 import { normalizeHarnessSettings } from './harness-settings.js';
 import { contextRecoveryPrompt } from './context-recovery.js';
@@ -510,7 +510,7 @@ export function createArchitect({
     const stalledLimit = countOf(maxStalledWakes, ARCHITECT_MAX_STALLED_WAKES, 1);
     const silenceBudget = countOf(silenceMs, ARCHITECT_SILENCE_MS, 0);
     const retries = countOf(maxRetries, ARCHITECT_MAX_RETRIES, 0);
-    const level = normalizeEffort(previousRun ? previousRun.effort : effort ?? fromLead?.effort);
+    const level = normalizeConfiguredEffort(entry.id, previousRun ? previousRun.effort : effort ?? fromLead?.effort);
     const executableAgent = entry.aliasOf ?? entry.id;
     const configured = executableOverride?.(executableAgent);
     let detection = detector.get(executableAgent);

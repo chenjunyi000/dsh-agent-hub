@@ -43,10 +43,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { StringDecoder } from 'node:string_decoder';
 import { CATALOG, getAgent } from './catalog.js';
 import { mapLimit, launchEnv, launchFailure, resolveCommandPath, toSpawnTarget } from './detect.js';
 import { widenPath } from './launch.js';
 import { ACP_LAUNCH, acpDiscoveryEnvironment } from './acp-harnesses.js';
+import { normalizeHarnessEffort } from './adapters.js';
 import { MUSE_CLIENT_INFO, museCommandId } from './muse-driver.js';
 import { codexFastTier, readGoalState } from './codex-appserver-driver.js';
 
@@ -80,8 +82,13 @@ const ACP_TIMEOUT_MS = 60_000; // `acp.rs::DISCOVERY_STARTUP`
 const LARGE_CATALOG_BYTES = 16 * 1024 * 1024;
 /** omp reassembles protocol-v2 responses up to this size. */
 const MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
-/** Choices one ACP `select` option may advertise (PandaCode: 10 000). */
+/** `providers.rs::MAX_FRAME` and `MODEL_CATALOG_LIMIT` also bound discovery. */
+const MAX_ACP_FRAME_BYTES = 64 * 1024 * 1024;
+const MAX_ACP_CHOICES = 10_000;
 const MAX_ACP_OPTIONS = 64;
+const ACP_CATALOG_FORMAT = 1;
+// DeepSeek shares a single effort option across all models.
+const MAX_ACP_EFFORTS = 64;
 /** CLI probes `discoverAll` may run at once. */
 const DISCOVERY_CONCURRENCY = 3;
 
@@ -238,6 +245,28 @@ function opencodeEfforts(values) {
   return ids.map(id => ({ id, name: id, description: null }));
 }
 
+function hasAcpEfforts(source) {
+  return source === 'grok' || Object.hasOwn(ACP_AGENTS, source);
+}
+
+function acpEfforts(source, entries, limit = MAX_ACP_EFFORTS) {
+  const rows = [];
+  const seen = new Set();
+  for (const entry of entries) {
+    const raw = typeof entry === 'string' ? entry : typeof entry?.id === 'string' ? entry.id : entry?.value;
+    const id = normalizeHarnessEffort(source, raw);
+    if (id === null || seen.has(id)) continue;
+    seen.add(id);
+    rows.push({
+      id,
+      name: modelText(entry?.label ?? entry?.name, id, 80),
+      description: modelText(entry?.description, '', 500) || null,
+    });
+    if (rows.length >= limit) break;
+  }
+  return rows;
+}
+
 /** The row every catalog starts with, identical to PandaCode's default_choice. */
 function defaultChoice(source) {
   return {
@@ -254,10 +283,14 @@ function defaultChoice(source) {
 function normalizeModelRow(model, source) {
   const id = validModelId(model?.id);
   if (id.length === 0) return null;
-  const effortValues = Array.isArray(model?.reasoningEfforts) ? model.reasoningEfforts.map(item => item?.id ?? item) : [];
-  const efforts = (model?.source ?? source) === OPENCODE_SOURCE
+  const modelSource = model?.source ?? source;
+  const nativeEfforts = Array.isArray(model?.reasoningEfforts) ? model.reasoningEfforts : [];
+  const effortValues = nativeEfforts.map(item => item?.id ?? item);
+  const efforts = modelSource === OPENCODE_SOURCE
     ? opencodeEfforts(effortValues)
-    : effortRows(effortValues, value => model?.reasoningEfforts?.find?.(item => item?.id === value)?.description);
+    : hasAcpEfforts(modelSource)
+      ? acpEfforts(modelSource, nativeEfforts)
+      : effortRows(effortValues, value => nativeEfforts.find(item => item?.id === value)?.description);
   const effortIds = new Set(efforts.map((item) => item.id));
   const defaultEffort = typeof model?.defaultReasoningEffort === 'string'
     && effortIds.has(model.defaultReasoningEffort)
@@ -383,6 +416,7 @@ async function runCliExchange(spawnProcess, command, args, {
   start,
   onFrame,
   maxBytes = MAX_LIVE_BYTES,
+  maxFrame = MAX_LIVE_FRAME,
   spawnOptions,
 }) {
   let child;
@@ -397,6 +431,7 @@ async function runCliExchange(spawnProcess, command, args, {
     let settled = false;
     let total = 0;
     let buffer = '';
+    const decoder = new StringDecoder('utf8');
     /** Set when the exchange is over and only the process is given a moment to leave. */
     let lingering = null;
     const finish = (result) => {
@@ -446,14 +481,14 @@ async function runCliExchange(spawnProcess, command, args, {
         finish({ error: `${label} returned too much data` });
         return;
       }
-      buffer += String(chunk);
+      buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk);
       for (;;) {
         const index = buffer.indexOf('\n');
         if (index < 0) break;
         const line = buffer.slice(0, index);
         buffer = buffer.slice(index + 1);
         if (line.trim().length === 0) continue;
-        if (line.length > MAX_LIVE_FRAME) {
+        if (line.length > maxFrame) {
           finish({ error: `${label} returned an oversized frame` });
           return;
         }
@@ -477,7 +512,7 @@ async function runCliExchange(spawnProcess, command, args, {
           return;
         }
       }
-      if (buffer.length > MAX_LIVE_FRAME) finish({ error: `${label} returned an oversized frame` });
+      if (buffer.length > maxFrame) finish({ error: `${label} returned an oversized frame` });
     });
 
     try {
@@ -756,16 +791,14 @@ function parseZcodeModels(result) {
 function parseGrokModels(state) {
   const models = [defaultChoice('grok')];
   const entries = Array.isArray(state?.availableModels) ? state.availableModels : [];
-  for (const entry of entries) {
-    if (models.length > MAX_AGENT_MODELS) break;
+  const knownEfforts = ['low', 'medium', 'high', 'xhigh'];
+  const rank = (id) => knownEfforts.includes(id) ? knownEfforts.indexOf(id) : knownEfforts.length;
+  for (const entry of entries.slice(0, MAX_ACP_CHOICES)) {
     const id = validModelId(entry?.modelId);
     if (id.length === 0) continue;
     const meta = entry?._meta && typeof entry._meta === 'object' ? entry._meta : {};
     const declared = Array.isArray(meta.reasoningEfforts) ? meta.reasoningEfforts.slice(0, 16) : [];
-    const efforts = effortRows(
-      declared.map((choice) => (typeof choice?.id === 'string' ? choice.id : choice?.value)),
-      (value) => declared.find((choice) => choice?.id === value || choice?.value === value)?.description,
-    );
+    const efforts = acpEfforts('grok', declared, 16).sort((a, b) => rank(a.id) - rank(b.id));
     const effortIds = new Set(efforts.map((row) => row.id));
     const chosen = declared.find((choice) => choice?.default === true);
     const preferred = [chosen?.id, chosen?.value, meta.reasoningEffort]
@@ -844,12 +877,12 @@ function acpChoices(option) {
     if (Array.isArray(entry?.options)) {
       for (const inner of entry.options) {
         flat.push(inner);
-        if (flat.length >= MAX_AGENT_MODELS) return flat;
+        if (flat.length >= MAX_ACP_CHOICES) return flat;
       }
     } else {
       flat.push(entry);
     }
-    if (flat.length >= MAX_AGENT_MODELS) return flat;
+    if (flat.length >= MAX_ACP_CHOICES) return flat;
   }
   return flat;
 }
@@ -884,7 +917,7 @@ function acpModelRows(metadata, source, provider, { defaultDescription, describe
       push(choice?.value, choice?.name, typeof describe === 'function' ? describe(choice) : choice?.description);
     }
   } else if (Array.isArray(metadata?.models?.availableModels)) {
-    for (const entry of metadata.models.availableModels.slice(0, MAX_AGENT_MODELS)) {
+    for (const entry of metadata.models.availableModels.slice(0, MAX_ACP_CHOICES)) {
       push(entry?.modelId, entry?.name, entry?.description);
     }
   }
@@ -893,11 +926,7 @@ function acpModelRows(metadata, source, provider, { defaultDescription, describe
     : metadata?.models?.currentModelId;
   const effortOption = acpOption(metadata, 'thought_level') ?? acpOption(metadata, 'effort');
   if (effortOption) {
-    const choices = acpChoices(effortOption);
-    const efforts = effortRows(
-      choices.map((choice) => choice?.value),
-      (value) => choices.find((choice) => choice?.value === value)?.description,
-    );
+    const efforts = acpEfforts(provider, acpChoices(effortOption));
     const effortIds = new Set(efforts.map((row) => row.id));
     const preferred = typeof effortOption.currentValue === 'string'
       && effortIds.has(effortOption.currentValue)
@@ -995,7 +1024,9 @@ export function createModelDiscovery(options = {}) {
           : origin && entry?.models?.some(row => row?.source === PI_SOURCE && row.id?.startsWith('anthropic/'));
         const legacyOpencode = entry?.opencodeCatalogFormat !== OPENCODE_CATALOG_FORMAT
           && Array.isArray(entry?.models) && entry.models.some(row => row?.source === OPENCODE_SOURCE);
-        if (stale || legacyOpencode) delete entries[id];
+        const legacyAcp = entry?.acpCatalogFormat !== ACP_CATALOG_FORMAT
+          && Array.isArray(entry?.models) && entry.models.some(row => hasAcpEfforts(row?.source));
+        if (stale || legacyOpencode || legacyAcp) delete entries[id];
       }
     }
     return section;
@@ -2089,6 +2120,9 @@ export function createModelDiscovery(options = {}) {
     return runCliExchange(start, command, args, {
       label,
       timeoutMs,
+      // The cumulative byte budget also bounds any individual ACP frame.
+      maxBytes: MAX_ACP_FRAME_BYTES,
+      maxFrame: MAX_ACP_FRAME_BYTES,
       spawnOptions,
       start: (handle) => {
         handle.write(jsonLine({
@@ -2188,7 +2222,7 @@ export function createModelDiscovery(options = {}) {
     const models = acpModelRows(metadata, id, id);
     if (id === 'cline') {
       // `cline --thinking` accepts its own palette for every model.
-      for (const model of models) model.reasoningEfforts = effortRows(CLINE_EFFORTS);
+      for (const model of models) model.reasoningEfforts = acpEfforts(id, CLINE_EFFORTS);
     }
     return models;
   }
@@ -2279,7 +2313,8 @@ export function createModelDiscovery(options = {}) {
     return runCliExchange(spawnProcess, command, args, {
       label: 'Devin model discovery',
       timeoutMs: ACP_TIMEOUT_MS,
-      maxBytes: LARGE_CATALOG_BYTES,
+      maxBytes: MAX_ACP_FRAME_BYTES,
+      maxFrame: MAX_ACP_FRAME_BYTES,
       spawnOptions,
       start: (handle) => {
         handle.write(jsonLine({
@@ -2383,7 +2418,7 @@ export function createModelDiscovery(options = {}) {
       const levels = effort === null ? [] : acpChoices(effort).slice(0, 16);
       const reasoningEfforts = effort === null
         ? []
-        : effortRows(levels.map((level) => level?.value), (value) => levels.find((level) => level?.value === value)?.description);
+        : acpEfforts('devin', levels, 16);
       const defaultReasoningEffort = typeof effort?.currentValue === 'string' && reasoningEfforts.some((row) => row.id === effort.currentValue)
         ? effort.currentValue
         : null;
@@ -2473,6 +2508,7 @@ export function createModelDiscovery(options = {}) {
         if (revision === agentRevisions.get(harness) && configured === pathOfProbe(harness)) {
           saveEntry('agents', harness, {
             ...okEntry(acpModelsFor(harness, exchange.session)),
+            acpCatalogFormat: ACP_CATALOG_FORMAT,
             ...(configured ? { launchPath: configured } : {}),
           });
         }
@@ -2525,8 +2561,8 @@ export function createModelDiscovery(options = {}) {
     if (key === 'pi' || key === 'omp') return probePi(key);
     if (key === 'muse') return probeMuse();
     if (key === 'zcode') return probeZcode();
-    if (key === 'grok') return probeGrok();
-    if (ACP_AGENTS[key]) return probeAcp(key);
+    if (key === 'grok') return { ...await probeGrok(), acpCatalogFormat: ACP_CATALOG_FORMAT };
+    if (ACP_AGENTS[key]) return { ...await probeAcp(key), acpCatalogFormat: ACP_CATALOG_FORMAT };
     return failEntry('no verified model source');
   }
 

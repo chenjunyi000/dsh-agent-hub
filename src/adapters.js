@@ -66,6 +66,29 @@ export function normalizeEffort(value) {
   return EFFORT_LEVELS.includes(level) ? level : null;
 }
 
+const NATIVE_EFFORT_HARNESSES = new Set([
+  'codex', 'kimi', 'opencode', 'antigravity', 'grok', 'deepseek',
+  'commandcode', 'cline', 'kilo', 'devin', 'zcode', 'hermes',
+]);
+const PI_EFFORT_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+const MUSE_EFFORT_LEVELS = ['none', 'minimal', ...EFFORT_LEVELS, 'ultra'];
+
+/** `providers.rs::validate_reasoning_effort`: a native ID can be case-sensitive. */
+export function normalizeHarnessEffort(harness, value) {
+  if (typeof value !== 'string') return null;
+  if (NATIVE_EFFORT_HARNESSES.has(harness)) return /^[A-Za-z0-9_-]{1,64}$/.test(value) ? value : null;
+  const levels = harness === 'pi' || harness === 'omp' ? PI_EFFORT_LEVELS
+    : harness === 'muse' ? MUSE_EFFORT_LEVELS : null;
+  if (!levels) return normalizeEffort(value);
+  const level = value.trim().toLowerCase();
+  return levels.includes(level) ? level : null;
+}
+
+/** Keep the historical spelling tolerance of persisted or manually entered settings. */
+export function normalizeConfiguredEffort(harness, value) {
+  return normalizeHarnessEffort(harness, value) ?? normalizeHarnessEffort(harness, normalizeEffort(value));
+}
+
 /** Native reasoning-effort argv. Codex takes a TOML `-c key=value` override. */
 const EFFORT_FLAGS = Object.freeze({
   claude: (level) => ['--effort', level],

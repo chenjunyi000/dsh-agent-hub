@@ -1574,6 +1574,41 @@ test('A protocol driver offers the levels its harness listed; the family plans o
   assert.equal((await plain.engine.adapter.resolveModel('agent-hub:codex', 'gpt')).reasoning.efforts.length, 1, "'minimal' has no flag in this plugin");
 });
 
+test('OpenCode keeps the selected native effort when switching models in a resumed session and in an auxiliary request', async () => {
+  const runs = [];
+  const driver = (options) => {
+    runs.push(options);
+    return {
+      state: { sessionId: 'native-open-code' },
+      events: (async function* () {
+        yield { type: 'session', id: 'native-open-code' };
+        yield { type: 'text', text: 'Done.' };
+        return { result: { ok: true } };
+      })(),
+      stdout: () => '',
+      cancel() {},
+    };
+  };
+  const { engine } = makeEngine({
+    installed: ['opencode'], drivers: { opencode: driver }, session: fakeSession(),
+    models: { list: () => ({ agents: { opencode: { ok: true, models: [
+      { id: 'vendor/second', reasoningEfforts: [{ id: 'boost' }, { id: 'Vendor_Turbo' }, { id: 'not valid' }] },
+    ] } } }) },
+  });
+  assert.deepEqual((await engine.adapter.resolveModel('agent-hub:opencode', 'vendor/second')).reasoning.efforts.map(({ id }) => id),
+    ['boost', 'Vendor_Turbo']);
+  const send = (messages, extra) => collect(engine.stream(request(messages, { provider: 'agent-hub:opencode', ...extra })));
+  const opening = user('u1', 'Open.');
+  assert.deepEqual(finishOf(await send([opening], { model: 'vendor/first', reasoningEffort: 'low' })), { kind: 'stop' });
+  assert.deepEqual(finishOf(await send([opening, user('u2', 'Continue.')], { model: 'vendor/second', reasoningEffort: 'Vendor_Turbo' })), { kind: 'stop' });
+  assert.deepEqual(finishOf(await send([opening], { model: 'vendor/second', reasoningEffort: 'boost', purpose: 'session-title' })), { kind: 'stop' });
+  assert.deepEqual(runs.map(({ model, effort, resumeSessionId }) => [model, effort, resumeSessionId]), [
+    ['vendor/first', 'low', null],
+    ['vendor/second', 'Vendor_Turbo', 'native-open-code'],
+    ['vendor/second', 'boost', undefined],
+  ]);
+});
+
 test('A request on another provider reaches the host adapter untouched', async () => {
   const { engine } = makeEngine();
   let passed = 0;

@@ -727,15 +727,13 @@ test('invalid actions, unknown ids and missing managers return JSON errors', asy
 
 /* ------------------------------------------------------- effort (P7) tests */
 
-const EXPECTED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-
 test('run, worker, task and architect tools expose the effort parameter', () => {
   const f = makeEffortFixture();
   const params = (name) => toolOf(f.registered, name).parameters;
   const check = (schema, label) => {
     assert.ok(schema, `${label} is missing effort`);
     assert.equal(schema.type, 'string', `${label} effort type`);
-    assert.deepEqual(schema.enum, EXPECTED_EFFORTS, `${label} effort enum`);
+    assert.equal(schema.enum, undefined, `${label} must accept provider-specific effort IDs`);
   };
 
   check(params('agent_hub_run').properties.effort, 'agent_hub_run');
@@ -778,6 +776,22 @@ test('agent_hub_run_parallel forwards per-task effort and the saved default', as
   }, exec());
   assert.equal(answer.ok, true);
   assert.deepEqual(f.runnerCalls.map((input) => input.effort), ['high', 'medium']);
+});
+
+test('tool assignments forward exact native reasoning IDs only to a compatible CLI', async () => {
+  const f = makeEffortFixture({ defaults: { agent: 'opencode', model: 'default', effort: 'Vendor_Turbo' } });
+  const native = await run(f, 'agent_hub_run', { prompt: 'work', effort: 'Vendor_Deep' }, exec());
+  assert.equal(native.ok, true);
+  assert.equal(f.runnerCalls[0].effort, 'Vendor_Deep');
+
+  const claude = await run(f, 'agent_hub_run', { prompt: 'work', agent: 'claude' }, exec());
+  assert.equal(claude.ok, true);
+  assert.equal(f.runnerCalls[1].effort, null);
+
+  await run(f, 'agent_hub_worker_start', { prompt: 'work', agent: 'opencode', effort: 'Vendor_Turbo' }, exec());
+  await run(f, 'agent_hub_architect_start', { goal: 'Plan work', agent: 'opencode', effort: 'Vendor_Deep' });
+  assert.equal(f.workerCalls.start[0].effort, 'Vendor_Turbo');
+  assert.equal(f.architectCalls[0].effort, 'Vendor_Deep');
 });
 
 test('agent_hub_worker_start and agent_hub_architect_start forward effort', async () => {

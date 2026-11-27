@@ -11,6 +11,7 @@ import { registerMoodboardTools } from './moodboard-tools.js';
 import { activeStep } from './engine.js';
 import { reportFiles, trackingTool } from './turn-file-tools.js';
 import { randomUUID } from 'node:crypto';
+import { normalizeConfiguredEffort, normalizeEffort } from './adapters.js';
 import { CATALOG, getAgent, publicAgent } from './catalog.js';
 import { providerEnv, providerRows, resolveProviderId } from './providers.js';
 import { repoLanguages, routeTask, routingByDefault, routingPool } from './router.js';
@@ -110,8 +111,7 @@ const TASK_TOOL_FIELDS = ['title', 'description', 'agent', 'model', 'providerId'
 /** Reasoning-effort parameter shared by the run/worker/task tools. */
 const EFFORT_PROPERTY = {
   type: 'string',
-  enum: [...TASK_EFFORTS],
-  description: 'Reasoning effort; omit (or null) to use the configured default, then the CLI default.',
+  description: 'Reasoning effort ID advertised by the selected CLI. Omit to use the configured or CLI default.',
 };
 
 /** Copy only the named fields that the caller actually sent. */
@@ -162,18 +162,13 @@ function accountFor(accounts, entry) {
 }
 
 /** Normalize a caller-supplied effort; `null`/omitted means "not set". */
-function effortOf(value) {
+function effortOf(harness, value) {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string') throw new Error('effort must be a string or null');
-  const effort = value.trim().toLowerCase();
-  if (effort.length === 0) return null;
-  if (!TASK_EFFORTS.includes(effort)) throw new Error(`effort must be one of ${TASK_EFFORTS.join(', ')}`);
+  if (value.trim().length === 0) return null;
+  const effort = normalizeConfiguredEffort(harness, value);
+  if (effort === null) throw new Error(`effort must be one of ${TASK_EFFORTS.join(', ')} or a valid native effort for the selected CLI`);
   return effort;
-}
-
-/** Explicit effort wins, then the saved default, then the CLI default. */
-function resolveEffort(task, state) {
-  return effortOf(task?.effort) ?? effortOf(state?.defaults?.effort) ?? null;
 }
 
 /** Tool args use `provider_id`; in-process callers may pass `providerId`. */
@@ -186,7 +181,8 @@ function providerIdOf(source) {
 /** The lead's own effort: the setup's architect names it, else the task default (`routing::staff`, the lead's `reasoning_effort`). */
 function leadEffortOf(state) {
   const lead = activeProfileOf(state)?.architect;
-  return typeof lead?.agent === 'string' && lead.agent.trim().length > 0 ? effortOf(lead.effort) : null;
+  return typeof lead?.agent === 'string' && lead.agent.trim().length > 0
+    ? normalizeConfiguredEffort(lead.agent, lead.effort) : null;
 }
 
 /** `routing.rs:242-248`: the rung a fresh assignment opens on. Cheap opens on the first rung that clears the minimum lower bound, Balanced on the first; Best and an escalation take the policy's pick. */
@@ -326,13 +322,13 @@ async function executeTask(task, deps, { staff = true, failed = [] } = {}) {
   let choice = null;
   let note = null;
   if (routed) {
-    choice = { ...routedChoice(route), effort: effortOf(task.effort) };
+    choice = routedChoice(route);
     providerId = providerId ?? choice.providerId;
     note = choice.note;
   } else if (autoAsked) {
     // `routing.rs:279-304`: "no rated model fits" or "routing is off" staffs the lead's own model, in a named team its own entry or the first usable one.
     const reason = route === null ? 'routing is off' : 'no rated model fits';
-    choice = { ...own, effort: effortOf(task.effort) ?? leadEffortOf(state) };
+    choice = { ...own, effort: leadEffortOf(state) };
     note = `not routed (${reason}), using ${own.model} · ${own.agent}`;
   }
 
@@ -343,14 +339,16 @@ async function executeTask(task, deps, { staff = true, failed = [] } = {}) {
    */
   const pick = named
     ? staffNamedTeam(named, routed
-      ? { agent: choice.agent, model: choice.model, effort: choice.effort, own, outside: 'Panda Router picked a model outside this team.' }
+      ? { agent: choice.agent, model: choice.model, effort: task.effort, own, outside: 'Panda Router picked a model outside this team.' }
       : { agent: requestedAgent, model: requestedModel, effort: task.effort, own, anyUsable: autoAsked })
     : null;
   if (pick && autoAsked && !routed) {
     note = `not routed (${route === null ? 'routing is off' : 'no rated model fits'}), using ${pick.name} · ${pick.provider}`;
   }
   const { entry, model } = resolveAgent(state, pick?.provider ?? choice?.agent ?? requestedAgent, pick?.model ?? choice?.model ?? requestedModel);
-  const effort = pick ? pick.effort : choice ? choice.effort : resolveEffort(task, state);
+  const defaultEffort = state.defaults.agent === entry.id ? state.defaults.effort : normalizeEffort(state.defaults.effort);
+  const effort = effortOf(entry.id, task.effort)
+    ?? normalizeConfiguredEffort(entry.id, pick ? pick.effort : choice ? choice.effort : defaultEffort);
   const timeoutMs = timeoutOf(task.timeout_seconds);
   const executableAgent = entry.aliasOf ?? entry.id;
   const entryDetection = detector.get(executableAgent);
@@ -1212,7 +1210,8 @@ export function registerTools(ctx, {
     output: textOutput,
     async execute(args = {}, exec) {
       return runWorkerTool(() => {
-        const effort = effortOf(args.effort);
+        const harness = getAgent(args.agent ?? store.get().defaults.agent)?.id;
+        const effort = effortOf(harness, args.effort);
         return workers.start({
           ...args,
           providerId: providerIdOf(args),
@@ -1318,12 +1317,20 @@ export function registerTools(ctx, {
     async execute(args = {}, exec) {
       if (!architect?.start) return JSON.stringify({ ok: false, error: 'external architect is unavailable' });
       try {
+        const state = store.get();
+        const profile = args.profile_id
+          ? state.profiles?.find(item => item.id === args.profile_id) ?? state.profiles?.[0]
+          : activeProfileOf(state);
+        const lead = profile?.architect;
+        const named = profile?.rosterOnly === true && (args.profile_id || teamEnabledOf(state));
+        const configuredLead = lead?.mode === 'cli' || named ? lead?.agent : null;
+        const harness = getAgent(args.agent ?? configuredLead ?? 'claude')?.id;
         const result = await architect.start({
           ...args,
           profileId: args.profile_id,
           force: args.force === true,
           providerId: providerIdOf(args),
-          effort: effortOf(args.effort),
+          effort: effortOf(harness, args.effort),
           signal: exec?.signal,
         });
         try { store.recordArchitectRun({ ...result, goal: args.goal }); } catch { /* record is best effort */ }

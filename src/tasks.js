@@ -12,6 +12,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { normalizeConfiguredEffort } from './adapters.js';
 import { getAgent } from './catalog.js';
 import { permissionSupported } from './approvals.js';
 import { DEFAULT_PROVIDERS, resolveProviderId } from './providers.js';
@@ -113,13 +114,13 @@ function approvalOf(value) {
   return approval;
 }
 
-/** `null`/omitted means "let the CLI decide"; anything else must be a known level. */
-function effortOf(value) {
+/** Check the configured CLI's effort IDs, with null meaning use its default. */
+function effortOf(harness, value) {
   if (value === undefined || value === null) return null;
   if (typeof value !== 'string') throw fail('effort must be a string or null');
-  const effort = value.trim().toLowerCase();
-  if (effort.length === 0) return null;
-  if (!TASK_EFFORTS.includes(effort)) throw fail(`effort must be one of ${TASK_EFFORTS.join(', ')} or null`);
+  if (value.trim().length === 0) return null;
+  const effort = normalizeConfiguredEffort(harness, value);
+  if (effort === null) throw fail(`effort must be one of ${TASK_EFFORTS.join(', ')} or null, or a valid native effort for ${harness}`);
   return effort;
 }
 
@@ -181,7 +182,7 @@ function resolveFields(input, defaults) {
     model: modelOf(input.model, agent, defaults),
     providerId: providerIdOf(input.providerId, agent, defaults),
     approval: approvalOf(input.approval),
-    effort: effortOf(input.effort),
+    effort: effortOf(agent.id, input.effort),
     files: filesOf(input.files),
     cwd: textOf(input.cwd, 'cwd', MAX_CWD_CHARS),
     worktreeId: nullableText(input.worktreeId, 'worktreeId', MAX_WORKTREE_CHARS),
@@ -597,11 +598,15 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
       }
     }
     const merged = { ...task, ...patch };
+    const defaults = defaultsOf();
     // A new agent without an explicit model re-resolves the model default.
     if (patch.agent !== undefined && patch.model === undefined) delete merged.model;
     // A new agent without an explicit provider re-resolves the provider default.
     if (patch.agent !== undefined && patch.providerId === undefined) delete merged.providerId;
-    const fields = resolveFields(merged, defaultsOf());
+    if (patch.agent !== undefined && patch.effort === undefined) {
+      merged.effort = normalizeConfiguredEffort(agentOf(merged.agent, defaults).id, task.effort);
+    }
+    const fields = resolveFields(merged, defaults);
     const next = { ...task, ...fields, updatedAt: clock() };
     list[index] = next;
     writeAll(list);

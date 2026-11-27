@@ -80,7 +80,7 @@ export function staffNamedTeam(profile, choice = {}) {
   const named = (value) => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined);
   const agent = named(choice.agent);
   const model = named(choice.model);
-  const effort = named(choice.effort);
+  const effort = named(choice.effort) === undefined ? undefined : choice.effort;
   const own = { agent: named(choice.own?.agent), model: named(choice.own?.model) };
   let provider = agent;
   let wanted = model;

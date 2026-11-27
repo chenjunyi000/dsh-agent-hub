@@ -1898,7 +1898,7 @@ test('ACP harnesses: model options, per-provider efforts and default-only catalo
   });
   const dshEntry = await deepseek.discoverAgent('deepseek');
   for (const model of dshEntry.models.slice(1)) {
-    assert.deepEqual(model.reasoningEfforts.map((effort) => effort.id), ['low', 'high', 'max']);
+    assert.deepEqual(model.reasoningEfforts.map((effort) => effort.id), ['off', 'low', 'high', 'max']);
     assert.equal(model.defaultReasoningEffort, 'high');
   }
   assert.equal(dshEntry.models[1].name, 'Model A');
@@ -1912,7 +1912,7 @@ test('ACP harnesses: model options, per-provider efforts and default-only catalo
   });
   const kiloEntry = await kilo.discoverAgent('kilo');
   assert.deepEqual(kiloEntry.models[1].reasoningEfforts, []);
-  assert.deepEqual(kiloEntry.models[2].reasoningEfforts.map((effort) => effort.id), ['low', 'high', 'max']);
+  assert.deepEqual(kiloEntry.models[2].reasoningEfforts.map((effort) => effort.id), ['off', 'low', 'high', 'max']);
 
   // Cline takes `--thinking` for every model, so every row (Default included) offers it.
   const cline = makeDiscovery({
@@ -1922,7 +1922,7 @@ test('ACP harnesses: model options, per-provider efforts and default-only catalo
   });
   const clineEntry = await cline.discoverAgent('cline');
   for (const model of clineEntry.models) {
-    assert.deepEqual(model.reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high', 'xhigh']);
+    assert.deepEqual(model.reasoningEfforts.map((effort) => effort.id), ['none', 'low', 'medium', 'high', 'xhigh']);
   }
 
   // Copilot CLI advertises no model option: the Default choice stays alone.
@@ -1941,12 +1941,95 @@ test('ACP harnesses: model options, per-provider efforts and default-only catalo
   assert.deepEqual(copilotEntry.models.map((model) => model.id), ['default']);
 });
 
+test('ACP discovery refreshes the old cache and keeps 10,000 models in grouped and legacy catalogs', async () => {
+  const choices = Array.from({ length: 10_001 }, (_, i) => ({
+    value: `model-${i}`, name: `Advertised model ${i}`,
+  }));
+  const grouped = {
+    sessionId: 'grouped-catalog',
+    configOptions: [
+      {
+        id: 'model', type: 'select', currentValue: 'model-0',
+        options: [{ options: choices.slice(0, 5_000) }, { options: choices.slice(5_000) }],
+      },
+      {
+        id: 'effort', type: 'select', currentValue: 'Vendor_Turbo',
+        options: [
+          { value: 'Vendor_Turbo', name: 'Vendor Turbo', description: 'Native effort' },
+          { value: 'none', name: 'None' },
+          { value: 'bad effort', name: 'Invalid' },
+        ],
+      },
+    ],
+  };
+  const legacy = {
+    sessionId: 'legacy-catalog',
+    models: { availableModels: choices.map(({ value, name }) => ({ modelId: value, name })) },
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(grouped)) > 256 * 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(legacy)) > 256 * 1024);
+
+  const store = makeStore({ section: {
+    updatedAt: START,
+    agents: { deepseek: { ok: true, fetchedAt: START, models: [{ id: 'old', source: 'deepseek' }] } },
+  } });
+  const models = makeDiscovery({
+    store,
+    fetchImpl: null,
+    spawnProcess: scriptedSpawn({ ...acpPlan('dsh', grouped), ...acpPlan('kilo', legacy) }).spawnProcess,
+  });
+  assert.equal(models.list().agents.deepseek, undefined);
+  for (const harness of ['deepseek', 'kilo']) {
+    const entry = await models.discoverAgent(harness);
+    assert.equal(entry.ok, true, entry.error);
+    assert.equal(entry.models.length, 10_001);
+    assert.equal(entry.models.at(-1).id, 'model-9999');
+  }
+  const cached = makeDiscovery({ store }).list().agents.deepseek.models.at(-1);
+  assert.deepEqual(cached.reasoningEfforts, [
+    { id: 'Vendor_Turbo', name: 'Vendor Turbo', description: 'Native effort' },
+    { id: 'none', name: 'None', description: null },
+  ]);
+  assert.equal(cached.defaultReasoningEffort, 'Vendor_Turbo');
+});
+
+test('ACP discovery decodes a model name whose UTF-8 bytes span two stdout chunks', async () => {
+  const stdout = new EventEmitter();
+  const spawnProcess = async () => ({
+    stdout,
+    on() {},
+    kill() {},
+    stdin: {
+      write(line) {
+        const { id, method } = JSON.parse(line);
+        const result = method === 'initialize' ? { protocolVersion: 1 } : {
+          sessionId: 'utf8-catalog',
+          configOptions: [{ id: 'model', type: 'select', options: [{ value: 'model-a', name: '模型' }] }],
+        };
+        const bytes = Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`);
+        const split = bytes.indexOf(Buffer.from('模')) + 1;
+        queueMicrotask(() => {
+          if (split === 0) stdout.emit('data', bytes);
+          else {
+            stdout.emit('data', bytes.subarray(0, split));
+            stdout.emit('data', bytes.subarray(split));
+          }
+        });
+      },
+    },
+  });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess });
+  const entry = await models.discoverAgent('kilo');
+  assert.equal(entry.ok, true, entry.error);
+  assert.equal(entry.models[1].name, '模型');
+});
+
 test('devin: the plan default row, text-only rows and the current model efforts', async () => {
   // `devin.rs` `probe`: each process takes every other model (Fusion left out: it
   // is listed without efforts), and the answer to its switch is that model's own levels.
   const devin = devinPlan({
     levels: {
-      'devin-model-1': devinLevel('max', ['low', 'high', 'max']),
+      'devin-model-1': devinLevel('Plan_Turbo', ['low', 'high', 'Plan_Turbo']),
       'devin-model-2': devinLevel('high', ['low', 'medium', 'high']),
     },
   });
@@ -1969,8 +2052,8 @@ test('devin: the plan default row, text-only rows and the current model efforts'
   assert.deepEqual(devin.servers.map((server) => server.switches), [[['model', 'devin-model-1']], [['model', 'devin-model-2']]]);
   assert.equal(entry.models[0].description, "Use the model set in Devin (agent.model, or your plan's default)");
   assert.equal(entry.models[1].description, 'Text only');
-  assert.deepEqual(entry.models[1].reasoningEfforts.map((effort) => effort.id), ['low', 'high', 'max'], 'its own levels, not the ones the session opened with');
-  assert.equal(entry.models[1].defaultReasoningEffort, 'max');
+  assert.deepEqual(entry.models[1].reasoningEfforts.map((effort) => effort.id), ['low', 'high', 'Plan_Turbo'], 'its own levels, not the ones the session opened with');
+  assert.equal(entry.models[1].defaultReasoningEffort, 'Plan_Turbo');
   assert.deepEqual(entry.models[2].reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high']);
   assert.equal(entry.models[2].defaultReasoningEffort, 'high');
   assert.equal(entry.models[3].id, 'fusion-2');
@@ -2218,7 +2301,8 @@ const GROK_INITIALIZE = {
             reasoningEfforts: [
               { id: 'high', label: 'High', description: 'deepest' },
               { id: 'low', label: 'Low' },
-              { id: 'medium', label: 'Medium', default: true },
+              { id: 'medium', label: 'Medium' },
+              { id: 'Native_Turbo', label: 'Native Turbo', default: true },
             ],
           },
         },
@@ -2250,8 +2334,9 @@ test('grok: initialize modelState supplies the catalog without a session', async
   assert.equal(flagship.name, 'Grok 4.1');
   assert.equal(flagship.description, 'flagship');
   assert.equal(flagship.contextWindow, 256_000);
-  assert.deepEqual(flagship.reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high']);
-  assert.equal(flagship.defaultReasoningEffort, 'medium');
+  assert.deepEqual(flagship.reasoningEfforts.map((effort) => effort.id), ['low', 'medium', 'high', 'Native_Turbo']);
+  assert.equal(flagship.defaultReasoningEffort, 'Native_Turbo');
+  assert.deepEqual(models.list().agents.grok.models[1], flagship);
   assert.deepEqual(entry.models[2].reasoningEfforts, []);
   assert.ok(entry.models.every((model) => model.source === 'grok'));
 });

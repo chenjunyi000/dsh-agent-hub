@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BY_ID } from '../src/catalog.js';
-import { buildInvocation, capabilitiesFor, supports } from '../src/adapters.js';
+import { buildInvocation, capabilitiesFor, normalizeConfiguredEffort, normalizeHarnessEffort, supports } from '../src/adapters.js';
 import { permissionArgs } from '../src/approvals.js';
 import { createRunner } from '../src/runner.js';
 import { createArchitect } from '../src/architect.js';
@@ -237,6 +237,23 @@ test('effort is case/padding folded and an unknown value adds nothing', () => {
     assert.equal(baseline.args.includes('--effort'), false, id);
     assert.equal(baseline.args.includes('-c'), false, id);
   }
+});
+
+test('protocol effort IDs keep their native spelling and fixed-effort harnesses keep their own levels', () => {
+  assert.equal(normalizeHarnessEffort('opencode', 'Vendor_Turbo'), 'Vendor_Turbo');
+  assert.equal(normalizeHarnessEffort('codex', 'minimal'), 'minimal');
+  for (const value of [null, '', 'Vendor Turbo', 'turbo\n', 'x'.repeat(65), '最高']) {
+    assert.equal(normalizeHarnessEffort('opencode', value), null);
+  }
+  assert.equal(normalizeHarnessEffort('pi', 'off'), 'off');
+  assert.equal(normalizeHarnessEffort('omp', 'minimal'), 'minimal');
+  assert.equal(normalizeHarnessEffort('pi', 'max'), null);
+  assert.equal(normalizeHarnessEffort('muse', 'ultra'), 'ultra');
+  assert.equal(normalizeHarnessEffort('glm', '  XHIGH '), 'xhigh');
+  assert.equal(normalizeHarnessEffort('mimo', 'ultra'), null);
+  assert.equal(normalizeConfiguredEffort('opencode', ' HIGH '), 'high');
+  assert.equal(normalizeConfiguredEffort('opencode', 'Vendor_Turbo'), 'Vendor_Turbo');
+  assert.equal(normalizeConfiguredEffort('pi', ' MAX '), null);
 });
 
 test('effort without a model or approval is still alone at the end', () => {

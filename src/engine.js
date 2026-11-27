@@ -67,7 +67,7 @@ import { deepseekCommands, deepseekSkillCompletions, quoteDeepseekSkillTokens } 
 import { ACP_LAUNCH, acpMode, deepseekSavedSession, removeAgentTemp } from './acp-harnesses.js';
 import { MAX_TIMEOUT_MS } from './constants.js';
 import { contextRecoveryHistory, HISTORY_MESSAGES } from './context-recovery.js';
-import { effortArgs, normalizeEffort, parseOutput, parseUsage, supports } from './adapters.js';
+import { effortArgs, normalizeEffort, normalizeHarnessEffort, parseOutput, parseUsage, supports } from './adapters.js';
 import { getAgent } from './catalog.js';
 import { ENGINE_ADAPTERS } from './engine-events.js';
 import { cancelledPromise, startStdoutTurn } from './engine-driver.js';
@@ -1208,16 +1208,14 @@ export function createEngine({
     return Array.isArray(entry?.models) && (entry.ok === true || retainFailed) ? entry.models : [];
   }
 
-  /**
-   * Whether a harness can be told a reasoning level. A stdout form the hub
-   * builds itself needs the argv for it (`src/adapters.js`, the family plans
-   * run Claude's). A protocol driver hands the level to the harness, which
-   * listed it for the model (`src/model-discovery.js` reads what each harness
-   * reports) and refuses one it does not take before anything runs.
-   */
+  function requestEffort(harness, value) {
+    return isProtocol(protocolDrivers, harness) ? normalizeHarnessEffort(harness, value) : normalizeEffort(value);
+  }
+
+  /** Advertise the native IDs the request path can carry without changing them. */
   function carriesEffort(harness, level) {
-    if (effortArgs(baseOf(harness), level).length > 0) return true;
-    return isProtocol(protocolDrivers, harness);
+    if (isProtocol(protocolDrivers, harness)) return requestEffort(harness, level) === level;
+    return effortArgs(baseOf(harness), level).length > 0;
   }
 
   /** The harness's models as DSH catalog rows: unique, non-empty ids, in the discovered order. */
@@ -1857,7 +1855,7 @@ export function createEngine({
       yield* turn.finish({ kind: 'error', failure: failureOf(permission.refused, 'AGENT_HUB_ENGINE_PERMISSION') });
       return;
     }
-    const effort = normalizeEffort(options.reasoningEffort);
+    const effort = requestEffort(harness, options.reasoningEffort);
     // Whether an argv form can resume is `adapters.js`' answer; a protocol driver resumes its own way.
     const resumable = typeof protocolDrivers[harness] === 'function'
       || supports(ready.entry, 'resume', { version: ready.detection?.version ?? null });
@@ -2260,7 +2258,7 @@ export function createEngine({
       id: `engine-${options.purpose}-${harness}-${now().toString(36)}-${(sequence += 1)}`,
       prompt: harness === 'deepseek' ? quoteDeepseekSkillTokens(prompt) : prompt,
       model: text(options.model),
-      effort: normalizeEffort(options.reasoningEffort),
+      effort: requestEffort(harness, options.reasoningEffort),
       cwd: sessionId ? sessionCwd(sessionId) : null,
       approval: permission.approval,
       extraArgs: [...new Set([...(ENGINE_ARGS[baseOf(harness)] ?? []), ...permission.extraArgs, ...noToolArgs(harness)])],

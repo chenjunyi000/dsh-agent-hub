@@ -36,7 +36,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { getAgent } from './catalog.js';
-import { normalizeEffort } from './adapters.js';
+import { normalizeConfiguredEffort } from './adapters.js';
 import { DEFAULT_PROVIDERS, resolveProviderId } from './providers.js';
 import { namedTeamOf, ownModelOf, staffNamedTeam } from './store.js';
 import { DEFAULT_AGENT, DEFAULT_MODEL, MAX_PROMPT_CHARS, WORKER_MAX_ATTEMPTS as MAX_ASSIGNMENT_ATTEMPTS } from './constants.js';
@@ -160,7 +160,7 @@ function normalizeRow(raw) {
     provider: nullishText(raw.provider, 64),
     providerId: nullishText(raw.providerId, 64),
     model: clampText(raw.model, MAX_MODEL) || DEFAULT_MODEL,
-    effort: normalizeEffort(raw.effort),
+    effort: normalizeConfiguredEffort(raw.provider, raw.effort),
     status,
     task: clampText(raw.task, MAX_TASK),
     reason: nullishText(raw.reason, MAX_REASON),
@@ -517,7 +517,7 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
       provider: pick ? pick.provider : harness.id,
       providerId: pick ? pick.providerId : providerId,
       model: pick ? pick.model : model,
-      effort: pick ? pick.effort : normalizeEffort(spec.effort),
+      effort: normalizeConfiguredEffort(pick ? pick.provider : harness.id, pick ? pick.effort : spec.effort),
       status: 'idle',
       task: spec.task === undefined ? '' : textOf(spec.task, 'task', MAX_TASK, { required: true }),
       reason: null,
@@ -632,7 +632,7 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
     row.provider = target.provider;
     row.model = target.model;
     row.providerId = pick?.providerId ?? null;
-    row.effort = pick?.effort ?? (entry ? normalizeEffort(row.effort) : null);
+    row.effort = entry ? normalizeConfiguredEffort(entry.id, pick?.effort ?? row.effort) : null;
     row.updatedAt = stamp();
     writeAll(list);
     return viewOf(row);
