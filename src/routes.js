@@ -22,7 +22,7 @@ const JSON_LIMIT = 64 * 1024;
 const VERSION = '0.1.0';
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
 const TERMINAL_ROUTES = new Set(['tasks', 'projects'].flatMap(owner =>
-  ['', '/output', '/activity', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
+  ['', '/output', '/activity', '/run-script', '/run-preview', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
 
 function routePath(value) {
   return `/${String(value ?? '/').replace(/^\/+|\/+$/g, '')}`;
@@ -183,6 +183,7 @@ export function createRouteHandler({
   boardGithub,
   boardChanges,
   boardTerminal,
+  boardRunPreview,
   githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -209,7 +210,9 @@ export function createRouteHandler({
     const list = pathname.endsWith('/terminals');
     const output = pathname.endsWith('/output');
     const activity = pathname.endsWith('/activity');
-    if (list ? !['GET', 'POST', 'DELETE'].includes(method) : method !== (output || activity ? 'GET' : 'POST')) {
+    const runScript = pathname.endsWith('/run-script');
+    const runPreview = pathname.endsWith('/run-preview');
+    if (list ? !['GET', 'POST', 'DELETE'].includes(method) : method !== (output || activity || runScript || runPreview ? 'GET' : 'POST')) {
       return methodNotAllowed(method);
     }
     const field = key => method === 'GET' ? query.get(key) : body[key];
@@ -233,7 +236,7 @@ export function createRouteHandler({
       resolveScope = () => taskTerminalScope(owner);
     }
     const terminalId = field('terminalId');
-    if ((!list || method === 'DELETE') && (typeof terminalId !== 'string' || !terminalId || terminalId.length > 128)) {
+    if (((!list && !runScript) || method === 'DELETE') && (typeof terminalId !== 'string' || !terminalId || terminalId.length > 128)) {
       return fail(400, 'INVALID_BODY', '请选择有效的终端。');
     }
     if (method === 'DELETE' && !project) return result(200, { ok: true, closed: await boardTerminal.close(owner, terminalId) });
@@ -245,8 +248,17 @@ export function createRouteHandler({
     if (method === 'DELETE') return result(200, { ok: true, closed: await boardTerminal.close(owner, terminalId) });
     if (list) {
       if (method === 'GET') return result(200, { ok: true, terminals: boardTerminal.list(owner) });
-      const terminal = await boardTerminal.start(scope, { cols: body.cols, rows: body.rows }, resolveScope);
+      if (body.kind !== undefined && body.kind !== 'run') return fail(400, 'INVALID_BODY', '终端类型无效。');
+      const size = { cols: body.cols, rows: body.rows };
+      const terminal = body.kind === 'run'
+        ? await boardTerminal.startRun(scope, size, resolveScope)
+        : await boardTerminal.start(scope, size, resolveScope);
       return result(200, { ok: true, terminal });
+    }
+    if (runScript) return result(200, { ok: true, script: await boardTerminal.inspectRunScript(scope, resolveScope) });
+    if (runPreview) {
+      if (typeof boardRunPreview?.prepare !== 'function') return missing('Run preview', false);
+      return result(200, { ok: true, url: await boardTerminal.runPreview(owner, terminalId, boardRunPreview) });
     }
     if (output) {
       const after = query.get('after') ?? '0';

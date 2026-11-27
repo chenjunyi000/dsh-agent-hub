@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
+import { createBoardRunArgv, inspectBoardRunScript } from './board-run-script.js';
 import { inspectBoardTerminalActivity, terminalActivityResult } from './board-terminal-activity.js';
 import { taskProjectPathKey } from './tasks.js';
 
@@ -36,7 +37,24 @@ function isLowSurrogate(value, at) {
 }
 
 function snapshot(record) {
-  return { id: record.id, title: record.title, cwd: record.cwd, status: record.status, exitCode: record.exitCode };
+  return { id: record.id, title: record.title, cwd: record.cwd, status: record.status, exitCode: record.exitCode,
+    ...(record.kind === 'run' ? { kind: 'run' } : {}) };
+}
+
+function replaySnapshot(record) {
+  return { ...snapshot(record), replayUntil: record.cursor };
+}
+
+function sameCheckout(a, b) {
+  return Boolean(a && b && a.worktreeId === b.worktreeId
+    && taskProjectPathKey(a.cwd) === taskProjectPathKey(b.cwd));
+}
+
+function currentScope(scope, key, resolveScope) {
+  try {
+    const live = resolveScope();
+    return ownerKey(live) === key && sameCheckout(live, scope);
+  } catch { return false; }
 }
 
 const scopeLabel = scope => scope?.projectPath ? '项目' : '任务';
@@ -45,6 +63,7 @@ const scopeChanged = scope => conflict(scopeLabel(scope) + '工作树已变更�
 /** Board PTYs live in the host, with one bounded replay buffer per lease. */
 export function createBoardTerminal({ subprocess } = {}) {
   const records = new Map();
+  const runStarts = new Map();
   let scopeTimer = null;
   let disposed = false;
   let disposing;
@@ -61,11 +80,7 @@ export function createBoardTerminal({ subprocess } = {}) {
   }
 
   function current(record) {
-    try {
-      const scope = record.resolveScope();
-      return ownerKey(scope) === record.ownerKey && scope?.worktreeId === record.scope.worktreeId
-        && taskProjectPathKey(scope?.cwd) === taskProjectPathKey(record.scope.cwd);
-    } catch { return false; }
+    return currentScope(record.scope, record.ownerKey, record.resolveScope);
   }
 
   function closeRecord(record) {
@@ -98,13 +113,19 @@ export function createBoardTerminal({ subprocess } = {}) {
     const signal = record.controller.signal;
     const root = await realpath(record.scope.cwd).catch(() => null);
     if (!root || !(await stat(root).catch(() => null))?.isDirectory()) throw invalid(scopeLabel(record.scope) + '工作区不可用。');
-    const environment = await service.terminalEnvironment(signal);
-    const defaultShell = environment.defaultShell || (environment.platform === 'windows' ? 'cmd.exe' : '/bin/sh');
-    const shell = await service.resolveExecutable(defaultShell, undefined, signal);
-    record.shellNames = [shell, await realpath(shell).catch(() => shell)];
+    let argv;
+    if (record.kind === 'run') {
+      argv = await createBoardRunArgv(root, service, signal);
+    } else {
+      const environment = await service.terminalEnvironment(signal);
+      const defaultShell = environment.defaultShell || (environment.platform === 'windows' ? 'cmd.exe' : '/bin/sh');
+      const shell = await service.resolveExecutable(defaultShell, undefined, signal);
+      record.shellNames = [shell, await realpath(shell).catch(() => shell)];
+      argv = [shell];
+    }
     signal.throwIfAborted();
     if (!current(record)) throw scopeChanged(record.scope);
-    const handle = await service.spawnTerminal({ argv: [shell], cwd: root, ...size, terminalType: 'xterm-256color', graceMs: 1500, signal });
+    const handle = await service.spawnTerminal({ argv, cwd: root, ...size, terminalType: 'xterm-256color', graceMs: 1500, signal });
     record.handle = handle;
     const decoder = new StringDecoder('utf8');
     const onData = chunk => append(record, typeof chunk === 'string' ? chunk : decoder.write(chunk));
@@ -166,47 +187,100 @@ export function createBoardTerminal({ subprocess } = {}) {
     return next;
   }
 
+  function validateScope(scope, resolveScope) {
+    const key = ownerKey(scope);
+    if (disposed || !key || !taskProjectPathKey(scope?.cwd) || typeof resolveScope !== 'function') throw invalid(scopeLabel(scope) + '工作区不可用。');
+    return key;
+  }
+
+  async function startRecord(scope, size, resolveScope, kind) {
+    const key = validateScope(scope, resolveScope);
+    const service = subprocess?.();
+    if (typeof service?.spawnTerminal !== 'function' || typeof service.terminalEnvironment !== 'function'
+      || typeof service.resolveExecutable !== 'function') throw invalid('当前宿主没有可用的终端服务。');
+    const actualSize = dimensions(size);
+    reconcile(scope);
+    const own = [...records.values()].filter(record => record.ownerKey === key);
+    if (own.length >= MAX_SCOPE_TERMINALS || records.size >= MAX_TERMINALS) {
+      throw conflict('终端数量已达上限，请先关闭不用的终端。');
+    }
+    const titles = new Set(own.map(record => record.title));
+    let number = 1;
+    while (titles.has('终端 ' + number)) number += 1;
+    const record = {
+      id: randomUUID(), scope, resolveScope, ownerKey: key, kind, title: kind === 'run' ? '运行' : '终端 ' + number,
+      cwd: scope.cwd, status: 'running', exitCode: null,
+      output: '', cursor: 0, controller: new AbortController(), queue: Promise.resolve(), pending: 0,
+    };
+    records.set(record.id, record);
+    record.startup = attachHandle(record, service, actualSize);
+    if (!scopeTimer) {
+      scopeTimer = setInterval(reconcile, SCOPE_CHECK_MS);
+      scopeTimer.unref?.();
+    }
+    try {
+      await record.startup;
+      if (record.closing || !current(record)) throw scopeChanged(scope);
+      return snapshot(record);
+    } catch (error) {
+      await closeRecord(record).catch(() => {});
+      if (error?.code?.startsWith('AGENT_HUB_')) throw error;
+      if (kind === 'run') throw invalid('无法在工作区启动运行脚本。');
+      throw invalid('无法启动' + scopeLabel(scope) + '终端。');
+    }
+  }
+
   return {
-    async start(scope, size, resolveScope) {
-      const key = ownerKey(scope);
-      if (disposed || !key || !taskProjectPathKey(scope?.cwd) || typeof resolveScope !== 'function') throw invalid(scopeLabel(scope) + '工作区不可用。');
-      const service = subprocess?.();
-      if (typeof service?.spawnTerminal !== 'function' || typeof service.terminalEnvironment !== 'function'
-        || typeof service.resolveExecutable !== 'function') throw invalid('当前宿主没有可用的终端服务。');
-      const actualSize = dimensions(size);
-      reconcile(scope);
-      const own = [...records.values()].filter(record => record.ownerKey === key);
-      if (own.length >= MAX_SCOPE_TERMINALS || records.size >= MAX_TERMINALS) {
-        throw conflict('终端数量已达上限，请先关闭不用的终端。');
+    start: (scope, size, resolveScope) => startRecord(scope, size, resolveScope),
+    async inspectRunScript(scope, resolveScope) {
+      const key = validateScope(scope, resolveScope);
+      const script = await inspectBoardRunScript(scope.cwd);
+      if (!currentScope(scope, key, resolveScope)) throw scopeChanged(scope);
+      return script;
+    },
+    async runPreview(owner, id, service) {
+      const record = recordFor(owner, id);
+      if (record.kind !== 'run') throw missing();
+      const isCurrent = () => records.get(id) === record && !record.closing && current(record);
+      const script = await inspectBoardRunScript(record.cwd);
+      if (!isCurrent()) throw scopeChanged(record.scope);
+      if (!script) return null;
+      const url = await service.prepare(record.cwd, script, isCurrent, record.id);
+      if (!isCurrent()) throw scopeChanged(record.scope);
+      return url;
+    },
+    async startRun(scope, size, resolveScope) {
+      const key = validateScope(scope, resolveScope);
+      dimensions(size);
+      const pending = runStarts.get(key);
+      if (pending && sameCheckout(pending.scope, scope)) {
+        const terminal = await pending.promise;
+        if (!currentScope(scope, key, resolveScope)) throw scopeChanged(scope);
+        return replaySnapshot(recordFor(scope, terminal.id));
       }
-      const titles = new Set(own.map(record => record.title));
-      let number = 1;
-      while (titles.has('终端 ' + number)) number += 1;
-      const record = {
-        id: randomUUID(), scope, resolveScope, ownerKey: key, title: '终端 ' + number, cwd: scope.cwd, status: 'running', exitCode: null,
-        output: '', cursor: 0, controller: new AbortController(), queue: Promise.resolve(), pending: 0,
-      };
-      records.set(record.id, record);
-      record.startup = attachHandle(record, service, actualSize);
-      if (!scopeTimer) {
-        scopeTimer = setInterval(reconcile, SCOPE_CHECK_MS);
-        scopeTimer.unref?.();
-      }
-      try {
-        await record.startup;
-        if (record.closing || !current(record)) throw scopeChanged(scope);
-        return snapshot(record);
-      } catch (error) {
-        await closeRecord(record).catch(() => {});
-        if (error?.code?.startsWith('AGENT_HUB_')) throw error;
-        throw invalid('无法启动' + scopeLabel(scope) + '终端。');
-      }
+      const entry = { scope };
+      entry.promise = (async () => {
+        if (pending) await pending.promise.catch(() => {});
+        if (disposed || !currentScope(scope, key, resolveScope)) throw scopeChanged(scope);
+        const previous = [...records.values()].find(record => record.ownerKey === key && record.kind === 'run');
+        if (previous) {
+          if (!previous.closing && current(previous) && previous.status === 'running' && previous.handle?.running !== false) {
+            return replaySnapshot(previous);
+          }
+          await closeRecord(previous);
+        }
+        if (!currentScope(scope, key, resolveScope)) throw scopeChanged(scope);
+        return startRecord(scope, size, resolveScope, 'run');
+      })();
+      runStarts.set(key, entry);
+      try { return await entry.promise; }
+      finally { if (runStarts.get(key) === entry) runStarts.delete(key); }
     },
     list(owner) {
       const key = ownerKey(owner);
       reconcile(owner);
       return [...records.values()].filter(record => record.ownerKey === key && record.handle && !record.closing)
-        .map(record => ({ ...snapshot(record), replayUntil: record.cursor }));
+        .map(replaySnapshot);
     },
     read(owner, id, after) {
       if (!Number.isSafeInteger(after) || after < 0) throw invalid('终端输出位置无效。');
@@ -229,6 +303,7 @@ export function createBoardTerminal({ subprocess } = {}) {
     async activity(owner, id) {
       const record = recordFor(owner, id);
       if (record.status !== 'running' || record.handle?.running === false) return terminalActivityResult('idle');
+      if (record.kind === 'run') return terminalActivityResult('busy', ['pandacode-run.sh']);
       record.activityPending ??= inspectBoardTerminalActivity(record.handle, record.shellNames)
         .finally(() => { record.activityPending = undefined; });
       const activity = await record.activityPending;

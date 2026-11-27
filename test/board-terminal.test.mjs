@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -30,7 +31,7 @@ function fakePty() {
   };
 }
 
-async function fixture(t, spawn) {
+async function fixture(t, spawn, platform = 'windows') {
   const parent = await mkdtemp(path.join(tmpdir(), 'dsh-task-terminal-'));
   t.after(() => rm(parent, { recursive: true, force: true }));
   const checkout = path.join(parent, 'tree');
@@ -38,7 +39,7 @@ async function fixture(t, spawn) {
   const specs = [];
   const ptys = [];
   const service = {
-    async terminalEnvironment() { return { platform: 'windows', defaultShell: 'trusted-shell' }; },
+    async terminalEnvironment() { return { platform, defaultShell: 'trusted-shell' }; },
     async resolveExecutable(name) { assert.equal(name, 'trusted-shell'); return 'resolved-host-shell'; },
     async spawnTerminal(spec) {
       specs.push(spec);
@@ -198,6 +199,104 @@ test('project terminals isolate registered projects, managed worktrees and task 
   await boardTerminal.dispose();
   assert.deepEqual(ptys[1].operations, [['input', 'allowed'], ['terminate']]);
   assert.deepEqual(ptys[0].operations, [['terminate']]);
+});
+
+test('run tabs inspect and launch the bound script, coalesce launches, and replace the exited tab', async t => {
+  const entered = Promise.withResolvers();
+  const released = Promise.withResolvers();
+  t.after(() => released.resolve());
+  let runSpawns = 0;
+  const { parent, checkout, specs, ptys, boardTerminal } = await fixture(t, async (pty, spec) => {
+    if (spec.argv.at(-1) === './pandacode-run.sh' && ++runSpawns === 1) {
+      entered.resolve();
+      await released.promise;
+    }
+    return pty.handle;
+  }, 'linux');
+  const previews = [];
+  let preview = async () => 'http://127.0.0.1:4173/run.html';
+  const handle = createRouteHandler({
+    store: {}, detector: {}, runner: {}, boardTerminal,
+    boardRunPreview: { prepare(cwd, script, isCurrent) {
+      previews.push({ cwd, script });
+      return preview(isCurrent);
+    } },
+    tasks: { get: id => id === 'task' ? { id, cwd: parent, worktreeId: 'tree' } : null },
+    workspaceRoots: () => [parent],
+    worktrees: { get: id => id === 'tree' ? { repo: parent, path: checkout, status: 'active' } : null },
+  });
+  const route = (method, suffix, data, area = 'tasks') => handle({
+    pathname: `/${area}/terminals${suffix}`, method,
+    query: method === 'GET' ? new URLSearchParams(data) : undefined, body: data,
+  });
+  const task = { taskId: 'task' };
+  const project = { projectPath: parent };
+  const size = { cols: 80, rows: 24 };
+  const run = () => route('POST', '', { ...task, ...size, kind: 'run', argv: ['ignored'], cwd: parent });
+  assert.deepEqual((await route('GET', '/run-script', task)).body, { ok: true, script: null });
+  assert.equal((await run()).status, 400);
+  assert.equal((await route('POST', '', { ...task, ...size, kind: 'exec' })).status, 400);
+  await writeFile(path.join(checkout, 'pandacode-run.sh'), '# pandacode-preview: site/index.html\nprintf hello\n');
+  assert.deepEqual((await route('GET', '/run-script', task)).body, {
+    ok: true, script: { path: 'pandacode-run.sh', previewPath: 'site/index.html' },
+  });
+  assert.deepEqual((await route('GET', '/run-script', project, 'projects')).body, { ok: true, script: null });
+  assert.equal((await route('POST', '/run-script', task)).status, 405);
+
+  const launching = run();
+  await entered.promise;
+  const coalesced = run();
+  released.resolve();
+  const first = (await launching).body.terminal;
+  assert.deepEqual(first, { id: first.id, title: '运行', cwd: checkout, status: 'running', exitCode: null, kind: 'run' });
+  assert.deepEqual((await coalesced).body.terminal, { ...first, replayUntil: 0 });
+  assert.equal(specs.length, 1);
+  assert.equal(specs[0].cwd, await realpath(checkout));
+  assert.deepEqual(specs[0].argv, ['/bin/sh', './pandacode-run.sh']);
+  const terminalId = first.id;
+  assert.deepEqual((await route('GET', '/activity', { ...task, terminalId })).body.activity,
+    { running: true, uncertain: false, processNames: ['pandacode-run.sh'] });
+  assert.equal((await route('GET', '/output', { ...project, terminalId }, 'projects')).status, 404);
+  assert.equal((await route('GET', '/run-preview', { ...project, terminalId }, 'projects')).status, 404);
+  assert.equal((await route('GET', '/run-preview', task)).status, 400);
+  assert.deepEqual(previews, []);
+  ptys[0].handle.output.write('first run');
+  assert.deepEqual((await run()).body.terminal, { ...first, replayUntil: 9 });
+
+  const ended = once(ptys[0].handle.output, 'end');
+  ptys[0].handle.output.end();
+  ptys[0].completion.resolve({ exitCode: 0 });
+  await ended;
+  assert.equal((await route('GET', '', task)).body.terminals[0].status, 'exited');
+  assert.deepEqual((await route('GET', '/run-preview', { ...task, terminalId })).body, { ok: true, url: 'http://127.0.0.1:4173/run.html' });
+  assert.deepEqual(previews, [{ cwd: checkout, script: { path: 'pandacode-run.sh', previewPath: 'site/index.html' } }]);
+  const [replacement, sameReplacement] = (await Promise.all([run(), run()])).map(reply => reply.body.terminal);
+  assert.notEqual(replacement.id, terminalId);
+  assert.equal(sameReplacement.id, replacement.id);
+  assert.deepEqual(ptys[0].operations, [['terminate']]);
+  assert.equal((await route('GET', '/output', { ...task, terminalId })).status, 404);
+  assert.equal(specs.length, 2);
+
+  await writeFile(path.join(parent, 'pandacode-run.sh'), 'printf root\n');
+  const other = (await route('POST', '', { ...project, ...size, kind: 'run' }, 'projects')).body.terminal;
+  assert.notEqual(other.id, replacement.id);
+  assert.equal(other.cwd, parent);
+  assert.equal(specs[2].cwd, await realpath(parent));
+  assert.deepEqual((await route('GET', '', task)).body.terminals.map(item => item.id), [replacement.id]);
+
+  const wasPrepared = Promise.withResolvers();
+  const finishPreview = Promise.withResolvers();
+  preview = async isCurrent => {
+    wasPrepared.resolve(isCurrent);
+    return finishPreview.promise;
+  };
+  const pendingPreview = route('GET', '/run-preview', { ...task, terminalId: replacement.id });
+  const isCurrent = await wasPrepared.promise;
+  assert.equal(isCurrent(), true);
+  assert.equal((await route('DELETE', '', { ...task, terminalId: replacement.id })).body.closed, true);
+  assert.equal(isCurrent(), false);
+  finishPreview.resolve('http://127.0.0.1:4173/run.html');
+  assert.equal((await pendingPreview).status, 409);
 });
 
 test('local terminal activity reports descendants and a replaced shell for the verified process only', async () => {

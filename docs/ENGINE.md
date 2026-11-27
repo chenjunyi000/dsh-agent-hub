@@ -569,7 +569,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - **任务终端**。对照 `src/terminal.ts` 与 `src/terminal-panel.ts` 的键入、尺寸调整和标签页，接入宿主 `spawnTerminal` 与 xterm。终端绑定登记项目或任务工作树，收起后保留进程，回放历史时屏蔽 xterm 对历史查询生成的应答。Windows 安装版使用真实 ConPTY 和 Git 工作树验证键入、双标签隔离、调尺寸、跨任务读取拒绝、重开与进程退出（`dsh-board-terminal-EkArMJ/report.json`）。
 - **项目终端**。对照 `src/main.ts` 与 `src/terminal-panel.ts::select`、`toggle`。项目看板可从根目录打开终端，首次进入时创建一个标签。收起时保留终端与选中标签。项目根目录、受管工作树和任务分属独立终端组。Windows 安装版实测根目录、无任务项目、隔离读取、切换项目后恢复输出和焦点（`dsh-board-project-terminal-BJvbKn/report.json`）。
 - **关闭活动终端**。对照 `src/terminal-panel.ts::requestClose` 与 `terminal.rs::activity`。关闭时验证本地终端进程身份，只查询进程名与父子关系。Windows ConPTY 在连接后才公布 shell PID，检查读取同一终端的实时 PID 并在查询后复核。Windows 安装版以空闲 CMD 和真实 PowerShell 子进程验证直接关闭、Escape、收起保留和确认后回收。项目终端的未知状态提示使用替身响应验证（`dsh-board-terminal-close-JaZ9ax/report.json`）。
-- 本轮全量测试 1736 项，1733 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 187 个文件。
+- **运行脚本和预览**。对照 `src/run-project.ts`、`src-tauri/src/run_script.rs` 和 `file_preview.rs`。项目工具栏和任务详情可运行当前检出的 `pandacode-run.sh`。有效脚本才显示入口，重复启动复用运行中的标签，退出后可重跑。静态文件预览和其相对资源使用独立本机来源，关闭运行标签后链接失效。Windows 安装版以真实 Git Bash 验证工作树执行、退出后重跑和项目标签复用。验收截获预览按钮的打开动作，再以独立 Chromium 加载生成的 HTML（`dsh-board-run-THvZXX/report.json`）。
+- 本轮全量测试 1742 项，1739 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 191 个文件。
 - **账号池自动换号**（`dsh-pool-desktop-GactC1/proof.json`）。隔离正式安装版 Electron 使用真实 Codex 0.169.1，两套独立的 CODEX_HOME 分别连接本地测试端点。第一轮使用默认连接成功。第二轮默认连接收到结构化 429，插件在同一宿主回合自动换到备用连接。备用请求携带第一轮历史，沿用同一个 Codex 原生线程 ID。两轮都以 completed 结束，宿主只有两条人工输入，本地两份凭据文件分别与各自的初始内容一致。该场景验证本地端点报限额后的实际迁移路径，商业账号的真实配额仍待验。
 - **Codex 每任务快速模式**（`dsh-fast-tier-desktop-1QrN8U/proof.json`）。在隔离正式安装版 Electron 中为同一会话发送三条普通消息。第一条用默认设置，第二条从模型弹层勾选「快速模式」，第三条取消勾选。真实 Codex 0.169.1 向本地 Responses 端点发出的三次请求中，只有第二次携带 `service_tier: "priority"`。三个宿主回合均成功。验收覆盖档位传递，供应商的响应速度和计费未测量。
 - **输出期间切换快速模式**（`dsh-live-tier-desktop-niI2Wv/proof.json`）。在正式安装版 Electron 的同一个 Codex 会话中，先等本地端点收到请求并保持响应流打开，再在模型弹层勾选或取消快速模式。两次均在当前回合结束前确认开关及持久设置已更新。端点依次收到默认档、priority、默认档，三个回合均正常完成。

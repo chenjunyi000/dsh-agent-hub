@@ -22,6 +22,7 @@ import { createTasks } from './tasks.js';
 import { createBoardGithub } from './board-github.js';
 import { createBoardChanges } from './board-changes.js';
 import { createBoardTerminal } from './board-terminal.js';
+import { createBoardRunPreview } from './board-run-preview.js';
 import { serveBoardTerminalAssets } from './board-terminal-assets.js';
 import { createWorktrees } from './worktrees.js';
 import { createApprovals, permissionSupported } from './approvals.js';
@@ -254,6 +255,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
 
   const worktrees = overrides.worktrees ?? createWorktrees({ store });
   const boardTerminal = overrides.boardTerminal ?? createBoardTerminal({ subprocess: () => ctx.get('subprocess') });
+  const boardRunPreview = createBoardRunPreview();
   const boardGithub = overrides.boardGithub ?? createBoardGithub();
   const workspaceRoots = () => ctx.get('workspaceRegistry')?.list?.()?.map(workspace => workspace.path) ?? [];
   const githubPullWrites = new Set();
@@ -610,7 +612,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       worktrees,
       workspaceRoots, boardGithub, githubPullWrites,
       boardChanges: overrides.boardChanges ?? createBoardChanges(),
-      boardTerminal,
+      boardTerminal, boardRunPreview,
       approvals,
       models,
       coordination,
@@ -750,6 +752,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     taskLimits.dispose();
     turnChecks.dispose();
     void Promise.resolve(boardTerminal.dispose?.()).catch(() => {});
+    boardRunPreview.dispose();
     workerReviews.dispose();
     subagentScheduler?.dispose();
     try { prompt.dispose(); } catch { /* ignore */ }

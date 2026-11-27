@@ -1103,6 +1103,8 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-terminal-screen{height:min(52vh,430px);padding:8px;border-radius:12px;overflow:hidden}
 .ah-board-terminal-pane .ah-error{margin:5px 8px}
 .ah-board-terminal-note{align-self:center;margin:auto;padding:12px;color:var(--ah-muted)}
+.ah-board-run-preview-link{text-decoration:none}
+.ah-board-run-preview-status{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-board-terminal-confirm-wrap{position:absolute;inset:0;z-index:1;display:grid;place-items:center;padding:16px;background:color-mix(in srgb,var(--ah-glass-solid) 32%,transparent);backdrop-filter:blur(3px)}
 .ah-board-terminal-confirm{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 12px;width:min(390px,100%);max-height:100%;overflow:auto;padding:18px;border:1px solid var(--ah-line-2);border-radius:16px;background:var(--ah-glass);backdrop-filter:blur(20px) saturate(1.2);box-shadow:var(--ah-shadow-pop),inset 0 1px 0 var(--ah-line)}
 .ah-board-terminal-confirm-icon{display:grid;place-items:center;width:32px;height:32px;border-radius:9px;background:color-mix(in srgb,var(--ah-warn) 14%,transparent);color:var(--ah-warn)}
@@ -6542,7 +6544,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }, approval ? '发送下一条' : '继续队列') : null);
     }
 
-    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, pullRef, onLinkPull, createPullRef, onCreatePull, viewPullRef, onViewPull, changesRef, onViewChanges, terminalRef, onViewTerminal, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue, onSteer }) {
+    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, pullRef, onLinkPull, createPullRef, onCreatePull, viewPullRef, onViewPull, changesRef, onViewChanges, terminalRef, onViewTerminal, runRef, onRunScript, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue, onSteer }) {
       const [storedWorker, setStoredWorker] = useState(null);
       useEffect(() => {
         if (overviewWorker || !task.workerId) return undefined;
@@ -6575,6 +6577,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             h('span', { className: 'ah-board-stage-dot' }),
             stage?.label ?? task.stage),
           h('span', { className: 'ah-board-detail-tools' },
+            onRunScript ? h('button', { type: 'button', className: 'ah-icon-btn', ref: runRef, onClick: () => onRunScript(task),
+              'aria-label': '运行任务脚本', title: '运行任务脚本', 'aria-haspopup': 'dialog' }, icons.play) : null,
             onViewTerminal ? h('button', { type: 'button', className: 'ah-icon-btn', ref: terminalRef, onClick: () => onViewTerminal(task),
               'aria-label': '打开任务终端', title: '打开任务终端', 'aria-haspopup': 'dialog' }, icons.terminal) : null,
             onViewChanges ? h('button', { type: 'button', className: 'ah-icon-btn', ref: changesRef,
@@ -7473,8 +7477,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       h('div', { className: 'ah-board-terminal-screen', ref: host }), errorBox(issue));
     }
 
-    async function startBoardTerminal(route, scope) {
-      const { terminal } = await api(route, { method: 'POST', body: { ...scope, cols: 80, rows: 24 } });
+    async function startBoardTerminal(route, scope, kind) {
+      const { terminal } = await api(route, { method: 'POST', body: { ...scope, cols: 80, rows: 24, ...(kind ? { kind } : {}) } });
       return terminal;
     }
 
@@ -7491,7 +7495,77 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return projectTerminalOpening.get(key);
     }
 
-    function BoardTerminal({ task, project, onClose }) {
+    function useBoardRunScript(route, scope, revision, enabled = true) {
+      const params = Object.entries(scope).map(([key, value]) => key + '=' + encodeURIComponent(value)).join('&');
+      const url = enabled ? route + '/run-script?' + params : '';
+      const [inspection, setInspection] = useState(null);
+      useEffect(() => {
+        if (!url) return;
+        const controller = new AbortController();
+        const current = () => !controller.signal.aborted;
+        void api(url, { signal: controller.signal })
+          .then(({ script }) => { if (current()) setInspection({ url, script }); })
+          .catch(() => { if (current()) setInspection({ url, script: null }); });
+        return () => controller.abort();
+      }, [url, revision]);
+      return inspection?.url === url ? inspection.script : null;
+    }
+
+    function useBoardRunPreview(route, scope, terminal, declared, launch) {
+      const terminalId = terminal?.id;
+      const attempt = launch?.terminalId === terminalId ? launch : null;
+      const status = useRef(terminal?.status);
+      status.current = terminal?.status;
+      const [result, setResult] = useState(null);
+      const link = useRef(null);
+      const opened = useRef(null);
+      useEffect(() => {
+        if (!terminalId || !declared) return;
+        const controller = new AbortController();
+        const { signal } = controller;
+        let timer;
+        let checks = 0;
+        const identity = { terminalId, attempt };
+        setResult({ ...identity, pending: true });
+        const check = async () => {
+          const exited = status.current !== 'running';
+          try {
+            const params = new URLSearchParams({ ...scope, terminalId });
+            const { url } = await api(route + '/run-preview?' + params, { signal });
+            if (signal.aborted) return;
+            if (url) {
+              const destination = new URL(url);
+              if (!['http:', 'https:'].includes(destination.protocol) || destination.username || destination.password) {
+                throw new Error('预览地址不可用。');
+              }
+              setResult({ ...identity, url: destination.href });
+              return;
+            }
+            if (exited || ++checks >= 30) {
+              setResult({ ...identity, notice: exited ? '脚本已退出，预览尚未就绪。' : '预览尚未就绪，可再次运行脚本检查。' });
+              return;
+            }
+            timer = setTimeout(check, Math.min(250 + checks * 100, 1000));
+          } catch (failure) {
+            if (!signal.aborted) setResult({ ...identity, notice: messageOf(failure) });
+          }
+        };
+        void check();
+        return () => {
+          controller.abort();
+          clearTimeout(timer);
+        };
+      }, [route, scope, terminalId, declared, attempt]);
+      const current = declared && result?.terminalId === terminalId && result?.attempt === attempt ? result : null;
+      useEffect(() => {
+        if (!current?.url || !attempt || opened.current === attempt || !link.current) return;
+        opened.current = attempt;
+        link.current.click();
+      }, [current, attempt]);
+      return { link, url: current?.url, notice: attempt && (current?.pending ? '正在等待预览…' : current?.notice) };
+    }
+
+    function BoardTerminal({ task, project, launchRun = false, onClose }) {
       const route = project ? '/projects/terminals' : '/tasks/terminals';
       const label = project ? '项目终端' : '任务终端';
       const projectKey = project?.key;
@@ -7503,6 +7577,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [focusOnActivate, setFocusOnActivate] = useState(true);
       const [busy, setBusy] = useState(true);
       const [error, setError] = useState('');
+      const [runLaunch, setRunLaunch] = useState(null);
       const [confirmation, setConfirmation] = useState(null);
       const [inspecting, setInspecting] = useState('');
       const pending = useRef(false);
@@ -7512,6 +7587,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const createButton = useRef(null);
       const minimizeButton = useRef(null);
       const confirmButton = useRef(null);
+      const terminalExits = terminals.filter(item => item.status !== 'running').map(item => item.id).join(',');
+      const runScript = useBoardRunScript(route, scope, terminalExits);
+      const runTerminal = terminals.find(item => item.kind === 'run');
+      const preview = useBoardRunPreview(route, scope, runTerminal, Boolean(runScript?.previewUrl || runScript?.previewPath), runLaunch);
       const cancelInspection = () => {
         inspection.current?.controller.abort();
         inspection.current = null;
@@ -7529,13 +7608,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       useEffect(() => {
         const controller = new AbortController();
         mounted.current = true;
-        const opening = projectKey ? openBoardProjectTerminal(projectKey, route, scope)
+        const opening = projectKey && !launchRun ? openBoardProjectTerminal(projectKey, route, scope)
           : api(route + '?' + new URLSearchParams(scope), { signal: controller.signal }).then(answer => answer.terminals);
-        void opening.then(items => {
+        void opening.then(async items => {
           if (controller.signal.aborted) return;
           const previous = projectKey && projectTerminalSelection.get(projectKey);
           setTerminals(items);
           setActive(items.find(item => item.id === previous)?.id ?? items.at(-1)?.id ?? '');
+          if (!launchRun) return;
+          await loadBoardTerminalRuntime();
+          if (controller.signal.aborted) return;
+          const terminal = await startBoardTerminal(route, scope, 'run');
+          if (controller.signal.aborted) return;
+          setTerminals(current => [...current.filter(item => item.kind !== 'run' && item.id !== terminal.id), terminal]);
+          setRunLaunch({ terminalId: terminal.id });
+          activate(terminal.id);
         }).catch(failure => { if (!controller.signal.aborted) setError(messageOf(failure)); })
           .finally(() => { if (!controller.signal.aborted) setBusy(false); });
         return () => {
@@ -7544,7 +7631,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           inspection.current?.controller.abort();
           inspection.current = null;
         };
-      }, [projectKey, route, scope]);
+      }, [projectKey, route, scope, launchRun]);
       useLayout(() => {
         const content = terminalContent.current;
         if (!content) return;
@@ -7564,14 +7651,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         catch (failure) { if (mounted.current) setError(messageOf(failure)); }
         finally { pending.current = false; if (mounted.current) setBusy(false); }
       };
-      const create = () => act(async () => {
+      const create = kind => act(async () => {
         cancelInspection();
         await loadBoardTerminalRuntime();
         if (!mounted.current) return;
-        const terminal = await startBoardTerminal(route, scope);
+        const terminal = await startBoardTerminal(route, scope, kind);
         if (!mounted.current) return;
-        setTerminals(items => [...items, terminal]);
+        setTerminals(items => {
+          if (items.some(item => item.id === terminal.id)) return items;
+          return [...items.filter(item => kind !== 'run' || item.kind !== 'run'), terminal];
+        });
+        if (kind === 'run') setRunLaunch({ terminalId: terminal.id });
         activate(terminal.id);
+        if (active === terminal.id) {
+          terminalContent.current?.querySelector('[role="tabpanel"]:not([hidden]) .xterm-helper-textarea')?.focus({ preventScroll: true });
+        }
       });
       const remove = (terminalId, anchor) => act(async () => {
         try { await api(route, { method: 'DELETE', body: { ...scope, terminalId } }); }
@@ -7656,6 +7750,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         event.currentTarget.querySelectorAll('[role="tab"]')[next]?.focus();
       };
       const selected = terminals.find(item => item.id === active);
+      const runActive = runTerminal?.status === 'running';
       const directory = selected?.cwd ?? projectPath;
       return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => {
         if (event.target !== event.currentTarget) return;
@@ -7667,17 +7762,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           h('div', { className: 'ah-board-terminal-content', ref: terminalContent },
           h('div', { className: 'ah-board-dialog-head' }, h('h2', null, label),
             h('div', { className: 'ah-board-pull-toolbar' },
-              h('button', { type: 'button', className: 'ah-btn', disabled: busy, ref: createButton, autoFocus: true, onClick: create }, icons.plus, '新建终端'),
+              runScript ? h('button', { type: 'button', className: 'ah-btn', disabled: busy, 'aria-label': '运行脚本',
+                'aria-description': runActive ? '脚本正在运行' : undefined,
+                title: runScript.path, onClick: () => void create('run') }, icons.play, '运行脚本') : null,
+              preview.url ? h('a', { className: 'ah-btn ah-board-run-preview-link', href: preview.url, target: '_blank',
+                rel: 'noopener noreferrer', 'aria-label': '打开预览', ref: preview.link }, icons.external, '打开预览') : null,
+              h('button', { type: 'button', className: 'ah-btn', disabled: busy, ref: createButton, autoFocus: true, onClick: () => void create() }, icons.plus, '新建终端'),
               h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭' + label, title: '收起' + label,
                 onClick: onClose }, icons.close))),
           h('div', { className: 'ah-board-pull-meta' }, project?.name ?? task?.title, directory ? h('code', null, directory) : null),
+          preview.notice ? h('p', { className: 'ah-board-run-preview-status', role: 'status' }, preview.notice) : null,
           errorBox(error),
           terminals.length ? h('div', { className: 'ah-board-terminal-tabs', role: 'tablist', 'aria-label': '终端标签页', onKeyDown: moveTab },
             terminals.map(terminal => h('div', { className: 'ah-board-terminal-tab', key: terminal.id },
               h('button', { type: 'button', className: 'ah-btn', role: 'tab', id: 'ah-terminal-tab-' + terminal.id,
                 'aria-controls': 'ah-terminal-pane-' + terminal.id, 'aria-selected': terminal.id === active,
                 tabIndex: terminal.id === active ? 0 : -1, onClick: () => { if (!pending.current) activate(terminal.id); } },
-              icons.terminal, terminal.title, terminal.status === 'running' ? null : ' · 已结束'),
+              terminal.kind === 'run' ? icons.play : icons.terminal, terminal.title, terminal.status === 'running' ? null : ' · 已结束'),
               h('button', { type: 'button', className: 'ah-icon-btn', disabled: busy, 'aria-label': '关闭终端 ' + terminal.title,
                 'aria-busy': inspecting === terminal.id || undefined, 'aria-haspopup': 'dialog',
                 'aria-expanded': confirmation?.terminal.id === terminal.id,
@@ -8499,9 +8600,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [changesTask, setChangesTask] = useState(null);
       const [terminalTask, setTerminalTask] = useState(null);
       const [terminalProject, setTerminalProject] = useState(null);
+      const [terminalAutoRun, setTerminalAutoRun] = useState(false);
+      const [terminalInspection, setTerminalInspection] = useState(0);
       const changesTrigger = useRef(null);
       const terminalTrigger = useRef(null);
       const projectTerminalTrigger = useRef(null);
+      const taskRunTrigger = useRef(null);
+      const projectRunTrigger = useRef(null);
       const changesBusy = useRef(false);
       const viewPullProject = viewPullTask ? projectsByPath.get(projectKey(taskProject(viewPullTask))) : listedPull?.project;
       const canOpenPullTask = viewPullProject && hostProjects.some(item => projectKey(item.path) === viewPullProject.key);
@@ -8635,13 +8740,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setChangesTask(null);
         changesTrigger.current?.focus?.({ preventScroll: true });
       };
+      const showTaskTerminal = (task, run = false) => {
+        setTerminalAutoRun(run);
+        setTerminalTask(task);
+      };
+      const showProjectTerminal = (project, run = false) => {
+        setTerminalAutoRun(run);
+        setTerminalProject(project);
+      };
       const closeTaskTerminal = () => {
         setTerminalTask(null);
-        terminalTrigger.current?.focus?.({ preventScroll: true });
+        setTerminalInspection(revision => revision + 1);
+        ((terminalAutoRun && taskRunTrigger.current) || terminalTrigger.current)?.focus?.({ preventScroll: true });
       };
       const closeProjectTerminal = () => {
         setTerminalProject(null);
-        projectTerminalTrigger.current?.focus?.({ preventScroll: true });
+        setTerminalInspection(revision => revision + 1);
+        ((terminalAutoRun && projectRunTrigger.current) || projectTerminalTrigger.current)?.focus?.({ preventScroll: true });
       };
       const unlinkViewedPull = async task => {
         setViewPullTask(null);
@@ -8690,7 +8805,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, changesTask, terminalTask, terminalProject, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, changesTask, terminalTask, terminalProject, terminalAutoRun, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -8853,6 +8968,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const selected = visibleTasks.find((task) => task.id === selectedId) ?? null;
       const projectName = task => projectsByPath.get(projectKey(taskProject(task)))?.name || workspace;
       const selectedGithubAvailable = selected && hostProjects.some(item => projectKey(item.path) === projectKey(taskProject(selected)));
+      const lastProjectRunEnd = tasks.reduce((latest, task) => projectKey(taskProject(task)) === targetProject?.key
+        ? Math.max(latest, task.runs?.at(-1)?.endedAt ?? 0) : latest, 0);
+      const projectRunScript = useBoardRunScript('/projects/terminals', { projectPath: targetProject?.path },
+        terminalInspection + ':' + lastProjectRunEnd, targetRegistered);
+      const taskRunScript = useBoardRunScript('/tasks/terminals', { taskId: selected?.id },
+        [terminalInspection, selected?.worktreeId, selected?.runs?.at(-1)?.endedAt].join(':'), selectedGithubAvailable);
+      useEffect(() => {
+        const refresh = () => setTerminalInspection(revision => revision + 1);
+        window.addEventListener('focus', refresh);
+        return () => window.removeEventListener('focus', refresh);
+      }, []);
       const linkProject = selectedProject ?? (selected ? projectsByPath.get(projectKey(taskProject(selected))) : null) ?? defaultProject;
       const refreshProjectPath = linkProject && hostProjects.some(item => projectKey(item.path) === linkProject.key)
         && visibleTasks.some(task => (task.githubIssue || task.githubPullRequest) && projectKey(taskProject(task)) === linkProject.key)
@@ -8941,8 +9067,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onClick: () => openPanel('architect'),
           }, '架构师'),
           h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: () => setDialogOpen(true) }, icons.plus, '添加任务'),
+          projectRunScript ? h('button', { type: 'button', className: 'ah-icon-btn', ref: projectRunTrigger,
+            'aria-label': '运行项目脚本', title: '运行项目脚本', 'aria-haspopup': 'dialog', onClick: () => showProjectTerminal(targetProject, true) }, icons.play) : null,
           targetRegistered ? h('button', { type: 'button', className: 'ah-icon-btn', ref: projectTerminalTrigger,
-            'aria-label': '打开项目终端', title: '打开项目终端', 'aria-haspopup': 'dialog', onClick: () => setTerminalProject(targetProject) }, icons.terminal) : null,
+            'aria-label': '打开项目终端', title: '打开项目终端', 'aria-haspopup': 'dialog', onClick: () => showProjectTerminal(targetProject) }, icons.terminal) : null,
           targetRegistered ? h('button', { type: 'button', className: 'ah-icon-btn', ref: githubTrigger, 'aria-label': '从 GitHub 导入',
             title: '从 GitHub 导入', 'aria-haspopup': 'dialog', onClick: () => setGithubProject(targetProject) }, icons.download) : null,
           targetRegistered ? h('button', { type: 'button', className: 'ah-icon-btn', ref: projectPullsTrigger, 'aria-label': 'GitHub Pull Requests',
@@ -9013,7 +9141,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             changesRef: changesTrigger,
             onViewChanges: selectedGithubAvailable ? setChangesTask : null,
             terminalRef: terminalTrigger,
-            onViewTerminal: selectedGithubAvailable ? setTerminalTask : null,
+            onViewTerminal: selectedGithubAvailable ? showTaskTerminal : null,
+            runRef: taskRunTrigger,
+            onRunScript: taskRunScript ? task => showTaskTerminal(task, true) : null,
             draft: replyDrafts[selected.id] ?? '',
             onDraft: changeReply,
             onReply: reply,
@@ -9026,8 +9156,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReopen: reopen,
             onDelete: remove,
           }) : null),
-      terminalTask ? h(BoardTerminal, { key: 'task:' + terminalTask.id, task: terminalTask, onClose: closeTaskTerminal })
-        : terminalProject ? h(BoardTerminal, { key: 'project:' + terminalProject.key, project: terminalProject, onClose: closeProjectTerminal }) : null,
+      terminalTask ? h(BoardTerminal, { key: 'task:' + terminalTask.id, task: terminalTask, launchRun: terminalAutoRun, onClose: closeTaskTerminal })
+        : terminalProject ? h(BoardTerminal, { key: 'project:' + terminalProject.key, project: terminalProject, launchRun: terminalAutoRun, onClose: closeProjectTerminal }) : null,
       changesTask ? h(BoardWorkspaceChanges, { key: changesTask.id, task: changesTask, onClose: closeWorkspaceChanges, busyRef: changesBusy }) : null,
       projectPulls ? h(BoardGithubProjectPulls, {
         key: projectPulls.key, project: projectPulls, onClose: closeProjectPulls, onView: setListedPull,
