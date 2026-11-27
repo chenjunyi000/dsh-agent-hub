@@ -8,6 +8,7 @@
  */
 import path from 'node:path';
 import { registerMoodboardTools } from './moodboard-tools.js';
+import { registerVisualProgressTool } from './visual-progress-tool.js';
 import { activeStep } from './engine.js';
 import { reportFiles, trackingTool } from './turn-file-tools.js';
 import { randomUUID } from 'node:crypto';
@@ -792,7 +793,7 @@ async function runDispatchWaves(units, records, limit, runOne) {
 export function registerTools(ctx, {
   store, detector, runner, secrets, accounts, pooled, workers, architect, mcp,
   tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, updates,
-  executableOverride, workerReviews, turnChanges, moodboards,
+  executableOverride, workerReviews, turnChanges, moodboards, visualProgress,
   health = null, repoLanguages = null,
   now = Date.now,
 } = {}) {
@@ -805,6 +806,7 @@ export function registerTools(ctx, {
     ctx.tools.register(definition);
   };
   if (moodboards) registerMoodboardTools(ctx, registry, moodboards);
+  if (visualProgress) registerVisualProgressTool(ctx, registry, visualProgress);
   if (turnChanges) {
     const definition = trackingTool(async (args, exec) => {
       const agent = exec?.agent;

@@ -24,6 +24,11 @@ const VERSION = '0.1.0';
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
 const TERMINAL_ROUTES = new Set(['tasks', 'projects'].flatMap(owner =>
   ['', '/output', '/activity', '/run-script', '/run-preview', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
+const LOCAL_SURFACES = new Map([
+  ['/conversation-import', '会话导入'],
+  ['/progress', '进度快照'],
+  ['/project-content-search', '项目内搜索'],
+]);
 
 function routePath(value) {
   return `/${String(value ?? '/').replace(/^\/+|\/+$/g, '')}`;
@@ -185,6 +190,10 @@ export function createRouteHandler({
   boardChanges,
   boardTerminal,
   boardRunPreview,
+  visualProgress,
+  progressSession,
+  searchProjectContent,
+  contentSearchRoot,
   githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -595,6 +604,39 @@ export function createRouteHandler({
         return methodNotAllowed(method);
       }
 
+      if (pathname === '/project-content-search') {
+        if (method !== 'POST') return methodNotAllowed(method);
+        if (!searchProjectContent || !contentSearchRoot) return missing('project content search', false);
+        const { sessionId, query: text, matchCase = false, wholeWord = false, regex = false } = body;
+        if (!isPlainObject(body) || !/^[A-Za-z0-9_:-]{1,160}$/.test(typeof sessionId === 'string' ? sessionId : '')
+          || typeof text !== 'string' || !text || Buffer.byteLength(text) > 512 || text.includes('\0')
+          || [matchCase, wholeWord, regex].some(value => typeof value !== 'boolean')) {
+          return fail(400, 'INVALID_BODY', '请选择项目会话，并输入 1 至 512 字节的搜索内容。');
+        }
+        const signal = request.signal;
+        const root = await contentSearchRoot(sessionId, signal);
+        if (!root) return fail(404, 'NOT_FOUND', '找不到此会话的项目目录。');
+        return result(200, { ok: true, ...await searchProjectContent(root, text, { matchCase, wholeWord, regex, signal }) });
+      }
+      if (pathname === '/progress') {
+        if (method !== 'GET' && method !== 'DELETE') return methodNotAllowed(method);
+        if (!visualProgress || !progressSession) return missing('progress snapshots');
+        const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
+        if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)) {
+          return fail(400, 'INVALID_BODY', '请选择一个会话。');
+        }
+        if (!(await progressSession(sessionId))) return fail(404, 'NOT_FOUND', '找不到该会话。');
+        if (method === 'DELETE') {
+          await visualProgress.clear(sessionId);
+          return result(200, { ok: true, cleared: true });
+        }
+        const action = query.get('action') ?? 'list';
+        if (action === 'list') return result(200, { ok: true, snapshots: await visualProgress.list(sessionId) });
+        if (action === 'media' || action === 'thumb') {
+          return result(200, { ok: true, ...await visualProgress.media(sessionId, query.get('id'), action === 'thumb') });
+        }
+        return fail(400, 'INVALID_BODY', '未知的进度快照操作。');
+      }
       if (pathname === '/moodboards') {
         if (method !== 'GET' && method !== 'POST') return methodNotAllowed(method);
         if (!moodboards || !boardSession) return missing('moodboards');
@@ -2291,17 +2333,19 @@ export async function serveHttp(req, res, handler) {
 
   const method = String(req.method ?? 'GET').toUpperCase();
   const subpath = url.pathname.slice(ROUTE_PREFIX.length) || '/';
-  if (routePath(subpath) === '/conversation-import') {
+  const localSurface = routePath(subpath);
+  const label = LOCAL_SURFACES.get(localSurface);
+  if (label) {
     const { origin, host } = req.headers;
     const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
     const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host ?? '');
     if (!loopback || !localHost || origin === 'null' || origin?.startsWith('file:') || isCrossSite({ origin, host })
       || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) {
-      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: '会话导入只在本机开放。' } });
+      sendJson(res, 403, { ok: false, error: { code: 'FORBIDDEN', message: `${label}只在本机开放。` } });
       return;
     }
-    if (method === 'POST' && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
-      sendJson(res, 415, { ok: false, error: { code: 'INVALID_BODY', message: '会话导入需要 JSON 请求。' } });
+    if ((method === 'POST' || method === 'DELETE') && !/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] ?? '')) {
+      sendJson(res, 415, { ok: false, error: { code: 'INVALID_BODY', message: `${label}需要 JSON 请求。` } });
       return;
     }
   }
@@ -2342,6 +2386,12 @@ export async function serveHttp(req, res, handler) {
   }
 
   let answer;
+  const searchLifetime = localSurface === '/project-content-search' ? new AbortController() : null;
+  const abortSearch = () => searchLifetime?.abort();
+  if (searchLifetime) {
+    res.once?.('close', abortSearch);
+    if (res.destroyed) abortSearch();
+  }
   try {
     answer = await handler({
       method,
@@ -2349,9 +2399,13 @@ export async function serveHttp(req, res, handler) {
       query: url.searchParams,
       body,
       headers: req.headers,
+      signal: searchLifetime?.signal,
     });
   } catch (error) {
     answer = fail(500, 'INTERNAL', messageOf(error));
+  } finally {
+    if (searchLifetime) res.removeListener?.('close', abortSearch);
   }
+  if (searchLifetime?.signal.aborted) return;
   sendJson(res, answer?.status ?? 500, answer?.body ?? { ok: false });
 }

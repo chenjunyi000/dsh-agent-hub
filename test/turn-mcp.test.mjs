@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import extension from '../bin/agent-hub-pi-bridge.mjs';
+import { createMcp } from '../src/mcp.js';
 import { openTurnMcp } from '../src/turn-mcp.js';
+import { progressSnapshotTool, registerVisualProgressTool } from '../src/visual-progress-tool.js';
 
 function fixture() {
   const tool = (name) => ({
@@ -36,6 +38,53 @@ test('a turn bridge pins the workspace, authorizes both list and call, and expir
   assert.match(blocked.error.message, /not allowed/);
   server.close();
   await assert.rejects(post(server, 'tools/list'));
+});
+
+test('progress publishing uses the bound session and a turn-limited MCP beside Codex dynamic tools', async (t) => {
+  const mcp = fixture();
+  const session = { id: 'own-session', header: { cwd: process.cwd() } };
+  const params = { title: 'Design review', svg: '<svg />' };
+  let saved = 0;
+  let publishSignal;
+  let sandbox = 'workspace-write';
+  registerVisualProgressTool({
+    tools: { register() {} },
+    get: name => name === 'sandboxPolicy' ? { resolve: () => ({ mode: sandbox }) } : null,
+  }, mcp.tools, {
+    async publish(id, cwd, args, { signal }) {
+      assert.equal(id, session.id);
+      assert.equal(cwd, session.header.cwd);
+      assert.deepEqual(args, params);
+      publishSignal = signal;
+      return { iteration: ++saved };
+    },
+  });
+  const shared = createMcp(mcp);
+  t.after(shared.close);
+  const call = { name: progressSnapshotTool, arguments: params, cwd: 'other-directory', sessionId: 'other-session' };
+  const sharedReply = await shared.serveMessage({ id: 1, method: 'tools/call', params: call });
+  assert.match(sharedReply.error.message, /not allowed/);
+
+  const options = { mcp, cwd: session.header.cwd, turnAgent: { session }, allowedTools: [progressSnapshotTool, 'agent_hub_worker_read'] };
+  const readonly = await openTurnMcp({ ...options, sandbox: 'read-only', dynamic: true });
+  t.after(readonly.close);
+  assert.deepEqual(readonly.tools, ['agent_hub_worker_read']);
+  assert.equal(readonly.url, undefined);
+
+  const codex = await openTurnMcp({ ...options, sandbox, dynamic: true });
+  t.after(codex.close);
+  assert.deepEqual(codex.dynamicTools.map(tool => tool.name), ['agent_hub_worker_read']);
+  const { body: list } = await post(codex, 'tools/list');
+  assert.deepEqual(list.result.tools.map(tool => tool.name), [progressSnapshotTool]);
+  const { body: reply } = await post(codex, 'tools/call', call);
+  assert.equal(JSON.parse(reply.result.content[0].text).iteration, 1);
+  sandbox = 'read-only';
+  const { body: blocked } = await post(codex, 'tools/call', call);
+  assert.equal(blocked.result.isError, true);
+  assert.equal(saved, 1);
+  codex.close();
+  assert.equal(publishSignal.aborted, true);
+  await assert.rejects(post(codex, 'tools/list'));
 });
 
 test('Pi registers the scoped tool, calls the host, and keeps its normal Plan gate', async (t) => {

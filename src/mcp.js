@@ -13,6 +13,7 @@
  * the architect/routing/update tools it must not call.
  */
 import { moodboardImage, moodboardToolNames } from './moodboard-tools.js';
+import { progressSnapshotTool } from './visual-progress-tool.js';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -107,6 +108,7 @@ async function callTool(tools, name, args, cwd, context) {
     const exec = {
       agent: { session: { header: { cwd: typeof cwd === 'string' && cwd.length > 0 ? cwd : process.cwd() } } },
       ...(context?.agent ? { reviewAgent: context.agent } : {}),
+      ...(context?.signal ? { signal: context.signal } : {}),
       ...(context?.beginWorkerReview ? { beginWorkerReview: context.beginWorkerReview } : {}),
       ...(context?.architectScope ? { architectScope: context.architectScope } : {}),
     };
@@ -156,12 +158,15 @@ async function dispatch(message, tools, exclude, calls, allowed = null, context 
     };
   }
   if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
-  if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: toolList(tools, context?.cwd ? exclude : [...exclude, ...moodboardToolNames], allowed) } };
+  const hidden = context?.cwd ? [...exclude] : [...exclude, ...moodboardToolNames];
+  if (!context?.agent?.session?.id) hidden.push(progressSnapshotTool);
+  if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: toolList(tools, hidden, allowed) } };
   if (method === 'tools/call') {
     if (typeof params?.name !== 'string') return error(id, -32602, 'tool name is required');
     // A scoped caller asking for a tool outside its list gets a short JSON-RPC
     // error; the server keeps serving the tools it does expose.
-    if ((allowed && !allowed.has(params.name)) || (!context?.cwd && moodboardToolNames.includes(params.name))) {
+    if ((allowed && !allowed.has(params.name)) || (params.name === progressSnapshotTool && !context?.agent?.session?.id)
+      || (!context?.cwd && moodboardToolNames.includes(params.name))) {
       return error(id, -32602, `tool not allowed: ${params.name}`);
     }
     if (context?.signal.aborted) return error(id, -32603, 'The tool connection has closed');

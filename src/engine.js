@@ -78,6 +78,7 @@ import { codexCommandError, codexSlashCommand } from './codex-appserver-driver.j
 import { attachClaudeTurnMcp } from './hub-mcp.js';
 import { openCodePickerModels, savedOpenCodeModelIds } from './harness-settings.js';
 import { moodboardToolNames } from './moodboard-tools.js';
+import { progressSnapshotInstruction, progressSnapshotTool } from './visual-progress-tool.js';
 import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file-tools.js';
 import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
 import { cardQuestions, formAnswers, needsLocalQuestionForm } from './host-questions.js';
@@ -2099,13 +2100,14 @@ export function createEngine({
       let hub = { extraArgs: [], tools: [] };
       // Every team turn loads only the host tools attached to this invocation.
       const team = teamState();
-      if (team || tracking || (cwd && mcp?.tools?.has(moodboardToolNames[0]))) {
+      if (team || tracking || (cwd && (mcp?.tools?.has(moodboardToolNames[0]) || mcp?.tools?.has(progressSnapshotTool)))) {
         turnAgent = sessionId ? hostAgent(sessionId) : null;
         if (scopedClaude || (typeof protocolDrivers[harness] === 'function' && supportsTurnMcp(harness))) {
-          mcpServer = await openTurnMcp({ mcp, cwd, sandbox, turnAgent, tracking, allowedTools: team ? undefined : moodboardToolNames, dynamic: harness === 'codex' });
+          mcpServer = await openTurnMcp({ mcp, cwd, sandbox, turnAgent, tracking,
+            allowedTools: team ? undefined : [...moodboardToolNames, progressSnapshotTool], dynamic: harness === 'codex' });
+          const bearer = mcpServer?.headers?.find(({ name }) => name === 'Authorization')?.value.slice(7);
+          if (bearer) secretsToRedact.push(bearer);
           if (scopedClaude && mcpServer) {
-            const bearer = mcpServer.headers.find(({ name }) => name === 'Authorization')?.value.slice(7);
-            if (bearer) secretsToRedact.push(bearer);
             const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-claude-mcp-'));
             scratch.push(folder);
             hub = await attachClaudeTurnMcp(mcpServer, path.join(folder, 'mcp.json'));
@@ -2115,7 +2117,11 @@ export function createEngine({
       const writableTeam = team && mcpServer?.required;
       const backgroundReview = mcpServer?.required && typeof turnAgent?.followup === 'function'
         && turnAgent.session?.header?.origin !== 'subagent';
-      const briefing = [writableTeam ? briefingFor(backgroundReview) : '', mcpServer?.tools?.includes(trackFiles) ? trackingInstruction : ''].filter(Boolean).join('\n\n');
+      const briefing = [
+        writableTeam ? briefingFor(backgroundReview) : '',
+        mcpServer?.tools?.includes(trackFiles) ? trackingInstruction : '',
+        mcpServer?.tools?.includes(progressSnapshotTool) ? progressSnapshotInstruction : '',
+      ].filter(Boolean).join('\n\n');
       const turnBriefing = scopedClaude && (briefing || claudeTurnBriefing)
         ? `${CLAUDE_BRIEFING_OPEN}\n${briefing || 'No team briefing applies to this turn.'}\n${CLAUDE_BRIEFING_CLOSE}` : briefing;
       let slashInstructions;

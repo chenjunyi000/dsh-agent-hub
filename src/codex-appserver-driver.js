@@ -1545,7 +1545,14 @@ export function createCodexProtocol(config = {}, out = {}) {
     let data;
     try {
       if (method === 'item/tool/requestUserInput') data = { kind: 'questions', questions: normalizeQuestions(params) };
-      else if (method === 'mcpServer/elicitation/request') data = normalizeElicitation(params);
+      else if (method === 'mcpServer/elicitation/request') {
+        data = normalizeElicitation(params);
+        if (config.mcpServer?.url && params.serverName === config.mcpServer.name
+          && p.remoteId && params.threadId === p.remoteId
+          && (!params.turnId || params.turnId === p.turnId)) {
+          data.serverName = params.serverName;
+        }
+      }
       else throw new ProtocolError('This structured input request is not supported.');
       inputBudget(data);
     } catch (error) {

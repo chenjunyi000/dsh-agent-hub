@@ -130,7 +130,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
   assert.equal(injected.sort().join(','), [
     'conversation.input.dock',
     'conversation.input.right',
-    ...Array(10).fill('conversation.session.header.utilities'),
+    ...Array(11).fill('conversation.session.header.utilities'),
     'settings.section',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
@@ -876,9 +876,9 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(apply.includes('order: 100'), 'slot order');
   assert.ok(apply.includes('}, ComposerControls)'), 'composer component registered');
   // Every slot injection is guarded so a missing slot cannot break the plugin.
-  assert.equal(apply.split('ctx.slots.inject(').length - 1, 13, 'slot registrations through the official slots');
+  assert.equal(apply.split('ctx.slots.inject(').length - 1, 16, 'slot registrations through the official slots');
   const slotSetup = apply.slice(apply.indexOf("ctx.inject?.(['shortcuts'"));
-  assert.equal(slotSetup.split('try {').length - 1, 7, 'slot and draft operations have cleanup guards');
+  assert.equal(slotSetup.split('try {').length - 1, 9, 'slot and draft operations have cleanup guards');
 });
 
 /* ---------------------------------------------------- stage 3B: board panels */
@@ -1281,7 +1281,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { SessionExportAction, SessionImportAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
+      'window.__probe = { SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -4579,7 +4579,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.ok(seat, 'the model seat is registered');
   assert.equal(seat.options.priority, -10);
   assert.equal(seat.component, taken.probe.ComposerModelSeat);
-  assert.deepEqual(plain(taken.scopes), [['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
+  assert.deepEqual(plain(taken.scopes), [['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['sidebarRight'], ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'], ['slots', 'modelDirectories', 'sessions', 'remote.session']]);
   assert.equal(taken.probe.seatStore.getSnapshot(), true, 'the team control yields');
   // Its injected face fails soft for a session that resolves nothing.
   assert.equal(seat.options.inject('s1').available, false);
@@ -4587,7 +4587,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   // told their session: the team dialog shows and changes that conversation.
   assert.deepEqual(
     taken.registered.map((entry) => entry.options.name).filter((name) => name !== 'conversation.input.model'),
-    ['settings.section', ...Array(10).fill('conversation.session.header.utilities'), 'conversation.input.right', 'conversation.input.dock'],
+    ['settings.section', ...Array(11).fill('conversation.session.header.utilities'), 'conversation.input.right', 'conversation.input.dock'],
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
@@ -4599,6 +4599,9 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   const importer = taken.registered.find((item) => item.options.id === 'agent-hub-session-import');
   assert.equal(importer.component, taken.probe.SessionImportAction);
   assert.deepEqual(plain(importer.options.inject('sess-9')), { sessionId: 'sess-9', key: 'sess-9' });
+  const progress = taken.registered.find(item => item.options.id === 'agent-hub-visual-progress');
+  assert.equal(progress.component, taken.probe.VisualProgressAction);
+  assert.deepEqual(plain(progress.options.inject('sess-9')), { sessionId: 'sess-9', key: 'sess-9' });
   // The session model directory is resolvable for any surface opened in a session.
   assert.equal(typeof taken.probe.hostServices.conversationFor, 'function');
   assert.equal(taken.probe.hostServices.conversationFor('s1').available, false, 'it fails soft too');
@@ -4608,11 +4611,11 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(kept.registered.some((entry) => entry.options.name === 'conversation.input.model'), false);
   assert.equal(kept.probe.seatStore.getSnapshot(), false);
   assert.equal(kept.probe.hostServices.conversationFor, null, 'no service, nothing to resolve');
-  assert.equal(kept.registered.length, 13);
+  assert.equal(kept.registered.length, 14);
   const noRemoteSession = run(['slots', 'modelDirectories', 'sessions']);
   assert.equal(noRemoteSession.probe.seatStore.getSnapshot(), false);
   const older = run(false);
-  assert.equal(older.registered.length, 13);
+  assert.equal(older.registered.length, 14);
   assert.equal(older.probe.seatStore.getSnapshot(), false);
 
   // An occupant already shadowing at the same priority makes the host throw: the plugin absorbs it.
@@ -6433,6 +6436,168 @@ test('conversation import limits a multi-page batch and opens the existing nativ
   assert.equal(button('导入会话')['aria-expanded'], false);
 });
 
+test('progress shows the latest session snapshot, compares the previous revision and clears only on confirmation', async () => {
+  const runtime = hookRuntime();
+  const snapshots = [
+    { id: 'first', iteration: 1, title: '早期草图', kind: 'idea', width: 1280, height: 820 },
+    { id: 'second', iteration: 2, title: '关键布局', note: '改善底部工具条', kind: 'image', width: 1280, height: 820,
+      annotations: [{ type: 'highlight', x: .15, y: .8, w: .7, h: .12, label: '新版工具条', tone: 'info' }],
+    },
+  ];
+  let cleared = false;
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    const params = new URL(url, 'http://fixture').searchParams;
+    if (init.method === 'DELETE') {
+      assert.deepEqual(JSON.parse(init.body), { sessionId: 'my progress' });
+      cleared = true;
+      return JSON.stringify({ cleared });
+    }
+    assert.equal(params.get('sessionId'), 'my progress');
+    if (params.has('id')) return JSON.stringify({ dataUrl: 'data:image/png;base64,' + params.get('id') });
+    return JSON.stringify({ snapshots: cleared ? [] : snapshots });
+  } });
+  runtime.mount(probe.VisualProgressAction, { sessionId: 'my progress' });
+  const panel = () => walkTree(runtime.tree, runtime.run);
+  const button = name => panel().nodes.find(([tag, props]) => tag === 'button' && props['aria-label'] === name)?.[1];
+  assert.equal(calls.length, 0, 'closed panels do not query or poll');
+  button('进度快照').onClick();
+  await flushAsync();
+  assert.equal(button('版本 2 · 关键布局')['aria-current'], true);
+  assert.equal(button('版本 1 · 早期草图')['aria-current'], false);
+  assert.ok(panel().nodes.some(([tag]) => tag === 'mask'));
+  assert.ok(panel().texts.includes('新版工具条'));
+  button('显示标注').onClick();
+  assert.equal(panel().texts.includes('新版工具条'), false);
+
+  button('对比上一版').onClick();
+  await flushAsync();
+  const range = panel().nodes.find(([tag, props]) => tag === 'input' && props.type === 'range')[1];
+  assert.equal(range['aria-label'], '前后版本对比');
+  assert.equal(range.disabled, false);
+  range.onChange({ target: { value: '29' } });
+  assert.equal(panel().nodes.find(([tag, props]) => tag === 'img' && props.alt === '关键布局')[1].style.clipPath, 'inset(0 0 0 29%)');
+  button('放大查看').onClick();
+  assert.ok(panel().nodes.some(([tag, props]) => tag === 'section' && props.className.includes('is-large')));
+  button('退出放大').onClick();
+  button('版本 1 · 早期草图').onClick();
+  await flushAsync();
+  assert.equal(button('对比上一版').disabled, true);
+  assert.equal(button('版本 1 · 早期草图')['aria-current'], true);
+
+  button('清空快照').onClick();
+  assert.equal(calls.some(({ init }) => init.method === 'DELETE'), false);
+  button('取消清空').onClick();
+  assert.equal(button('确认清空'), undefined);
+  button('清空快照').onClick();
+  button('确认清空').onClick();
+  await flushAsync();
+  assert.equal(calls.filter(({ init }) => init.method === 'DELETE').length, 1);
+  assert.ok(panel().texts.includes('当前会话还没有进度快照。'));
+});
+
+test('closing progress aborts its media requests and ignores their late results', async () => {
+  const runtime = hookRuntime();
+  const delayed = Promise.withResolvers();
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (url.includes('action=')) return delayed.promise;
+    return JSON.stringify({ snapshots: [{ id: 'late', iteration: 1, title: '暂存画面' }] });
+  } });
+  runtime.mount(probe.VisualProgressAction, { sessionId: 'test session' });
+  const panel = () => walkTree(runtime.tree, runtime.run);
+  const button = name => panel().nodes.find(([tag, props]) => tag === 'button' && props['aria-label'] === name)[1];
+  let focused = false;
+  button('进度快照').ref.current = { focus: () => { focused = true; } };
+  button('进度快照').onClick();
+  await flushAsync();
+  assert.ok(calls.some(({ url }) => url.includes('action=media')));
+  button('关闭进度快照').onClick();
+  for (const call of calls.filter(({ url }) => url.includes('action='))) assert.equal(call.init.signal.aborted, true);
+  delayed.resolve(JSON.stringify({ dataUrl: 'data:image/png;base64,late' }));
+  await flushAsync();
+  assert.equal(focused, true);
+  assert.equal(button('进度快照')['aria-expanded'], false);
+  assert.equal(panel().texts.includes('暂存画面'), false);
+});
+
+test('files toolbar searches its own session and opens a highlighted line in native preview', async () => {
+  const runtime = hookRuntime();
+  const stale = Promise.withResolvers();
+  const path = '中文目录/a #.ts';
+  const { api, calls } = probeClient(runtime.hooks, { respond(_url, init) {
+    const { query } = JSON.parse(init.body);
+    if (query === 'old') return stale.promise;
+    return JSON.stringify({
+      files: [{ path, matches: [{ line: 89, text: '🐈 TOKEN', ranges: [[3, 8]] }] }],
+      truncated: true,
+    });
+  } });
+  let slot;
+  let mounted = 'search:one';
+  const opened = [];
+  api.apply({
+    inject(services, setup) {
+      if (services[0] !== 'sidebarRight') return;
+      setup({
+        sidebarRight: { mounted: { getSnapshot: () => mounted }, openResource: (...args) => opened.push(args) },
+        effect: callback => callback(),
+      });
+    },
+    slots: {
+      inject(_name, register) { return register(); },
+      register(definition, component) {
+        if (definition.name === 'sidebar.right.tab.files.actions') slot = { definition, component };
+        return () => {};
+      },
+    },
+  });
+  assert.ok(slot, 'the search action uses the native Files toolbar');
+  runtime.mount(slot.component, slot.definition.inject(mounted));
+  const panel = () => walkTree(runtime.tree, runtime.run);
+  const node = (tag, label) => panel().nodes.find(([name, props]) => name === tag && (!label || props['aria-label'] === label))?.[1];
+  node('button', '项目内搜索').onClick();
+  const form = () => node('form');
+  const input = () => node('input', '搜索文件内容');
+  const submit = () => form().onSubmit({ preventDefault() {} });
+  input().onChange({ target: { value: 'old' } });
+  submit();
+  input().onChange({ target: { value: 'TOKEN' } });
+  node('button', '区分大小写').onClick();
+  node('button', '全字匹配').onClick();
+  node('button', '使用正则表达式').onClick();
+  assert.equal(calls[0].init.signal.aborted, true);
+  assert.match(calls.at(-1).url, /\/project-content-search$/);
+  assert.equal(calls.at(-1).init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), {
+    sessionId: 'search:one', query: 'TOKEN', matchCase: true, wholeWord: true, regex: true,
+  });
+  stale.resolve(JSON.stringify({ files: [{ path: 'stale.ts', matches: [] }] }));
+  await flushAsync();
+  assert.equal(panel().texts.includes('stale.ts'), false);
+  assert.ok(panel().texts.includes('1 个文件，1 处匹配，搜索已达到上限。'));
+  assert.ok(panel().nodes.some(row => row[0] === 'mark' && textOfNode(row, runtime.run) === 'TOKEN'));
+  const focusOrder = [];
+  input().ref.current = { focus: () => focusOrder.push('input') };
+  const row = { focus: () => focusOrder.push('match') };
+  const keyEvent = (key, target) => ({ key, target, currentTarget: { querySelectorAll: () => [row] },
+    preventDefault() {}, stopPropagation() {} });
+  const dialog = node('section', '项目内搜索');
+  dialog.onKeyDown(keyEvent('ArrowDown', input().ref.current));
+  dialog.onKeyDown(keyEvent('ArrowUp', row));
+  assert.deepEqual(focusOrder, ['match', 'input']);
+  const match = () => node('button', `${path} 第 89 行`);
+  mounted = 'other-session';
+  match().onClick();
+  assert.equal(opened.length, 0);
+  assert.ok(panel().texts.includes('会话已切换，请重新打开项目搜索。'));
+  mounted = 'search:one';
+  match().onClick();
+  assert.deepEqual(plain(opened), [[
+    'dsh-resource://file/session/search%3Aone/%E4%B8%AD%E6%96%87%E7%9B%AE%E5%BD%95/a%20%23.ts',
+    { params: { line: 89 } },
+  ]]);
+  assert.equal(node('button', '项目内搜索')['aria-expanded'], false);
+});
+
 test('conversation search scopes requests, ignores stale results and appends more matches', async () => {
   const runtime = hookRuntime();
   const stale = Promise.withResolvers();
@@ -6822,4 +6987,87 @@ test('usage cost trend preserves price coverage and stacks frameworks in day and
   assert.equal(yearly.at(-1).end, today);
   assert.deepEqual([yearly.at(-1).estimatedUsd, yearly.at(-1).pricedRequests, yearly.at(-1).reportedTurns], [1.5, 4, 7]);
   assert.equal(probe.activityCostTrend(rows, '2026-11-31', 7).length, 0);
+});
+
+test('active sessions group native interactions and navigate without querying the plugin', () => {
+  const runtime = hookRuntime();
+  const { api, calls } = probeClient(runtime.hooks);
+  const registrations = [];
+  const opened = [];
+  api.apply({
+    slots: {
+      inject: (_name, register) => register(),
+      register(options, component) {
+        registrations.push({ options, component });
+        return () => {};
+      },
+    },
+    inject(names, setup) {
+      if (names.length === 1 && names[0] === 'uiWorkspace') {
+        setup({ uiWorkspace: { openSession: id => opened.push(id) }, effect: mount => mount() });
+      }
+    },
+  });
+  const { options, component } = registrations.find(({ options }) => options.id === 'agent-hub-active-sessions');
+  assert.equal(options.name, 'shell.overlay');
+  const sessions = {
+    ids: ['running', 'review', 'approval', 'question', 'idle', 'archived'],
+    byId: {
+      running: { id: 'running', title: '处理文件', cwd: 'C:\\work\\示例', running: true, retainedBy: { mainView: 1 } },
+      review: { id: 'review', title: '检查方案' },
+      approval: { id: 'approval', title: '执行命令', running: true },
+      question: { id: 'question', displayTitle: '确认选项' },
+      idle: { id: 'idle', title: '已结束' },
+      archived: { id: 'archived', title: '已归档', running: true },
+      'archived-child': { id: 'archived-child', parentId: 'archived', running: true },
+    },
+    projectionsBySession: {
+      running: { values: { modelSelection: { lastUsed: { model: 'gpt-5.4' }, next: { model: 'not-running-model' } } } },
+    },
+  };
+  const statuses = new Map([
+    ['approval', { running: true, pendingInteraction: { kind: 'approval' } }],
+    ['review', { pendingInteraction: { kind: 'plan-review' } }],
+    ['question', { pendingInteraction: { kind: 'question' } }],
+  ]);
+  const workspaces = { items: [{ title: '桌面项目', sessionIds: ['question'] }], archivedSessionIds: ['archived'] };
+  runtime.mount(component, {
+    ...options.inject(),
+    useSessions: select => select(sessions),
+    useSessionStatus: select => select(statuses),
+    useWorkspaces: select => select(workspaces),
+  });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const button = label => view().nodes.find(([tag, props]) => tag === 'button' && props['aria-label'] === label)[1];
+  assert.equal(button('智能体活动')['data-attention'], true);
+  let restored = 0;
+  button('智能体活动').ref.current = { focus() { restored++; } };
+  button('智能体活动').onClick();
+  const dialog = () => view().nodes.find(node => node[1]?.id === 'ah-active-sessions-panel');
+  const rows = () => view().nodes.map(node => node[1]).filter(props => props?.['data-session-id']);
+  assert.deepEqual(rows().map(props => props['data-session-id']), ['approval', 'review', 'question', 'running']);
+  assert.equal(rows()[3]['aria-current'], true);
+  assert.ok(view().texts.includes('示例 · gpt-5.4'));
+  assert.ok(view().texts.includes('桌面项目'));
+  assert.ok(!view().texts.includes('not-running-model'));
+  let focused = '';
+  const first = { matches: () => true, focus() { focused = 'first'; } };
+  const last = { focus() { focused = 'last'; } };
+  dialog()[1].onKeyDown({ key: 'End', target: first, currentTarget: { querySelectorAll: () => [first, last] },
+    preventDefault() {}, stopPropagation() {} });
+  assert.equal(focused, 'last');
+  dialog()[1].onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(restored, 1);
+  assert.equal(dialog(), undefined);
+  button('智能体活动').onClick();
+  rows()[2].onClick();
+  assert.deepEqual(opened, ['question']);
+  assert.equal(dialog(), undefined);
+  statuses.clear();
+  sessions.byId.running.running = false;
+  sessions.byId.approval.running = false;
+  button('智能体活动').onClick();
+  assert.ok(view().texts.includes('当前没有运行中或等待处理的会话。'));
+  assert.equal(button('智能体活动')['data-busy'], false);
+  assert.equal(calls.length, 0);
 });

@@ -443,6 +443,37 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-btw-entry p{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
 .ah-btw-form{display:grid;gap:8px}
 .ah-btw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+.ah-progress.ah-pop{top:68px;right:18px;width:min(796px,calc(100vw - 36px));max-height:calc(100vh - 86px);padding:0;border-radius:20px;overscroll-behavior:contain}
+.ah-progress.is-large{top:18px;right:18px;bottom:18px;left:18px;width:auto;max-height:none}
+.ah-progress>.ah-pop-head{position:sticky;top:0;z-index:2;padding:11px 15px;background:var(--ah-glass);backdrop-filter:blur(22px) saturate(1.15);border-bottom:1px solid var(--ah-line)}
+.ah-progress .ah-pop-title{color:var(--ah-text)}.ah-progress .ah-pop-title>svg{color:var(--ah-accent)}
+.ah-progress-body{padding:12px 15px 14px;display:grid;gap:9px}
+.ah-progress-empty{margin:0;min-height:96px;display:grid;place-items:center;text-align:center;color:var(--ah-muted);border-radius:12px;background:var(--ah-card)}
+.ah-progress-figure{margin:0;min-width:0}.ah-progress-stage{display:grid;place-items:center;min-width:0;overflow:hidden;border:1px solid var(--ah-line);border-radius:14px;background:color-mix(in srgb,var(--ah-text) 5%,var(--ah-page));--ah-progress-height:min(44vh,400px)}
+.ah-progress.is-large .ah-progress-stage{--ah-progress-height:62vh}
+.ah-progress-plate{position:relative;isolation:isolate;width:min(100%,calc(var(--ah-progress-ratio) * var(--ah-progress-height)));aspect-ratio:var(--ah-progress-ratio);overflow:hidden}
+.ah-progress-plate img,.ah-progress-marks{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain}
+.ah-progress-plate>.ah-progress-empty{position:absolute;inset:0;background:none}
+.ah-progress-marks{overflow:hidden;pointer-events:none}.ah-progress-mark{stroke:var(--ah-mark);stroke-width:2;vector-effect:non-scaling-stroke;fill:none}
+.ah-progress-mark.is-spot{filter:drop-shadow(0 0 6px var(--ah-mark))}.ah-progress-mark.is-arrowhead{stroke:none;fill:var(--ah-mark)}
+.ah-progress [data-tone=accent]{--ah-mark:#779cff}.ah-progress [data-tone=info]{--ah-mark:#49c6ff}.ah-progress [data-tone=success]{--ah-mark:#4bd699}.ah-progress [data-tone=warning]{--ah-mark:#ffd078}.ah-progress [data-tone=danger]{--ah-mark:#ff8290}
+.ah-progress-badge,.ah-progress-legend i{display:grid;place-items:center;width:19px;height:19px;border-radius:7px;background:var(--ah-mark);color:rgb(17 25 40);font-size:11px;font-style:normal;font-weight:700;font-variant-numeric:tabular-nums}
+.ah-progress-badge{position:absolute;transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 1px 5px rgb(0 0 0 / .30)}
+.ah-progress .is-dim{opacity:.34}.ah-progress-legend .is-on{background:var(--ah-accent-soft)}
+.ah-progress-split{position:absolute;inset:0 auto 0;width:2px;background:var(--ah-avatar-ink);box-shadow:0 0 8px rgb(0 0 0 / .5);pointer-events:none}
+.ah-progress-split::after{content:'‹ ›';display:grid;place-items:center;position:absolute;top:50%;left:50%;width:32px;height:24px;transform:translate(-50%,-50%);border-radius:8px;background:var(--ah-avatar-ink);color:#233246;box-shadow:0 1px 8px rgb(0 0 0 / .27);font-weight:700}
+.ah-progress-tag{position:absolute;top:9px;padding:3px 7px;border-radius:6px;color:#fff;background:rgb(24 31 43 / .82);font-size:11px;pointer-events:none}.ah-progress-tag.is-before{left:9px}.ah-progress-tag.is-after{right:9px}
+.ah-progress-range{display:block;width:100%;margin:9px 0 2px;accent-color:var(--ah-accent)}
+.ah-progress-caption{min-width:0;padding:8px 2px 0;display:grid;gap:3px}.ah-progress-titleline{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
+.ah-progress-titleline strong{font-size:15px}.ah-progress-titleline small,.ah-progress-note{color:var(--ah-muted);overflow-wrap:anywhere}.ah-progress-note{margin:0;white-space:pre-wrap;font-size:12px}
+.ah-progress-controls{display:flex;align-items:center;flex-wrap:wrap;gap:5px}.ah-progress-controls .ah-btn{min-height:29px;font-size:12px;padding:0 8px}.ah-progress-controls .ah-btn[aria-pressed=true]{color:var(--ah-accent);background:var(--ah-accent-soft)}
+.ah-progress-strip{position:relative;display:flex;align-items:stretch;gap:7px;overflow-x:auto;padding:4px 3px 5px;margin:0;list-style:none;overscroll-behavior-inline:contain;scrollbar-width:thin}
+.ah-progress-strip li{flex:0 0 109px;min-width:0}.ah-progress-tile{display:grid;grid-template-rows:43px auto;gap:4px;width:100%;padding:4px;border:1px solid var(--ah-line);border-radius:9px;background:var(--ah-card);color:var(--ah-text);text-align:left;cursor:pointer}
+.ah-progress-tile[aria-current=true]{border-color:var(--ah-accent);background:var(--ah-accent-soft)}.ah-progress-tile img,.ah-progress-thumb-empty{display:block;width:100%;height:43px;object-fit:cover;border-radius:5px;background:var(--ah-raised)}
+.ah-progress-thumb-empty{display:grid;place-items:center;color:var(--ah-muted)}.ah-progress-tile span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;padding-inline:2px}
+.ah-progress-legend{display:flex;flex-wrap:wrap;gap:5px;margin:5px 0 0;padding:0;list-style:none}.ah-progress-legend li{min-width:0}.ah-progress-legend button{display:flex;align-items:center;gap:5px;max-width:100%;padding:3px 5px;border:0;border-radius:6px;color:var(--ah-text);background:var(--ah-card-inner);font:inherit;font-size:11px;text-align:start;cursor:pointer}.ah-progress-legend span{overflow-wrap:anywhere}.ah-progress-legend i{width:15px;height:15px;flex:none;font-size:9px}
+.ah-progress-confirm{display:flex;align-items:center;flex-wrap:wrap;gap:7px;padding:7px 9px;border:1px solid var(--ah-line);border-radius:9px;background:var(--ah-card-inner);font-size:12px}.ah-progress-confirm span{margin-inline-end:auto}
+@media(prefers-reduced-transparency:reduce){.ah-progress.ah-pop,.ah-progress>.ah-pop-head{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-mood.ah-pop{width:min(830px,calc(100vw - 36px));padding:0;gap:0;overflow:hidden;border-radius:20px}
 .ah-root.ah-tool-trigger{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:30px;padding-inline:6px}
 .ah-tool-trigger svg{flex:none;width:15px;height:15px}
@@ -585,6 +616,48 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-thread-find-status{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-thread-find-more{justify-self:end}
 .ah-thread-find :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
+.ah-project-search-trigger.ah-root{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);cursor:pointer}
+.ah-project-search-trigger:hover,.ah-project-search-trigger[aria-expanded=true]{color:var(--ah-text);background:var(--ah-hover)}
+.ah-project-search-trigger svg,.ah-project-search .ah-pop-title svg{width:16px;height:16px}
+.ah-project-search.ah-pop{inset:66px 22px auto auto;margin:0;width:min(530px,calc(100vw - 44px));max-height:calc(100dvh - 86px);box-sizing:border-box;padding:0;overflow:hidden;border-radius:20px;background:linear-gradient(145deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 48%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%)}
+.ah-project-search-inner{display:flex;flex-direction:column;max-height:inherit}
+.ah-project-search .ah-pop-head{margin:0;padding:11px 13px 10px 16px}.ah-project-search .ah-pop-title svg{color:var(--ah-accent)}
+.ah-project-search-form{display:flex;align-items:center;flex-wrap:wrap;gap:7px;padding:0 14px 10px}
+.ah-project-search-form>.ah-input{flex:1 1 155px;min-width:0;background:var(--ah-card-inner)}
+.ah-project-search-options{display:flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card)}
+.ah-project-search-options button{display:grid;place-items:center;min-width:29px;min-height:26px;padding:0 4px;border:0;border-radius:7px;color:var(--ah-muted);background:transparent;font:600 12px var(--dsh-font-family-code-default,Consolas,monospace);cursor:pointer}
+.ah-project-search-options button:hover{background:var(--ah-hover)}.ah-project-search-options button[aria-pressed=true]{color:var(--ah-text);background:var(--ah-accent-soft);box-shadow:var(--ah-shadow-thumb)}
+.ah-project-search-form>.ah-btn{min-height:31px;border-radius:9px}
+.ah-project-search-status{margin:0;padding:1px 16px 9px;color:var(--ah-muted);font-size:12px}.ah-project-search-status:empty{display:none}
+.ah-project-search-rows{min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 8px 8px}
+.ah-project-search-group{border-top:1px solid var(--ah-line);padding:2px 0}.ah-project-search-group summary{display:grid;grid-template-columns:12px 14px minmax(0,1fr) auto;align-items:center;gap:6px;min-height:30px;border-radius:8px;padding:0 7px;color:var(--ah-text);cursor:pointer;list-style:none}
+.ah-project-search-group summary::-webkit-details-marker{display:none}.ah-project-search-group summary:hover,.ah-project-search-line:hover{background:var(--ah-hover)}
+.ah-project-search-group summary>svg{width:13px;height:13px;color:var(--ah-muted)}.ah-project-search-group[open] summary>svg:first-child{transform:rotate(90deg)}
+.ah-project-search-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}.ah-project-search-path b{font-weight:650}.ah-project-search-path small{margin-inline-start:7px;font-size:11px;color:var(--ah-muted)}
+.ah-project-search-count{color:var(--ah-muted);font-size:11px;font-variant-numeric:tabular-nums}
+.ah-project-search-line{display:grid;grid-template-columns:4ch minmax(0,1fr) 14px;align-items:start;gap:9px;width:100%;min-height:28px;padding:5px 8px;border:0;border-radius:7px;background:transparent;color:var(--ah-text);text-align:start;cursor:pointer;font:12px/1.5 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-project-search-line>svg{width:12px;height:12px;margin-block-start:3px;color:var(--ah-muted)}.ah-project-search-line code{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}.ah-project-search-line mark{color:inherit;background:color-mix(in srgb,var(--ah-accent) 26%,var(--ah-card-inner));border-radius:2px}.ah-project-search-number{color:var(--ah-muted);text-align:end;font-variant-numeric:tabular-nums}
+.ah-project-search :focus-visible,.ah-project-search-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+.ah-project-search .ah-error{margin:0 14px 10px}
+@media(prefers-reduced-transparency:reduce){.ah-project-search.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-active-sessions.ah-root{position:fixed;inset:auto auto 10px 77px;pointer-events:auto;-webkit-app-region:no-drag}
+[data-sidebar-collapsed=true] .ah-active-sessions.ah-root{left:14px}
+.ah-active-sessions-trigger{display:flex;align-items:center;justify-content:center;gap:7px;min-width:36px;height:36px;padding:0 10px;border:1px solid var(--ah-line-2);border-radius:999px;background:var(--ah-glass);color:var(--ah-muted);backdrop-filter:blur(18px) saturate(150%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .26),var(--ah-shadow-raised);cursor:pointer}
+.ah-active-sessions-trigger:hover,.ah-active-sessions-trigger[aria-expanded=true]{color:var(--ah-text);background:var(--ah-glass-solid)}.ah-active-sessions-trigger[data-busy=true]{color:var(--ah-info)}.ah-active-sessions-trigger[data-attention=true]{color:var(--ah-warn)}
+.ah-active-sessions-trigger>svg{width:16px;height:16px}.ah-active-sessions-trigger>span{color:var(--ah-text);font-size:12px;font-weight:650;font-variant-numeric:tabular-nums}
+.ah-active-sessions-panel.ah-pop{inset:auto auto 59px 14px;margin:0;width:min(365px,calc(100vw - 28px));max-height:min(520px,calc(100dvh - 75px));padding:0;border-radius:22px;overflow:auto;overscroll-behavior:contain;pointer-events:auto;background:radial-gradient(ellipse at 7% 0%,var(--ah-accent-soft),transparent 61%),var(--ah-glass);backdrop-filter:blur(28px) saturate(150%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .26),var(--ah-shadow-pop)}
+.ah-active-sessions-panel .ah-pop-head{position:sticky;top:0;z-index:1;margin:0;padding:10px 12px 9px 17px;border-bottom:1px solid var(--ah-line);background:var(--ah-glass);backdrop-filter:blur(20px)}
+.ah-active-sessions-panel h2{margin:0;font-size:14px;font-weight:650}
+.ah-active-sessions-empty{margin:0;padding:22px 18px 24px;color:var(--ah-muted);font-size:13px}
+.ah-active-sessions-list{display:flex;flex-direction:column;gap:1px;padding:6px 8px 8px}
+.ah-active-sessions-group{padding:4px 0}.ah-active-sessions-group+.ah-active-sessions-group{border-top:1px solid var(--ah-line);margin-top:3px}
+.ah-active-sessions-group h3{display:flex;align-items:center;gap:7px;margin:0;padding:5px 9px 4px;color:var(--ah-muted);font-size:12px;font-weight:600}
+.ah-active-sessions-group h3>svg{color:var(--ah-info)}.ah-active-sessions-group[data-status=approval] h3>svg,.ah-active-sessions-group[data-status=plan-review] h3>svg{color:var(--ah-warn)}
+.ah-active-sessions-row{display:grid;grid-template-columns:minmax(0,1fr) 14px;align-items:center;gap:10px;width:100%;min-height:38px;padding:7px 9px;border:0;border-radius:10px;background:transparent;color:var(--ah-text);text-align:start;cursor:pointer}
+.ah-active-sessions-row:hover{background:var(--ah-hover)}.ah-active-sessions-row[aria-current=true]{background:var(--ah-accent-soft)}.ah-active-sessions-row>svg{color:var(--ah-muted)}
+.ah-active-sessions-copy{display:flex;min-width:0;flex-direction:column;gap:1px}.ah-active-sessions-copy>strong,.ah-active-sessions-copy>small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ah-active-sessions-copy>strong{font-size:13px;font-weight:550}.ah-active-sessions-copy>small{color:var(--ah-muted);font-size:12px}
+.ah-active-sessions-panel :focus-visible,.ah-active-sessions-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+@media(prefers-reduced-transparency:reduce){.ah-active-sessions-panel.ah-pop,.ah-active-sessions-panel .ah-pop-head,.ah-active-sessions-trigger{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-export.ah-pop{width:min(560px,calc(100vw - 36px));border-radius:20px;padding:14px;gap:10px;background:linear-gradient(148deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 46%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
 @media(prefers-reduced-transparency:reduce){.ah-export.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-export .ah-pop-head{margin:0}.ah-export .ah-pop-title svg{color:var(--ah-accent)}
@@ -12692,7 +12765,306 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               button('取消', () => { setDraft(null); setError(''); }), button('保存流程', save)))) : null);
     }
 
+    const activeSessionGroups = [
+      ['approval', '待审批', icons.alert],
+      ['plan-review', '待审阅计划', icons.changes],
+      ['question', '待回答', icons.sideChat],
+      ['running', '运行中', icons.workflow],
+    ];
+    const ACTIVE_SESSIONS_TITLE = '智能体活动';
+    const ACTIVE_SESSIONS_PANEL = 'ah-active-sessions-panel';
+
+    function ActiveSessionsAction({ useSessions, useSessionStatus, useWorkspaces, openSession }) {
+      const sessions = useSessions(state => state);
+      const statuses = useSessionStatus(state => state);
+      const workspaces = useWorkspaces(state => state);
+      const [open, setOpen] = useState(false);
+      const trigger = useRef(null);
+      const quit = useRef(null);
+      const lastFocusedRow = useRef(null);
+      const panel = useCallback(node => {
+        if (!node) return;
+        node.showPopover?.({ source: trigger.current });
+        const initial = node.querySelector('.ah-active-sessions-row') ?? quit.current;
+        initial?.focus();
+      }, []);
+      const groups = useMemo(() => {
+        const grouped = new Map(activeSessionGroups.map(([kind]) => [kind, []]));
+        const archived = new Set(workspaces?.archivedSessionIds);
+        const projects = new Map();
+        for (const workspace of workspaces?.items ?? []) {
+          for (const id of workspace.sessionIds) projects.set(id, workspace.title);
+        }
+        for (const session of Object.values(sessions.byId)) {
+          const id = session.id;
+          if (archived.has(id) || archived.has(session.parentId)) continue;
+          const status = statuses.get(id);
+          const pending = status?.pendingInteraction?.kind;
+          const running = status?.running ?? session.running;
+          const kind = grouped.has(pending) ? pending : running ? 'running' : null;
+          if (!kind) continue;
+          const cwd = session.cwd ?? sessions.byId[session.parentId]?.cwd;
+          const project = projects.get(id) || projects.get(session.parentId) || cwd?.split(/[\\/]/).filter(Boolean).at(-1);
+          const projection = sessions.projectionsBySession?.[id]?.values?.modelSelection ?? session.projectionValues?.modelSelection;
+          const model = projection?.lastUsed?.model;
+          grouped.get(kind).push({ id, title: session.title?.trim() || session.displayTitle || '未命名会话',
+            project, model, current: (session.retainedBy?.mainView ?? 0) > 0 });
+        }
+        return grouped;
+      }, [sessions, statuses, workspaces]);
+      const count = [...groups.values()].reduce((sum, rows) => sum + rows.length, 0);
+      const attention = count > groups.get('running').length;
+
+      function close(restoreFocus = true) {
+        lastFocusedRow.current = null;
+        setOpen(false);
+        if (restoreFocus) trigger.current?.focus();
+      }
+
+      // If a run ends while its row has focus, keep the keyboard in the panel.
+      useEffect(() => {
+        const focused = lastFocusedRow.current;
+        if (open && focused && !focused.isConnected && document.activeElement === document.body) {
+          lastFocusedRow.current = null;
+          const rows = document.getElementById(ACTIVE_SESSIONS_PANEL)?.querySelectorAll('.ah-active-sessions-row');
+          const next = Array.from(rows ?? []).find(row => row.dataset.sessionId === focused.dataset.sessionId) ?? quit.current;
+          next?.focus();
+        }
+      }, [groups, open]);
+
+      function handleKeys(event) {
+        if (isImeKey(event.nativeEvent ?? event)) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+          return;
+        }
+        const keys = ['ArrowDown', 'ArrowUp', 'Home', 'End'];
+        if (!keys.includes(event.key) || event.altKey || event.metaKey || event.ctrlKey) return;
+        if (!event.target.matches('.ah-active-sessions-row, .ah-icon-btn')) return;
+        const rows = [...event.currentTarget.querySelectorAll('.ah-active-sessions-row')];
+        if (!rows.length) return;
+        const index = rows.indexOf(event.target);
+        const next = event.key === 'Home' ? rows[0] : event.key === 'End' ? rows.at(-1)
+          : event.key === 'ArrowDown' ? rows[index + 1]
+          : rows[index < 0 ? rows.length - 1 : index - 1] ?? quit.current;
+        if (!next) return;
+        event.preventDefault();
+        event.stopPropagation();
+        next.focus();
+      }
+
+      return h('div', { className: 'ah-root ah-active-sessions' },
+        h('button', { ref: trigger, type: 'button', className: 'ah-active-sessions-trigger',
+          title: count ? `${ACTIVE_SESSIONS_TITLE} · ${count} 个会话` : ACTIVE_SESSIONS_TITLE,
+          'aria-label': ACTIVE_SESSIONS_TITLE, 'aria-haspopup': 'dialog', 'aria-expanded': open,
+          'aria-description': count ? `${count} 个运行中或等待处理的会话` : undefined,
+          'aria-controls': open ? ACTIVE_SESSIONS_PANEL : undefined,
+          'data-busy': count > 0, 'data-attention': attention,
+          onClick: () => { if (open) close(); else setOpen(true); },
+        }, icons.workflow, count ? h('span', { 'aria-hidden': true }, count) : null),
+        open ? h('section', { ref: panel, id: ACTIVE_SESSIONS_PANEL, popover: 'auto',
+          className: 'ah-root ah-pop ah-active-sessions-panel', role: 'dialog', 'aria-labelledby': `${ACTIVE_SESSIONS_PANEL}-title`,
+          onKeyDown: handleKeys, onToggle: event => { if (event.newState === 'closed') close(false); },
+        }, h('header', { className: 'ah-pop-head' },
+          h('h2', { id: `${ACTIVE_SESSIONS_PANEL}-title` }, ACTIVE_SESSIONS_TITLE),
+          h('button', { ref: quit, className: 'ah-icon-btn', type: 'button', 'aria-label': '关闭智能体活动',
+            onFocus: () => { lastFocusedRow.current = null; }, onClick: () => close() }, icons.close)),
+        count ? h('div', { className: 'ah-active-sessions-list' }, activeSessionGroups.map(([kind, label, glyph]) => {
+          const rows = groups.get(kind);
+          return rows.length ? h('section', { key: kind, className: 'ah-active-sessions-group', 'data-status': kind,
+            'aria-label': label }, h('h3', null, glyph, label), rows.map(row => {
+            const details = [row.project, row.model].filter(Boolean).join(' · ');
+            return h('button', {
+              key: row.id, type: 'button', className: 'ah-active-sessions-row', title: details ? `${row.title}\n${details}` : row.title,
+              'aria-current': row.current || undefined, 'data-session-id': row.id,
+              onFocus: event => { lastFocusedRow.current = event.currentTarget; },
+              onClick: () => { openSession(row.id); close(); },
+            }, h('span', { className: 'ah-active-sessions-copy' },
+              h('strong', null, row.title), details ? h('small', null, details) : null), icons.chevron);
+          })) : null;
+        })) : h('p', { className: 'ah-active-sessions-empty', role: 'status' }, '当前没有运行中或等待处理的会话。')) : null);
+    }
+
     const threadFindTargets = new Set();
+
+    const projectSearchOptions = [
+      ['matchCase', 'Aa', '区分大小写'],
+      ['wholeWord', 'ab', '全字匹配'],
+      ['regex', '.*', '使用正则表达式'],
+    ];
+
+    function projectSearchHighlight({ text, ranges }) {
+      const nodes = [];
+      let offset = 0;
+      for (const [start, end] of ranges) {
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < offset || end <= start || end > text.length) continue;
+        nodes.push(text.slice(offset, start), h('mark', { key: start }, text.slice(start, end)));
+        offset = end;
+      }
+      nodes.push(text.slice(offset));
+      return nodes;
+    }
+
+    function ProjectContentSearchAction({ sessionId, openFile }) {
+      const [open, setOpen] = useState(false);
+      const [query, setQuery] = useState('');
+      const [options, setOptions] = useState({ matchCase: false, wholeWord: false, regex: false });
+      const [result, setResult] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const trigger = useRef(null);
+      const field = useRef(null);
+      const pending = useRef(null);
+      const timer = useRef(null);
+      const composing = useRef(false);
+      const showPanel = useCallback(node => {
+        if (!node) return;
+        node.showPopover?.();
+        node.querySelector('input')?.focus();
+      }, []);
+
+      function stopSearch() {
+        clearTimeout(timer.current);
+        pending.current?.abort();
+        pending.current = null;
+      }
+      useEffect(() => () => stopSearch(), [sessionId]);
+
+      function close(restoreFocus = true) {
+        stopSearch();
+        composing.current = false;
+        setBusy(false);
+        setOpen(false);
+        if (restoreFocus) trigger.current?.focus();
+      }
+
+      function update(text, filters, delay = 0) {
+        stopSearch();
+        setResult(null);
+        setError('');
+        const ready = Boolean(text.trim()) && !composing.current;
+        setBusy(ready);
+        if (!ready) return;
+        if (delay) timer.current = setTimeout(() => void search(text, filters), delay);
+        else void search(text, filters);
+      }
+
+      async function search(text, filters) {
+        const request = new AbortController();
+        pending.current = request;
+        try {
+          const answer = await api('/project-content-search', {
+            method: 'POST', body: { sessionId, query: text, ...filters }, signal: request.signal,
+          });
+          if (pending.current === request && !request.signal.aborted) setResult(answer);
+        } catch (failure) {
+          if (pending.current === request && !request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (pending.current === request) {
+            pending.current = null;
+            setBusy(false);
+          }
+        }
+      }
+
+      function submit(event) {
+        event.preventDefault();
+        if (!composing.current) update(query, options);
+      }
+
+      function select(path, line) {
+        try {
+          const parts = path.split('/');
+          if (parts.some(part => !part || part === '.' || part === '..' || /[\\\0]/.test(part))
+            || /^[A-Za-z]:/.test(path) || !Number.isSafeInteger(line) || line < 1) {
+            throw new Error('该匹配无法定位到项目文件。');
+          }
+          const address = `dsh-resource://file/session/${encodeURIComponent(sessionId)}/${parts.map(encodeURIComponent).join('/')}`;
+          openFile(sessionId, address, line);
+          close(false);
+        } catch (failure) {
+          setError(messageOf(failure));
+        }
+      }
+
+      function onPanelKey(event) {
+        if (isImeKey(event.nativeEvent ?? event) || event.altKey || event.metaKey || event.ctrlKey) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+          return;
+        }
+        if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+        const rows = [...event.currentTarget.querySelectorAll('.ah-project-search-group[open] .ah-project-search-line')];
+        const index = rows.indexOf(event.target);
+        if (event.target !== field.current && index < 0) return;
+        const next = event.key === 'ArrowDown' ? rows[index + 1] : index < 0 ? rows.at(-1) : rows[index - 1] ?? field.current;
+        if (!next) return;
+        event.preventDefault();
+        event.stopPropagation();
+        next.focus();
+      }
+
+      if (!sessionId || typeof openFile !== 'function') return null;
+      const files = result?.files ?? [];
+      const matches = files.reduce((sum, file) => sum + file.matches.reduce((count, row) => count + Math.max(1, row.ranges.length), 0), 0);
+      const status = busy ? '正在搜索项目…' : result
+        ? `${matches ? `${files.length} 个文件，${matches} 处匹配` : '未找到匹配'}${result.truncated ? '，搜索已达到上限' : ''}。` : '';
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-project-search-trigger',
+          'aria-label': '项目内搜索', title: '项目内搜索', 'aria-haspopup': 'dialog', 'aria-expanded': open,
+          onClick: () => {
+            if (open) close();
+            else {
+              setOpen(true);
+              if (query.trim()) update(query, options);
+            }
+          },
+        }, icons.search),
+        open ? h('section', { ref: showPanel, popover: 'manual', className: 'ah-root ah-pop ah-project-search', role: 'dialog',
+          'aria-label': '项目内搜索', onKeyDown: onPanelKey,
+        }, h('div', { className: 'ah-project-search-inner' },
+          h('div', { className: 'ah-pop-head' },
+            h('div', { className: 'ah-pop-title' }, icons.search, h('strong', null, '项目内搜索')),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭项目内搜索', onClick: () => close() }, icons.close)),
+          h('form', { className: 'ah-project-search-form', role: 'search', onSubmit: submit },
+            h('input', { ref: field, className: 'ah-input', type: 'search', value: query, 'aria-label': '搜索文件内容',
+              placeholder: '搜索文件内容', autoComplete: 'off', spellCheck: false, maxLength: 512,
+              onCompositionStart: () => { composing.current = true; },
+              onCompositionEnd: event => { composing.current = false; update(event.currentTarget.value, options, 250); },
+              onChange: event => { setQuery(event.target.value); update(event.target.value, options, 250); },
+            }),
+            h('div', { className: 'ah-project-search-options', role: 'group', 'aria-label': '搜索选项' },
+              projectSearchOptions.map(([key, glyph, label]) => h('button', {
+                key, type: 'button', 'aria-pressed': options[key], 'aria-label': label, title: label,
+                onClick: () => {
+                  const next = { ...options, [key]: !options[key] };
+                  setOptions(next);
+                  update(query, next);
+                },
+              }, glyph))),
+            h('button', { type: 'submit', className: 'ah-btn', disabled: !query.trim() }, '搜索')),
+          errorBox(error),
+          h('p', { className: 'ah-project-search-status', role: 'status' }, status),
+          files.length ? h('div', { className: 'ah-project-search-rows', 'aria-label': '文件内容匹配' },
+            files.map(file => {
+              const separator = file.path.lastIndexOf('/');
+              const name = file.path.slice(separator + 1);
+              return h('details', { key: file.path, className: 'ah-project-search-group', open: true },
+                h('summary', { title: file.path }, icons.chevron, icons.changes,
+                  h('span', { className: 'ah-project-search-path' }, h('b', null, name),
+                    separator >= 0 ? h('small', null, file.path.slice(0, separator)) : null),
+                  h('span', { className: 'ah-project-search-count' }, file.matches.length)),
+                file.matches.map(row => h('button', { key: row.line, type: 'button', className: 'ah-project-search-line',
+                  title: `${file.path}:${row.line}`, 'aria-label': `${file.path} 第 ${row.line} 行`,
+                  onClick: () => select(file.path, row.line),
+                }, h('span', { className: 'ah-project-search-number', 'aria-hidden': true }, row.line),
+                h('code', null, ...projectSearchHighlight(row)), icons.external)));
+            })) : null)) : null);
+    }
 
     function ThreadFindAction({ sessionId }) {
       const [open, setOpen] = useState(false);
@@ -12918,6 +13290,359 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     }
 
     const importGlyph = icon(h('path', { d: 'M8 2.5v7m-2.5-2.5L8 9.5 10.5 7M3 10v2.5A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V10' }));
+
+    const progressGlyph = icon(h('path', { d: 'M4.5 3H3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h1.5m7-10H13a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-1.5M8 4.5v7M5 8h6' }));
+    const progressIcons = {
+      prev: icon(h('path', { d: 'm10 3.5-4.5 4.5 4.5 4.5' })), next: icons.chevron,
+      pause: icon(h('path', { d: 'M6 4v8m4-8v8' })), compare: icon(h('path', { d: 'M3 4h10v8H3zM8 2v12' })),
+      marks: icon(h('path', { d: 'M3 4h6v5H3zM10 12l3-3m-2 0h2v2' })),
+      enlarge: icon(h('path', { d: 'M3 6V3h3m4 0h3v3M3 10v3h3m4 0h3v-3' })),
+      shrink: icon(h('path', { d: 'M6 3v3H3m10 0h-3V3m-7 7h3v3m4 0v-3h3' })),
+      clear: icon(h('path', { d: 'M3 4.5h10m-7-2h4m2 2-.6 8.5H4.6L4 4.5m2.5 2v4m3-4v4' })),
+    };
+    const progressTones = new Set(['accent', 'info', 'success', 'warning', 'danger']);
+    const progressShapes = new Set(['box', 'circle', 'arrow', 'pin', 'highlight']);
+    const progressDate = new Intl.DateTimeFormat('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const progressUnit = value => Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0;
+
+    function progressMarks(annotations) {
+      let number = 0;
+      return (Array.isArray(annotations) ? annotations : []).filter(mark => progressShapes.has(mark?.type)).map((mark, index) => {
+        const label = typeof mark.label === 'string' ? mark.label.trim() : '';
+        return { ...mark, label, tone: progressTones.has(mark.tone) ? mark.tone : 'accent', index,
+          number: label || mark.type === 'pin' ? ++number : 0 };
+      });
+    }
+
+    function progressOverlay(marks, ratio, mask, active) {
+      const width = 1000;
+      const height = width / ratio;
+      const spotlights = marks.filter(mark => mark.type === 'highlight');
+      const rectangle = mark => ({ x: progressUnit(mark.x) * width, y: progressUnit(mark.y) * height,
+        width: progressUnit(mark.w) * width, height: progressUnit(mark.h) * height });
+      const faded = mark => active != null && active !== mark.index;
+      const shapes = marks.filter(mark => mark.type !== 'pin').map(mark => {
+        const area = rectangle(mark);
+        const ink = { 'data-tone': mark.tone, className: 'ah-progress-mark' + (faded(mark) ? ' is-dim' : '') };
+        if (mark.type === 'circle') return h('ellipse', { ...ink, key: mark.index, cx: area.x + area.width / 2,
+          cy: area.y + area.height / 2, rx: area.width / 2, ry: area.height / 2 });
+        if (mark.type === 'arrow') {
+          const x2 = progressUnit(mark.x2) * width;
+          const y2 = progressUnit(mark.y2) * height;
+          const angle = Math.atan2(y2 - area.y, x2 - area.x);
+          const head = turn => `${x2 - 12 * Math.cos(angle + turn)},${y2 - 12 * Math.sin(angle + turn)}`;
+          return h('g', { key: mark.index }, h('line', { ...ink, x1: area.x, y1: area.y, x2, y2 }),
+            h('polygon', { ...ink, className: ink.className + ' is-arrowhead', points: `${x2},${y2} ${head(.45)} ${head(-.45)}` }));
+        }
+        return h('rect', { ...ink, ...area, key: mark.index, rx: 5,
+          className: ink.className + (mark.type === 'highlight' ? ' is-spot' : '') });
+      });
+      const badges = marks.filter(mark => mark.number).map(mark => h('span', { key: mark.index, 'aria-hidden': true,
+        'data-tone': mark.tone, className: 'ah-progress-badge' + (faded(mark) ? ' is-dim' : ''),
+        style: { left: `clamp(11px, ${progressUnit(mark.x) * 100}%, calc(100% - 11px))`,
+          top: `clamp(11px, ${progressUnit(mark.y) * 100}%, calc(100% - 11px))` },
+      }, mark.number));
+      return [h('svg', { key: 'marks', className: 'ah-progress-marks', viewBox: `0 0 ${width} ${height}`, 'aria-hidden': true },
+        spotlights.length ? h('defs', null, h('mask', { id: mask, maskUnits: 'userSpaceOnUse', x: 0, y: 0, width, height },
+          h('rect', { width, height, fill: 'white' }),
+          spotlights.map(mark => h('rect', { key: mark.index, ...rectangle(mark), rx: 5, fill: 'black' })))) : null,
+        spotlights.length ? h('rect', { width, height, fill: 'rgb(12 20 36 / .43)', mask: `url(#${mask})` }) : null,
+        shapes), ...badges];
+    }
+
+    function VisualProgressAction({ sessionId }) {
+      const [frame, setFrame] = useState(null);
+      const [marksOn, setMarksOn] = useState(true);
+      const [focusedMark, setFocusedMark] = useState(null);
+      const [split, setSplit] = useState(50);
+      const [large, setLarge] = useState(false);
+      const trigger = useRef(null);
+      const largeButton = useRef(null);
+      const closeButton = useRef(null);
+      const active = useRef(null);
+      const paint = scope => {
+        if (active.current === scope) setFrame({ ...scope, images: new Map(scope.images), thumbs: new Map(scope.thumbs) });
+      };
+
+      function release(scope) {
+        if (!scope) return;
+        clearTimeout(scope.poll);
+        clearTimeout(scope.play);
+        scope.read?.abort();
+        scope.media?.abort();
+        scope.deletion?.abort();
+        if (active.current === scope) active.current = null;
+      }
+
+      useEffect(() => () => release(active.current), [sessionId]);
+
+      function stopPlay(scope) {
+        clearTimeout(scope.play);
+        scope.play = null;
+      }
+
+      function targets(scope) {
+        const current = scope.rows.findIndex(row => row.id === scope.selected);
+        const index = current < 0 ? scope.rows.length - 1 : current;
+        return { index, current: scope.rows[index], before: scope.compare ? scope.rows[index - 1] : null };
+      }
+
+      async function loadMedia(scope) {
+        scope.media?.abort();
+        scope.media = null;
+        const { index, current, before } = targets(scope);
+        scope.mediaError = '';
+        if (!current) { paint(scope); return; }
+        const request = new AbortController();
+        scope.media = request;
+        paint(scope);
+
+        async function fetchImage(row, type, cache, max) {
+          if (!row || cache.has(row.id)) return;
+          const response = await api(`${scope.endpoint}&action=${type}&id=${encodeURIComponent(row.id)}`, { signal: request.signal });
+          if (active.current !== scope || request.signal.aborted) return;
+          if (typeof response.dataUrl !== 'string' || !/^data:image\/(?:png|jpeg|webp|gif);base64,/.test(response.dataUrl)) {
+            throw new Error('无法读取此快照图像。');
+          }
+          cache.set(row.id, response.dataUrl);
+          while (cache.size > max) cache.delete(cache.keys().next().value);
+          paint(scope);
+        }
+
+        const thumbs = scope.rows.slice(Math.max(0, index - 3), index + 4);
+        const strip = Promise.allSettled(thumbs.map(row => fetchImage(row, 'thumb', scope.thumbs, 18)));
+        const result = await Promise.allSettled([fetchImage(current, 'media', scope.images, 4), fetchImage(before, 'media', scope.images, 4)]);
+        if (active.current !== scope || request.signal.aborted) return;
+        const failed = result.find(answer => answer.status === 'rejected');
+        if (failed) scope.mediaError = messageOf(failed.reason);
+        paint(scope);
+        await strip;
+        if (scope.media === request) scope.media = null;
+      }
+
+      async function browse(scope) {
+        if (active.current !== scope || scope.read || scope.deletion) return;
+        clearTimeout(scope.poll);
+        const request = new AbortController();
+        scope.read = request;
+        try {
+          const result = await api(scope.endpoint, { signal: request.signal });
+          if (active.current !== scope || request.signal.aborted) return;
+          const rows = (Array.isArray(result.snapshots) ? result.snapshots : []).filter(row => typeof row?.id === 'string'
+            && typeof row.title === 'string' && Number.isSafeInteger(row.iteration)).sort((a, b) => a.iteration - b.iteration);
+          const changed = scope.loading || rows.length !== scope.rows.length || rows.some((row, index) => row.id !== scope.rows[index].id);
+          scope.loading = false;
+          scope.listError = '';
+          if (changed) {
+            scope.rows = rows;
+            const ids = new Set(rows.map(row => row.id));
+            for (const id of scope.images.keys()) if (!ids.has(id)) scope.images.delete(id);
+            for (const id of scope.thumbs.keys()) if (!ids.has(id)) scope.thumbs.delete(id);
+            if (!ids.has(scope.selected)) scope.selected = null;
+            if (rows.length < 2) { stopPlay(scope); scope.compare = false; }
+            setFocusedMark(null);
+            void loadMedia(scope);
+          }
+        } catch (failure) {
+          if (active.current === scope && !request.signal.aborted) scope.listError = messageOf(failure);
+        } finally {
+          if (active.current === scope && scope.read === request) {
+            scope.read = null;
+            scope.loading = false;
+            paint(scope);
+            scope.poll = setTimeout(() => void browse(scope), 2500);
+          }
+        }
+      }
+
+      function show() {
+        const scope = { sessionId, endpoint: `/progress?sessionId=${encodeURIComponent(sessionId)}`, loading: true,
+          rows: [], selected: null, compare: false, images: new Map(), thumbs: new Map() };
+        active.current = scope;
+        setLarge(false);
+        setSplit(50);
+        setMarksOn(true);
+        setFocusedMark(null);
+        paint(scope);
+        void browse(scope);
+      }
+
+      function close() {
+        release(active.current);
+        setFrame(null);
+        trigger.current?.focus();
+      }
+
+      function go(scope, index, keepPlaying = false) {
+        if (!scope.rows[index]) return;
+        if (!keepPlaying) stopPlay(scope);
+        scope.selected = index === scope.rows.length - 1 ? null : scope.rows[index].id;
+        if (!index) scope.compare = false;
+        setFocusedMark(null);
+        void loadMedia(scope);
+      }
+
+      function play(scope) {
+        if (scope.play != null) { stopPlay(scope); paint(scope); return; }
+        scope.compare = false;
+        const { index } = targets(scope);
+        function advance() {
+          const next = targets(scope).index + 1;
+          if (next >= scope.rows.length) { stopPlay(scope); paint(scope); }
+          else {
+            scope.play = setTimeout(advance, 2800);
+            go(scope, next, true);
+          }
+        }
+        scope.play = setTimeout(advance, 2800);
+        go(scope, index === scope.rows.length - 1 ? 0 : index, true);
+      }
+
+      async function clear(scope) {
+        if (scope.deletion) return;
+        stopPlay(scope);
+        scope.read?.abort();
+        scope.media?.abort();
+        scope.read = null;
+        clearTimeout(scope.poll);
+        const request = new AbortController();
+        scope.deletion = request;
+        scope.clearError = '';
+        paint(scope);
+        try {
+          await api('/progress', { method: 'DELETE', body: { sessionId }, signal: request.signal });
+          if (active.current !== scope || request.signal.aborted) return;
+          scope.rows = [];
+          scope.selected = null;
+          scope.compare = false;
+          scope.mediaError = '';
+          scope.images.clear();
+          scope.thumbs.clear();
+          scope.confirm = false;
+          closeButton.current?.focus();
+        } catch (failure) {
+          if (active.current === scope && !request.signal.aborted) scope.clearError = messageOf(failure);
+        } finally {
+          if (active.current === scope && scope.deletion === request) {
+            scope.deletion = null;
+            paint(scope);
+            void browse(scope);
+          }
+        }
+      }
+
+      const scope = active.current;
+      const open = Boolean(frame && scope && frame.sessionId === sessionId && scope.sessionId === sessionId);
+      const { index, current, before } = open ? targets(frame) : {};
+      const afterImage = frame?.images.get(current?.id);
+      const beforeImage = frame?.images.get(before?.id);
+      const comparing = Boolean(beforeImage && afterImage);
+      const marks = progressMarks(current?.annotations);
+      const showMarks = Boolean(afterImage && marksOn && !before && marks.length);
+      const originalRatio = current?.width / current?.height;
+      const ratio = Number.isFinite(originalRatio) && originalRatio > 0 ? originalRatio : 16 / 9;
+      const control = (name, text, glyph, onClick, { disabled = false, pressed, ref } = {}) => h('button', {
+        type: 'button', className: 'ah-btn', 'aria-label': name, title: name, disabled: disabled || Boolean(frame.deletion),
+        'aria-pressed': pressed, ref, onClick,
+      }, glyph, text);
+      function panelKey(event) {
+        if (isImeKey(event.nativeEvent ?? event) || event.altKey || event.metaKey || event.ctrlKey) return;
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          event.preventDefault();
+          if (scope.confirm && !scope.deletion) { scope.confirm = false; paint(scope); }
+          else if (large) { setLarge(false); largeButton.current?.focus(); }
+          else close();
+        } else if (!scope.deletion && event.target?.tagName !== 'INPUT' && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)
+          && event.target?.closest?.('.ah-progress-strip')) {
+          event.stopPropagation();
+          event.preventDefault();
+          const next = event.key === 'Home' ? 0 : event.key === 'End' ? frame.rows.length - 1
+            : Math.min(frame.rows.length - 1, Math.max(0, index + (event.key === 'ArrowLeft' ? -1 : 1)));
+          go(scope, next);
+          event.target.closest('.ah-progress-strip').querySelectorAll('button')[next]?.focus();
+        }
+      }
+      const date = new Date(current?.createdAt);
+      const dateLabel = Number.isFinite(date.getTime()) ? progressDate.format(date) : '';
+      function revealTile(node) {
+        const tile = node?.parentElement;
+        const strip = tile?.parentElement;
+        if (!strip) return;
+        if (tile.offsetLeft < strip.scrollLeft) strip.scrollLeft = Math.max(0, tile.offsetLeft - 3);
+        else if (tile.offsetLeft + tile.offsetWidth > strip.scrollLeft + strip.clientWidth) {
+          strip.scrollLeft = tile.offsetLeft + tile.offsetWidth - strip.clientWidth + 3;
+        }
+      }
+      if (!sessionId) return null;
+
+      return h(React.Fragment, null,
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-trigger ah-tool-trigger', title: '进度快照',
+          'aria-label': '进度快照', 'aria-haspopup': 'dialog', 'aria-expanded': open, onClick: () => open ? close() : show(),
+        }, progressGlyph, h('span', { className: 'ah-tool-label' }, '进度快照')),
+        open ? h('section', { className: `ah-root ah-pop ah-progress${large ? ' is-large' : ''}`, role: 'dialog',
+          'aria-label': '进度快照', onKeyDown: panelKey,
+        }, h('div', { className: 'ah-pop-head' },
+          h('div', { className: 'ah-pop-title' }, progressGlyph, h('strong', null, '进度快照')),
+          h('button', { ref: closeButton, type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭进度快照', autoFocus: true, onClick: close }, icons.close)),
+        h('div', { className: 'ah-progress-body' },
+          errorBox(frame.clearError || frame.listError),
+          !current ? h('p', { className: 'ah-progress-empty', role: 'status' }, frame.loading ? '正在读取进度快照…'
+            : frame.listError ? '暂时无法读取进度快照。' : '当前会话还没有进度快照。') : null,
+          current ? h('figure', { className: 'ah-progress-figure' },
+            h('div', { className: 'ah-progress-stage' }, h('div', { className: 'ah-progress-plate', style: { '--ah-progress-ratio': ratio } },
+              comparing ? h('img', { src: beforeImage, alt: `上一版 · ${before.title}`, style: { clipPath: `inset(0 ${100 - split}% 0 0)` } }) : null,
+              afterImage ? h('img', { src: afterImage, alt: current.title,
+                style: comparing ? { clipPath: `inset(0 0 0 ${split}%)` } : undefined,
+              }) : h('p', { className: 'ah-progress-empty', role: 'status' }, frame.mediaError ? '此快照暂时无法显示。' : '正在读取图像…'),
+              comparing ? [h('span', { key: 'before', className: 'ah-progress-tag is-before', 'aria-hidden': true }, `之前 · ${before.iteration}`),
+                h('span', { key: 'after', className: 'ah-progress-tag is-after', 'aria-hidden': true }, `之后 · ${current.iteration}`),
+                h('span', { key: 'divider', className: 'ah-progress-split', 'aria-hidden': true, style: { left: `${split}%` } })] : null,
+              showMarks ? progressOverlay(marks, ratio, `ah-progress-mask-${current.id}`, focusedMark) : null)),
+            before ? h('input', { className: 'ah-progress-range', type: 'range', min: 0, max: 100, step: 1,
+              value: split, disabled: !comparing, 'aria-label': '前后版本对比',
+              onChange: event => setSplit(Number(event.target.value)),
+            }) : null,
+            h('figcaption', { className: 'ah-progress-caption', 'aria-live': 'polite' },
+              h('div', { className: 'ah-progress-titleline' }, h('strong', null, current.title),
+                h('small', null, `版本 ${current.iteration}${current.kind === 'idea' ? ' · 草图' : ''}`),
+                dateLabel ? h('small', null, dateLabel) : null),
+              current.note ? h('p', { className: 'ah-progress-note' }, current.note) : null,
+              showMarks && marks.some(mark => mark.label) ? h('ol', { className: 'ah-progress-legend', 'aria-label': '快照标注' },
+                marks.filter(mark => mark.label).map(mark => h('li', { key: mark.index }, h('button', {
+                  type: 'button', className: focusedMark === mark.index ? 'is-on' : undefined, 'data-tone': mark.tone,
+                  onMouseEnter: () => setFocusedMark(mark.index), onMouseLeave: () => setFocusedMark(null),
+                  onFocus: () => setFocusedMark(mark.index), onBlur: () => setFocusedMark(null),
+                }, h('i', { 'aria-hidden': true }, mark.number), h('span', null, mark.label))))) : null)) : null,
+          frame.mediaError ? h('div', { className: 'ah-progress-controls' }, errorBox(frame.mediaError),
+            control('重试图像', '重试', icons.refresh, () => void loadMedia(scope))) : null,
+          current ? h('div', { className: 'ah-progress-controls', 'aria-label': '快照操作' },
+            control('上一版', '上一版', progressIcons.prev, () => go(scope, index - 1), { disabled: index < 1 }),
+            control('下一版', '下一版', progressIcons.next, () => go(scope, index + 1), { disabled: index >= frame.rows.length - 1 }),
+            control(frame.play != null ? '暂停播放' : '播放版本', frame.play != null ? '暂停' : '播放',
+              frame.play != null ? progressIcons.pause : icons.play, () => play(scope), { disabled: frame.rows.length < 2 }),
+            control('对比上一版', '对比', progressIcons.compare, () => {
+              stopPlay(scope); scope.compare = !scope.compare; setSplit(50); setFocusedMark(null); void loadMedia(scope);
+            }, { disabled: index < 1, pressed: frame.compare }),
+            control('显示标注', '标注', progressIcons.marks, () => { setMarksOn(!marksOn); setFocusedMark(null); },
+              { disabled: Boolean(before) || !marks.length, pressed: marksOn && !before && marks.length > 0 }),
+            control(large ? '退出放大' : '放大查看', large ? '退出放大' : '放大', large ? progressIcons.shrink : progressIcons.enlarge,
+              () => setLarge(!large), { ref: largeButton }),
+            control('清空快照', '清空', progressIcons.clear, () => { scope.confirm = !scope.confirm; paint(scope); })) : null,
+          current ? h('ol', { className: 'ah-progress-strip', 'aria-label': '快照时间线' }, frame.rows.map(row => h('li', { key: row.id },
+            h('button', { type: 'button', className: 'ah-progress-tile', title: row.title, disabled: Boolean(frame.deletion),
+              'aria-label': `版本 ${row.iteration} · ${row.title}`, 'aria-current': row.id === current.id,
+              onClick: () => go(scope, frame.rows.indexOf(row)),
+              ref: row.id === current.id ? revealTile : undefined,
+            }, frame.thumbs.has(row.id) ? h('img', { src: frame.thumbs.get(row.id), alt: '' }) :
+              h('span', { className: 'ah-progress-thumb-empty', 'aria-hidden': true }, icons.gallery),
+            h('span', null, `${row.iteration} · ${row.title}`))))) : null,
+          frame.confirm ? h('div', { className: 'ah-progress-confirm', role: 'group', 'aria-label': '确认清空快照' },
+            h('span', null, '清空当前会话的全部快照？'),
+            control('取消清空', '取消', null, () => { scope.confirm = false; paint(scope); }),
+            control('确认清空', frame.deletion ? '正在清空…' : '确认清空', null, () => void clear(scope))) : null)) : null);
+    }
+
     const importSources = [['codex', 'Codex'], ['claude', 'Claude Code']];
     const importLimit = 50;
     const importDate = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' });
@@ -14178,6 +14903,20 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         });
         scope.effect?.(() => dispose, 'dsh-agent-hub: search shortcut');
       });
+      ctx.inject?.(['sidebarRight'], scope => {
+        if (typeof scope.sidebarRight?.openResource !== 'function') return;
+        const openFile = (sessionId, address, line) => {
+          if (scope.sidebarRight.mounted?.getSnapshot() !== sessionId) throw new Error('会话已切换，请重新打开项目搜索。');
+          scope.sidebarRight.openResource(address, { params: { line } });
+        };
+        try {
+          const dispose = ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
+            name: 'sidebar.right.tab.files.actions', id: 'agent-hub-project-content-search', order: 20,
+            label: '项目内搜索', inject: sessionId => ({ sessionId, key: sessionId, openFile }),
+          }, ProjectContentSearchAction));
+          scope.effect?.(() => dispose, 'dsh-agent-hub: project content search');
+        } catch { /* A host without the Files toolbar still has normal conversation search. */ }
+      });
       try {
         const dispose = ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section',
@@ -14214,7 +14953,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }, BtwAction));
         ctx.effect?.(() => dispose, 'dsh-agent-hub: side conversation');
         ctx.inject?.(['uiWorkspace'], (scope) => {
+          if (typeof scope.uiWorkspace?.openSession !== 'function') return;
           hostServices.openSession = (id) => scope.uiWorkspace.openSession(id);
+          try {
+            const dispose = ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+              name: 'shell.overlay', id: 'agent-hub-active-sessions', order: 20, label: ACTIVE_SESSIONS_TITLE,
+              inject: () => ({ openSession: hostServices.openSession }),
+            }, ActiveSessionsAction));
+            scope.effect?.(() => dispose, 'dsh-agent-hub: active sessions');
+          } catch { /* Shells without the overlay slot keep their native session list. */ }
         });
         ctx.inject?.(['workspaces'], (scope) => {
           const list = scope.workspaces?.list;
@@ -14245,6 +14992,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           label: '参考图板', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, MoodboardsAction));
         ctx.effect?.(() => disposeMoodboards, 'dsh-agent-hub: project moodboards');
+        const disposeProgress = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
+          name: 'conversation.session.header.utilities', id: 'agent-hub-visual-progress', order: -9,
+          label: '进度快照', inject: (sessionId) => ({ sessionId, key: sessionId }),
+        }, VisualProgressAction));
+        ctx.effect?.(() => disposeProgress, 'dsh-agent-hub: visual progress snapshots');
         const disposeChanges = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-turn-changes', order: -6,
           label: '团队改动', inject: (sessionId) => ({ sessionId, key: sessionId }),

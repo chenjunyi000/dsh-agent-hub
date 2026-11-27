@@ -12,6 +12,7 @@ import { EventEmitter } from 'node:events';
 import { createHarnessDrivers } from '../src/harness-drivers.js';
 import { openTurnMcp } from '../src/turn-mcp.js';
 import { TELEMETRY_OPT_OUT_ENV } from '../src/harness-privacy.js';
+import { progressMcpServer, progressSnapshotTool } from '../src/visual-progress-tool.js';
 
 const THREAD = 'main';
 const TURN = 'turn-main';
@@ -194,6 +195,27 @@ test('An approval goes to the host and is answered with its decision', async () 
   const { outcome } = await collect(hostless.driver);
   assert.equal(outcome.result.ok, true);
   assert.equal(hostless.fake.child.written.find((frame) => frame.id === APPROVAL_ID).result.decision, 'decline');
+});
+
+test('Codex asks the host to approve progress only for its bound server and thread', async () => {
+  const reason = 'Allow the progress MCP tool to run?';
+  const params = { threadId: THREAD, turnId: TURN, serverName: progressMcpServer, mode: 'form',
+    message: reason, requestedSchema: { type: 'object', properties: {} } };
+  const asked = [];
+  const options = { mcpServer: { name: progressMcpServer, url: 'http://127.0.0.1:3000/mcp', headers: [] },
+    approve: async request => { asked.push(request); return true; } };
+  const request = { id: 99, method: 'mcpServer/elicitation/request', params };
+  const approved = turn(options, request);
+  await collect(approved.driver);
+  assert.deepEqual(approved.fake.child.written.find(frame => frame.id === 99).result,
+    { action: 'accept', content: {}, _meta: null });
+  const declined = turn({ ...options, approve: async () => false }, request);
+  await collect(declined.driver);
+  assert.equal(declined.fake.child.written.find(frame => frame.id === 99).result.action, 'decline');
+  const unrelated = turn(options, { ...request, params: { ...params, serverName: 'different-server' } });
+  await collect(unrelated.driver);
+  assert.equal(unrelated.fake.child.written.find(frame => frame.id === 99).error.code, -32601);
+  assert.deepEqual(asked, [{ toolName: progressSnapshotTool, reason }]);
 });
 
 /**

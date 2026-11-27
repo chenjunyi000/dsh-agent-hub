@@ -2,6 +2,7 @@ import { moodboardToolNames } from './moodboard-tools.js';
 import { trackFiles, trackingTool } from './turn-file-tools.js';
 import { createMcp } from './mcp.js';
 import { ACP_LAUNCH } from './acp-harnesses.js';
+import { progressMcpServer, progressSnapshotTool } from './visual-progress-tool.js';
 
 const SERVER_NAME = 'agent-hub';
 const READ_TOOLS = new Set([
@@ -31,10 +32,15 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
     allowed?.add(trackFiles);
   }
   const catalog = [...registry.keys()].filter((name) => name !== 'agent_hub_architect_start'
-    && (cwd || !moodboardToolNames.includes(name)) && (!allowed || allowed.has(name)));
+    && (cwd || !moodboardToolNames.includes(name))
+    && (name !== progressSnapshotTool || Boolean(writable && cwd && turnAgent?.session?.id))
+    && (!allowed || allowed.has(name)));
   const readable = new Set(readTools);
   const tools = writable ? catalog : catalog.filter((name) => readable.has(name));
   if (tools.length === 0) return null;
+  const progress = dynamic && tools.includes(progressSnapshotTool)
+    ? await openTurnMcp({ mcp, cwd, sandbox, turnAgent, allowedTools: [progressSnapshotTool] })
+    : null;
   const bridge = createMcp({
     tools: registry,
     allowedTools: tools,
@@ -49,7 +55,8 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
     return {
       required: writable,
       tools,
-      dynamicTools: catalog.map((name) => {
+      ...(progress ? { ...progress, name: progressMcpServer, required: writable, tools } : {}),
+      dynamicTools: catalog.filter(name => name !== progressSnapshotTool).map((name) => {
         const definition = registry.get(name);
         return {
           type: 'function', name, description: (definition.description ?? '') + (name === 'pandacode_read_moodboard_image'
@@ -58,6 +65,7 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
         };
       }),
       async call({ namespace, tool, arguments: args, callId }) {
+        if (tool === progressSnapshotTool) throw new Error('Use the progress snapshot MCP tool for this turn.');
         if (namespace != null) throw new Error('Invalid host tool namespace');
         if (typeof callId !== 'string' || !callId || callId.length > 256 || inFlight.has(callId)) {
           throw new Error('Invalid or repeated host tool call ID');
@@ -82,7 +90,7 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
           inFlight.delete(callId);
         }
       },
-      close: bridge.close,
+      close() { progress?.close(); bridge.close(); },
     };
   }
   try {

@@ -1509,3 +1509,73 @@ test('native conversation import accepts only same-origin loopback requests and 
   assert.equal(await serve({ method: 'POST', 'content-type': 'application/x-www-form-urlencoded' }), 415);
   assert.equal(handled, 1);
 });
+
+test('progress routes restrict list, image and removal to an accessible local conversation', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const handler = createRouteHandler({ store, detector, runner,
+    progressSession: async id => id === 'mine',
+    visualProgress: {
+      list: async id => [{ id, iteration: 1 }],
+      media: async (id, image, thumbnail) => {
+        calls.push([id, image, thumbnail]);
+        return { dataUrl: 'data:image/png;base64,YQ==' };
+      },
+      clear: async id => calls.push(id),
+    },
+  });
+  async function serve({ method = 'GET', search = '?sessionId=mine', data, headers = {}, address = '127.0.0.1' } = {}) {
+    const req = Readable.from(data ? [JSON.stringify(data)] : []);
+    Object.assign(req, { url: ROUTE_PREFIX + '/progress' + search, method, socket: { remoteAddress: address },
+      headers: { host: '127.0.0.1:3000', ...headers } });
+    let status;
+    let body;
+    await serveHttp(req, { writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); } }, handler);
+    return { status, body };
+  }
+  assert.deepEqual((await serve()).body.snapshots, [{ id: 'mine', iteration: 1 }]);
+  assert.equal((await serve({ search: '?sessionId=theirs&action=media&id=image' })).status, 404);
+  assert.equal((await serve({ search: '?sessionId=mine&action=thumb&id=image', headers: { 'sec-fetch-site': 'same-site' } })).status, 403);
+  assert.equal((await serve({ address: '192.0.2.1' })).status, 403);
+  assert.equal((await serve({ search: '?sessionId=mine&action=thumb&id=image' })).body.dataUrl, 'data:image/png;base64,YQ==');
+  assert.equal((await serve({ method: 'DELETE', data: { sessionId: 'mine' } })).status, 415);
+  assert.equal((await serve({ method: 'DELETE', data: { sessionId: 'theirs' }, headers: { 'content-type': 'application/json' } })).status, 404);
+  assert.equal((await serve({ method: 'DELETE', data: { sessionId: 'mine' }, headers: { 'content-type': 'application/json' } })).body.cleared, true);
+  assert.deepEqual(calls, [['mine', 'image', true], 'mine']);
+});
+
+test('content search derives its root from the authorized session and aborts when the response disconnects', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const started = Promise.withResolvers();
+  const handler = createRouteHandler({ store, detector, runner,
+    contentSearchRoot: async id => id === 'mine' ? dir : null,
+    searchProjectContent: async (root, query, options) => {
+      calls.push([root, query, options.matchCase]);
+      if (query === 'slow') {
+        started.resolve();
+        await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+        options.signal.throwIfAborted();
+      }
+      return { files: [], truncated: false };
+    },
+  });
+  const ask = (body, signal) => handler({ method: 'POST', pathname: '/project-content-search', body, signal });
+  assert.equal((await ask({ sessionId: 'theirs', query: 'foo' })).status, 404);
+  assert.equal((await ask({ sessionId: 'mine', query: 'foo', matchCase: 'true' })).status, 400);
+  assert.deepEqual((await ask({ sessionId: 'mine', query: 'foo', matchCase: true, root: 'outside' })).body,
+    { ok: true, files: [], truncated: false });
+
+  const req = Readable.from([JSON.stringify({ sessionId: 'mine', query: 'slow' })]);
+  Object.assign(req, { url: ROUTE_PREFIX + '/project-content-search', method: 'POST', socket: { remoteAddress: '127.0.0.1' },
+    headers: { host: '127.0.0.1:3000', 'content-type': 'application/json' } });
+  const res = new Readable({ read() {} });
+  res.writeHead = () => assert.fail('response already closed');
+  const response = serveHttp(req, res, handler);
+  await started.promise;
+  res.emit('close');
+  await response;
+  assert.deepEqual(calls, [[dir, 'foo', true], [dir, 'slow', false]]);
+});

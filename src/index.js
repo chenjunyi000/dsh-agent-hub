@@ -43,6 +43,8 @@ import { createArchitect } from './architect.js';
 import { createSubagents } from './subagents.js';
 import { createSubagentScheduler } from './subagent-scheduler.js';
 import { createMoodboards } from './moodboards.js';
+import { createVisualProgress } from './visual-progress.js';
+import { searchProjectContent } from './project-content-search.js';
 import { createMoodboardAttachments } from './moodboard-attachments.js';
 import { moodboardToolNames } from './moodboard-tools.js';
 import { createChangeReview } from './change-review.js';
@@ -135,12 +137,26 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const stateDir = path.dirname(typeof store.file === 'string' && store.file.length > 0 ? store.file : stateFile);
   const architectDrafts = createArchitectDrafts({ directory: stateDir });
   const moodboards = overrides.moodboards ?? createMoodboards({ directory: stateDir });
+  const visualProgress = createVisualProgress({ directory: stateDir });
   const boardAttachments = createMoodboardAttachments({ moodboards, directory: stateDir });
   async function boardSession(id) {
     const agent = ctx.get('agents')?.get(id) ?? (await ctx.get('sessionController')?.resolveAgent(id))?.agent;
     const cwd = agent?.session?.header?.cwd;
     if (!cwd || !path.isAbsolute(cwd)) throw Object.assign(new Error('请选择有项目目录的会话。'), { code: 'AGENT_HUB_INVALID' });
     return { id, cwd, busy: agent.status === 'running' };
+  }
+  async function readLocalSession(id, signal) {
+    if (ctx.get('remoteAccess')?.allows?.({ kind: 'session', id }) === false) return null;
+    const live = ctx.get('sessions')?.get?.(id) ?? ctx.get('agents')?.get?.(id)?.session;
+    if (live) return live.header ?? live;
+    const query = ctx.get('sessionQuery');
+    try {
+      const snapshot = query?.readTitleSnapshot ? await query.readTitleSnapshot(id, signal) : await query?.readSession?.(id, signal);
+      return snapshot?.session ?? null;
+    } catch (error) {
+      if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return null;
+      throw error;
+    }
   }
   const turnChanges = overrides.turnChanges ?? createTurnChanges({ directory: stateDir });
   const changeReview = createChangeReview({ turnChanges });
@@ -536,7 +552,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const workerReviews = createWorkerReviews({ store, workers: toolWorkers,
     onError: (error) => warn(ctx, `worker review could not start: ${error?.message ?? error}`) });
   const toolRegistry = registerTools(ctx, {
-    store, turnChanges, moodboards,
+    store, turnChanges, moodboards, visualProgress,
     detector,
     runner,
     executableOverride,
@@ -610,7 +626,12 @@ export function apply(ctx, _config = {}, overrides = {}) {
 
   ctx.inject(['webServer'], (webCtx) => {
     const handler = createRouteHandler({
-      store, accountQuota, moodboards, boardSession, boardAttachments,
+      store, accountQuota, moodboards, boardSession, boardAttachments, visualProgress, progressSession: readLocalSession,
+      searchProjectContent,
+      async contentSearchRoot(id, signal) {
+        const session = await readLocalSession(id, signal);
+        return session?.cwd && path.isAbsolute(session.cwd) ? session.cwd : null;
+      },
       detector,
       runner,
       secrets,
@@ -766,6 +787,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     void turnChanges.close?.().catch(error => warn(ctx, String(error)));
     architectDrafts.close();
     void moodboards.close();
+    void visualProgress.close().catch(error => warn(ctx, `progress snapshots: ${error?.message ?? error}`));
     boardAttachments.close?.();
     codexMetadata.dispose();
     taskLimits.dispose();
