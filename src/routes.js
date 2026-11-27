@@ -174,6 +174,7 @@ export function createRouteHandler({
   isConnectionActive = engine?.isActive,
   workspaceRoots = () => [],
   boardGithub,
+  boardChanges,
   githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
@@ -859,6 +860,30 @@ export function createRouteHandler({
           const limit = query.get('limit');
           if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
           return result(200, { ok: true, tasks: tasks.list(options) });
+        }
+        if (pathname === '/tasks/changes' || pathname === '/tasks/changes/diff') {
+          if (!boardChanges || !tasks) return missing('Task working tree changes', false);
+          const id = query.get('taskId');
+          const task = tasks.get(id);
+          const checkout = githubTaskCheckout(task);
+          if (!checkout) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+          const key = taskProjectPathKey(checkout);
+          let payload;
+          if (pathname.endsWith('/diff')) {
+            const expected = taskProjectPathKey(query.get('expectedCheckout'));
+            const file = query.get('path');
+            const side = query.get('side');
+            if (!expected || !file || !['staged', 'unstaged'].includes(side)) return fail(400, 'INVALID_BODY', '请选择要查看的文件。');
+            if (expected !== key) return fail(409, 'CONFLICT', '工作树已变更，请刷新更改列表。');
+            payload = { diff: await boardChanges.diff(checkout, file, side) };
+          } else {
+            payload = { checkout, changes: await boardChanges.status(checkout) };
+          }
+          const latest = tasks.get(id);
+          if (!latest || latest.worktreeId !== task.worktreeId || taskProjectPathKey(githubTaskCheckout(latest)) !== key) {
+            return fail(409, 'CONFLICT', '工作树已变更，请刷新更改列表。');
+          }
+          return result(200, { ok: true, ...payload });
         }
         if (['/tasks/github/project-pulls', '/tasks/github/project-pulls/details', '/tasks/github/project-pulls/diff'].includes(pathname)) {
           if (!boardGithub) return missing('GitHub project pull requests', false);

@@ -1074,6 +1074,18 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-pull-row [data-state=failure]{color:var(--ah-danger)}
 .ah-board-pull-patch{min-width:0;max-height:320px;overflow:auto;margin:0;padding:8px;border-radius:8px;background:var(--ah-card-inner)}
 .ah-board-pull-patch span{display:inline-block;min-width:100%}
+.ah-board-workspace-changes{display:grid;grid-template-columns:minmax(185px,250px) minmax(0,1fr);gap:10px;min-width:0;min-height:210px}
+.ah-board-change-list,.ah-board-change-preview{display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner);min-width:0}
+.ah-board-change-list{max-height:460px;overflow:auto}
+.ah-board-change-list h3,.ah-board-change-preview h3{font-size:13px;margin:0;overflow-wrap:anywhere}
+.ah-board-change-list h3:not(:first-child){margin-top:4px}
+.ah-board-change-list .ah-btn{height:auto;min-height:32px;justify-content:start;text-align:start;overflow-wrap:anywhere;box-shadow:none}
+.ah-board-change-list .ah-btn[aria-pressed=true]{background:var(--ah-accent-soft);color:var(--ah-text)}
+.ah-board-change-list .ah-btn svg{flex:none}
+.ah-board-change-list .ah-btn>span{min-width:0}
+.ah-board-change-list .ah-btn small{display:block;color:var(--ah-muted);font-size:11px;font-weight:400}
+.ah-board-change-preview p{margin:0}
+@media(max-width:660px){.ah-board-workspace-changes{grid-template-columns:minmax(0,1fr)}.ah-board-change-list{max-height:200px}}
 .ah-board-panel-btn{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:0 12px;border:1px solid var(--ah-line);border-radius:8px;background:transparent;color:var(--ah-muted);font-size:14px;cursor:pointer}
 .ah-board-panel-btn:hover{border-color:var(--ah-line-2);color:var(--ah-text)}
 .ah-board-panel-btn.is-active{border-color:var(--ah-line-2);background:var(--ah-raised);color:var(--ah-text)}
@@ -6502,7 +6514,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }, approval ? '发送下一条' : '继续队列') : null);
     }
 
-    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, pullRef, onLinkPull, createPullRef, onCreatePull, viewPullRef, onViewPull, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue, onSteer }) {
+    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, pullRef, onLinkPull, createPullRef, onCreatePull, viewPullRef, onViewPull, changesRef, onViewChanges, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue, onSteer }) {
       const [storedWorker, setStoredWorker] = useState(null);
       useEffect(() => {
         if (overviewWorker || !task.workerId) return undefined;
@@ -6535,6 +6547,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             h('span', { className: 'ah-board-stage-dot' }),
             stage?.label ?? task.stage),
           h('span', { className: 'ah-board-detail-tools' },
+            onViewChanges ? h('button', { type: 'button', className: 'ah-icon-btn', ref: changesRef,
+              onClick: () => onViewChanges(task), 'aria-label': '查看工作区更改', title: '查看工作区更改', 'aria-haspopup': 'dialog' }, icons.editPrompt) : null,
             onViewPull && task.githubPullRequest ? h('button', { type: 'button', className: 'ah-icon-btn', ref: viewPullRef,
               onClick: () => onViewPull(task), 'aria-label': '查看 Pull Request', title: '查看 Pull Request', 'aria-haspopup': 'dialog' }, icons.changes) : null,
             onCreatePull && !task.githubPullRequest ? h('button', { type: 'button', className: 'ah-icon-btn', ref: createPullRef, disabled: busy,
@@ -7149,20 +7163,106 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             : h('p', { className: 'ah-board-pull-meta' }, '没有审查或评论。')));
     }
 
-    function BoardPullPatch({ file, diff, onRetry }) {
-      if (!diff) return h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取补丁…');
-      if (diff.error) return h(React.Fragment, null, errorBox(diff.error), h('button', { type: 'button', className: 'ah-btn', onClick: onRetry }, '重试读取补丁'));
-      const patch = diff.patches.get(file);
+    function BoardUnifiedPatch({ patch, truncated, label }) {
       const lines = patch?.split('\n');
       const lineClass = line => line.startsWith('@@') ? 'ah-change-hunk'
         : line.startsWith('+') && !line.startsWith('+++') ? 'ah-change-add'
           : line.startsWith('-') && !line.startsWith('---') ? 'ah-change-del' : '';
       return h(React.Fragment, null,
-        diff.truncated ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '补丁已截断，部分文件或行可能缺失。') : null,
-        patch ? h('pre', { className: 'ah-change-code ah-board-pull-patch', 'aria-label': 'PR 补丁', tabIndex: 0 },
+        truncated ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '补丁已截断，部分文件或行可能缺失。') : null,
+        patch ? h('pre', { className: 'ah-change-code ah-board-pull-patch', 'aria-label': label, tabIndex: 0 },
           lines.length > 2000 ? patch : lines.map((line, index) => h(React.Fragment, { key: index },
             h('span', { className: lineClass(line) }, line || ' '), index < lines.length - 1 ? '\n' : null)))
           : h('p', { className: 'ah-board-pull-meta' }, '没有可显示的文本补丁。'));
+    }
+
+    function BoardPullPatch({ file, diff, onRetry }) {
+      if (!diff) return h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取补丁…');
+      if (diff.error) return h(React.Fragment, null, errorBox(diff.error), h('button', { type: 'button', className: 'ah-btn', onClick: onRetry }, '重试读取补丁'));
+      return h(BoardUnifiedPatch, { patch: diff.patches.get(file), truncated: diff.truncated, label: 'PR 补丁' });
+    }
+
+    const boardChangeLabels = { A: '新增', M: '修改', D: '删除', R: '重命名', C: '复制', T: '类型变化', U: '冲突' };
+
+    function BoardWorkspaceChanges({ task, onClose }) {
+      const [state, setState] = useState(null);
+      const [revision, setRevision] = useState(0);
+      const [selection, setSelection] = useState(null);
+      const [patch, setPatch] = useState(null);
+      const [patchRevision, retryPatch] = useState(0);
+      const [query, setQuery] = useState('');
+      const taskQuery = new URLSearchParams({ taskId: task.id }).toString();
+      useEffect(() => {
+        const controller = new AbortController();
+        void api('/tasks/changes?' + taskQuery, { signal: controller.signal }).then(answer => {
+          if (!controller.signal.aborted) setState(answer);
+        }).catch(error => { if (!controller.signal.aborted) setState({ error: messageOf(error) }); });
+        return () => controller.abort();
+      }, [taskQuery, revision]);
+      const checkout = state?.checkout;
+      useEffect(() => {
+        if (!checkout || !selection) return undefined;
+        const controller = new AbortController();
+        const params = new URLSearchParams({ taskId: task.id, expectedCheckout: checkout, path: selection.path, side: selection.side });
+        void api('/tasks/changes/diff?' + params, { signal: controller.signal }).then(answer => {
+          if (!controller.signal.aborted) setPatch(answer.diff);
+        }).catch(error => { if (!controller.signal.aborted) setPatch({ error: messageOf(error) }); });
+        return () => controller.abort();
+      }, [task.id, checkout, selection, patchRevision]);
+      const changes = state?.changes;
+      const files = changes?.files ?? [];
+      const wanted = query.trim().toLowerCase();
+      const visible = files.filter(file => !wanted || (file.path + ' ' + (file.previousPath ?? '')).toLowerCase().includes(wanted));
+      const button = (file, side) => {
+        const status = file.conflicted ? '冲突' : file.untracked ? '未跟踪' : (boardChangeLabels[file[side]] ?? file[side]);
+        const label = side === 'staged' ? '查看已暂存更改' : file.untracked ? '查看未跟踪文件' : '查看未暂存更改';
+        const active = selection?.path === file.path && selection.side === side;
+        return h('button', { type: 'button', className: 'ah-btn', key: side + ':' + file.path,
+          'aria-label': label + ' ' + file.path, 'aria-pressed': active, onClick: () => {
+            if (active) return;
+            setPatch(null);
+            setSelection({ path: file.path, side, status });
+          } }, icons.changes, h('span', null, file.path, h('small', null, status,
+            file.previousPath ? ' · ' + file.previousPath : '')));
+      };
+      const staged = visible.filter(file => file.staged && !file.conflicted).map(file => button(file, 'staged'));
+      const unstaged = visible.filter(file => file.unstaged || file.untracked || file.conflicted).map(file => button(file, 'unstaged'));
+      const refresh = () => {
+        setSelection(null);
+        setPatch(null);
+        setState(null);
+        setRevision(current => current + 1);
+      };
+      return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => { if (event.target === event.currentTarget) onClose(); } },
+        h('div', { className: 'ah-board-dialog ah-board-actions-dialog', role: 'dialog', 'aria-modal': true, 'aria-label': '工作区更改' },
+          h('div', { className: 'ah-board-dialog-head' }, h('h2', null, '工作区更改'),
+            h('div', { className: 'ah-board-pull-toolbar' },
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新工作区更改', title: '刷新工作区更改', onClick: refresh }, icons.refresh),
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭工作区更改', title: '关闭工作区更改', autoFocus: true, onClick: onClose }, icons.close))),
+          h('div', { className: 'ah-board-pull-meta' }, task.title, changes
+            ? h(React.Fragment, null, h('code', null, changes.branch || '分离的 HEAD'), changes.head ? h('code', null, changes.head.slice(0, 7)) : null) : null),
+          checkout ? h('div', { className: 'ah-board-pull-meta' }, checkout) : null,
+          errorBox(state?.error),
+          !state ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取工作区…') : null,
+          changes?.truncated ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '更改较多，部分路径未显示。') : null,
+          changes && !files.length ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '工作区没有未提交的更改。') : null,
+          files.length ? h(React.Fragment, null,
+            h('input', { type: 'search', className: 'ah-input', value: query, 'aria-label': '搜索更改文件',
+              placeholder: '搜索更改文件', onChange: event => setQuery(event.target.value) }),
+            h('div', { className: 'ah-board-workspace-changes' },
+              h('div', { className: 'ah-board-change-list', role: 'group', 'aria-label': '更改文件' },
+                staged.length ? h(React.Fragment, null, h('h3', null, '已暂存'), staged) : null,
+                unstaged.length ? h(React.Fragment, null, h('h3', null, '未暂存'), unstaged) : null,
+                !visible.length ? h('span', { className: 'ah-board-pull-meta' }, '没有匹配的文件。') : null),
+              h('div', { className: 'ah-board-change-preview', role: 'region', 'aria-label': '文件差异' },
+                selection ? h(React.Fragment, null,
+                  h('h3', null, selection.path),
+                  h('span', { className: 'ah-board-pull-meta' }, (selection.side === 'staged' ? '已暂存' : '未暂存') + ' · ' + selection.status),
+                  !patch ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取补丁…')
+                    : patch.error ? h(React.Fragment, null, errorBox(patch.error),
+                      h('button', { type: 'button', className: 'ah-btn', onClick: () => { setPatch(null); retryPatch(current => current + 1); } }, '重试读取补丁'))
+                      : h(BoardUnifiedPatch, { ...patch, label: '工作区补丁' }))
+                  : h('p', { className: 'ah-board-pull-meta' }, '选择文件以查看补丁。')))) : null));
     }
 
     function BoardGithubPullDetail({ task, projectPull, onClose, onMerged, onUnlinked, onTask, suspended, busyRef }) {
@@ -7955,6 +8055,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [pullTask, setPullTask] = useState(null);
       const [createPullTask, setCreatePullTask] = useState(null);
       const [viewPullTask, setViewPullTask] = useState(null);
+      const [changesTask, setChangesTask] = useState(null);
+      const changesTrigger = useRef(null);
       const viewPullProject = viewPullTask ? projectsByPath.get(projectKey(taskProject(viewPullTask))) : listedPull?.project;
       const canOpenPullTask = viewPullProject && hostProjects.some(item => projectKey(item.path) === viewPullProject.key);
       const githubTrigger = useRef(null);
@@ -8082,6 +8184,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setViewPullTask(null);
         (viewPullTrigger.current ?? pullTrigger.current)?.focus?.({ preventScroll: true });
       };
+      const closeWorkspaceChanges = () => {
+        setChangesTask(null);
+        changesTrigger.current?.focus?.({ preventScroll: true });
+      };
       const unlinkViewedPull = async task => {
         setViewPullTask(null);
         setNotice({ taskId: task.id, title: '已取消关联 PR', detail: '任务已保留。' });
@@ -8110,6 +8216,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           // An open model picker consumes Escape on its own.
           if ((dialogOpen || githubDraft) && dialogPickerOpen) return;
           if (githubDraft) closeGithubDraft();
+          else if (changesTask) closeWorkspaceChanges();
           else if (viewPullTask) closeViewPull();
           else if (listedPull) setListedPull(null);
           else if (createPullTask) { if (!githubBusy.current) closeCreatePull(); }
@@ -8125,7 +8232,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, changesTask, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -8443,6 +8550,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onCreatePull: selectedGithubAvailable ? setCreatePullTask : null,
             viewPullRef: viewPullTrigger,
             onViewPull: setViewPullTask,
+            changesRef: changesTrigger,
+            onViewChanges: selectedGithubAvailable ? setChangesTask : null,
             draft: replyDrafts[selected.id] ?? '',
             onDraft: changeReply,
             onReply: reply,
@@ -8455,6 +8564,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReopen: reopen,
             onDelete: remove,
           }) : null),
+      changesTask ? h(BoardWorkspaceChanges, { key: changesTask.id, task: changesTask, onClose: closeWorkspaceChanges }) : null,
       projectPulls ? h(BoardGithubProjectPulls, {
         key: projectPulls.key, project: projectPulls, onClose: closeProjectPulls, onView: setListedPull,
         onRuns: ({ project, pull }) => { setActionsPull(pull.number); setActionsProject(project); },

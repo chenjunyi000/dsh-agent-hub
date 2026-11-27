@@ -113,6 +113,35 @@ test('task file mentions resolve project and task worktree scope on the server',
   assert.equal((await find({ taskId: 'draft' })).status, 404);
 });
 
+test('board workspace changes are scoped to the current registered task checkout', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const project = path.join(dir, 'project');
+  const checkout = path.join(dir, 'tree');
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const changes = { branch: 'topic', head: 'a'.repeat(40), files: [], truncated: false };
+  let task = { id: 'task', cwd: project, worktreeId: 'tree' };
+  const tasks = { get: id => id === 'task' ? task : null };
+  const worktrees = { get: id => id === 'tree' ? { repo: project, path: checkout, status: 'active' } : null };
+  const boardChanges = {
+    status: cwd => { calls.push(['list', cwd]); return changes; },
+    diff: (cwd, file, side) => { calls.push(['diff', cwd, file, side]); return pending.promise; },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardChanges, workspaceRoots: () => [project] });
+  const get = (suffix, params) => handle(request('GET', '/tasks/changes' + suffix, {}, new URLSearchParams({ taskId: 'task', ...params })));
+  assert.equal((await get('', { taskId: 'unknown' })).status, 404);
+  assert.deepEqual((await get('', {})).body, { checkout, changes, ok: true });
+  assert.equal((await get('/diff', { expectedCheckout: project, path: 'notes.txt', side: 'staged' })).status, 409);
+  assert.equal((await get('/diff', { expectedCheckout: checkout, path: 'notes.txt', side: 'both' })).status, 400);
+  assert.deepEqual(calls, [['list', checkout]]);
+  const old = get('/diff', { expectedCheckout: checkout, path: 'notes.txt', side: 'staged' });
+  assert.deepEqual(calls.at(-1), ['diff', checkout, 'notes.txt', 'staged']);
+  task = { ...task, worktreeId: null };
+  pending.resolve({ patch: 'stale', truncated: false });
+  assert.equal((await old).status, 409);
+});
+
 test('board Actions reads only a registered project and validates the scoped run reference', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -20,6 +20,7 @@ import { createWorkers } from './workers.js';
 import { createPooledRunner } from './pooled-runner.js';
 import { createTasks } from './tasks.js';
 import { createBoardGithub } from './board-github.js';
+import { createBoardChanges } from './board-changes.js';
 import { createWorktrees } from './worktrees.js';
 import { createApprovals, permissionSupported } from './approvals.js';
 import { createModelDiscovery } from './model-discovery.js';
@@ -605,6 +606,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       tasks,
       worktrees,
       workspaceRoots, boardGithub, githubPullWrites,
+      boardChanges: overrides.boardChanges ?? createBoardChanges(),
       approvals,
       models,
       coordination,
