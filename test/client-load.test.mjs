@@ -544,8 +544,6 @@ test('p6 parity: Project board is a full-page overlay with stages, cards, detail
   assert.ok(board.includes('wait: false'), 'start does not block');
   assert.ok(board.includes('method: \'DELETE\''), 'delete removes the task');
   assert.ok(board.includes('pendingApproval'), 'full tasks surface their approval inline');
-  assert.ok(board.includes('body.worktreeId = draft.worktreeId'), 'create sends the worktree');
-  assert.ok(board.includes('body.cwd = targetCwd'), 'create uses the selected project directory');
   assert.ok(board.includes('data?.host?.cwd'), 'workspace name comes from overview.host.cwd');
   assert.ok(parts.includes('workers.find((item) => item.id === selected.workerId)'), 'detail shows the persistent worker');
   assert.ok(parts.includes('slice(-10)'), 'last ten transcript turns');
@@ -818,11 +816,14 @@ test('project board filters by directory and creates tasks in the chosen project
   assert.match(textOfNode(find('aria-label', '任务所属项目'), runtime.run), /south/);
   assert.ok(view().texts.includes('south-feature'));
   assert.ok(!view().texts.includes('north-feature'));
+  view().nodes.find(node => node[0] === 'select' && walkTree(node, runtime.run).texts.includes('south-feature'))[1]
+    .onChange({ target: { value: 'south-tree' } });
   find('placeholder', '让智能体做什么？')[1].onChange({ target: { value: 'New scoped task' } });
   view().nodes.find(node => node[0] === 'form' && node[1]?.['aria-label'] === '添加任务')[1].onSubmit({ preventDefault() {} });
   await flushAsync();
   const post = calls.find(call => call.init.method === 'POST' && String(call.url).endsWith('/tasks'));
   assert.equal(JSON.parse(post.init.body).cwd, south);
+  assert.equal(JSON.parse(post.init.body).worktreeId, 'south-tree');
   openFilter();
   find('title', empty)[1].onClick();
   assert.equal(pendingCount(), '0');

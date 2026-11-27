@@ -6723,7 +6723,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           !files.length ? h('p', { className: 'ah-board-mention-status', role: 'status' }, !ready ? '正在搜索…' : lookup.error || '没有匹配的项目文件。') : null) : null);
     }
 
-    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, descriptionSource, onChange, onCreate, onClose, onPicker, onRefresh, editing = false }) {
+    function BoardDialog({ draft, busy, error, selectable, catalogData, activeWorktrees, workspace, project, descriptionSource, onChange, onCreate, onClose, onPicker, onRefresh, editing = false, createAndStart = false }) {
       // One shared picker (spec §3.4): agent + model + effort in one row.
       const [picker, setPicker] = useState(null);
       const agents = Array.isArray(catalogData?.agents)
@@ -6746,8 +6746,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const showPicker = (seed) => { setPicker(seed); onPicker?.(true); };
       const hidePicker = () => { setPicker(null); onPicker?.(false); };
       const title = editing ? '编辑任务详情' : '添加任务';
-      const canClose = !editing || !busy;
-      const submitLabel = editing ? (busy ? '保存中…' : '保存详情') : (busy ? '添加中…' : '添加任务');
+      const canClose = (!editing && !createAndStart) || !busy;
+      const submitLabel = editing ? (busy ? '保存中…' : '保存详情') : (busy ? '添加中…' : createAndStart ? '添加并启动' : '添加任务');
 
       return h('div', {
         className: 'ah-board-dialog-wrap',
@@ -6769,13 +6769,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('input', {
           className: 'ah-input',
           value: draft.title,
-          autoFocus: editing,
-          readOnly: editing && busy,
+          autoFocus: editing || createAndStart,
+          readOnly: !canClose,
           maxLength: 200,
           placeholder: '让智能体做什么？',
           onChange: (event) => onChange({ title: event.target.value }),
         })),
-      h(BoardDescription, { value: draft.description, readOnly: editing && busy, source: descriptionSource,
+      h(BoardDescription, { value: draft.description, readOnly: !canClose, source: descriptionSource,
         onChange: description => onChange({ description }) }),
       editing ? null : h('div', { className: 'ah-board-field' },
         h('span', null, '智能体'),
@@ -6784,6 +6784,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           className: 'ah-pick ah-pick-button ah-board-agent-pick',
           'aria-haspopup': 'dialog',
           'aria-label': '智能体与模型',
+          disabled: !canClose,
           onClick: () => showPicker({
             agent: draft.agent ?? '',
             providerId: draft.providerId ?? null,
@@ -6799,6 +6800,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('select', {
           className: 'ah-select',
           value: draft.approval,
+          disabled: !canClose,
           onChange: (event) => onChange({ approval: event.target.value }),
         }, approvalOptions.map((item) => h('option', {
           key: item.id,
@@ -6811,6 +6813,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('select', {
           className: 'ah-select',
           value: draft.worktreeId,
+          disabled: !canClose,
           onChange: (event) => onChange({ worktreeId: event.target.value }),
         },
         h('option', { value: '' }, workspace ? `共享 checkout · ${workspace}` : '共享 checkout'),
@@ -6821,7 +6824,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('button', {
           type: 'submit',
           className: 'ah-btn ah-btn-primary',
-          disabled: busy || !String(draft.title ?? '').trim(),
+          disabled: busy || !String(draft.title ?? '').trim() || (createAndStart && !String(draft.description ?? '').trim()),
         }, submitLabel))),
       picker ? h(ModelPicker, {
         data: pickerData,
@@ -7484,7 +7487,29 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               h(BoardActionJobs, { jobs: record.jobs })))) : null) : null);
     }
 
-    function BoardGithubActionsDialog({ project, onClose }) {
+    function boardActionTaskDraft(repo, run) {
+      const repository = new URL(repo.url).hostname + '/' + repo.nameWithOwner;
+      if (!run) return {
+        title: '检查工作流文件',
+        description: '检查 ' + repository + ' 当前检出目录下 .github/workflows 中的 .yml 和 .yaml 文件。'
+          + '核对 YAML 语法、GitHub Actions 结构、runs-on 标签、uses 引用和本地路径。如果已安装 actionlint，可以用它验证。'
+          + '按文件列出问题，对有效的工作流简述作业及步骤。仅检查和报告，保留现有文件。',
+      };
+      const workflow = run.workflow || 'GitHub Actions';
+      const view = 'gh run view ' + run.id + ' --repo ' + repository;
+      const startup = run.state === 'not_started';
+      const title = '修复 ' + workflow + (startup ? ' 工作流配置' : ' 的失败运行');
+      const context = '仓库：' + repository + '\n工作流：' + JSON.stringify(workflow) + '\n运行编号：' + run.id
+        + '\n分支：' + JSON.stringify(run.branch) + '\n尝试：' + run.attempt + '\n\n';
+      const instructions = startup
+        ? 'GitHub 报告此运行未启动。用 ' + view + ' 确认工作流文件，检查 .github/workflows 的 YAML、结构、uses 引用与 runs-on 标签。'
+          + '如果已安装 actionlint，可以用它验证。修复配置并说明原因。'
+        : '用 ' + view + ' --log-failed 定位失败。核对当前检出与运行分支，在本地复现并修复，再运行相关测试。'
+          + (run.attempt > 1 ? '可用 ' + view + ' --attempt N 对照实际的历史尝试编号，区分偶发与可复现的失败。' : '');
+      return { title: clip(title, 120), description: context + instructions + '总结结果和改动。保持修复在本地，推送需要另行授权。' };
+    }
+
+    function BoardGithubActionsDialog({ project, onClose, onTask, suspended }) {
       const [read, setRead] = useState(null);
       const [revision, setRevision] = useState(0);
       const [query, setQuery] = useState('');
@@ -7494,6 +7519,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [expanded, setExpanded] = useState(new Set());
       const [details, setDetails] = useState({});
       const requests = useRef(new Map());
+      const taskTrigger = useRef(null);
+      useEffect(() => {
+        if (!suspended) taskTrigger.current?.focus({ preventScroll: true });
+      }, [suspended]);
       useEffect(() => {
         const controller = new AbortController();
         const active = requests.current;
@@ -7535,6 +7564,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         else { next.add(run.id); loadRun(run); }
         setExpanded(next);
       };
+      const openTask = (e, run = null) => {
+        if (!read?.repo) return;
+        taskTrigger.current = e.currentTarget;
+        onTask(boardActionTaskDraft(read.repo, run));
+      };
       const runs = read?.runs ?? [];
       const wanted = query.trim().toLowerCase();
       const seen = new Set();
@@ -7559,10 +7593,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         e.preventDefault();
         (e.shiftKey ? elements[elements.length - 1] : elements[0])?.focus();
       };
-      return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: e => { if (e.target === e.currentTarget) onClose(); } },
+      return h('div', { className: 'ah-board-dialog-wrap', style: suspended ? { display: 'none' } : undefined,
+        onMouseDown: e => { if (e.target === e.currentTarget) onClose(); } },
         h('div', { className: 'ah-board-dialog ah-board-actions-dialog', role: 'dialog', 'aria-modal': true, 'aria-label': 'GitHub Actions', onKeyDown: keepFocus },
           h('div', { className: 'ah-board-dialog-head' }, h('h2', null, 'GitHub Actions'),
             h('div', { className: 'ah-board-pull-toolbar' },
+              read?.repo ? h('button', { type: 'button', className: 'ah-btn', onClick: e => openTask(e) }, icons.check, '检查工作流文件') : null,
               h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新工作流运行', title: '刷新工作流运行', onClick: refresh }, icons.refresh),
               h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 GitHub Actions', title: '关闭 GitHub Actions', onClick: onClose }, icons.close))),
           h('div', { className: 'ah-board-pull-meta' }, icons.workflow, h('span', null, project.name),
@@ -7596,7 +7632,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 h('div', { className: 'ah-board-pull-toolbar' },
                   h('button', { className: 'ah-icon-btn', type: 'button', 'aria-label': '查看运行 #' + run.id + ' 的详情',
                     title: '运行详情', 'aria-expanded': open, 'aria-controls': open ? detailId : undefined, onClick: () => toggleRun(run) }, icons.chevron),
-                  h(BoardActionExternal, { url: run.url, label: '在 GitHub 打开运行 #' + run.id }))),
+                  h(BoardActionExternal, { url: run.url, label: '在 GitHub 打开运行 #' + run.id }),
+                  ['failed', 'not_started'].includes(run.state) ? h('button', { className: 'ah-btn', type: 'button',
+                    'aria-label': '修复运行 #' + run.id, onClick: e => openTask(e, run) }, icons.editPrompt, '修复') : null)),
               open ? h(BoardActionDetail, { load: details[run.id], retry: () => loadRun(run), id: detailId, currentAttempt: run.attempt }) : null);
           })) : null));
     }
@@ -7756,6 +7794,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [dialogPickerOpen, setDialogPickerOpen] = useState(false);
       const [githubProject, setGithubProject] = useState(null);
       const [actionsProject, setActionsProject] = useState(null);
+      const [actionsDraft, setActionsDraft] = useState(null);
+      const submittingActionsDraft = useRef(false);
       const [pullTask, setPullTask] = useState(null);
       const [createPullTask, setCreatePullTask] = useState(null);
       const [viewPullTask, setViewPullTask] = useState(null);
@@ -7779,8 +7819,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         approval: 'ask',
         worktreeId: '',
       });
-      const draftTree = targetWorktrees.find(item => item.id === draft.worktreeId);
-      const draftDirectory = draftTree?.repo || targetCwd;
+      const draftProject = actionsDraft?.project ?? targetProject;
+      const draftCwd = draftProject?.path ?? targetCwd;
+      const draftWorktrees = actionsDraft ? activeWorktrees.filter(item => projectKey(item.repo) === draftProject.key) : targetWorktrees;
+      const draftTree = draftWorktrees.find(item => item.id === draft.worktreeId);
+      const draftDirectory = draftTree?.repo || draftCwd;
       const draftSource = draftDirectory ? `/tasks/files?projectPath=${encodeURIComponent(draftDirectory)}`
         + (draftTree ? `&worktreeId=${encodeURIComponent(draftTree.id)}` : '') : null;
       const [busy, setBusy] = useState('');
@@ -7831,6 +7874,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setActionsProject(null);
         actionsTrigger.current?.focus?.({ preventScroll: true });
       };
+      const openActionsDraft = fields => {
+        setError('');
+        setActionsDraft({ project: actionsProject, previous: draft });
+        setDraft({ ...fields, agent: data?.defaults?.agent ?? '', providerId: data?.defaults?.providerId ?? null,
+          model: data?.defaults?.model ?? 'default', effort: data?.defaults?.effort ?? null, approval: 'ask', worktreeId: '' });
+      };
+      const closeActionsDraft = () => {
+        if (submittingActionsDraft.current) return;
+        setDialogPickerOpen(false);
+        setDraft(actionsDraft.previous);
+        setActionsDraft(null);
+        setError('');
+      };
       const closePull = () => {
         setPullTask(null);
         pullTrigger.current?.focus?.({ preventScroll: true });
@@ -7870,11 +7926,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const onKey = (event) => {
           if (event.key !== 'Escape' || event.defaultPrevented) return;
           // An open model picker consumes Escape on its own.
-          if (dialogOpen && dialogPickerOpen) return;
+          if ((dialogOpen || actionsDraft) && dialogPickerOpen) return;
           if (viewPullTask) closeViewPull();
           else if (createPullTask) { if (!githubBusy.current) closeCreatePull(); }
           else if (pullTask) { if (!githubBusy.current) closePull(); }
           else if (githubProject) { if (!githubBusy.current) closeGithub(); }
+          else if (actionsDraft) closeActionsDraft();
           else if (actionsProject) closeGithubActions();
           else if (edit) { if (!busy) closeEdit(); }
           else if (filterOpen) { setFilterOpen(false); filterRef.current?.focus?.(); }
@@ -7884,7 +7941,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [viewPullTask, createPullTask, pullTask, githubProject, actionsProject, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [viewPullTask, createPullTask, pullTask, githubProject, actionsProject, actionsDraft, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -7991,26 +8048,46 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         });
       };
 
-      const create = () => act('create', async () => {
+      const create = async () => {
+        if (busy === 'create' || submittingActionsDraft.current) return;
         const title = draft.title.trim();
-        if (!title) return;
+        const description = draft.description.trim();
+        if (!title || (actionsDraft && !description)) return;
         const body = { title, approval: draft.approval };
-        if (draft.description.trim()) body.description = draft.description.trim();
+        if (description) body.description = description;
         if (draft.agent) body.agent = draft.agent;
         if (draft.model) body.model = draft.model;
         if (draft.effort) body.effort = draft.effort;
         // The provider belongs to the agent the task will really run as; a
         // mismatch is sent as null so a stale id can never leak into a task.
         body.providerId = providerIdForSend(buildModelCatalog(data), draft.agent || data?.defaults?.agent, draft.providerId);
-        if (draft.worktreeId && targetWorktrees.some(item => item.id === draft.worktreeId)) body.worktreeId = draft.worktreeId;
-        if (targetCwd && (!body.worktreeId || targetProject)) body.cwd = targetCwd;
-        const answer = await api('/tasks', { method: 'POST', body });
-        setDraft({ title: '', description: '', agent: '', providerId: null, model: '', effort: null, approval: 'ask', worktreeId: '' });
-        setDialogPickerOpen(false);
-        setDialogOpen(false);
-        if (answer?.task?.id) selectTask(answer.task.id);
-        await reload();
-      });
+        if (draftTree) body.worktreeId = draftTree.id;
+        if (draftCwd && (!body.worktreeId || draftProject)) body.cwd = draftCwd;
+        if (actionsDraft) submittingActionsDraft.current = true;
+        try {
+          await act('create', async () => {
+            if (actionsDraft && !hostProjects.some(item => projectKey(item.path) === draftProject.key)) {
+              throw new Error('项目已变更，请重新打开 GitHub Actions。');
+            }
+            if (actionsDraft && draft.worktreeId && !draftTree) throw new Error('所选工作树已不可用，请重新选择。');
+            const answer = await api('/tasks', { method: 'POST', body });
+            setDialogPickerOpen(false);
+            if (actionsDraft) {
+              setDraft(actionsDraft.previous);
+              setActionsDraft(null);
+              setActionsProject(null);
+            } else {
+              setDraft({ title: '', description: '', agent: '', providerId: null, model: '', effort: null, approval: 'ask', worktreeId: '' });
+              setDialogOpen(false);
+            }
+            if (answer?.task?.id) selectTask(answer.task.id);
+            if (actionsDraft && answer?.task?.id) await start(answer.task);
+            else await reload();
+          });
+        } finally {
+          if (actionsDraft) submittingActionsDraft.current = false;
+        }
+      };
 
       const selected = visibleTasks.find((task) => task.id === selectedId) ?? null;
       const projectName = task => projectsByPath.get(projectKey(taskProject(task)))?.name || workspace;
@@ -8180,6 +8257,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReopen: reopen,
             onDelete: remove,
           }) : null),
+      actionsProject ? h(BoardGithubActionsDialog, {
+        key: actionsProject.key, project: actionsProject, onClose: closeGithubActions,
+        onTask: openActionsDraft, suspended: Boolean(actionsDraft),
+      }) : null,
       viewPullTask ? h(BoardGithubPullDetail, {
         key: viewPullTask.id + ':' + viewPullTask.githubPullRequest.url, task: viewPullTask, onClose: closeViewPull,
         onMerged: updateViewedPull, onUnlinked: unlinkViewedPull, busyRef: githubBusy,
@@ -8192,8 +8273,6 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }) : githubProject ? h(BoardGithubImport, {
         key: githubProject.key, project: githubProject, onClose: closeGithub, busyRef: githubBusy,
         onImported: async close => { await reload(); if (close) closeGithub(); },
-      }) : actionsProject ? h(BoardGithubActionsDialog, {
-        key: actionsProject.key, project: actionsProject, onClose: closeGithubActions,
       }) : edit ? h(BoardDialog, {
         editing: true,
         draft: edit,
@@ -8204,7 +8283,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         onChange: patch => setEdit(previous => previous ? { ...previous, ...patch } : null),
         onCreate: saveEdit,
         onClose: closeEdit,
-      }) : dialogOpen
+      }) : dialogOpen || actionsDraft
         ? h(BoardDialog, {
           draft,
           busy: busy === 'create',
@@ -8212,14 +8291,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           selectable,
           catalogData: data,
           onRefresh: () => overview.reload(),
-          activeWorktrees: targetWorktrees,
-          workspace: targetProject?.name ?? workspace,
-          project: targetProject,
+          activeWorktrees: draftWorktrees,
+          workspace: draftProject?.name ?? workspace,
+          project: draftProject,
           descriptionSource: draftSource,
           onChange: (patch) => setDraft((previous) => ({ ...previous, ...patch })),
           onPicker: setDialogPickerOpen,
           onCreate: () => void create(),
-          onClose: () => setDialogOpen(false),
+          createAndStart: Boolean(actionsDraft),
+          onClose: actionsDraft ? closeActionsDraft : () => setDialogOpen(false),
         })
         : null);
     }
