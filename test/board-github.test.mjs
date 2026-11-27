@@ -136,8 +136,99 @@ test('GitHub Actions refuses invalid or stale run identifiers and keeps jobs whe
   await assert.rejects(github.readActionRun(cwd, 81, { repoUrl: 'https://github.com/other/repo' }), /仓库已更改/);
   assert.deepEqual(calls.map(call => call.args[0]), ['repo']);
   assert.deepEqual(await github.readActionRun(cwd, 81, { repoUrl: repo.url }), {
-    jobs: [], artifacts: [], artifactError: '当前 GitHub CLI 登录不可用。', truncated: false,
+    jobs: [], artifacts: [], attempts: [], artifactError: '当前 GitHub CLI 登录不可用。', truncated: false,
   });
+});
+
+test('GitHub Actions loads historical attempt jobs and renders only matched check summaries', async () => {
+  const runPath = 'repos/Tools/Workspace/actions/runs/81';
+  const checkPath = 'repos/Tools/Workspace/commits/' + commit + '/check-runs?filter=all&per_page=100';
+  const job = (id, attempt) => ({ id, run_id: 81, run_attempt: attempt, head_sha: commit,
+    name: 'Work ' + id, status: 'completed', conclusion: 'success',
+    html_url: repo.url + '/actions/runs/81/job/' + id,
+    ...(id === 30 ? { check_run_url: 'https://api.github.com/repos/tools/workspace/check-runs/130' } : {}),
+    ...(id === 10 ? { check_run_url: 'https://api.github.com/repos/other/workspace/check-runs/99' } : {}) });
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    switch (args.at(-1)) {
+      case runPath + '/jobs?per_page=100': return { jobs: [job(30, 3)] };
+      case runPath + '/artifacts?per_page=100': return { artifacts: [] };
+      case runPath + '/jobs?filter=all&per_page=100': return { jobs: [job(10, 1), job(20, 2), job(30, 3)] };
+      case runPath + '/attempts/2': return { code: 1, stderr: 'Network failure includes private data' };
+      case runPath + '/attempts/1': return { id: 81, run_attempt: 1, status: 'completed', conclusion: 'failure',
+        run_started_at: '2026-11-27T02:02:00Z', updated_at: '2026-11-27T02:04:00Z',
+        html_url: repo.url + '/actions/runs/81' };
+      case checkPath: return { check_runs: [
+        { id: 130, output: { summary: '## 最新结果', text: '![Report](https://images.example.test/result.png)' } },
+        { id: 10, output: { summary: '早期结果' } },
+        { id: 99, output: { summary: 'Unrelated check' } },
+      ] };
+      default: assert.fail(JSON.stringify(args));
+    }
+  });
+  const result = await github.readActionRun(cwd, 81, { repoUrl: repo.url });
+  assert.deepEqual(result.attempts, [{ attempt: 1, state: 'failed', url: repo.url + '/actions/runs/81/attempts/1',
+    startedAt: '2026-11-27T02:02:00Z', updatedAt: '2026-11-27T02:04:00Z', jobs: [{
+      id: 10, url: repo.url + '/actions/runs/81/job/10', name: 'Work 10', state: 'passed', startedAt: '', completedAt: '', steps: [],
+      summary: '早期结果', summaryMarkdown: [{ type: 'paragraph', children: [{ type: 'text', value: '早期结果' }] }],
+    }] }]);
+  assert.equal(result.historyError, '无法读取部分历史尝试。');
+  assert.equal(result.summaryError, undefined);
+  assert.equal(result.jobs[0].summary, '## 最新结果\n\n![Report](https://images.example.test/result.png)');
+  assert.deepEqual(result.jobs[0].summaryMarkdown, [
+    { type: 'heading', depth: 2, children: [{ type: 'text', value: '最新结果' }] },
+    { type: 'paragraph', children: [{ type: 'link', url: 'https://images.example.test/result.png', children: [{ type: 'text', value: 'Report' }] }] },
+  ]);
+  assert.equal(calls.filter(call => call.args[0] === 'api').length, 6);
+  for (const { args, maxStdoutBytes } of calls.slice(1)) {
+    assert.deepEqual(args.slice(0, 5), ['api', '--hostname', 'github.com', '--method', 'GET']);
+    assert.match(args[5], /^repos\/Tools\/Workspace\//);
+    assert.equal(maxStdoutBytes, 2 * 1024 * 1024);
+  }
+});
+
+test('GitHub Actions caps older attempts and preserves latest jobs on optional lookup failures', async () => {
+  const runPath = 'repos/Tools/Workspace/actions/runs/81';
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    const endpoint = args.at(-1);
+    if (endpoint === runPath + '/jobs?per_page=100') return { jobs: [{ id: 27, run_attempt: 9, head_sha: commit }] };
+    if (endpoint === runPath + '/artifacts?per_page=100') return { artifacts: [{ name: 'result' }] };
+    if (/\/attempts\/\d+$/.test(endpoint)) return { status: 'completed', conclusion: 'success', html_url: 'https://example.test/foreign' };
+    return { code: 1, stderr: 'missing private details' };
+  });
+  const result = await github.readActionRun(cwd, 81);
+  assert.deepEqual(result.attempts.map(attempt => [attempt.attempt, attempt.url, attempt.jobs]), [8, 7, 6, 5, 4].map(n => [n, '', []]));
+  assert.deepEqual(result.jobs.map(job => [job.id, job.summary]), [[27, undefined]]);
+  assert.deepEqual(result.artifacts, [{ name: 'result', size: 0, expired: false }]);
+  assert.equal(result.truncated, true);
+  assert.equal(result.historyError, '无法读取部分历史尝试。');
+  assert.equal(result.summaryError, '无法读取作业摘要。');
+  assert.equal(calls.filter(call => /\/attempts\/\d+$/.test(call.args.at(-1))).length, 5);
+});
+
+test('GitHub Actions reads earlier jobs by attempt when a rerun has no jobs yet', async () => {
+  const runPath = 'repos/Tools/Workspace/actions/runs/81';
+  const historyJob = { id: 22, run_id: 81, head_sha: commit, name: 'Earlier job', status: 'completed', conclusion: 'success' };
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    switch (args.at(-1)) {
+      case runPath + '/jobs?per_page=100': return { jobs: [] };
+      case runPath + '/artifacts?per_page=100': return { artifacts: [] };
+      case runPath + '/jobs?filter=all&per_page=100': return { jobs: [historyJob] };
+      case runPath + '/attempts/1': return { id: 81, status: 'completed', conclusion: 'success' };
+      case runPath + '/attempts/1/jobs?per_page=100': return { jobs: [historyJob] };
+      case 'repos/Tools/Workspace/commits/' + commit + '/check-runs?filter=all&per_page=100':
+        return { check_runs: [{ id: 22, output: { summary: '**Earlier result**' } }] };
+      default: assert.fail(JSON.stringify(args));
+    }
+  });
+  const result = await github.readActionRun(cwd, 81, { repoUrl: repo.url, attempt: 2 });
+  assert.deepEqual(result.jobs, []);
+  assert.deepEqual(result.attempts.map(record => [record.attempt, record.jobs[0]?.name, record.jobs[0]?.summaryMarkdown[0]?.children[0]?.type]),
+    [[1, 'Earlier job', 'strong']]);
+  assert.equal(result.historyError, undefined);
+  assert.equal(calls.filter(call => call.args.at(-1).endsWith('/attempts/1/jobs?per_page=100')).length, 1);
 });
 
 test('GitHub PR merge guards the scoped current head and supports exactly the original three methods', async () => {

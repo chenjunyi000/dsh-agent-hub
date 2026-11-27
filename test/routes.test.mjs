@@ -139,11 +139,13 @@ test('board Actions reads only a registered project and validates the scoped run
     assert.equal((await get('/run', { runId, expectedRepoUrl: repo.url })).status, 400);
   }
   assert.equal((await get('/run', { runId: 71 })).status, 400);
+  assert.equal((await get('/run', { runId: 71, expectedRepoUrl: repo.url, attempt: '1/jobs' })).status, 400);
   assert.deepEqual(calls, []);
   assert.deepEqual((await get('', {})).body, { ...board, ok: true });
   assert.deepEqual((await get('/run', { runId: 71, expectedRepoUrl: repo.url })).body, { detail, ok: true });
   assert.deepEqual(calls, [['list', project], ['run', project, 71, { repoUrl: repo.url }]]);
-  const delayed = get('/run', { runId: 72, expectedRepoUrl: repo.url });
+  const delayed = get('/run', { runId: 72, expectedRepoUrl: repo.url, attempt: 3 });
+  assert.deepEqual(calls.at(-1), ['run', project, 72, { repoUrl: repo.url, attempt: 3 }]);
   roots = [];
   pending.resolve(detail);
   assert.equal((await delayed).status, 409);

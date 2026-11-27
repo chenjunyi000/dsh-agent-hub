@@ -885,10 +885,12 @@ export function createRouteHandler({
             const value = query.get('runId') ?? '';
             const runId = Number(value);
             const repoUrl = query.get('expectedRepoUrl');
-            if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(runId) || !repoUrl || repoUrl.length > 1024) {
+            const attempt = query.get('attempt');
+            if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(runId) || !repoUrl || repoUrl.length > 1024
+              || (attempt !== null && (!/^[1-9]\d*$/.test(attempt) || !Number.isSafeInteger(Number(attempt))))) {
               return fail(400, 'INVALID_BODY', '请选择当前仓库中的工作流运行。');
             }
-            payload = { detail: await boardGithub.readActionRun(cwd, runId, { repoUrl }) };
+            payload = { detail: await boardGithub.readActionRun(cwd, runId, { repoUrl, ...(attempt ? { attempt: Number(attempt) } : {}) }) };
           } else {
             payload = await boardGithub.listActionRuns(cwd);
           }

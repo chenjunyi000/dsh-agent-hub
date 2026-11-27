@@ -1051,6 +1051,12 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-action-job{display:grid;gap:6px;padding:7px;border-radius:8px;background:var(--ah-card-inner)}
 .ah-board-action-job-head,.ah-board-action-steps li{display:flex;align-items:center;gap:7px;min-width:0}
 .ah-board-action-steps li{padding-inline-start:8px;color:var(--ah-muted);overflow-wrap:anywhere}
+.ah-board-action-summary{display:grid;gap:5px;min-width:0;padding:8px;border:1px solid var(--ah-line);border-radius:6px;background:var(--ah-card-inner)}
+.ah-board-action-summary .ah-board-pull-markdown p{margin-bottom:8px}
+.ah-board-action-summary .ah-board-pull-markdown p:last-child{margin-bottom:0}
+.ah-board-action-attempt{display:grid;gap:8px;min-width:0;padding:8px;border:1px solid var(--ah-line);border-radius:8px}
+.ah-board-action-attempt h4{margin:0;font-size:13px}
+.ah-board-action-section-head{display:flex;align-items:center;gap:7px}
 .ah-board-action-duration{margin-inline-start:auto;color:var(--ah-muted);font-size:12px;white-space:nowrap}
 .ah-board-action-title .ah-board-action-duration{margin-inline-start:0}
 .ah-board-action-run-head [aria-expanded=true] svg{transform:rotate(90deg)}
@@ -7434,30 +7440,48 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: index > 0 ? 1 : 0 }).format(bytes) + ' ' + units[index];
     }
 
-    function BoardActionDetail({ load, retry, id }) {
+    function BoardActionJobs({ jobs }) {
+      return jobs.length ? h('ul', { className: 'ah-board-action-jobs' }, jobs.map(job =>
+        h('li', { className: 'ah-board-action-job', key: job.id },
+          h('div', { className: 'ah-board-action-job-head' },
+            h(BoardActionState, { value: job.state }), h('strong', null, job.name),
+            h(BoardActionDuration, { start: job.startedAt, end: job.completedAt, state: job.state }),
+            h(BoardActionExternal, { url: job.url, label: '在 GitHub 打开作业 ' + job.name })),
+          job.steps.length ? h('ol', { className: 'ah-board-action-steps', 'aria-label': job.name + ' 的步骤' }, job.steps.map((step, index) =>
+            h('li', { key: index }, h(BoardActionState, { value: step.state }), h('span', null, step.name),
+              h(BoardActionDuration, { start: step.startedAt, end: step.completedAt, state: step.state })))) : null,
+          job.summary ? h('section', { className: 'ah-board-action-summary', 'aria-label': job.name + ' 的作业摘要' },
+            h('span', { className: 'ah-board-pull-meta' }, '作业摘要'),
+            h(BoardPullMarkdown, { nodes: job.summaryMarkdown, text: job.summary })) : null)))
+        : h('p', { className: 'ah-board-pull-meta' }, '没有作业记录。');
+    }
+
+    function BoardActionDetail({ load, retry, id, currentAttempt }) {
       if (!load) return h('div', { className: 'ah-board-action-detail', id }, h('p', { role: 'status' }, '正在读取作业…'));
       if (load.error) return h('div', { className: 'ah-board-action-detail', id }, errorBox(load.error),
         h('div', null, h('button', { className: 'ah-btn', type: 'button', onClick: retry }, '重试读取作业')));
-      const { jobs, artifacts = [], artifactError, truncated } = load.detail;
+      const { jobs, artifacts = [], attempts = [], artifactError, historyError, summaryError, truncated } = load.detail;
       return h('div', { className: 'ah-board-action-detail', id },
-        truncated ? h('p', { role: 'status', className: 'ah-board-pull-meta' }, '较长的运行只显示部分作业、步骤或产物。') : null,
-        h('h3', null, '作业和步骤'),
-        jobs.length ? h('ul', { className: 'ah-board-action-jobs' }, jobs.map(job =>
-          h('li', { className: 'ah-board-action-job', key: job.id },
-            h('div', { className: 'ah-board-action-job-head' },
-              h(BoardActionState, { value: job.state }), h('strong', null, job.name),
-              h(BoardActionDuration, { start: job.startedAt, end: job.completedAt, state: job.state }),
-              h(BoardActionExternal, { url: job.url, label: '在 GitHub 打开作业 ' + job.name })),
-            job.steps.length ? h('ol', { className: 'ah-board-action-steps', 'aria-label': job.name + ' 的步骤' }, job.steps.map((step, index) =>
-              h('li', { key: index }, h(BoardActionState, { value: step.state }), h('span', null, step.name),
-                h(BoardActionDuration, { start: step.startedAt, end: step.completedAt, state: step.state })))) : null)))
-          : h('p', { className: 'ah-board-pull-meta' }, '没有作业记录。'),
+        truncated ? h('p', { role: 'status', className: 'ah-board-pull-meta' }, '较长的运行只显示部分详情。') : null,
+        h('div', { className: 'ah-board-action-section-head' }, h('h3', null, '作业和步骤'),
+          currentAttempt > 1 ? h('span', { className: 'ah-board-pull-meta' }, '第 ' + currentAttempt + ' 次尝试') : null),
+        h(BoardActionJobs, { jobs }),
+        summaryError ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '作业摘要：' + summaryError) : null,
         h('h3', null, '产物'),
         artifactError ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, artifactError)
           : artifacts.length ? h('ul', { className: 'ah-board-action-jobs' }, artifacts.map((artifact, index) =>
             h('li', { key: index, className: 'ah-board-pull-row' }, icons.download, h('span', null, artifact.name),
               h('span', { className: 'ah-board-action-duration' }, artifact.expired ? '已过期' : boardArtifactSize(artifact.size)))))
-            : h('p', { className: 'ah-board-pull-meta' }, '没有上传的产物。'));
+            : h('p', { className: 'ah-board-pull-meta' }, '没有上传的产物。'),
+        attempts.length || historyError ? h(React.Fragment, null, h('h3', null, '历史尝试'),
+          historyError ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '历史尝试：' + historyError) : null,
+          attempts.length ? h('ul', { className: 'ah-board-action-jobs' }, attempts.map(record =>
+            h('li', { className: 'ah-board-action-attempt', key: record.attempt },
+              h('div', { className: 'ah-board-action-job-head' },
+                h(BoardActionState, { value: record.state }), h('h4', null, '第 ' + record.attempt + ' 次尝试'),
+                h(BoardActionDuration, { start: record.startedAt, end: record.updatedAt, state: record.state }),
+                h(BoardActionExternal, { url: record.url, label: '在 GitHub 打开第 ' + record.attempt + ' 次尝试' })),
+              h(BoardActionJobs, { jobs: record.jobs })))) : null) : null);
     }
 
     function BoardGithubActionsDialog({ project, onClose }) {
@@ -7497,6 +7521,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         requests.current.set(run.id, controller);
         setDetails(previous => ({ ...previous, [run.id]: null }));
         const params = new URLSearchParams({ projectPath: project.path, runId: run.id, expectedRepoUrl: read.repo.url });
+        if (run.attempt > 1) params.set('attempt', run.attempt);
         void api('/tasks/github/actions/run?' + params, { signal: controller.signal }).then(({ detail }) => {
           if (!controller.signal.aborted) setDetails(previous => ({ ...previous, [run.id]: { detail } }));
         }).catch(error => {
@@ -7572,7 +7597,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                   h('button', { className: 'ah-icon-btn', type: 'button', 'aria-label': '查看运行 #' + run.id + ' 的详情',
                     title: '运行详情', 'aria-expanded': open, 'aria-controls': open ? detailId : undefined, onClick: () => toggleRun(run) }, icons.chevron),
                   h(BoardActionExternal, { url: run.url, label: '在 GitHub 打开运行 #' + run.id }))),
-              open ? h(BoardActionDetail, { load: details[run.id], retry: () => loadRun(run), id: detailId }) : null);
+              open ? h(BoardActionDetail, { load: details[run.id], retry: () => loadRun(run), id: detailId, currentAttempt: run.attempt }) : null);
           })) : null));
     }
 

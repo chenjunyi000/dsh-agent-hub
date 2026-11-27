@@ -16,6 +16,8 @@ const PULL_OUTPUT_LIMIT = 2 * 1024 * 1024;
 const ACTION_RUN_LIMIT = 50;
 const ACTION_DETAIL_LIMIT = 100;
 const ACTION_STEP_LIMIT = 200;
+const ACTION_ATTEMPTS_LIMIT = 5;
+const ACTION_SUMMARY_LIMIT = 8 * 1024;
 const ACTION_OUTPUT_LIMIT = 2 * 1024 * 1024;
 const TIMEOUT_MS = 30_000;
 const PUSH_TIMEOUT_MS = 180_000;
@@ -167,6 +169,54 @@ function actionRows(value, key) {
   const rows = value?.[key];
   if (!Array.isArray(rows)) throw failure(UNEXPECTED);
   return rows;
+}
+
+function actionCheckId(value, repo) {
+  const link = secureUrl(value.check_run_url);
+  const base = new URL(repo.url);
+  const standard = base.hostname === 'github.com';
+  const origin = standard ? 'https://api.github.com' : base.origin;
+  const prefix = (standard ? '' : '/api/v3') + '/repos/' + repo.nameWithOwner.toLowerCase() + '/check-runs/';
+  if (link?.origin !== origin || !link.pathname.toLowerCase().startsWith(prefix)) return value.id;
+  const tail = link.pathname.slice(prefix.length);
+  const id = Number(tail);
+  return /^\d+$/.test(tail) && actionId(id) ? id : value.id;
+}
+
+function actionJobs(response, repo, runId) {
+  const rows = actionRows(response, 'jobs');
+  const entries = rows.slice(0, ACTION_DETAIL_LIMIT).flatMap(row => {
+    const job = asActionJob(row, repo, runId);
+    const sha = textOf(row?.head_sha);
+    return job ? [{ job, checkId: actionCheckId(row, repo), attempt: actionId(row.run_attempt) ? row.run_attempt : 0,
+      sha: /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha) ? sha : '' }] : [];
+  });
+  return { entries, truncated: rows.length > ACTION_DETAIL_LIMIT || response.total_count > rows.length
+    || rows.slice(0, ACTION_DETAIL_LIMIT).some(row => row?.steps?.length > ACTION_STEP_LIMIT) };
+}
+
+function asActionAttempt(value, repo, runId, attempt) {
+  if (!value || (value.id != null && value.id !== runId)
+    || (value.run_attempt != null && value.run_attempt !== attempt) || !textOf(value.status)) throw failure(UNEXPECTED);
+  const runPath = '/actions/runs/' + runId;
+  const attemptPath = runPath + '/attempts/' + attempt;
+  const explicit = actionLink(value.html_url, repo, [attemptPath]);
+  const url = explicit || (actionLink(value.html_url, repo, [runPath]) ? repo.url + attemptPath : '');
+  return { attempt, url, state: actionState(value),
+    startedAt: field(value.run_started_at, 50), updatedAt: field(value.updated_at, 50) };
+}
+
+function actionSummaries(response, entries) {
+  const ids = new Set(entries.map(entry => entry.checkId));
+  const summaries = new Map();
+  for (const check of actionRows(response, 'check_runs').slice(0, ACTION_DETAIL_LIMIT)) {
+    if (!ids.has(check?.id) || summaries.has(check.id)) continue;
+    const value = [textOf(check.output?.summary), textOf(check.output?.text)].filter(Boolean).join('\n\n');
+    if (!value) continue;
+    const { text, truncated } = excerpt(value, ACTION_SUMMARY_LIMIT);
+    summaries.set(check.id, truncated ? text + '\n\n…' : text);
+  }
+  return summaries;
 }
 
 function* turnPullMentions(messages) {
@@ -356,7 +406,7 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
   async function actionResponse(cwd, repo, endpoint) {
     const hostname = new URL(repo.url).hostname;
     const result = await runGh(cwd, ['api', '--hostname', hostname, '--method', 'GET',
-      'repos/' + repo.nameWithOwner + '/actions/' + endpoint], { maxStdoutBytes: ACTION_OUTPUT_LIMIT });
+      'repos/' + repo.nameWithOwner + '/' + endpoint], { maxStdoutBytes: ACTION_OUTPUT_LIMIT });
     if (result.stdoutTruncated) throw failure('GitHub Actions 响应超出读取上限。');
     return readJson(result.stdout ?? '');
   }
@@ -552,7 +602,7 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
 
     async listActionRuns(cwd) {
       const repo = await repository(cwd);
-      const value = await actionResponse(cwd, repo, 'runs?per_page=' + ACTION_RUN_LIMIT);
+      const value = await actionResponse(cwd, repo, 'actions/runs?per_page=' + ACTION_RUN_LIMIT);
       const runs = new Map();
       for (const row of actionRows(value, 'workflow_runs').slice(0, ACTION_RUN_LIMIT)) {
         const run = asActionRun(row, repo);
@@ -561,23 +611,16 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
       return { repo, runs: [...runs.values()] };
     },
 
-    async readActionRun(cwd, runId, { repoUrl } = {}) {
+    async readActionRun(cwd, runId, { repoUrl, attempt } = {}) {
       if (!actionId(runId)) throw failure('请选择有效的 GitHub Actions 运行。');
       const repo = await repository(cwd);
       if (repoUrl !== undefined && repoUrl !== repo.url) {
         throw Object.assign(new Error('项目的 GitHub 仓库已更改，请刷新运行列表。'), { code: 'AGENT_HUB_CONFLICT' });
       }
       const query = '?per_page=' + ACTION_DETAIL_LIMIT;
-      const jobsRequest = async () => {
-        const response = await actionResponse(cwd, repo, 'runs/' + runId + '/jobs' + query);
-        const rows = actionRows(response, 'jobs');
-        const jobs = rows.slice(0, ACTION_DETAIL_LIMIT).map(row => asActionJob(row, repo, runId)).filter(Boolean);
-        const truncated = rows.length > ACTION_DETAIL_LIMIT || response.total_count > rows.length
-          || rows.slice(0, ACTION_DETAIL_LIMIT).some(row => row?.steps?.length > ACTION_STEP_LIMIT);
-        return { jobs, truncated };
-      };
+      const runPath = 'actions/runs/' + runId;
       const artifactsRequest = async () => {
-        const response = await actionResponse(cwd, repo, 'runs/' + runId + '/artifacts' + query);
+        const response = await actionResponse(cwd, repo, runPath + '/artifacts' + query);
         const rows = actionRows(response, 'artifacts');
         return {
           artifacts: rows.slice(0, ACTION_DETAIL_LIMIT).map(row => ({ name: field(row?.name, 256),
@@ -585,10 +628,67 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
           truncated: rows.length > ACTION_DETAIL_LIMIT || response.total_count > rows.length,
         };
       };
-      const [jobs, artifacts] = await Promise.all([jobsRequest(), artifactsRequest().catch(error => ({
+      const latestRequest = actionResponse(cwd, repo, runPath + '/jobs' + query).then(value => actionJobs(value, repo, runId));
+      const artifactResult = artifactsRequest().catch(error => ({
         artifacts: [], truncated: false, artifactError: error.message,
-      }))]);
-      return { ...jobs, ...artifacts, truncated: jobs.truncated || artifacts.truncated };
+      }));
+      const latest = await latestRequest;
+      const lastAttempt = Math.max(actionId(attempt) ? attempt : 1, ...latest.entries.map(entry => entry.attempt));
+      const sha = latest.entries.find(entry => entry.sha)?.sha;
+      const historyRequest = async () => {
+        const count = Math.min(ACTION_ATTEMPTS_LIMIT, lastAttempt - 1);
+        if (!count) return { attempts: [], truncated: false };
+        const numbers = Array.from({ length: count }, (_, index) => lastAttempt - index - 1);
+        const allJobs = actionResponse(cwd, repo, runPath + '/jobs?filter=all&per_page=' + ACTION_DETAIL_LIMIT)
+          .then(value => actionJobs(value, repo, runId)).catch(() => null);
+        const metadata = Promise.all(numbers.map(attempt => actionResponse(cwd, repo, runPath + '/attempts/' + attempt)
+          .then(value => asActionAttempt(value, repo, runId, attempt)).catch(() => null)));
+        const [past, attempts] = await Promise.all([allJobs, metadata]);
+        const needsAttemptJobs = !past || past.entries.some(entry => !entry.attempt);
+        let jobsMissing = false;
+        let jobsTruncated = false;
+        const available = await Promise.all(attempts.filter(Boolean).map(async record => {
+          const entries = past?.entries.filter(entry => entry.attempt === record.attempt) ?? [];
+          if (!needsAttemptJobs) return { ...record, entries };
+          try {
+            const value = await actionResponse(cwd, repo, runPath + '/attempts/' + record.attempt + '/jobs' + query);
+            const jobs = actionJobs(value, repo, runId);
+            jobsTruncated ||= jobs.truncated;
+            return { ...record, entries: jobs.entries.filter(entry => !entry.attempt || entry.attempt === record.attempt) };
+          } catch {
+            jobsMissing = true;
+            return { ...record, entries };
+          }
+        }));
+        return {
+          attempts: available,
+          truncated: lastAttempt - 1 > count || past?.truncated === true || jobsTruncated,
+          ...(jobsMissing || available.length !== count ? { historyError: '无法读取部分历史尝试。' } : {}),
+        };
+      };
+      const readChecks = head => actionResponse(cwd, repo, 'commits/' + head + '/check-runs?filter=all&per_page=' + ACTION_DETAIL_LIMIT).catch(() => null);
+      const [artifacts, history, latestChecks] = await Promise.all([artifactResult, historyRequest(), sha ? readChecks(sha) : null]);
+      const priorEntries = history.attempts.flatMap(record => record.entries);
+      const earlierSha = !sha && priorEntries.find(entry => entry.sha)?.sha;
+      let summaries;
+      let summaryError;
+      if (sha || earlierSha) {
+        const checks = earlierSha ? await readChecks(earlierSha) : latestChecks;
+        try { summaries = actionSummaries(checks, [...latest.entries, ...priorEntries]); }
+        catch { summaryError = '无法读取作业摘要。'; }
+      }
+      function withSummary({ job, checkId }) {
+        const summary = summaries?.get(checkId);
+        if (!summary) return job;
+        const summaryMarkdown = parsePullMarkdown(summary, job.url || repo.url + '/' + runPath);
+        return { ...job, summary, summaryMarkdown };
+      }
+      return { ...artifacts, ...history,
+        jobs: latest.entries.map(withSummary),
+        attempts: history.attempts.map(({ entries, ...attempt }) => ({ ...attempt, jobs: entries.map(withSummary) })),
+        truncated: latest.truncated || artifacts.truncated || history.truncated,
+        ...(summaryError ? { summaryError } : {}),
+      };
     },
 
     async listPullRequests(cwd, { repoUrl } = {}) {
