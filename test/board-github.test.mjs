@@ -453,6 +453,41 @@ test('GitHub pull listing offers open and draft links from the same repository o
   assert.deepEqual(calls.at(-1).args.slice(0, 2), ['repo', 'view']);
 });
 
+test('GitHub project pulls lists rich open and draft metadata and bounds reads to the selected repo', async () => {
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    assert.deepEqual(args.slice(0, 8), ['pr', 'list', '--repo=github.com/Tools/Workspace', '--state', 'open', '--limit', '50', '--json']);
+    assert.match(args[8], /headRefName,baseRefName,reviewDecision,statusCheckRollup,additions,deletions,labels$/);
+    return [
+      pull(11, { headRefName: 'feature', baseRefName: 'main', reviewDecision: 'CHANGES_REQUESTED',
+        statusCheckRollup: [{ __typename: 'StatusContext', state: 'PENDING' }, { status: 'COMPLETED', conclusion: 'FAILURE' }],
+        additions: 11, deletions: 7, labels: [{ name: 'bug' }] }),
+      pull(12, { isDraft: true, statusCheckRollup: [{ status: 'IN_PROGRESS' }] }),
+      pull(13, { statusCheckRollup: [{ status: 'COMPLETED', conclusion: 'SUCCESS' }] }),
+      pull(14, { state: 'CLOSED' }), pull(15, { url: 'https://github.com/other/repo/pull/15' }),
+      ...Array.from({ length: 46 }, (_, index) => pull(index + 20)),
+    ];
+  });
+  const result = await github.listProjectPullRequests(cwd);
+  assert.deepEqual(result.repo, { nameWithOwner: repo.nameWithOwner, url: repo.url, defaultBranch: 'main' });
+  assert.deepEqual(result.pulls[0], {
+    number: 11, title: 'Pull request 11', state: 'open', url: repo.url + '/pull/11', author: 'maintainer',
+    updatedAt: '2026-11-27T00:00:00Z', head: 'feature', base: 'main', review: 'changes_requested',
+    checks: 'failing', additions: 11, deletions: 7, labels: ['bug'],
+  });
+  assert.deepEqual(result.pulls.slice(1, 4).map(item => [item.number, item.state, item.checks]), [
+    [12, 'draft', 'pending'], [13, 'open', 'passing'], [20, 'open', 'none'],
+  ]);
+  assert.equal(result.pulls.at(-1).number, 64);
+  assert.equal(result.pulls.length, 48);
+  assert.equal(calls[1].maxStdoutBytes, 2 * 1024 * 1024);
+
+  for (const method of ['readPullRequest', 'readPullDetails', 'readPullDiff']) {
+    await assert.rejects(github[method](cwd, 11, { repoUrl: 'https://github.com/other/repo' }), { code: 'AGENT_HUB_CONFLICT' });
+  }
+  assert.equal(calls.filter(call => call.args[0] === 'pr').length, 1);
+});
+
 test('GitHub pull lookup validates pasted references, resolved ownership and returned numbers', async () => {
   const { github, calls } = fixture(args => {
     if (args[0] === 'repo') return repo;

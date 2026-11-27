@@ -347,6 +347,92 @@ test('board PR action tasks preserve the source and deduplicate only the same ac
   assert.equal(tasks.list().length, 5);
 });
 
+test('board project PR listing and detail use registered checkout and reject invalid or revoked scopes', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const project = path.join(dir, 'registered');
+  const repo = { url: 'https://github.com/fixture/project', nameWithOwner: 'fixture/project', defaultBranch: 'main' };
+  const pull = { number: 22, url: repo.url + '/pull/22' };
+  const calls = [];
+  const gate = Promise.withResolvers();
+  let registered = [project];
+  const boardGithub = {
+    async listProjectPullRequests(cwd) {
+      calls.push(['list', cwd]);
+      return { repo, pulls: [pull] };
+    },
+    async readPullDetails(cwd, number, options) {
+      calls.push(['details', cwd, number, options]);
+      return pull;
+    },
+    async readPullDiff(cwd, number, options) {
+      calls.push(['diff', cwd, number, options]);
+      return gate.promise;
+    },
+  };
+  const handle = createRouteHandler({ store, detector, runner, boardGithub, workspaceRoots: () => registered });
+  const get = (suffix, fields = {}) => handle(request('GET', '/tasks/github/project-pulls' + suffix, {},
+    new URLSearchParams({ projectPath: project, expectedRepoUrl: repo.url, number: 22, ...fields })));
+  assert.equal((await get('', { projectPath: dir })).status, 404);
+  for (const number of ['0', '-1', '1e3', '9007199254740992', '22/merge']) {
+    assert.equal((await get('/details', { number })).status, 400);
+  }
+  assert.equal((await get('/diff', { expectedRepoUrl: '' })).status, 400);
+  assert.deepEqual(calls, []);
+  assert.deepEqual((await get('')).body, { ok: true, repo, pulls: [pull] });
+  assert.deepEqual((await get('/details')).body, { ok: true, detail: pull });
+  const pendingDiff = get('/diff');
+  registered = [];
+  gate.resolve({ patch: 'from previous scope' });
+  assert.equal((await pendingDiff).status, 409);
+  assert.deepEqual(calls, [['list', project], ['details', project, 22, { repoUrl: repo.url }], ['diff', project, 22, { repoUrl: repo.url }]]);
+});
+
+test('board project PR task actions share deduplication with existing task scope and recheck target worktree', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'registered');
+  const other = path.join(dir, 'other');
+  const tree = { repo: project, path: path.join(dir, 'worktree'), status: 'active' };
+  const worktrees = { get: id => id === 'tree' ? tree : id === 'foreign' ? { ...tree, repo: other } : null };
+  const tasks = createTasks({ store, worktrees });
+  const repoUrl = 'https://github.com/fixture/project';
+  const pull = { number: 22, title: 'Remote title', state: 'open', url: repoUrl + '/pull/22', updatedAt: '' };
+  const calls = [];
+  let gate = null;
+  const boardGithub = { async readPullRequest(cwd, reference, options) {
+    calls.push([cwd, reference, options]);
+    if (gate) await gate.promise;
+    return pull;
+  } };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardGithub, workspaceRoots: () => [project, other] });
+  const send = fields => handle(request('POST', '/tasks/github/pull/task', fields));
+  const fields = { projectPath: project, expectedRepoUrl: repoUrl, number: 22, action: 'review', title: 'Local title',
+    description: 'Local description', worktreeId: 'tree', cwd: other };
+  assert.equal((await send({ ...fields, sourceTaskId: 'also-a-task' })).status, 400);
+  assert.equal((await send({ ...fields, worktreeId: 'foreign' })).status, 404);
+  assert.equal((await send({ ...fields, number: '22' })).status, 400);
+  assert.deepEqual(calls, []);
+  const created = await send(fields);
+  assert.equal(created.status, 200);
+  assert.equal(created.body.existing, false);
+  assert.deepEqual(created.body.task.githubPullRequest, pull);
+  assert.deepEqual([created.body.task.cwd, created.body.task.worktreeId, created.body.task.title], [project, 'tree', 'Local title']);
+  const linked = tasks.linkGithubPull(tasks.create({ cwd: project, title: 'Ordinary task' }).id, pull);
+  const reused = await send({ sourceTaskId: linked.id, expectedUrl: pull.url, action: 'review', title: 'Ignore duplicate' });
+  assert.equal(reused.body.existing, true);
+  assert.deepEqual(reused.body.task, created.body.task);
+  assert.deepEqual(calls, [[project, 22, { repoUrl }], [project, pull.url, undefined]]);
+
+  gate = Promise.withResolvers();
+  const pending = send({ ...fields, action: 'feedback' });
+  tree.path = path.join(dir, 'replaced');
+  gate.resolve();
+  assert.equal((await pending).status, 409);
+  assert.equal(tasks.list().length, 2);
+});
+
 test('board PR linking follows the bound worktree and rejects a checkout change during lookup', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

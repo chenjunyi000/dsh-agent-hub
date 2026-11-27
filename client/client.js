@@ -996,6 +996,10 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-pull-toolbar,.ah-board-pull-meta,.ah-board-pull-tabs{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .ah-board-pull-task-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .ah-board-pull-task-actions .ah-btn{min-height:28px}
+.ah-board-project-pull-list{display:grid;gap:6px;list-style:none;margin:0;padding:0}
+.ah-board-project-pull-row{display:flex;align-items:center;justify-content:space-between;gap:9px;flex-wrap:wrap;padding:8px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
+.ah-board-project-pull-labels{display:flex;gap:5px;flex-wrap:wrap}
+.ah-board-project-pull-labels span{padding:0 5px;border-radius:6px;background:var(--ah-raised);color:var(--ah-muted);font-size:12px}
 .ah-board-pull-merge{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
 .ah-board-pull-merge select{min-height:32px}
 .ah-board-pull-merge p{margin:0}
@@ -7161,9 +7165,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : h('p', { className: 'ah-board-pull-meta' }, '没有可显示的文本补丁。'));
     }
 
-    function BoardGithubPullDetail({ task, onClose, onMerged, onUnlinked, onTask, suspended, busyRef }) {
-      const source = task.githubPullRequest;
-      const query = new URLSearchParams({ taskId: task.id, expectedUrl: source.url }).toString();
+    function BoardGithubPullDetail({ task, projectPull, onClose, onMerged, onUnlinked, onTask, suspended, busyRef }) {
+      const source = task?.githubPullRequest ?? projectPull.pull;
+      const route = task ? '/tasks/github/pull' : '/tasks/github/project-pulls';
+      const query = new URLSearchParams(task ? { taskId: task.id, expectedUrl: source.url }
+        : { projectPath: projectPull.project.path, expectedRepoUrl: projectPull.repo.url, number: source.number }).toString();
       const [revision, setRevision] = useState(0);
       const [read, setRead] = useState(null);
       const [tab, setTab] = useState('overview');
@@ -7184,14 +7190,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }, [suspended]);
       useEffect(() => {
         const controller = new AbortController();
-        void api('/tasks/github/pull/details?' + query, { signal: controller.signal }).then(answer => {
+        void api(route + '/details?' + query, { signal: controller.signal }).then(answer => {
           if (!controller.signal.aborted) setRead({ detail: answer.detail });
         }).catch(error => { if (!controller.signal.aborted) setRead({ error: messageOf(error) }); });
         return () => {
           controller.abort();
           diffRequest.current?.abort();
         };
-      }, [query, revision]);
+      }, [route, query, revision]);
       const refresh = (latest = null) => {
         setRead(latest ? { detail: latest } : null);
         setFile(null);
@@ -7242,7 +7248,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const controller = new AbortController();
         diffRequest.current = controller;
         setDiff(null);
-        void api('/tasks/github/pull/diff?' + query, { signal: controller.signal }).then(({ diff: payload }) => {
+        void api(route + '/diff?' + query, { signal: controller.signal }).then(({ diff: payload }) => {
           if (!controller.signal.aborted) setDiff({ patches: boardPullFilePatches(payload.patch), truncated: payload.truncated });
         }).catch(error => { if (!controller.signal.aborted) setDiff({ error: messageOf(error) }); })
           .finally(() => { if (diffRequest.current === controller) diffRequest.current = null; });
@@ -7260,7 +7266,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const methodSelect = h('select', { className: 'ah-select', value: method, 'aria-label': '合并方式',
         disabled: Boolean(write.busy) || mergeBlocked || mergePending, onChange: event => setMethod(event.target.value) },
       Object.entries(boardPullMergeMethods).map(([id, label]) => h('option', { key: id, value: id }, label)));
-      const mergeControls = detail?.state === 'open' && !staleBinding ? h('div', {
+      const mergeControls = task && detail?.state === 'open' && !staleBinding ? h('div', {
         className: 'ah-board-pull-merge', role: 'group', 'aria-label': '合并 PR #' + detail.number,
       }, methodSelect, confirmMerge
         ? h(React.Fragment, null,
@@ -7304,8 +7310,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                   setWrite({ busy: '', error: '', notice: '' });
                   refresh();
                 } }, icons.refresh),
-              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '取消关联 PR', title: '取消关联 PR',
-                disabled: Boolean(write.busy) || staleBinding, onClick: unlink }, icons.unlink),
+              task ? h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '取消关联 PR', title: '取消关联 PR',
+                disabled: Boolean(write.busy) || staleBinding, onClick: unlink }, icons.unlink) : null,
               h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 PR 详情', title: '关闭 PR 详情',
                 autoFocus: true, disabled: Boolean(write.busy), onClick: onClose }, icons.close))),
           h('div', { className: 'ah-board-pull-meta' }, h(BoardGithubLink, { source: detail ?? source, pull: true }),
@@ -7551,12 +7557,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return { title: clip(title, 120), description: context + instructions + '总结结果和改动。保持修复在本地，推送需要另行授权。' };
     }
 
-    function BoardGithubActionsDialog({ project, onClose, onTask, suspended }) {
+    function BoardGithubActionsDialog({ project, onClose, onTask, suspended, initialPull = 0 }) {
       const [read, setRead] = useState(null);
       const [revision, setRevision] = useState(0);
       const [query, setQuery] = useState('');
       const [event, setEvent] = useState('');
-      const [pullFilter, setPullFilter] = useState(0);
+      const [pullFilter, setPullFilter] = useState(initialPull);
       const [latest, setLatest] = useState(false);
       const [expanded, setExpanded] = useState(new Set());
       const [details, setDetails] = useState({});
@@ -7572,14 +7578,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if (controller.signal.aborted) return;
           setRead(answer);
           setEvent(previous => answer.runs.some(run => run.event === previous) ? previous : '');
-          setPullFilter(previous => answer.runs.some(run => run.pulls.includes(previous)) ? previous : 0);
+          setPullFilter(previous => previous === initialPull || answer.runs.some(run => run.pulls.includes(previous)) ? previous : 0);
         }).catch(error => { if (!controller.signal.aborted) setRead({ error: messageOf(error) }); });
         return () => {
           controller.abort();
           for (const request of active.values()) request.abort();
           active.clear();
         };
-      }, [project.path, revision]);
+      }, [project.path, revision, initialPull]);
       const refresh = () => {
         setRead(null);
         setExpanded(new Set());
@@ -7626,7 +7632,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         return true;
       });
       const events = [...new Set(runs.map(run => run.event).filter(Boolean))].sort();
-      const pulls = [...new Set(runs.flatMap(run => run.pulls))].sort((left, right) => right - left);
+      const pulls = [...new Set([...runs.flatMap(run => run.pulls), ...(pullFilter ? [pullFilter] : [])])].sort((left, right) => right - left);
       const keepFocus = e => {
         if (e.key !== 'Tab') return;
         const elements = e.currentTarget.querySelectorAll('button:not(:disabled),input:not(:disabled),select:not(:disabled),a[href]');
@@ -7678,6 +7684,64 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                   ['failed', 'not_started'].includes(run.state) ? h('button', { className: 'ah-btn', type: 'button',
                     'aria-label': '修复运行 #' + run.id, onClick: e => openTask(e, run) }, icons.editPrompt, '修复') : null)),
               open ? h(BoardActionDetail, { load: details[run.id], retry: () => loadRun(run), id: detailId, currentAttempt: run.attempt }) : null);
+          })) : null));
+    }
+
+    function BoardGithubProjectPulls({ project, onClose, onView, onRuns, suspended }) {
+      const [read, setRead] = useState(null);
+      const [revision, setRevision] = useState(0);
+      const [query, setQuery] = useState('');
+      const trigger = useRef(null);
+      useEffect(() => {
+        if (!suspended) trigger.current?.focus({ preventScroll: true });
+      }, [suspended]);
+      useEffect(() => {
+        const controller = new AbortController();
+        void api('/tasks/github/project-pulls?' + new URLSearchParams({ projectPath: project.path }), { signal: controller.signal }).then(answer => {
+          if (!controller.signal.aborted) setRead(answer);
+        }).catch(error => { if (!controller.signal.aborted) setRead({ error: messageOf(error) }); });
+        return () => controller.abort();
+      }, [project.path, revision]);
+      const wanted = query.trim().toLowerCase();
+      const pulls = (read?.pulls ?? []).filter(pull => !wanted
+        || ['#' + pull.number, pull.title, pull.author, pull.head, pull.base, ...(pull.labels ?? [])].join(' ').toLowerCase().includes(wanted));
+      const choose = (event, action, pull) => {
+        trigger.current = event.currentTarget;
+        action({ project, repo: read.repo, pull });
+      };
+      return h('div', { className: 'ah-board-dialog-wrap', style: suspended ? { display: 'none' } : undefined,
+        onMouseDown: event => { if (event.target === event.currentTarget) onClose(); } },
+        h('div', { className: 'ah-board-dialog ah-board-actions-dialog', role: 'dialog', 'aria-modal': true, 'aria-label': 'GitHub Pull Requests' },
+          h('div', { className: 'ah-board-dialog-head' }, h('h2', null, 'GitHub Pull Requests'),
+            h('div', { className: 'ah-board-pull-toolbar' },
+              h('button', { className: 'ah-icon-btn', type: 'button', 'aria-label': '刷新 Pull Requests', title: '刷新 Pull Requests',
+                onClick: () => { setRead(null); setRevision(value => value + 1); } }, icons.refresh),
+              h('button', { className: 'ah-icon-btn', type: 'button', 'aria-label': '关闭 Pull Requests', title: '关闭 Pull Requests', onClick: onClose }, icons.close))),
+          h('div', { className: 'ah-board-pull-meta' }, icons.pullRequest, project.name,
+            read?.repo ? h('code', null, read.repo.nameWithOwner) : null),
+          h('input', { className: 'ah-input', type: 'search', value: query, autoFocus: true,
+            'aria-label': '搜索 Pull Request', placeholder: '搜索 Pull Request', onChange: event => setQuery(event.target.value) }),
+          errorBox(read?.error),
+          !read ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取开放的 Pull Requests…') : null,
+          read && !read.error && !pulls.length ? h('p', { className: 'ah-board-pull-meta', role: 'status' },
+            wanted ? '没有匹配的 Pull Request。' : '此仓库没有开放的 Pull Request。') : null,
+          pulls.length ? h('ul', { className: 'ah-board-project-pull-list' }, pulls.map(pull => {
+            const check = { passing: 'passed', failing: 'failed', pending: 'in_progress' }[pull.checks];
+            return h('li', { key: pull.number, className: 'ah-board-project-pull-row' },
+              h('div', { className: 'ah-board-action-title' },
+                h('strong', null, pull.title),
+                h('div', { className: 'ah-board-pull-meta' }, h(BoardGithubLink, { source: pull, pull: true }),
+                  pull.author || null, pull.head && pull.base ? h(React.Fragment, null, h('code', null, pull.base), '←', h('code', null, pull.head)) : null,
+                  [pull.additions, pull.deletions].every(Number.isFinite) ? h('span', { className: 'ah-board-pull-count' }, '+' + pull.additions + ' −' + pull.deletions) : null,
+                  boardPullReviewLabels[pull.review] || null, check ? h(BoardActionState, { value: check }) : null,
+                  h(BoardPullDate, { value: pull.updatedAt })),
+                pull.labels?.length ? h('div', { className: 'ah-board-project-pull-labels' },
+                  pull.labels.map((label, index) => h('span', { key: index }, label))) : null),
+              h('div', { className: 'ah-board-pull-toolbar' },
+                h('button', { className: 'ah-btn', type: 'button', 'aria-label': '查看 PR #' + pull.number,
+                  onClick: event => choose(event, onView, pull) }, icons.changes, '详情'),
+                h('button', { className: 'ah-btn', type: 'button', 'aria-label': '查看 PR #' + pull.number + ' 的工作流运行',
+                  onClick: event => choose(event, onRuns, pull) }, icons.workflow, '运行')));
           })) : null));
     }
 
@@ -7852,15 +7916,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [dialogPickerOpen, setDialogPickerOpen] = useState(false);
       const [githubProject, setGithubProject] = useState(null);
       const [actionsProject, setActionsProject] = useState(null);
+      const [actionsPull, setActionsPull] = useState(0);
+      const [projectPulls, setProjectPulls] = useState(null);
+      const [listedPull, setListedPull] = useState(null);
       const [githubDraft, setGithubDraft] = useState(null);
       const submittingGithubDraft = useRef(false);
       const [pullTask, setPullTask] = useState(null);
       const [createPullTask, setCreatePullTask] = useState(null);
       const [viewPullTask, setViewPullTask] = useState(null);
-      const viewPullProject = viewPullTask ? projectsByPath.get(projectKey(taskProject(viewPullTask))) : null;
+      const viewPullProject = viewPullTask ? projectsByPath.get(projectKey(taskProject(viewPullTask))) : listedPull?.project;
       const canOpenPullTask = viewPullProject && hostProjects.some(item => projectKey(item.path) === viewPullProject.key);
       const githubTrigger = useRef(null);
       const actionsTrigger = useRef(null);
+      const projectPullsTrigger = useRef(null);
       const pullTrigger = useRef(null);
       const createPullTrigger = useRef(null);
       const viewPullTrigger = useRef(null);
@@ -7932,7 +8000,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       };
       const closeGithubActions = () => {
         setActionsProject(null);
-        actionsTrigger.current?.focus?.({ preventScroll: true });
+        setActionsPull(0);
+        if (!projectPulls) actionsTrigger.current?.focus?.({ preventScroll: true });
+      };
+      const closeProjectPulls = () => {
+        setProjectPulls(null);
+        projectPullsTrigger.current?.focus?.({ preventScroll: true });
       };
       const openGithubDraft = (project, fields, options) => {
         setError('');
@@ -7953,8 +8026,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const openGithubPullDraft = (action, detail) => {
         openGithubDraft(viewPullProject, boardPullTaskDraft(action, detail), {
           start: action !== 'thread',
-          worktreeId: viewPullTask.worktreeId,
-          pull: { sourceTaskId: viewPullTask.id, expectedUrl: viewPullTask.githubPullRequest.url, action },
+          worktreeId: viewPullTask?.worktreeId,
+          pull: viewPullTask ? { sourceTaskId: viewPullTask.id, expectedUrl: viewPullTask.githubPullRequest.url, action }
+            : { projectPath: listedPull.project.path, expectedRepoUrl: listedPull.repo.url, number: listedPull.pull.number, action },
         });
       };
       const closeGithubDraft = () => {
@@ -8006,10 +8080,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if ((dialogOpen || githubDraft) && dialogPickerOpen) return;
           if (githubDraft) closeGithubDraft();
           else if (viewPullTask) closeViewPull();
+          else if (listedPull) setListedPull(null);
           else if (createPullTask) { if (!githubBusy.current) closeCreatePull(); }
           else if (pullTask) { if (!githubBusy.current) closePull(); }
           else if (githubProject) { if (!githubBusy.current) closeGithub(); }
           else if (actionsProject) closeGithubActions();
+          else if (projectPulls) closeProjectPulls();
           else if (edit) { if (!busy) closeEdit(); }
           else if (filterOpen) { setFilterOpen(false); filterRef.current?.focus?.(); }
           else if (dialogOpen) setDialogOpen(false);
@@ -8018,7 +8094,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [viewPullTask, createPullTask, pullTask, githubProject, actionsProject, githubDraft, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -8158,8 +8234,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               setDraft(githubDraft.previous);
               setGithubDraft(null);
               setActionsProject(null);
+              setActionsPull(0);
               setGithubProject(null);
               setViewPullTask(null);
+              setListedPull(null);
+              setProjectPulls(null);
             } else {
               setDraft({ title: '', description: '', agent: '', providerId: null, model: '', effort: null, approval: 'ask', worktreeId: '' });
               setDialogOpen(false);
@@ -8268,6 +8347,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: () => setDialogOpen(true) }, icons.plus, '添加任务'),
           githubAvailable ? h('button', { type: 'button', className: 'ah-icon-btn', ref: githubTrigger, 'aria-label': '从 GitHub 导入',
             title: '从 GitHub 导入', 'aria-haspopup': 'dialog', onClick: () => setGithubProject(targetProject) }, icons.download) : null,
+          githubAvailable ? h('button', { type: 'button', className: 'ah-icon-btn', ref: projectPullsTrigger, 'aria-label': 'GitHub Pull Requests',
+            title: 'GitHub Pull Requests', 'aria-haspopup': 'dialog', onClick: () => setProjectPulls(targetProject) }, icons.pullRequest) : null,
           githubAvailable ? h('button', { type: 'button', className: 'ah-icon-btn', ref: actionsTrigger, 'aria-label': 'GitHub Actions',
             title: 'GitHub Actions', 'aria-haspopup': 'dialog', onClick: () => setActionsProject(targetProject) }, icons.workflow) : null,
           h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务看板' }, icons.close))),
@@ -8343,8 +8424,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReopen: reopen,
             onDelete: remove,
           }) : null),
+      projectPulls ? h(BoardGithubProjectPulls, {
+        key: projectPulls.key, project: projectPulls, onClose: closeProjectPulls, onView: setListedPull,
+        onRuns: ({ project, pull }) => { setActionsPull(pull.number); setActionsProject(project); },
+        suspended: Boolean(listedPull || actionsProject || githubDraft),
+      }) : null,
       actionsProject ? h(BoardGithubActionsDialog, {
-        key: actionsProject.key, project: actionsProject, onClose: closeGithubActions,
+        key: actionsProject.key + ':' + actionsPull, project: actionsProject, onClose: closeGithubActions, initialPull: actionsPull,
         onTask: fields => openGithubDraft(actionsProject, fields, { start: true }), suspended: Boolean(githubDraft),
       }) : null,
       githubProject ? h(BoardGithubImport, {
@@ -8353,8 +8439,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         suspended: Boolean(githubDraft),
         onImported: async close => { await reload(); if (close) closeGithub(); },
       }) : null,
-      viewPullTask ? h(BoardGithubPullDetail, {
-        key: viewPullTask.id + ':' + viewPullTask.githubPullRequest.url, task: viewPullTask, onClose: closeViewPull,
+      viewPullTask || listedPull ? h(BoardGithubPullDetail, {
+        key: viewPullTask ? viewPullTask.id + ':' + viewPullTask.githubPullRequest.url : listedPull.project.key + ':' + listedPull.pull.url,
+        task: viewPullTask, projectPull: listedPull, onClose: viewPullTask ? closeViewPull : () => setListedPull(null),
         onMerged: updateViewedPull, onUnlinked: unlinkViewedPull, busyRef: githubBusy,
         onTask: canOpenPullTask ? openGithubPullDraft : null, suspended: Boolean(githubDraft),
       }) : null,

@@ -7,6 +7,7 @@ import { parsePullMarkdown } from './pr-markdown.js';
 
 const ISSUE_LIMIT = 50;
 const PULL_LIMIT = 10;
+const PROJECT_PULL_LIMIT = 50;
 const LINK_LIMIT = 100;
 const LINK_BATCH_SIZE = 25;
 const ISSUE_BODY_LIMIT = 16 * 1024;
@@ -29,6 +30,7 @@ const UNEXPECTED = 'GitHub CLI 返回了无法读取的数据。';
 const REMOTE_FAILURE = '无法读取此项目的 GitHub 数据。';
 const ISSUE_FIELDS = 'number,title,state,url,labels,assignees,updatedAt';
 const PULL_FIELDS = 'number,title,state,isDraft,url,author,updatedAt';
+const PROJECT_PULL_FIELDS = PULL_FIELDS + ',headRefName,baseRefName,reviewDecision,statusCheckRollup,additions,deletions,labels';
 const PULL_DETAIL_FIELDS = PULL_FIELDS + ',body,baseRefName,headRefName,additions,deletions,changedFiles,createdAt,mergedAt,mergeable,reviewDecision,labels,statusCheckRollup,files,commits,comments,reviews';
 const PULL_MERGE_FIELDS = PULL_FIELDS + ',mergeable,headRefOid';
 const PULL_DETECT_FIELDS = PULL_FIELDS + ',headRefName,createdAt';
@@ -264,6 +266,19 @@ function asPullCheck(value) {
   return { name: workflow && workflow !== job ? `${workflow} / ${job}` : job, state, url: checkUrl(value?.detailsUrl) };
 }
 
+function asProjectPull(value, pull) {
+  const count = (number) => Number.isSafeInteger(number) && number >= 0 ? number : 0;
+  const states = Array.isArray(value.statusCheckRollup) ? value.statusCheckRollup.map(check => asPullCheck(check).state) : [];
+  const checks = states.includes('failure') ? 'failing' : states.includes('pending') ? 'pending' : states.length ? 'passing' : 'none';
+  return {
+    ...pull,
+    head: field(value.headRefName, 256), base: field(value.baseRefName, 256),
+    review: textOf(value.reviewDecision).toLowerCase(), checks,
+    additions: count(value.additions), deletions: count(value.deletions),
+    labels: Array.isArray(value.labels) ? value.labels.slice(0, 20).map(label => field(label?.name, 100)).filter(Boolean) : [],
+  };
+}
+
 function asPullComment(value, kind, dateKey) {
   const { text, truncated } = excerpt(textOf(value?.body), PULL_COMMENT_LIMIT);
   return {
@@ -414,7 +429,9 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
   async function resolvePullReference(cwd, reference, repoUrl) {
     const { number, repositoryUrl } = pullReference(reference);
     const repo = await repository(cwd);
-    if (repoUrl !== undefined && repoUrl !== repo.url) throw failure('项目的 GitHub 仓库已更改，请重新打开关联面板。');
+    if (repoUrl !== undefined && repoUrl !== repo.url) {
+      throw Object.assign(new Error('项目的 GitHub 仓库已更改，请重新加载 Pull Request。'), { code: 'AGENT_HUB_CONFLICT' });
+    }
     const base = new URL(repo.url);
     if (repositoryUrl && (repositoryUrl.origin !== base.origin || repositoryUrl.pathname.toLowerCase() !== base.pathname.toLowerCase())) {
       throw failure('这个 Pull Request 不属于当前项目的 GitHub 仓库。');
@@ -437,6 +454,24 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     const { number, repo } = await resolvePullReference(cwd, reference, repoUrl);
     const { value, pull } = await readScopedPull(cwd, repo, number, details ? PULL_DETAIL_FIELDS : PULL_FIELDS);
     return details ? asPullDetails(value, pull) : pull;
+  }
+
+  async function openPulls(cwd, repo, projectList = false) {
+    const limit = projectList ? PROJECT_PULL_LIMIT : PULL_LIMIT;
+    const fields = projectList ? PROJECT_PULL_FIELDS : PULL_FIELDS;
+    const args = ['pr', 'list', repoArgument(repo), '--state', 'open', '--limit', String(limit), '--json', fields];
+    const output = await runGh(cwd, args, projectList ? { maxStdoutBytes: PULL_OUTPUT_LIMIT } : {});
+    if (output.stdoutTruncated) throw failure('Pull Request 列表超出读取上限。');
+    const values = readJson(output.stdout ?? '');
+    if (!Array.isArray(values)) throw failure(UNEXPECTED);
+    const pulls = new Map();
+    for (const value of values.slice(0, limit)) {
+      const pull = asPullRequest(value, repo);
+      if (pull && ['open', 'draft'].includes(pull.state) && !pulls.has(pull.number)) {
+        pulls.set(pull.number, projectList ? asProjectPull(value, pull) : pull);
+      }
+    }
+    return [...pulls.values()];
   }
 
   async function git(cwd, args, { timeoutMs = TIMEOUT_MS, missingRef = false, error = '无法读取任务检出的 Git 状态。' } = {}) {
@@ -694,15 +729,12 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
     async listPullRequests(cwd, { repoUrl } = {}) {
       const repo = await repository(cwd);
       if (repoUrl !== undefined && repoUrl !== repo.url) throw failure('项目的 GitHub 仓库已更改，请重新打开关联面板。');
-      const args = ['pr', 'list', repoArgument(repo), '--state', 'open', '--limit', String(PULL_LIMIT), '--json', PULL_FIELDS];
-      const values = readJson(await gh(cwd, args));
-      if (!Array.isArray(values)) throw failure(UNEXPECTED);
-      const pulls = new Map();
-      for (const value of values.slice(0, PULL_LIMIT)) {
-        const pull = asPullRequest(value, repo);
-        if (pull && ['open', 'draft'].includes(pull.state) && !pulls.has(pull.number)) pulls.set(pull.number, pull);
-      }
-      return [...pulls.values()];
+      return openPulls(cwd, repo);
+    },
+
+    async listProjectPullRequests(cwd) {
+      const repo = await repository(cwd);
+      return { repo, pulls: await openPulls(cwd, repo, true) };
     },
 
     async readPullRequest(cwd, reference, { repoUrl } = {}) {
@@ -736,12 +768,12 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
       return null;
     },
 
-    async readPullDetails(cwd, reference) {
-      return viewPull(cwd, reference, undefined, true);
+    async readPullDetails(cwd, reference, { repoUrl } = {}) {
+      return viewPull(cwd, reference, repoUrl, true);
     },
 
-    async readPullDiff(cwd, reference) {
-      const { number, repo } = await resolvePullReference(cwd, reference);
+    async readPullDiff(cwd, reference, { repoUrl } = {}) {
+      const { number, repo } = await resolvePullReference(cwd, reference, repoUrl);
       const args = ['pr', 'diff', String(number), repoArgument(repo), '--color=never'];
       const output = await runGh(cwd, args, { timeoutMs: PULL_COMMAND_TIMEOUT_MS, maxStdoutBytes: PULL_OUTPUT_LIMIT });
       const { text: patch, truncated } = excerpt(output.stdout, PULL_OUTPUT_LIMIT);

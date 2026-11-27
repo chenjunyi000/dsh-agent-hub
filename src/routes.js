@@ -66,6 +66,10 @@ function validTaskWorktreeId(value) {
   return value == null || (typeof value === 'string' && value.length <= 200 && value === value.trim() && !value.includes('\0'));
 }
 
+function validGithubRepoUrl(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 1024;
+}
+
 /** Copy only the named fields that the caller actually sent. */
 function pickFields(source, keys) {
   const picked = {};
@@ -856,6 +860,27 @@ export function createRouteHandler({
           if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
           return result(200, { ok: true, tasks: tasks.list(options) });
         }
+        if (['/tasks/github/project-pulls', '/tasks/github/project-pulls/details', '/tasks/github/project-pulls/diff'].includes(pathname)) {
+          if (!boardGithub) return missing('GitHub project pull requests', false);
+          const project = registeredProject(query.get('projectPath'));
+          if (!project) return fail(404, 'NOT_FOUND', '请选择已登记的项目。');
+          let value;
+          if (pathname === '/tasks/github/project-pulls') {
+            value = await boardGithub.listProjectPullRequests(project);
+          } else {
+            const rawNumber = query.get('number') ?? '';
+            const number = Number(rawNumber);
+            const repoUrl = query.get('expectedRepoUrl');
+            if (!/^[1-9]\d*$/.test(rawNumber) || !Number.isSafeInteger(number) || !validGithubRepoUrl(repoUrl)) {
+              return fail(400, 'INVALID_BODY', '请选择有效的仓库和 Pull Request。');
+            }
+            value = pathname.endsWith('/details')
+              ? { detail: await boardGithub.readPullDetails(project, number, { repoUrl }) }
+              : { diff: await boardGithub.readPullDiff(project, number, { repoUrl }) };
+          }
+          if (!registeredProject(project)) return fail(409, 'CONFLICT', '项目已变更，请重新打开 Pull Request 列表。');
+          return result(200, { ok: true, ...value });
+        }
         if (pathname === '/tasks/github/pull/details' || pathname === '/tasks/github/pull/diff') {
           if (!boardGithub || !tasks) return missing('GitHub pull request details', false);
           const id = query.get('taskId');
@@ -1452,12 +1477,31 @@ export function createRouteHandler({
       if (pathname === '/tasks/github/pull/task') {
         if (!boardGithub || !tasks) return missing('GitHub pull request task creation', false);
         if (method !== 'POST') return methodNotAllowed(method);
-        const id = idIn({ id: body.sourceTaskId });
-        const { expectedUrl, action, worktreeId } = body;
-        if (!id || !GITHUB_PULL_TASK_ACTIONS.includes(action) || typeof expectedUrl !== 'string' || !expectedUrl
-          || expectedUrl.length > 1024 || !validTaskWorktreeId(worktreeId)) {
+        const { expectedUrl, action, worktreeId, projectPath, expectedRepoUrl, number } = body;
+        const taskScope = Object.hasOwn(body, 'sourceTaskId') || Object.hasOwn(body, 'expectedUrl');
+        const projectScope = Object.hasOwn(body, 'projectPath') || Object.hasOwn(body, 'expectedRepoUrl') || Object.hasOwn(body, 'number');
+        if (taskScope === projectScope || !GITHUB_PULL_TASK_ACTIONS.includes(action) || !validTaskWorktreeId(worktreeId)) {
           return fail(400, 'INVALID_BODY', '请选择有效的 Pull Request、任务操作和工作树。');
         }
+        if (projectScope) {
+          if (typeof projectPath !== 'string' || !Number.isSafeInteger(number) || number < 1 || !validGithubRepoUrl(expectedRepoUrl)) {
+            return fail(400, 'INVALID_BODY', '请选择有效的项目、仓库和 Pull Request。');
+          }
+          const project = registeredProject(projectPath);
+          if (!project) return fail(404, 'NOT_FOUND', '请选择已登记的项目。');
+          const target = projectCheckoutKey(project, worktreeId);
+          if (!target) return fail(404, 'NOT_FOUND', '所选工作树不可用。');
+          const pull = await boardGithub.readPullRequest(project, number, { repoUrl: expectedRepoUrl });
+          if (projectCheckoutKey(project, worktreeId) !== target) {
+            return fail(409, 'CONFLICT', '项目或工作树已变更，请重新打开 Pull Request 列表。');
+          }
+          if (pull?.number !== number || pull.url?.toLowerCase() !== (expectedRepoUrl + '/pull/' + number).toLowerCase()) {
+            return fail(409, 'CONFLICT', '无法确认当前 Pull Request，请重新打开详情。');
+          }
+          return result(200, { ok: true, ...tasks.createGithubPullTask(project, pull, action, pickFields(body, TASK_FIELDS)) });
+        }
+        const id = idIn({ id: body.sourceTaskId });
+        if (!id || !validGithubRepoUrl(expectedUrl)) return fail(400, 'INVALID_BODY', '请选择有效的 Pull Request 关联。');
         const source = tasks.get(id);
         const location = githubTaskLocation(source);
         if (!location) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
