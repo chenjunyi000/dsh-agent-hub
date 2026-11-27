@@ -21,7 +21,8 @@ export { ROUTE_PREFIX };
 const JSON_LIMIT = 64 * 1024;
 const VERSION = '0.1.0';
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
-const TERMINAL_ROUTES = new Set(['/tasks/terminals', '/tasks/terminals/output', '/tasks/terminals/input', '/tasks/terminals/resize']);
+const TERMINAL_ROUTES = new Set(['tasks', 'projects'].flatMap(owner =>
+  ['', '/output', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
 
 function routePath(value) {
   return `/${String(value ?? '/').replace(/^\/+|\/+$/g, '')}`;
@@ -110,15 +111,16 @@ export function createBoardGithubScope(workspaceRoots, worktrees) {
     return project && taskProjectPathKey(tree.path) ? { project, checkout: tree.path } : null;
   };
   const githubTaskCheckout = task => githubTaskLocation(task)?.checkout ?? null;
-  const projectCheckoutKey = (project, worktreeId) => {
+  const projectLocation = (project, worktreeId) => {
     const root = registeredProject(project);
-    if (!root) return '';
-    const projectKey = taskProjectPathKey(root);
-    if (!worktreeId) return projectKey;
+    if (!root) return null;
+    if (!worktreeId) return { project: root, checkout: root };
     const tree = worktrees?.get?.(worktreeId);
-    return tree?.status === 'active' && taskProjectPathKey(tree.repo) === projectKey ? taskProjectPathKey(tree.path) : '';
+    return tree?.status === 'active' && taskProjectPathKey(tree.repo) === taskProjectPathKey(root) && taskProjectPathKey(tree.path)
+      ? { project: root, checkout: tree.path } : null;
   };
-  return { registeredProject, githubTaskCheckout, githubTaskLocation, projectCheckoutKey };
+  const projectCheckoutKey = (project, worktreeId) => taskProjectPathKey(projectLocation(project, worktreeId)?.checkout);
+  return { registeredProject, githubTaskCheckout, githubTaskLocation, projectCheckoutKey, projectLocation };
 }
 
 /** The empty usage snapshot: what /overview shows when usage is unavailable. */
@@ -190,44 +192,68 @@ export function createRouteHandler({
   const missing = (label, plural = true) => fail(500, 'INTERNAL', `${label} ${plural ? 'are' : 'is'} unavailable`);
   const methodNotAllowed = (method) => fail(405, 'METHOD_NOT_ALLOWED', `${method} is not supported`);
   const idIn = (body) => (typeof body.id === 'string' && body.id.trim().length > 0 ? body.id.trim() : '');
-  const { registeredProject, githubTaskCheckout, githubTaskLocation, projectCheckoutKey } = createBoardGithubScope(workspaceRoots, worktrees);
-  const terminalScope = taskId => {
+  const { registeredProject, githubTaskCheckout, githubTaskLocation, projectCheckoutKey, projectLocation } = createBoardGithubScope(workspaceRoots, worktrees);
+  const taskTerminalScope = taskId => {
     const task = tasks?.get(taskId);
     const cwd = githubTaskCheckout(task);
     return cwd ? { taskId, cwd, worktreeId: task.worktreeId ?? null } : null;
   };
+  const projectTerminalScope = ({ projectPath, worktreeId }) => {
+    const location = projectLocation(projectPath, worktreeId);
+    return location ? { projectPath: location.project, cwd: location.checkout, worktreeId } : null;
+  };
 
   async function terminalRoute(method, pathname, query, body) {
-    if (!boardTerminal || !tasks) return missing('Task terminal', false);
-    const list = pathname === '/tasks/terminals';
-    const output = pathname === '/tasks/terminals/output';
+    const project = pathname.startsWith('/projects/');
+    if (!boardTerminal || (!project && !tasks)) return missing(project ? 'Project terminal' : 'Task terminal', false);
+    const list = pathname.endsWith('/terminals');
+    const output = pathname.endsWith('/output');
     if (list ? !['GET', 'POST', 'DELETE'].includes(method) : method !== (output ? 'GET' : 'POST')) {
       return methodNotAllowed(method);
     }
-    const taskId = method === 'GET' ? query.get('taskId') : body.taskId;
-    if (typeof taskId !== 'string' || !taskId || taskId.length > 200) return fail(400, 'INVALID_BODY', '请选择有效的任务。');
-    const terminalId = method === 'GET' ? query.get('terminalId') : body.terminalId;
+    const field = key => method === 'GET' ? query.get(key) : body[key];
+    let owner;
+    let resolveScope;
+    if (project) {
+      const projectPath = field('projectPath');
+      if (typeof projectPath !== 'string' || projectPath.length > 32767 || !taskProjectPathKey(projectPath)) {
+        return fail(400, 'INVALID_BODY', '请选择有效的项目目录。');
+      }
+      const worktreeId = field('worktreeId') ?? null;
+      if (worktreeId !== null && (typeof worktreeId !== 'string' || !worktreeId.trim() || worktreeId.length > 200 || worktreeId.includes('\0'))) {
+        return fail(400, 'INVALID_BODY', '请选择有效的工作树。');
+      }
+      owner = { projectPath, worktreeId };
+      resolveScope = () => projectTerminalScope(owner);
+    } else {
+      const taskId = field('taskId');
+      if (typeof taskId !== 'string' || !taskId || taskId.length > 200) return fail(400, 'INVALID_BODY', '请选择有效的任务。');
+      owner = taskId;
+      resolveScope = () => taskTerminalScope(owner);
+    }
+    const terminalId = field('terminalId');
     if ((!list || method === 'DELETE') && (typeof terminalId !== 'string' || !terminalId || terminalId.length > 128)) {
       return fail(400, 'INVALID_BODY', '请选择有效的终端。');
     }
-    if (method === 'DELETE') return result(200, { ok: true, closed: await boardTerminal.close(taskId, terminalId) });
-    const scope = terminalScope(taskId);
+    if (method === 'DELETE' && !project) return result(200, { ok: true, closed: await boardTerminal.close(owner, terminalId) });
+    const scope = resolveScope();
     if (!scope) {
-      boardTerminal.reconcile(taskId);
-      return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+      boardTerminal.reconcile(owner);
+      return fail(404, 'NOT_FOUND', project ? '项目目录或工作树不可用。' : '任务的项目目录或工作树不可用。');
     }
+    if (method === 'DELETE') return result(200, { ok: true, closed: await boardTerminal.close(owner, terminalId) });
     if (list) {
-      if (method === 'GET') return result(200, { ok: true, terminals: boardTerminal.list(taskId) });
-      const terminal = await boardTerminal.start(scope, { cols: body.cols, rows: body.rows }, () => terminalScope(taskId));
+      if (method === 'GET') return result(200, { ok: true, terminals: boardTerminal.list(owner) });
+      const terminal = await boardTerminal.start(scope, { cols: body.cols, rows: body.rows }, resolveScope);
       return result(200, { ok: true, terminal });
     }
     if (output) {
       const after = query.get('after') ?? '0';
       if (!/^\d{1,16}$/.test(after)) return fail(400, 'INVALID_BODY', '终端输出位置无效。');
-      return result(200, { ok: true, ...boardTerminal.read(taskId, terminalId, Number(after)) });
+      return result(200, { ok: true, ...boardTerminal.read(owner, terminalId, Number(after)) });
     }
-    if (pathname.endsWith('/input')) await boardTerminal.input(taskId, terminalId, body.data);
-    else await boardTerminal.resize(taskId, terminalId, { cols: body.cols, rows: body.rows });
+    if (pathname.endsWith('/input')) await boardTerminal.input(owner, terminalId, body.data);
+    else await boardTerminal.resize(owner, terminalId, { cols: body.cols, rows: body.rows });
     return result(200, { ok: true });
   }
   const githubLinkRefresh = new Map();

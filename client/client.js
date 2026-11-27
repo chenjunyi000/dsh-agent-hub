@@ -7343,6 +7343,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     }
 
     let boardTerminalRuntime;
+    const projectTerminalOpening = new Map();
+    const projectTerminalSelection = new Map();
     function loadBoardTerminalRuntime() {
       if (boardTerminalRuntime) return boardTerminalRuntime;
       const load = (tag, attributes) => new Promise((resolve, reject) => {
@@ -7363,16 +7365,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return boardTerminalRuntime;
     }
 
-    function BoardTerminalPane({ taskId, terminal, active, onUpdate }) {
+    function BoardTerminalPane({ route, scope, terminal, active, focusOnActivate, onUpdate }) {
       const { id, replayUntil = 0 } = terminal;
       const host = useRef(null);
       const activeRef = useRef(active);
       activeRef.current = active;
+      const focusRef = useRef(focusOnActivate);
+      focusRef.current = focusOnActivate;
       const activator = useRef(null);
       const [issue, setIssue] = useState('');
       useEffect(() => {
-        if (active) activator.current?.();
-      }, [active]);
+        if (active) activator.current?.(focusOnActivate);
+      }, [active, focusOnActivate]);
       useEffect(() => {
         const controller = new AbortController();
         const signal = controller.signal;
@@ -7380,8 +7384,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         let cursor = 0;
         let stopped = false;
         let inputQueue = Promise.resolve();
-        const identity = { taskId, terminalId: id };
-        const write = (endpoint, values) => api('/tasks/terminals/' + endpoint, {
+        const identity = { ...scope, terminalId: id };
+        const write = (endpoint, values) => api(route + '/' + endpoint, {
           method: 'POST', signal, body: { ...identity, ...values },
         });
         const error = failure => { if (!signal.aborted) setIssue(messageOf(failure)); };
@@ -7390,7 +7394,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if (signal.aborted) return;
           try {
             const params = new URLSearchParams({ ...identity, after: cursor });
-            const answer = await api('/tasks/terminals/output?' + params, { signal });
+            const answer = await api(route + '/output?' + params, { signal });
             if (signal.aborted) return;
             cursor = answer.cursor;
             stopped = answer.terminal.status !== 'running';
@@ -7425,7 +7429,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           const fitVisible = () => {
             if (activeRef.current && host.current?.clientWidth > 0 && host.current?.clientHeight > 0) fit.fit();
           };
-          activator.current = () => { fitVisible(); renderer.focus(); };
+          activator.current = shouldFocus => { fitVisible(); if (shouldFocus) renderer.focus(); };
           removeInput = renderer.onData(data => {
             if (stopped || signal.aborted) return;
             inputQueue = inputQueue.then(async () => {
@@ -7442,7 +7446,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             observer = new window.ResizeObserver(fitVisible);
             observer.observe(host.current);
           }
-          if (activeRef.current) activator.current();
+          if (activeRef.current) activator.current(focusRef.current);
           void poll();
         }).catch(error);
         return () => {
@@ -7454,30 +7458,66 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           renderer?.dispose();
           activator.current = null;
         };
-      }, [taskId, id, replayUntil, onUpdate]);
+      }, [route, scope, id, replayUntil, onUpdate]);
       return h('div', { className: 'ah-board-terminal-pane', hidden: !active, role: 'tabpanel',
         id: 'ah-terminal-pane-' + terminal.id, 'aria-labelledby': 'ah-terminal-tab-' + terminal.id },
       h('div', { className: 'ah-board-terminal-screen', ref: host }), errorBox(issue));
     }
 
-    function BoardTaskTerminal({ task, onClose }) {
+    async function startBoardTerminal(route, scope) {
+      const { terminal } = await api(route, { method: 'POST', body: { ...scope, cols: 80, rows: 24 } });
+      return terminal;
+    }
+
+    function openBoardProjectTerminal(key, route, scope) {
+      if (!projectTerminalOpening.has(key)) {
+        const opening = api(route + '?' + new URLSearchParams(scope)).then(async answer => {
+          if (answer.terminals.length) return answer.terminals;
+          await loadBoardTerminalRuntime();
+          return [await startBoardTerminal(route, scope)];
+        })
+          .finally(() => projectTerminalOpening.delete(key));
+        projectTerminalOpening.set(key, opening);
+      }
+      return projectTerminalOpening.get(key);
+    }
+
+    function BoardTerminal({ task, project, onClose }) {
+      const route = project ? '/projects/terminals' : '/tasks/terminals';
+      const label = project ? '项目终端' : '任务终端';
+      const projectKey = project?.key;
+      const projectPath = project?.path;
+      const taskId = task?.id;
+      const scope = useMemo(() => projectPath ? { projectPath } : { taskId }, [projectPath, taskId]);
       const [terminals, setTerminals] = useState([]);
       const [active, setActive] = useState('');
+      const [focusOnActivate, setFocusOnActivate] = useState(true);
       const [busy, setBusy] = useState(true);
       const [error, setError] = useState('');
       const pending = useRef(false);
       const mounted = useRef(true);
+      const activate = (id, focus = true) => {
+        setFocusOnActivate(focus);
+        setActive(id);
+        if (projectKey) {
+          if (id) projectTerminalSelection.set(projectKey, id);
+          else projectTerminalSelection.delete(projectKey);
+        }
+      };
       useEffect(() => {
         const controller = new AbortController();
         mounted.current = true;
-        void api('/tasks/terminals?' + new URLSearchParams({ taskId: task.id }), { signal: controller.signal }).then(answer => {
+        const opening = projectKey ? openBoardProjectTerminal(projectKey, route, scope)
+          : api(route + '?' + new URLSearchParams(scope), { signal: controller.signal }).then(answer => answer.terminals);
+        void opening.then(items => {
           if (controller.signal.aborted) return;
-          setTerminals(answer.terminals);
-          setActive(answer.terminals.at(-1)?.id ?? '');
+          const previous = projectKey && projectTerminalSelection.get(projectKey);
+          setTerminals(items);
+          setActive(items.find(item => item.id === previous)?.id ?? items.at(-1)?.id ?? '');
         }).catch(failure => { if (!controller.signal.aborted) setError(messageOf(failure)); })
           .finally(() => { if (!controller.signal.aborted) setBusy(false); });
         return () => { mounted.current = false; controller.abort(); };
-      }, [task.id]);
+      }, [projectKey, route, scope]);
       const update = useCallback(terminal => {
         setTerminals(items => items.map(item => item.id !== terminal.id || (item.status === terminal.status
           && item.exitCode === terminal.exitCode) ? item : { ...item, ...terminal }));
@@ -7494,38 +7534,56 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const create = () => act(async () => {
         await loadBoardTerminalRuntime();
         if (!mounted.current) return;
-        const arrival = await api('/tasks/terminals', { method: 'POST', body: { taskId: task.id, cols: 80, rows: 24 } });
+        const terminal = await startBoardTerminal(route, scope);
         if (!mounted.current) return;
-        setTerminals(items => [...items, arrival.terminal]);
-        setActive(arrival.terminal.id);
+        setTerminals(items => [...items, terminal]);
+        activate(terminal.id);
       });
       const close = terminalId => act(async () => {
-        await api('/tasks/terminals', { method: 'DELETE', body: { taskId: task.id, terminalId } });
+        await api(route, { method: 'DELETE', body: { ...scope, terminalId } });
         if (!mounted.current) return;
         const remaining = terminals.filter(item => item.id !== terminalId);
         setTerminals(remaining);
-        if (active === terminalId) setActive(remaining.at(-1)?.id ?? '');
+        if (active === terminalId) activate(remaining.at(-1)?.id ?? '');
       });
+      const moveTab = event => {
+        if (!event.target.matches?.('[role="tab"]')) return;
+        const index = terminals.findIndex(item => 'ah-terminal-tab-' + item.id === event.target.id);
+        let next;
+        switch (event.key) {
+          case 'Home': next = 0; break;
+          case 'End': next = terminals.length - 1; break;
+          case 'ArrowLeft': next = (index + terminals.length - 1) % terminals.length; break;
+          case 'ArrowRight': next = (index + 1) % terminals.length; break;
+          default: return;
+        }
+        event.preventDefault();
+        activate(terminals[next].id, false);
+        event.currentTarget.querySelectorAll('[role="tab"]')[next]?.focus();
+      };
       const selected = terminals.find(item => item.id === active);
+      const directory = selected?.cwd ?? projectPath;
       return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => { if (event.target === event.currentTarget) onClose(); } },
-        h('div', { className: 'ah-board-dialog ah-board-actions-dialog ah-board-terminal', role: 'dialog', 'aria-modal': true, 'aria-label': '任务终端' },
-          h('div', { className: 'ah-board-dialog-head' }, h('h2', null, '任务终端'),
+        h('div', { className: 'ah-board-dialog ah-board-actions-dialog ah-board-terminal', role: 'dialog', 'aria-modal': true, 'aria-label': label },
+          h('div', { className: 'ah-board-dialog-head' }, h('h2', null, label),
             h('div', { className: 'ah-board-pull-toolbar' },
               h('button', { type: 'button', className: 'ah-btn', disabled: busy, autoFocus: true, onClick: create }, icons.plus, '新建终端'),
-              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭任务终端', title: '关闭任务终端',
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭' + label, title: '收起' + label,
                 onClick: onClose }, icons.close))),
-          h('div', { className: 'ah-board-pull-meta' }, task.title, selected?.cwd ? h('code', null, selected.cwd) : null),
+          h('div', { className: 'ah-board-pull-meta' }, project?.name ?? task?.title, directory ? h('code', null, directory) : null),
           errorBox(error),
-          terminals.length ? h('div', { className: 'ah-board-terminal-tabs', role: 'tablist', 'aria-label': '终端标签页' },
+          terminals.length ? h('div', { className: 'ah-board-terminal-tabs', role: 'tablist', 'aria-label': '终端标签页', onKeyDown: moveTab },
             terminals.map(terminal => h('div', { className: 'ah-board-terminal-tab', key: terminal.id },
               h('button', { type: 'button', className: 'ah-btn', role: 'tab', id: 'ah-terminal-tab-' + terminal.id,
-                'aria-controls': 'ah-terminal-pane-' + terminal.id, 'aria-selected': terminal.id === active, onClick: () => setActive(terminal.id) },
+                'aria-controls': 'ah-terminal-pane-' + terminal.id, 'aria-selected': terminal.id === active,
+                tabIndex: terminal.id === active ? 0 : -1, onClick: () => activate(terminal.id) },
               icons.terminal, terminal.title, terminal.status === 'running' ? null : ' · 已结束'),
               h('button', { type: 'button', className: 'ah-icon-btn', disabled: busy, 'aria-label': '关闭终端 ' + terminal.title,
                 title: '关闭终端', onClick: () => close(terminal.id) }, icons.close)))) : null,
           terminals.length ? h('div', { className: 'ah-board-terminal-surface' }, terminals.map(terminal =>
-            h(BoardTerminalPane, { key: terminal.id, taskId: task.id, terminal, active: terminal.id === active, onUpdate: update })))
-            : h('p', { className: 'ah-board-terminal-note', role: 'status' }, busy ? '正在准备终端…' : '在任务工作树中新建一个终端。'),
+            h(BoardTerminalPane, { key: terminal.id, route, scope, terminal, active: terminal.id === active, focusOnActivate, onUpdate: update })))
+            : h('p', { className: 'ah-board-terminal-note', role: 'status' }, busy ? '正在准备终端…'
+              : project ? '在项目目录中新建一个终端。' : '在任务工作树中新建一个终端。'),
           selected && selected.status !== 'running' ? h('p', { className: 'ah-board-pull-meta', role: 'status' },
             selected.status === 'failed' ? '终端运行失败。' : '终端已退出' + (selected.exitCode == null ? '' : '，退出码 ' + selected.exitCode) + '。') : null));
     }
@@ -8295,7 +8353,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         ?? projectsByPath.get(projectKey(hostProjects[0]?.path));
       const targetProject = selectedProject ?? defaultProject;
       const targetCwd = targetProject?.path ?? hostCwd;
-      const githubAvailable = Boolean(targetProject && hostProjects.some(item => projectKey(item.path) === targetProject.key));
+      const targetRegistered = Boolean(targetProject && hostProjects.some(item => projectKey(item.path) === targetProject.key));
       const visibleTasks = selectedProject ? tasks.filter(task => projectKey(taskProject(task)) === selectedProject.key) : tasks;
       const selectable = agents.filter((item) => item.installed && item.team);
       const activeWorktrees = worktrees.filter((item) => item.status === 'active');
@@ -8322,8 +8380,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [viewPullTask, setViewPullTask] = useState(null);
       const [changesTask, setChangesTask] = useState(null);
       const [terminalTask, setTerminalTask] = useState(null);
+      const [terminalProject, setTerminalProject] = useState(null);
       const changesTrigger = useRef(null);
       const terminalTrigger = useRef(null);
+      const projectTerminalTrigger = useRef(null);
       const changesBusy = useRef(false);
       const viewPullProject = viewPullTask ? projectsByPath.get(projectKey(taskProject(viewPullTask))) : listedPull?.project;
       const canOpenPullTask = viewPullProject && hostProjects.some(item => projectKey(item.path) === viewPullProject.key);
@@ -8461,6 +8521,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setTerminalTask(null);
         terminalTrigger.current?.focus?.({ preventScroll: true });
       };
+      const closeProjectTerminal = () => {
+        setTerminalProject(null);
+        projectTerminalTrigger.current?.focus?.({ preventScroll: true });
+      };
       const unlinkViewedPull = async task => {
         setViewPullTask(null);
         setNotice({ taskId: task.id, title: '已取消关联 PR', detail: '任务已保留。' });
@@ -8486,11 +8550,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       useEffect(() => {
         const onKey = (event) => {
           if (event.key !== 'Escape' || event.defaultPrevented) return;
-          if (terminalTask && event.target?.closest?.('.xterm')) return;
+          if ((terminalTask || terminalProject) && event.target?.closest?.('.xterm')) return;
           // An open model picker consumes Escape on its own.
           if ((dialogOpen || githubDraft) && dialogPickerOpen) return;
           if (githubDraft) closeGithubDraft();
           else if (terminalTask) closeTaskTerminal();
+          else if (terminalProject) closeProjectTerminal();
           else if (changesTask) closeWorkspaceChanges();
           else if (viewPullTask) closeViewPull();
           else if (listedPull) setListedPull(null);
@@ -8507,7 +8572,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, changesTask, terminalTask, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, changesTask, terminalTask, terminalProject, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -8758,11 +8823,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onClick: () => openPanel('architect'),
           }, '架构师'),
           h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: () => setDialogOpen(true) }, icons.plus, '添加任务'),
-          githubAvailable ? h('button', { type: 'button', className: 'ah-icon-btn', ref: githubTrigger, 'aria-label': '从 GitHub 导入',
+          targetRegistered ? h('button', { type: 'button', className: 'ah-icon-btn', ref: projectTerminalTrigger,
+            'aria-label': '打开项目终端', title: '打开项目终端', 'aria-haspopup': 'dialog', onClick: () => setTerminalProject(targetProject) }, icons.terminal) : null,
+          targetRegistered ? h('button', { type: 'button', className: 'ah-icon-btn', ref: githubTrigger, 'aria-label': '从 GitHub 导入',
             title: '从 GitHub 导入', 'aria-haspopup': 'dialog', onClick: () => setGithubProject(targetProject) }, icons.download) : null,
-          githubAvailable ? h('button', { type: 'button', className: 'ah-icon-btn', ref: projectPullsTrigger, 'aria-label': 'GitHub Pull Requests',
+          targetRegistered ? h('button', { type: 'button', className: 'ah-icon-btn', ref: projectPullsTrigger, 'aria-label': 'GitHub Pull Requests',
             title: 'GitHub Pull Requests', 'aria-haspopup': 'dialog', onClick: () => setProjectPulls(targetProject) }, icons.pullRequest) : null,
-          githubAvailable ? h('button', { type: 'button', className: 'ah-icon-btn', ref: actionsTrigger, 'aria-label': 'GitHub Actions',
+          targetRegistered ? h('button', { type: 'button', className: 'ah-icon-btn', ref: actionsTrigger, 'aria-label': 'GitHub Actions',
             title: 'GitHub Actions', 'aria-haspopup': 'dialog', onClick: () => setActionsProject(targetProject) }, icons.workflow) : null,
           h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务看板' }, icons.close))),
       errorBox(error),
@@ -8841,7 +8908,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReopen: reopen,
             onDelete: remove,
           }) : null),
-      terminalTask ? h(BoardTaskTerminal, { key: terminalTask.id, task: terminalTask, onClose: closeTaskTerminal }) : null,
+      terminalTask ? h(BoardTerminal, { key: 'task:' + terminalTask.id, task: terminalTask, onClose: closeTaskTerminal })
+        : terminalProject ? h(BoardTerminal, { key: 'project:' + terminalProject.key, project: terminalProject, onClose: closeProjectTerminal }) : null,
       changesTask ? h(BoardWorkspaceChanges, { key: changesTask.id, task: changesTask, onClose: closeWorkspaceChanges, busyRef: changesBusy }) : null,
       projectPulls ? h(BoardGithubProjectPulls, {
         key: projectPulls.key, project: projectPulls, onClose: closeProjectPulls, onView: setListedPull,
