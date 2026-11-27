@@ -74,6 +74,7 @@ import { cancelledPromise, startStdoutTurn } from './engine-driver.js';
 import { startClaudeTurn } from './claude-driver.js';
 import { codexCommandError, codexSlashCommand } from './codex-appserver-driver.js';
 import { attachClaudeTurnMcp } from './hub-mcp.js';
+import { openCodePickerModels, savedOpenCodeModelIds } from './harness-settings.js';
 import { moodboardToolNames } from './moodboard-tools.js';
 import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file-tools.js';
 import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
@@ -1194,7 +1195,7 @@ export function createEngine({
     }
   }
 
-  function discovered(adapter) {
+  function discovered(adapter, retainFailed = false) {
     if (adapter === 'pi' && piSelection.getStore()) return piSelection.getStore();
     let list = null;
     try {
@@ -1204,7 +1205,7 @@ export function createEngine({
     }
     const entry = (isRecord(list?.agents) ? list.agents[adapter] : null)
       ?? (isRecord(list?.providers) ? list.providers[adapter] : null);
-    return entry?.ok === true && Array.isArray(entry.models) ? entry.models : [];
+    return Array.isArray(entry?.models) && (entry.ok === true || retainFailed) ? entry.models : [];
   }
 
   /**
@@ -1239,6 +1240,14 @@ export function createEngine({
     return rows;
   }
 
+  function pickerRows(harness) {
+    if (harness !== 'opencode') return modelRows(harness);
+    const selected = savedOpenCodeModelIds(store);
+    const catalog = discovered(harness, selected.length > 0);
+    if (catalog.length === 0 && selected.length === 0 && detector?.get?.(harness)?.installed !== true) return [];
+    return modelRows(harness, openCodePickerModels(catalog, selected));
+  }
+
   /**
    * The reasoning efforts a route advertises: only levels this harness can be
    * told. A request's effort must be one of them or DSH refuses the whole
@@ -1269,7 +1278,7 @@ export function createEngine({
     async listModels(provider) {
       const harness = engineHarnessOf(provider);
       if (!harness || !routes.includes(harness)) throw new Error(`unknown agent-hub provider "${provider}"`);
-      return modelRows(harness).map((row) => ({
+      return pickerRows(harness).map((row) => ({
         provider,
         id: row.id,
         name: row.name,
@@ -2415,7 +2424,7 @@ export function createEngine({
         provider: engineProviderId(harness),
         name: harnessName(harness),
         installed: detector?.get?.(harness)?.installed === true,
-        models: modelRows(harness).length,
+        models: pickerRows(harness).length,
       })),
       sessions: bindings.size,
       active: active.size,

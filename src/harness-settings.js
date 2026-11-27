@@ -34,6 +34,8 @@ export const MAX_ENV = 64;
 export const MAX_ENV_VALUE = 4096;
 const MAX_PATH = 4096;
 const MAX_SETTINGS_BYTES = 56 * 1024;
+const MAX_OPENCODE_SELECTION = 100;
+const MAX_OPENCODE_MODEL_ID_BYTES = 200;
 export const SECTION = 'harnessSettings';
 
 const PROVIDERS = new Set(CATALOG.map((row) => row.id));
@@ -56,6 +58,35 @@ export function validEnvName(name) {
 
 function validEnvValue(value) {
   return typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= MAX_ENV_VALUE && !value.includes('\0');
+}
+
+function validOpenCodeModelId(value) {
+  if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > MAX_OPENCODE_MODEL_ID_BYTES
+    || /[\p{White_Space}\p{Cc}]/u.test(value)) return false;
+  const separator = value.indexOf('/');
+  return separator > 0 && separator < value.length - 1;
+}
+
+function normalizeOpenCodeModelIds(value) {
+  return Array.isArray(value) ? [...new Set(value.slice(0, MAX_OPENCODE_SELECTION).filter(validOpenCodeModelId))] : [];
+}
+
+export function savedOpenCodeModelIds(store) {
+  return normalizeOpenCodeModelIds(store.getSection?.(SECTION)?.opencodeModelIds);
+}
+
+/** Project a saved picker list without narrowing the CLI's catalog or an existing session's model. */
+export function openCodePickerModels(catalog, selected) {
+  const available = new Map(catalog.map((model) => [model.id, model]));
+  const fallback = (id, name, description) => ({
+    id, name, description, source: 'opencode', reasoningEfforts: [], defaultReasoningEffort: null, contextWindow: null,
+  });
+  return [
+    available.get('default') ?? fallback('default', 'Default', 'Use the model configured in the CLI'),
+    ...(selected.length > 0
+      ? selected.map((id) => available.get(id) ?? fallback(id, id, 'Saved OpenCode model'))
+      : catalog.filter((model) => model.id !== 'default')),
+  ];
 }
 
 /** Keeps only variables with valid names and values, in name order, so a hand-edited settings file cannot inject junk into a launch. */
@@ -90,6 +121,7 @@ function validEnvironment(environment) {
 /** What a stored section comes to once read with the reference's care (`setup`). */
 export function normalizeHarnessSettings(value) {
   const source = isRecord(value) ? value : {};
+  const opencodeModelIds = normalizeOpenCodeModelIds(source.opencodeModelIds);
   const executablePaths = {};
   for (const [provider, file] of Object.entries(isRecord(source.executablePaths) ? source.executablePaths : {})) {
     if (PROVIDERS.has(provider) && typeof file === 'string' && file.length > 0) executablePaths[provider] = file;
@@ -99,6 +131,7 @@ export function normalizeHarnessSettings(value) {
     globalEnvironment: validGlobalEnvironment(source.globalEnvironment),
     environment: validEnvironment(source.environment),
     globalEnvironmentDisabled: (Array.isArray(source.globalEnvironmentDisabled) ? source.globalEnvironmentDisabled : []).filter((provider) => PROVIDERS.has(provider)),
+    ...(opencodeModelIds.length > 0 ? { opencodeModelIds } : {}),
     ...(source.telemetryOff === true ? { telemetryOff: true } : {}),
   };
 }
@@ -148,7 +181,7 @@ export function validatedExecutablePath(executable, { realPath = defaultRealPath
 export function createHarnessSettings({ store, detector = null, realPath = defaultRealPath, modeOf = defaultModeOf, platform = process.platform } = {}) {
   if (!store) throw new Error('createHarnessSettings requires a store');
   const read = () => normalizeHarnessSettings(store.getSection?.(SECTION));
-  const storedBytes = (settings) => Buffer.byteLength(JSON.stringify(settings, null, 2), 'utf8');
+  const storedBytes = ({ opencodeModelIds, ...launchSettings }) => Buffer.byteLength(JSON.stringify(launchSettings, null, 2), 'utf8');
   const save = (settings) => {
     const bytes = storedBytes(settings);
     // Existing oversized DSH sections can shrink over multiple edits.
@@ -277,6 +310,20 @@ export function createHarnessSettings({ store, detector = null, realPath = defau
     return configuration();
   }
 
+  function setOpenCodeModelIds(value) {
+    if (!Array.isArray(value)) throw fail('请选择有效的 OpenCode 模型。');
+    if (value.length > MAX_OPENCODE_SELECTION) throw fail('最多可选择 100 个 OpenCode 模型。');
+    for (const id of value) {
+      if (!validOpenCodeModelId(id)) throw fail('请选择有效的 OpenCode 模型。');
+    }
+    const selected = [...new Set(value)];
+    const settings = read();
+    if (selected.length > 0) settings.opencodeModelIds = selected;
+    else delete settings.opencodeModelIds;
+    store.setSection(SECTION, settings);
+    return selected;
+  }
+
   return {
     configuration,
     setExecutable,
@@ -286,6 +333,7 @@ export function createHarnessSettings({ store, detector = null, realPath = defau
     removeGlobalEnvironmentVariable,
     setUseGlobalEnvironment,
     setTelemetryOff,
+    setOpenCodeModelIds,
     telemetryOff: () => read().telemetryOff === true,
     executableOverride,
     environment,

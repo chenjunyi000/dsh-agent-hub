@@ -111,6 +111,7 @@ PandaCode 的 composer 只有一个模型选择器，选中即 `configure_sessio
 | 提供方页每一行 | OpenAI 兼容 `GET <base>/models`；Base URL 或 Key 缺失时回退到该行 harness 的 CLI 探测 | `data[]` / `models[]` 的 id + name |
 | Harbor Agent | 没有已验证来源 | 明确返回 `no verified model source` |
 
+- 在「设置 → 智能体 → 提供方 → CLI 程序与环境变量 → OpenCode」展开「模型范围」，可从原生目录勾选常用模型。范围适用于选模列表，默认项始终可用。清空并保存可恢复完整目录，已有会话仍可继续使用当前模型。
 - GLM 静态行：`glm-5.3`、`glm-5.3-flash`、`glm-5.3[1m]`、`glm-5.3-flash[1m]`、`glm-5-turbo`；MiMo 静态行：`mimo-v2.6-pro`、`mimo-v2.6-pro[1m]`、`mimo-v2.6-flash`、`mimo-v2.5-pro`、`mimo-v2.5`。每条都带 “Availability depends on your plan.”，不替账号判断能不能用。
 
 - 结果缓存在 `store.modelCatalog`（成功 10 分钟 / 失败 1 分钟），picker 打开时按需 `POST /models/discover`，底部显示“实时模型 · N 个可选 · 更新于 HH:MM”并提供刷新（`force:true`）。
@@ -576,7 +577,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1749 项，1746 通过，0 失败，3 跳过（87 个测试文件）
+npm test          # 2026-11-27 本机实测：1751 项，1748 通过，0 失败，3 跳过（87 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -708,7 +709,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1749 项，1746 通过，0 失败，3 跳过**（87 个测试文件，2026-11-27 本机实测）
+- `npm test` **1751 项，1748 通过，0 失败，3 跳过**（87 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

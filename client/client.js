@@ -344,6 +344,29 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-env-row .ah-key-state{overflow:hidden;text-overflow:ellipsis}
 .ah-harness-path{display:flex;gap:6px;align-items:center;min-width:0}
 .ah-harness-path .ah-input{flex:1;min-width:0}
+.ah-opencode-range{min-width:0;border:1px solid var(--ah-line);border-radius:11px;background:var(--ah-glass);box-shadow:var(--ah-shadow-card);backdrop-filter:blur(14px) saturate(1.2)}
+.ah-opencode-range-trigger{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;border:0;box-shadow:none;background:transparent}
+.ah-opencode-range-trigger[aria-expanded=true]>svg:last-child{transform:rotate(90deg)}
+.ah-opencode-range-body{display:grid;gap:8px;min-width:0;padding:10px;border-top:1px solid var(--ah-line)}
+.ah-opencode-range-tools,.ah-opencode-range-foot{display:flex;align-items:center;gap:6px;min-width:0}
+.ah-opencode-range-search{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
+.ah-opencode-range-search>svg{flex:none;color:var(--ah-muted)}
+.ah-opencode-range-search .ah-input{width:100%;min-width:0}
+.ah-opencode-range-list{display:grid;gap:2px;padding:4px;max-height:min(290px,48vh);overflow:auto;overscroll-behavior:contain;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card)}
+.ah-opencode-range-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:7px;min-width:0;padding:5px 6px;border-radius:6px;cursor:pointer}
+.ah-opencode-range-row:hover,.ah-opencode-range-row:focus-within{background:var(--ah-hover)}
+.ah-opencode-range-row:has(input:checked){background:var(--ah-accent-soft)}
+.ah-opencode-range-row input{margin:0;accent-color:var(--ah-accent)}
+.ah-opencode-range-model{display:grid;min-width:0;overflow-wrap:anywhere}
+.ah-opencode-range-model strong{font-size:13px;font-weight:550}
+.ah-opencode-range-model small,.ah-opencode-range-context,.ah-opencode-range-count{color:var(--ah-muted);font-size:12px}
+.ah-opencode-range-context{white-space:nowrap;font-variant-numeric:tabular-nums}
+.ah-opencode-range-foot{flex-wrap:wrap}
+.ah-opencode-range-count{margin-inline-end:auto}
+.ah-opencode-range-more{justify-self:start}
+.ah-opencode-range-body .ah-error{margin:0}
+@media(max-width:500px){.ah-opencode-range-context{grid-column:2;grid-row:2}}
+@media(prefers-reduced-transparency:reduce){.ah-opencode-range{background:var(--ah-glass-solid);backdrop-filter:none}}
 /* Accounts (Codex / Claude): import the current sign-in, add a pool directory, switch, remove. */
 .ah-account-panels{display:grid;grid-template-columns:1fr 1fr;gap:8px;min-width:0}
 .ah-account-panel{display:flex;flex-direction:column;gap:8px;min-width:0;padding:9px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card)}
@@ -5731,6 +5754,149 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         errorBox(error));
     }
 
+    function OpenCodeModelRange({ overview, disabled, configurationRevision }) {
+      const maximum = 100;
+      const pageSize = 80;
+      const endpoint = '/harness-settings/opencode-models';
+      const [open, setOpen] = useState(false);
+      const [models, setModels] = useState([]);
+      const [saved, setSaved] = useState([]);
+      const [selected, setSelected] = useState(null);
+      const [query, setQuery] = useState('');
+      const [limit, setLimit] = useState(pageSize);
+      const [activity, setActivity] = useState('');
+      const [error, setError] = useState('');
+      const [notice, setNotice] = useState('');
+      const active = useRef(null);
+      const list = useRef(null);
+      const picks = selected ?? [];
+      const dirty = selected !== null && (picks.length !== saved.length || picks.some((id, i) => id !== saved[i]));
+      const locked = disabled || Boolean(activity) || selected === null;
+
+      async function load(refresh) {
+        if (active.current) return;
+        const request = new AbortController();
+        active.current = request;
+        setActivity('load');
+        setError('');
+        setNotice('');
+        try {
+          const answer = await api(endpoint + (refresh ? '?refresh=1' : ''), { signal: request.signal });
+          if (request.signal.aborted) return;
+          const ids = answer.selectedModelIds ?? [];
+          setSaved(ids);
+          if (!dirty) setSelected(ids);
+          setModels(answer.models ?? []);
+          setError(answer.error ?? '');
+        } catch (failure) {
+          if (!request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (active.current === request) {
+            active.current = null;
+            setActivity('');
+          }
+        }
+      }
+      useEffect(() => {
+        if (!open) return;
+        void load(false);
+        return () => {
+          active.current?.abort();
+          active.current = null;
+        };
+      }, [open, configurationRevision]);
+
+      async function save() {
+        if (active.current || !dirty || disabled) return;
+        const request = new AbortController();
+        active.current = request;
+        setActivity('save');
+        setError('');
+        setNotice('');
+        try {
+          const { selectedModelIds } = await api(endpoint, {
+            method: 'PUT', body: { modelIds: picks }, signal: request.signal,
+          });
+          if (request.signal.aborted) return;
+          setSaved(selectedModelIds);
+          setSelected(selectedModelIds);
+          setNotice('已保存模型范围。');
+          await overview.reload();
+        } catch (failure) {
+          if (!request.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (active.current === request) {
+            active.current = null;
+            setActivity('');
+          }
+        }
+      }
+
+      const picked = new Set(picks);
+      const entries = new Map(models.filter(model => model.id !== 'default').map(model => [model.id, model]));
+      for (const id of picks) if (!entries.has(id)) entries.set(id, { id, name: id, unavailable: true });
+      const term = query.trim().toLocaleLowerCase();
+      const matching = [...entries.values()].filter(model => (model.name + ' ' + model.id).toLocaleLowerCase().includes(term))
+        .sort((a, b) => a.id.split('/')[0].localeCompare(b.id.split('/')[0]) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      const toggle = (id, checked) => {
+        setNotice('');
+        setSelected(ids => checked
+          ? ids.length < maximum && !ids.includes(id) ? [...ids, id] : ids
+          : ids.filter(value => value !== id));
+      };
+
+      return h('div', { className: 'ah-opencode-range' },
+        h('button', {
+          type: 'button', className: 'ah-btn ah-opencode-range-trigger', 'aria-label': 'OpenCode 模型范围',
+          'aria-expanded': open, onClick: () => setOpen(value => !value),
+        }, 'OpenCode 模型范围', icons.chevron),
+        open ? h('section', { className: 'ah-opencode-range-body', 'aria-label': 'OpenCode 模型范围设置', 'aria-busy': Boolean(activity) },
+          h('p', { className: 'ah-provider-hint' }, '默认选项始终可用。清空选择后显示全部模型。'),
+          h('div', { className: 'ah-opencode-range-tools' },
+            h('label', { className: 'ah-opencode-range-search' },
+              icons.search,
+              h('input', {
+                type: 'search', className: 'ah-input', 'aria-label': '搜索 OpenCode 模型', placeholder: '搜索模型名称或 ID',
+                autoComplete: 'off', spellCheck: false, value: query,
+                onChange: (event) => {
+                  setQuery(event.target.value);
+                  setLimit(pageSize);
+                  if (list.current) list.current.scrollTop = 0;
+                },
+              })),
+            h('button', {
+              type: 'button', className: 'ah-btn', disabled: disabled || Boolean(activity),
+              'aria-label': '刷新 OpenCode 模型', title: '刷新 OpenCode 模型', onClick: () => void load(true),
+            }, icons.refresh, activity === 'load' ? '读取中…' : '刷新')),
+          errorBox(error),
+          matching.length ? h('div', { className: 'ah-opencode-range-list', ref: list, role: 'group', 'aria-label': '可选 OpenCode 模型' },
+            matching.slice(0, limit).map(model => {
+              const context = tokenCount(model.contextWindow);
+              return h('label', { className: 'ah-opencode-range-row', key: model.id },
+                h('input', {
+                  type: 'checkbox', 'data-model-id': model.id, 'aria-label': model.name,
+                  checked: picked.has(model.id), disabled: locked || (picks.length >= maximum && !picked.has(model.id)),
+                  onChange: (event) => toggle(model.id, event.target.checked),
+                }),
+                h('span', { className: 'ah-opencode-range-model' },
+                  h('strong', null, model.name), h('small', null, model.id, model.unavailable ? ' · 当前不可用' : '')),
+                context ? h('span', { className: 'ah-opencode-range-context' }, context) : null);
+            })) : !activity && !error ? h('p', { className: 'ah-provider-hint' }, term ? '没有匹配的模型。' : 'OpenCode 尚未报告可选模型。') : null,
+          matching.length > limit ? h('button', {
+            type: 'button', className: 'ah-btn ah-btn-ghost ah-opencode-range-more', onClick: () => setLimit(value => value + pageSize),
+          }, `显示更多 · 剩余 ${matching.length - limit} 项`) : null,
+          h('div', { className: 'ah-opencode-range-foot' },
+            h('span', { className: 'ah-opencode-range-count', role: 'status' }, notice || (picks.length ? `已选 ${picks.length} / ${maximum} 个模型` : '显示全部模型')),
+            h('button', {
+              type: 'button', className: 'ah-btn ah-btn-ghost', disabled: locked || picks.length === 0,
+              onClick: () => { setSelected([]); setNotice(''); },
+            }, '清空选择'),
+            h('button', {
+              type: 'button', className: 'ah-btn ah-btn-primary', disabled: locked || !dirty,
+              'aria-label': '保存 OpenCode 模型', onClick: () => void save(),
+            }, activity === 'save' ? '保存中…' : '保存模型'))) : null);
+    }
+
     /**
      * Per-harness settings (`src/harness-settings.js`, the reference's provider
      * settings): the program a CLI is taken from when the user chose one, and
@@ -5867,6 +6033,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                       },
                     }, '清除') : null)),
               id === 'antigravity' ? h(AntigravityReadiness, { key: configurationRevision, disabled: busy }) : null,
+              id === 'opencode' ? h(OpenCodeModelRange, { overview, disabled: busy, configurationRevision }) : null,
               h('label', { className: 'ah-check' },
                 h('input', {
                   type: 'checkbox',

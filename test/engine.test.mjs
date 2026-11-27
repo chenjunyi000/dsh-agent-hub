@@ -2179,7 +2179,7 @@ test('Routes: register, refresh after a catalog change, status and dispose', asy
   const status = engine.status();
   assert.equal(status.prefix, 'agent-hub:');
   assert.deepEqual(status.providers.map((row) => [row.adapter, row.installed, row.models]), [
-    ['claude', true, 2], ['codex', true, 1], ['opencode', true, 0], ['pi', true, 1], ['grok', false, 0],
+    ['claude', true, 2], ['codex', true, 1], ['opencode', true, 1], ['pi', true, 1], ['grok', false, 0],
   ]);
   assert.equal(status.sessions, 0);
 
@@ -2201,7 +2201,7 @@ test('warm() lists the models of an installed harness that has none, then announ
   assert.deepEqual(probed, ['opencode'], 'a harness that already lists its models is not probed');
   assert.equal(calls.length, 2, 'the catalog change is announced');
   assert.equal(engine.adapter.providerInfo('agent-hub:opencode').name, 'OpenCode');
-  assert.deepEqual((await engine.adapter.listModels('agent-hub:opencode')).map((row) => row.id), ['found']);
+  assert.deepEqual((await engine.adapter.listModels('agent-hub:opencode')).map((row) => row.id), ['default', 'found']);
 });
 
 test('A protocol driver adds its harness: a route, its own turns, the sandbox passed through', async () => {

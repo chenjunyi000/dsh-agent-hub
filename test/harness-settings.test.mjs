@@ -16,6 +16,7 @@ import {
   MAX_ENV_VALUE,
   createHarnessSettings,
   normalizeHarnessSettings,
+  savedOpenCodeModelIds,
   validEnvName,
   validVars,
   validatedExecutablePath,
@@ -42,6 +43,95 @@ function fixture({ realPath, modeOf } = {}) {
   const clean = () => fs.rmSync(dir, { recursive: true, force: true });
   return { store, settings, invalidated, clean };
 }
+
+test('OpenCode model settings keep saved order across reloads and validate the exact CLI model IDs', () => {
+  const { store, settings, clean } = fixture();
+  try {
+    const chosen = ['provider/z-model', 'provider/nested/a-model'];
+    assert.deepEqual(settings.setOpenCodeModelIds([...chosen, chosen[0]]), chosen);
+    settings.setTelemetryOff(true);
+    assert.deepEqual(savedOpenCodeModelIds(createStore({ file: store.file })), chosen);
+    for (const value of [null, 'provider/model', ['default'], ['/model'], ['provider/'], ['provider/a b'],
+      ['provider/a\u0000b'], ['provider/a\u0085b'], ['p/' + '界'.repeat(67)], [undefined]]) {
+      assert.throws(() => settings.setOpenCodeModelIds(value), { code: 'AGENT_HUB_INVALID' });
+    }
+    assert.throws(() => settings.setOpenCodeModelIds(Array(101).fill('provider/model')), /100/);
+    assert.deepEqual(savedOpenCodeModelIds(store), chosen);
+    assert.deepEqual(settings.setOpenCodeModelIds([]), []);
+    assert.deepEqual(savedOpenCodeModelIds(createStore({ file: store.file })), []);
+    assert.equal(settings.telemetryOff(), true);
+  } finally {
+    clean();
+  }
+});
+
+test('the OpenCode editor reads the full catalog while both pickers honor the saved selection', async () => {
+  const { store, settings, clean } = fixture();
+  const source = [
+    { id: 'default', name: 'Default' },
+    { id: 'cli/in-use', name: 'Existing Session' },
+    { id: 'cli/z-model', name: 'Z Model', contextWindow: 32000 },
+    { id: 'cli/a-model', name: 'A Model', reasoningEfforts: [{ id: 'high' }] },
+  ];
+  const attempts = [];
+  let refreshes = 0;
+  let entry = { ok: true, models: source, fetchedAt: 42, error: null };
+  const rawCatalog = () => ({ providers: {}, agents: { opencode: entry }, updatedAt: 42 });
+  const models = {
+    list: rawCatalog,
+    async discoverAgent(id, options) {
+      attempts.push({ id, ...options });
+      return entry;
+    },
+    async discoverAll() { return rawCatalog(); },
+  };
+  const detector = { snapshot: async () => ({}), get: id => ({ installed: id === 'opencode' }) };
+  const runner = {};
+  const engine = createEngine({ store, detector, runner, models });
+  const handler = createRouteHandler({ store, detector, runner, models, harnessSettings: settings,
+    engine: { refresh: () => { refreshes += 1; } } });
+  const request = (method, pathname, body = {}, query = {}) =>
+    handler({ method, pathname, body, query: new URLSearchParams(query) });
+  const settingsRoute = '/harness-settings/opencode-models';
+  const nativeModels = () => engine.adapter.listModels('agent-hub:opencode');
+  const ids = (rows) => rows.map((row) => row.id);
+  try {
+    assert.deepEqual(ids(await nativeModels()), ids(source));
+    const selected = ['cli/a-model', 'cli/unavailable', 'cli/z-model'];
+    const saved = await request('PUT', settingsRoute, { modelIds: selected });
+    assert.deepEqual(saved, { status: 200, body: { ok: true, selectedModelIds: selected } });
+    assert.equal(refreshes, 1);
+    assert.deepEqual(attempts, [], 'saving does not discover or clear models again');
+    assert.strictEqual(models.list().agents.opencode.models, source);
+    const visible = ['default', ...selected];
+    assert.deepEqual(ids(await nativeModels()), visible);
+    const existing = await engine.adapter.resolveModel('agent-hub:opencode', 'cli/in-use');
+    assert.equal(existing.name, 'Existing Session', 'an existing selection outside the picker remains resolvable');
+    const picked = (await request('GET', '/models')).body.catalog.agents.opencode.models;
+    assert.deepEqual(ids(picked), visible);
+    assert.strictEqual(picked[3], source[2], 'the picker keeps the discovered context and other metadata');
+    assert.deepEqual(ids((await request('GET', '/overview')).body.models.agents.opencode.models), visible);
+    assert.deepEqual(ids((await request('POST', '/models/discover', { agent_id: 'opencode' })).body.result.models), visible);
+    assert.deepEqual(ids((await request('POST', '/models/discover')).body.result.agents.opencode.models), visible);
+    const editor = (await request('GET', settingsRoute, {}, { refresh: '1' })).body;
+    assert.deepEqual(editor, { ok: true, models: source, selectedModelIds: selected, error: null });
+    assert.deepEqual(attempts.at(-1), { id: 'opencode', force: true });
+    assert.equal((await request('PUT', settingsRoute, { modelIds: ['invalid'] })).status, 400);
+    entry = { ok: false, models: [], error: 'CLI unavailable' };
+    assert.deepEqual(ids(await nativeModels()), visible);
+    assert.equal((await request('GET', '/models')).body.catalog.agents.opencode.ok, true);
+    const failed = (await request('GET', settingsRoute)).body;
+    assert.deepEqual(failed, { ok: true, models: [], selectedModelIds: selected, error: 'CLI unavailable' });
+    await request('PUT', settingsRoute, { modelIds: [] });
+    assert.deepEqual(ids(await nativeModels()), ['default']);
+    entry = { ok: true, models: source };
+    assert.deepEqual(ids(await nativeModels()), ids(source));
+    assert.deepEqual(ids((await request('GET', '/models')).body.catalog.agents.opencode.models), ids(source));
+  } finally {
+    engine.dispose();
+    clean();
+  }
+});
 
 test("names and values are checked the way the reference checks them, and junk in a saved file doesn't reach a launch", () => {
   // `valid_env_name`, `valid_vars`, `valid_global_environment`, `valid_environment`.

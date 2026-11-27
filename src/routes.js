@@ -8,8 +8,9 @@
  */
 import { architectDraftDestination } from './architect.js';
 import { PULL_MERGE_METHODS } from './board-github.js';
-import { CATALOG, publicAgent } from './catalog.js';
+import { CATALOG, getAgent, publicAgent } from './catalog.js';
 import { MAX_PROMPT_CHARS, PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
+import { openCodePickerModels, savedOpenCodeModelIds } from './harness-settings.js';
 import { providerRows } from './providers.js';
 import { modelHealthClear } from './model-health.js';
 import { searchTaskFiles } from './task-file-search.js';
@@ -423,6 +424,23 @@ export function createRouteHandler({
     return methodNotAllowed(method);
   }
 
+  function openCodePickerEntry(entry, selected) {
+    if (selected.length === 0) return entry;
+    return {
+      ...entry,
+      ok: true,
+      error: null,
+      models: openCodePickerModels(Array.isArray(entry?.models) ? entry.models : [], selected),
+      notice: entry?.ok === true ? '仅显示已选的 OpenCode 模型。' : '正在使用已保存的 OpenCode 模型范围。',
+    };
+  }
+
+  function pickerCatalog(catalog) {
+    const selected = savedOpenCodeModelIds(store);
+    if (selected.length === 0) return catalog;
+    return { ...catalog, agents: { ...catalog?.agents, opencode: openCodePickerEntry(catalog?.agents?.opencode, selected) } };
+  }
+
   /** Live, unused approval for one dedupe key (approvals.list is newest first). */
   function approvedFor(dedupeKey) {
     const records = approvals?.list?.() ?? [];
@@ -491,7 +509,7 @@ export function createRouteHandler({
       worktrees: attempt(() => worktrees?.list(), []),
       approvals: attempt(() => approvals?.list(), []),
       pendingApprovals: attempt(() => approvals?.pendingCount(), 0),
-      models: attempt(() => models?.list(), { updatedAt: 0, providers: {}, agents: {} }),
+      models: attempt(() => pickerCatalog(models?.list()), { updatedAt: 0, providers: {}, agents: {} }),
       // The session engine's provider routes; absent where no `llm` service is.
       engine: attempt(() => engine?.status?.() ?? null, null),
       // The cached release snapshot: a broken manager shows zeros, never a 500.
@@ -518,6 +536,20 @@ export function createRouteHandler({
 
     try {
       if (TERMINAL_ROUTES.has(pathname)) return await terminalRoute(method, pathname, query, body);
+      if (pathname === '/harness-settings/opencode-models') {
+        if (method === 'GET') {
+          if (!models?.discoverAgent) return missing('model discovery', false);
+          const force = query.get('refresh') === '1';
+          const entry = await models.discoverAgent('opencode', { force });
+          if (force) engine?.refresh?.();
+          return result(200, { ok: true, models: entry.models, selectedModelIds: savedOpenCodeModelIds(store), error: entry.error ?? null });
+        }
+        if (method !== 'PUT') return methodNotAllowed(method);
+        if (!harnessSettings?.setOpenCodeModelIds) return missing('harness settings', false);
+        const selectedModelIds = harnessSettings.setOpenCodeModelIds(body.modelIds);
+        engine?.refresh?.();
+        return result(200, { ok: true, selectedModelIds });
+      }
       if (pathname === '/token-saver/tools') {
         if (!rtk) return missing('RTK', false);
         if (method === 'GET') return result(200, { ok: true, rtk: await rtk.get({ refresh: query.get('refresh') === '1' }) });
@@ -1119,7 +1151,7 @@ export function createRouteHandler({
         }
         if (pathname === '/models') {
           if (!models) return missing('model discovery', false);
-          return result(200, { ok: true, catalog: models.list() });
+          return result(200, { ok: true, catalog: pickerCatalog(models.list()) });
         }
         if (pathname === '/engine') {
           return result(200, { ok: true, engine: engine?.status?.() ?? null });
@@ -1909,12 +1941,15 @@ export function createRouteHandler({
           discovered = await models.discoverProvider(body.provider_id.trim(), { force });
         } else if (typeof body.agent_id === 'string' && body.agent_id.trim().length > 0) {
           discovered = await models.discoverAgent(body.agent_id.trim(), { force });
+          if (getAgent(body.agent_id)?.id === 'opencode') {
+            discovered = openCodePickerEntry(discovered, savedOpenCodeModelIds(store));
+          }
           engine?.refresh?.();
         } else {
-          discovered = await models.discoverAll({ force });
+          discovered = pickerCatalog(await models.discoverAll({ force }));
           engine?.refresh?.();
         }
-        return result(200, { ok: true, result: discovered, catalog: models.list() });
+        return result(200, { ok: true, result: discovered, catalog: pickerCatalog(models.list()) });
       }
 
       if (pathname === '/coordination/notes') {
