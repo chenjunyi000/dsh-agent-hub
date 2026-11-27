@@ -1009,9 +1009,25 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-pull-row>svg{flex:none;color:var(--ah-muted)}
 .ah-board-pull-row .ah-board-pull-amount{margin-inline-start:auto;white-space:nowrap}
 .ah-board-pull-row.ah-btn{width:100%;text-align:start;box-shadow:none}
-.ah-board-pull-copy{margin:0;padding:8px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ah-text);background:var(--ah-card-inner);border-radius:8px}
+.ah-board-pull-copy{margin:0;padding:10px;overflow-wrap:anywhere;color:var(--ah-text);background:var(--ah-card-inner);border-radius:8px}
 .ah-board-pull-timeline{display:grid;gap:4px;padding:7px;border-radius:8px;background:var(--ah-card-inner)}
-.ah-board-pull-timeline p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-board-pull-markdown{min-width:0;overflow-wrap:anywhere;line-height:1.55}
+.ah-board-pull-markdown :where(p,ul,ol,blockquote,pre,.ah-board-pull-table,h4,h5,h6){margin:0 0 8px}
+.ah-board-pull-markdown :where(ul,ol){padding-inline-start:22px}
+.ah-board-pull-markdown li>p:last-child,.ah-board-pull-markdown>:last-child{margin-bottom:0}
+.ah-board-pull-markdown li[data-task]{list-style:none}
+.ah-board-pull-markdown li[data-task]>input{margin-inline-start:-19px;margin-inline-end:5px;accent-color:var(--ah-accent)}
+.ah-board-pull-markdown li[data-task]>p:first-of-type{display:inline}
+.ah-board-pull-markdown blockquote{padding-inline-start:10px;border-inline-start:2px solid var(--ah-line-2);color:var(--ah-muted)}
+.ah-board-pull-markdown pre{max-height:280px;overflow:auto;padding:8px;border:1px solid var(--ah-line);border-radius:6px;background:var(--ah-raised)}
+.ah-board-pull-markdown :not(pre)>code{padding:1px 4px;border-radius:4px;background:var(--ah-raised)}
+.ah-board-pull-markdown a{color:var(--ah-info);text-underline-offset:2px}
+.ah-board-pull-markdown h4{font-size:15px}.ah-board-pull-markdown h5,.ah-board-pull-markdown h6{font-size:14px}
+.ah-board-pull-table{overflow:auto}.ah-board-pull-table table{border-collapse:collapse}
+.ah-board-pull-table :where(th,td){padding:4px 8px;border:1px solid var(--ah-line-2)}
+.ah-board-pull-table th{background:var(--ah-raised)}
+.ah-board-pull-plain,.ah-board-pull-truncated{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-board-pull-truncated{color:var(--ah-muted)}
 .ah-board-pull-count{font-variant-numeric:tabular-nums;white-space:nowrap}
 .ah-board-pull-row [data-state=success]{color:var(--ah-success)}
 .ah-board-pull-row [data-state=failure]{color:var(--ah-danger)}
@@ -6999,11 +7015,50 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return value && !Number.isNaN(date.getTime()) ? h('time', { dateTime: value }, date.toLocaleString('zh-CN')) : null;
     }
 
+    function BoardPullMarkdown({ nodes, text, className = '' }) {
+      if (!Array.isArray(nodes)) return h('div', { className: className },
+        h('p', { className: 'ah-board-pull-plain' }, text));
+      const inline = { strong: 'strong', emphasis: 'em', delete: 'del', paragraph: 'p', blockquote: 'blockquote' };
+      const render = (node, key) => {
+        const children = () => node.children?.map(render);
+        if (Object.hasOwn(inline, node.type)) return h(inline[node.type], { key }, children());
+        switch (node.type) {
+          case 'text': return node.value;
+          case 'inlineCode': return h('code', { key }, node.value);
+          case 'code': return h('pre', { key, tabIndex: 0 }, h('code', null, node.value));
+          case 'break': return h('br', { key });
+          case 'thematicBreak': return h('hr', { key });
+          case 'heading': return h('h' + Math.min(6, 3 + node.depth), { key }, children());
+          case 'link':
+            return /^https?:\/\//i.test(node.url)
+              ? h('a', { key, href: node.url, target: '_blank', rel: 'noopener noreferrer' }, children())
+              : h('span', { key }, children());
+          case 'list': return h(node.ordered ? 'ol' : 'ul', { key, start: node.ordered ? node.start : undefined }, children());
+          case 'listItem': {
+            const task = typeof node.checked === 'boolean';
+            return h('li', { key, 'data-task': task ? '' : undefined },
+              task ? h('input', { type: 'checkbox', checked: node.checked, disabled: true, 'aria-label': node.checked ? '已完成' : '未完成' }) : null, children());
+          }
+          case 'table': {
+            const row = (item, head, index) => h('tr', { key: index }, item.children.map((cell, column) =>
+              h(head ? 'th' : 'td', { key: column, scope: head ? 'col' : undefined,
+                style: node.align?.[column] ? { textAlign: node.align[column] } : undefined }, cell.children?.map(render))));
+            const [head, ...rows] = node.children ?? [];
+            return head ? h('div', { key, className: 'ah-board-pull-table', tabIndex: 0 }, h('table', null,
+              h('thead', null, row(head, true, 0)), h('tbody', null, rows.map((item, index) => row(item, false, index))))) : null;
+          }
+          default: return h(React.Fragment, { key }, children());
+        }
+      };
+      return h('div', { className: ('ah-board-pull-markdown ' + className).trim() }, nodes.map(render));
+    }
+
     function BoardPullOverview({ detail, mergeControls }) {
       const mergeable = { mergeable: '无合并冲突', conflicting: '存在合并冲突', unknown: '合并状态待确认' }[detail.mergeable];
       return h(React.Fragment, null,
         h('section', { className: 'ah-board-pull-section' }, h('h3', null, '描述'),
-          h('p', { className: 'ah-board-pull-copy' }, detail.body || '没有描述。', detail.bodyTruncated ? '\n\n[…] 描述已截断' : '')),
+          h(BoardPullMarkdown, { nodes: detail.body ? detail.bodyMarkdown : null, text: detail.body || '没有描述。', className: 'ah-board-pull-copy' }),
+          detail.bodyTruncated ? h('p', { className: 'ah-board-pull-truncated' }, '描述已截断，可在 GitHub 查看全文。') : null),
         h('section', { className: 'ah-board-pull-section' }, h('h3', null, '检查'),
           detail.checks.length ? h('ul', { className: 'ah-board-pull-list' }, detail.checks.map((check, index) =>
             h('li', { className: 'ah-board-pull-row', key: index },
@@ -7021,7 +7076,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               h('div', { className: 'ah-board-pull-meta' }, h('strong', null, entry.author || 'GitHub 用户'),
                 h('span', null, boardPullReviewLabels[entry.state] ?? (entry.kind === 'comment' ? '评论' : '审查')),
                 h(BoardPullDate, { value: entry.createdAt })),
-              entry.body ? h('p', null, entry.body) : null)))
+              entry.body ? h(BoardPullMarkdown, { nodes: entry.markdown, text: entry.body }) : null)))
             : h('p', { className: 'ah-board-pull-meta' }, '没有审查或评论。')));
     }
 

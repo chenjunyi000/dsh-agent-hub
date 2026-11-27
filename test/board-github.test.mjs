@@ -331,6 +331,8 @@ test('linked pull details normalize overview, files, commits, checks and reviews
   assert.deepEqual(await github.readPullDetails(cwd, `${repo.url}/pull/12`), {
     number: 12, title: 'Pull request 12', state: 'draft', url: `${repo.url}/pull/12`, author: 'maintainer',
     updatedAt: '2026-11-27T00:00:00Z', body: '## Change\nA description', bodyTruncated: false, truncated: false,
+    bodyMarkdown: [{ type: 'heading', depth: 2, children: [{ type: 'text', value: 'Change' }] },
+      { type: 'paragraph', children: [{ type: 'text', value: 'A description' }] }],
     base: 'main', head: 'feature', additions: 13, deletions: 2, changedFiles: 1,
     createdAt: '2026-11-25T00:00:00Z', mergedAt: '', mergeable: 'mergeable', reviewDecision: 'changes_requested',
     labels: ['Bug'],
@@ -342,8 +344,10 @@ test('linked pull details normalize overview, files, commits, checks and reviews
     files: [{ path: 'src/ 带空格.js', additions: 13, deletions: 2 }],
     commits: [{ oid: 'bbbbbbb', headline: 'Fix issue', author: 'Ada', date: '2026-11-26T00:00:00Z' }],
     timeline: [
-      { kind: 'review', author: 'reviewer', body: 'Please add a check', state: 'changes_requested', createdAt: '2026-11-25T00:00:00Z' },
-      { kind: 'comment', author: 'contributor', body: 'Updated the patch', state: '', createdAt: '2026-11-27T00:00:00Z' },
+      { kind: 'review', author: 'reviewer', body: 'Please add a check', state: 'changes_requested', createdAt: '2026-11-25T00:00:00Z',
+        markdown: [{ type: 'paragraph', children: [{ type: 'text', value: 'Please add a check' }] }] },
+      { kind: 'comment', author: 'contributor', body: 'Updated the patch', state: '', createdAt: '2026-11-27T00:00:00Z',
+        markdown: [{ type: 'paragraph', children: [{ type: 'text', value: 'Updated the patch' }] }] },
     ],
   });
   assert.deepEqual(calls.map(({ args }) => args.slice(0, 5)), [

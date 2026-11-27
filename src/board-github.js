@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRunCommand } from './detect.js';
 import { findInDirectories, searchDirectories } from './launch.js';
+import { parsePullMarkdown } from './pr-markdown.js';
 
 const ISSUE_LIMIT = 50;
 const PULL_LIMIT = 10;
@@ -157,7 +158,7 @@ function asPullDetails(value, pull) {
   })).filter(file => file.path);
   const commits = rows('commits');
   return {
-    ...pull, body: body.text, bodyTruncated: body.truncated,
+    ...pull, body: body.text, bodyMarkdown: parsePullMarkdown(body.text, pull.url), bodyTruncated: body.truncated,
     truncated: activity.length > 60 || commits.length > 100 || files.length < count(value.changedFiles),
     base: field(value.baseRefName, 256), head: field(value.headRefName, 256),
     additions: count(value.additions), deletions: count(value.deletions), changedFiles: count(value.changedFiles),
@@ -171,7 +172,7 @@ function asPullDetails(value, pull) {
       author: field(commit?.authors?.[0]?.login, 100) || field(commit?.authors?.[0]?.name, 100),
       date: field(commit?.committedDate, 50),
     })),
-    timeline: activity.slice(-60),
+    timeline: activity.slice(-60).map(entry => ({ ...entry, markdown: parsePullMarkdown(entry.body, pull.url) })),
   };
 }
 
