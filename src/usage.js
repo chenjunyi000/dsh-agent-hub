@@ -410,25 +410,33 @@ const GLM_WINDOW_LABELS = new Map([
   ['3:5', '5 hours'], ['6:1', '7 days'], ['1:7', '7 days'], ['1:1', 'Daily'], ['5:1', '1 minute'],
 ]);
 
+function glmCount(value) {
+  if (typeof value === 'string' && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) return null;
+  const count = numberAt(value);
+  return count !== null && count >= 0 ? count : null;
+}
+
 function glmWindows(value) {
   const windows = [];
   const entries = Array.isArray(value?.data?.limits) ? value.data.limits.slice(0, 16) : [];
   for (const item of entries) {
     const kind = item?.type;
     if (kind !== 'TOKENS_LIMIT' && kind !== 'CREDIT_LIMIT' && kind !== 'TIME_LIMIT') continue;
-    const total = numberAt(item.usage);
+    const total = glmCount(item.usage);
     let used = null;
     if (total !== null && total > 0) {
-      const current = numberAt(item.currentValue);
-      const remaining = numberAt(item.remaining);
+      const current = glmCount(item.currentValue);
+      const remaining = glmCount(item.remaining);
       const value_ = current !== null ? current : (remaining !== null && remaining <= total ? total - remaining : null);
       if (value_ !== null) used = (value_ / total) * 100;
     }
-    if (used === null) used = numberAt(item.percentage);
-    const percent = used === null ? null : Math.min(100, Math.max(0, used));
-    const label = kind === 'TIME_LIMIT' ? 'Monthly MCP tools' : GLM_WINDOW_LABELS.get(`${item.unit}:${item.number}`) ?? 'Coding quota';
+    if (used === null) used = glmCount(item.percentage);
+    if (!Number.isFinite(used)) continue;
+    const period = Number.isInteger(item.unit) && Number.isInteger(item.number)
+      ? GLM_WINDOW_LABELS.get(`${item.unit}:${item.number}`) : null;
+    const label = kind === 'TIME_LIMIT' ? 'Monthly MCP tools' : period ?? 'Coding quota';
     const reset = Number.isSafeInteger(item.nextResetTime) && item.nextResetTime > 0 ? item.nextResetTime : null;
-    windows.push(windowOf(null, label, percent, reset));
+    windows.push(windowOf(null, label, Math.min(100, used), reset));
   }
   return windows;
 }

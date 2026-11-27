@@ -15,6 +15,16 @@ test('GLM usage displays the reported reset periods and distinguishes monthly MC
   ]);
 });
 
+test('GLM falls back to reported usage and omits windows without a valid percentage', async () => {
+  const usage = createUsage({ env: { ZAI_API_KEY: 'fixture-glm' }, fetchImpl: async () => Response.json({ data: { limits: [
+    { type: 'TOKENS_LIMIT', usage: 100, currentValue: -1, remaining: 60 },
+    { type: 'TOKENS_LIMIT', usage: 100, currentValue: '0x00', remaining: -1, percentage: '17' },
+    { type: 'TIME_LIMIT', usage: 100, currentValue: -1, percentage: -2 },
+    { type: 'CREDIT_LIMIT', usage: 0.01, currentValue: Number.MAX_VALUE, percentage: 12 },
+  ] } }) });
+  assert.deepEqual((await usage.get('glm')).windows.map(window => window.usedPercent), [40, 17]);
+});
+
 test('DeepSeek preserves balance precision and shows the provider-reported split', async () => {
   const usage = createUsage({ env: { DEEPSEEK_API_KEY: 'fixture-deepseek' }, fetchImpl: async () => Response.json({ balance_infos: [
     { currency: 'USD', total_balance: '0.00137', granted_balance: '0.001', topped_up_balance: '0.00037' },

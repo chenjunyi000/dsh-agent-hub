@@ -19,6 +19,12 @@ function number(value) {
   return Number.isFinite(result) && result >= 0 ? result : null;
 }
 
+function remainingFraction(value) {
+  if (typeof value === 'string' && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value)) return null;
+  const fraction = number(value);
+  return fraction !== null && fraction <= 1 ? fraction : null;
+}
+
 function parseReport(report) {
   if (report?.status !== 'SUCCESS' || report.command?.name !== 'usage'
     || number(report.num_turns) > 0 || number(report.usage?.total_tokens) > 0) return [];
@@ -27,13 +33,13 @@ function parseReport(report) {
   const windows = [];
   for (const group of groups.slice(0, 8)) {
     if (group?.disabled === true || !Array.isArray(group?.buckets)) continue;
-    const name = typeof group.name === 'string' ? group.name.trim() : '';
-    const label = name && name.length <= 80 && !/\p{Cc}/u.test(name) ? name : 'Models';
+    const name = typeof group.name === 'string' ? group.name : '';
+    const label = name.trim() && Buffer.byteLength(name) <= 80 && !/\p{Cc}/u.test(name) ? name : 'Models';
     for (const bucket of group.buckets.slice(0, 8)) {
       if (!bucket || bucket.disabled === true) continue;
-      const duration = WINDOW_LABELS.get(bucket.window ?? bucket.id);
-      const remaining = number(bucket.remaining_fraction);
-      if (!duration || remaining === null || remaining > 1) continue;
+      const duration = WINDOW_LABELS.get(typeof bucket.window === 'string' ? bucket.window : bucket.id);
+      const remaining = remainingFraction(bucket.remaining_fraction);
+      if (!duration || remaining === null) continue;
       const timestamp = bucket.reset_time;
       const reset = typeof timestamp === 'string' && /^\d{4}-\d\d-\d\dT[\d:.+Z-]{9,29}$/.test(timestamp)
         ? Date.parse(timestamp) : NaN;

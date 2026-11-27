@@ -7,9 +7,10 @@ test('Antigravity invokes only the standalone native report with a bounded tempo
   const calls = [];
   const groups = [{
     name: 'Gemini', buckets: [
-      { id: 'gemini-5h', remaining_fraction: 0.625, reset_time: '2026-11-27T18:00:00Z' },
+      { window: 300, id: 'gemini-5h', remaining_fraction: '0.625', reset_time: '2026-11-27T18:00:00Z' },
       { window: 'weekly', remaining_fraction: 0, disabled: true },
       { window: 'monthly', remaining_fraction: 1.5 },
+      { window: 'monthly', remaining_fraction: '0x00' },
     ],
   }];
   const result = await readAntigravityUsage({}, {
