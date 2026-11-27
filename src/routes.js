@@ -865,11 +865,16 @@ export function createRouteHandler({
             return fail(400, 'INVALID_BODY', 'Give this Claude Code or Codex connection its own config folder before signing in.');
           }
           const launch = connections.launch(row);
+          usage?.invalidateConnection?.(row.id);
           const run = await accounts.startLogin(row.provider, {
             id: row.id, folder: row.configDir,
             executable: launch.executable ?? harnessSettings?.executableOverride?.(row.provider),
             env: launch.env,
-            verify: () => connectionPool.savedLogin(row),
+            verify: () => {
+              const signedIn = connectionPool.savedLogin(row);
+              if (signedIn) usage?.invalidateConnection?.(row.id);
+              return signedIn;
+            },
           });
           return result(200, { ok: true, run, ...connections.list() });
         }
@@ -997,11 +1002,32 @@ export function createRouteHandler({
           snapshot = { ...connections.list(), ...(logins.length ? { logins } : {}) };
         } else if (pathname === '/connections' && method === 'PUT') {
           snapshot = connections.save(body);
+          if (body.id) usage?.invalidateConnection?.(body.id);
         } else if (pathname === '/connections' && method === 'DELETE') {
-          snapshot = connections.remove(idIn(body), id => engine?.isSelectingConnection?.(id) || isConnectionActive?.(id));
+          const id = idIn(body);
+          snapshot = connections.remove(id, id => engine?.isSelectingConnection?.(id) || isConnectionActive?.(id));
+          usage?.invalidateConnection?.(id);
         } else {
           return methodNotAllowed(method);
         }
+        return result(200, { ok: true, ...snapshot });
+      }
+      if (pathname === '/usage/connection' || pathname === '/usage/connection/refresh') {
+        const refresh = pathname.endsWith('/refresh');
+        if (refresh ? method !== 'POST' : method !== 'GET' && method !== 'HEAD') return methodNotAllowed(method);
+        if (!usage?.connection) return missing('connection usage', false);
+        if (refresh && !isPlainObject(body)) return fail(400, 'INVALID_BODY', 'JSON body must be an object');
+        const connectionId = refresh ? body.connectionId : query.get('connectionId');
+        const expectedRevision = refresh ? body.revision : query.get('revision');
+        const revision = !refresh && typeof expectedRevision === 'string' && /^\d+$/.test(expectedRevision)
+          ? Number(expectedRevision) : expectedRevision;
+        if (typeof connectionId !== 'string' || !/^[a-f0-9-]{36}$/i.test(connectionId)
+          || (revision != null && (!Number.isSafeInteger(revision) || revision < 1))) {
+          return fail(400, 'INVALID_BODY', 'Choose a valid named connection and revision.');
+        }
+        const snapshot = await usage.connection(connectionId, { revision: revision ?? null, refresh });
+        if (!snapshot) return fail(404, 'NOT_FOUND', 'This Claude Code connection no longer exists.');
+        if (snapshot.changed) return fail(409, 'CONFLICT', 'The connection changed. Reload the connection and try again.');
         return result(200, { ok: true, ...snapshot });
       }
       if (method === 'GET' || method === 'HEAD') {

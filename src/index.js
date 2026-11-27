@@ -297,7 +297,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     args: account => account.launch?.args ?? [],
   }) });
   const usage = overrides.usage ?? createUsage({
-    store, secrets,
+    store, secrets, connections,
     environmentFor: id => mergeChildEnv(process.platform,
       id === 'claude' ? providerEnv(store.get(), secrets, id).env : null,
       harnessEnvironment(id)),

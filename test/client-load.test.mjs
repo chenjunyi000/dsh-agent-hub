@@ -1312,6 +1312,7 @@ function probeClient(react, { respond } = {}) {
     document,
     AbortController,
     URL,
+    URLSearchParams,
     navigator: { clipboard: { writeText: async () => {} } },
     fetch: (url, init) => {
       calls.push({ url, init });
@@ -6873,6 +6874,32 @@ test('DeepSeek shows the default API balance without an invented quota window', 
   assert.ok(view.texts.includes('默认 API 余额'));
   assert.ok(view.texts.includes('37.42 CNY'));
   assert.equal(view.nodes.some(([, props]) => props?.role === 'meter'), false);
+});
+
+test('Claude named quota reads and refreshes only the displayed connection revision', async () => {
+  const runtime = hookRuntime();
+  const connection = { id: '47c77ef7-4c43-4bb8-974b-41024130b940', name: '北区 Claude', revision: 2 };
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (init.method === 'POST') {
+      return { ok: false, status: 409, text: async () => JSON.stringify({ error: 'The connection changed.' }) };
+    }
+    const revision = connection.revision;
+    return JSON.stringify({ connectionId: connection.id, revision, usage: {
+      provider: 'claude', status: 'ready', windows: [{ label: '5 hours', usedPercent: 15 }],
+    } });
+  } });
+  runtime.mount(probe.ProviderQuota, { provider: { id: 'claude', name: 'Claude Code' }, connection });
+  await flushAsync();
+  const view = () => walkTree(runtime.tree, runtime.run).nodes;
+  assert.ok(calls[0].url.endsWith(`/usage/connection?connectionId=${connection.id}&revision=2`));
+  assert.equal(view().find(([, props]) => props?.role === 'meter')[1]['aria-valuenow'], 85);
+  const refresh = view().find(([tag, props]) => tag === 'button' && props['aria-label'] === '刷新 北区 Claude 的额度');
+  refresh[1].onClick();
+  await flushAsync();
+  assert.ok(calls[1].url.endsWith('/usage/connection/refresh'));
+  assert.equal(calls[1].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[1].init.body), { connectionId: connection.id, revision: 2 });
+  assert.equal(view().some(([, props]) => props?.role === 'meter'), false);
 });
 
 test('Codex account quota confirms the specific account, prevents duplicate use and renders returned windows', async () => {

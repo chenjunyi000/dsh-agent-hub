@@ -222,7 +222,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - 已知来源只有 5 个：`claude`（Claude Code 登录的 OAuth usage 端点）、`codex`（`codex app-server` 的 `account/read` + `account/rateLimits/read`）、`glm`（Z.AI quota API）、`deepseek`（balance API）、`opencode`（OpenCode Go usage API）。其余 harness 一律 `known:false` + 一句原因（例如 “Grok does not expose subscription usage through this agent”），不给百分比、不给重置时间。
 - 状态是 `known`（有没有可读来源）/ `status`（`ready` / `signedOut` / `unavailable` / `error`）/ `windows[]`（vendor 真的发了才有）/ `stale`：刷新失败时保留上一次真实数字并标 `stale`，不拿 0 覆盖。
 - 凭据只在本模块内使用，不写进快照、不写日志、不进 `state.json`。
-- 在「设置 → 智能体 → 提供方」展开默认的 Claude Code、GLM、DeepSeek 或 OpenCode，查看缓存和上次成功查询时间。点「刷新额度」读取该提供方。订阅计划显示剩余百分比和重置时间，DeepSeek 显示 API 余额。[桌面截图](docs/provider-quota.png)
+- 在「设置 → 智能体 → 提供方」展开默认的 Claude Code、GLM、DeepSeek 或 OpenCode，查看缓存和上次成功查询时间。点「刷新额度」读取该提供方。订阅计划显示剩余百分比和重置时间，DeepSeek 显示 API 余额。在「命名连接」点击对应 Claude Code 连接的「额度」可分别查询其订阅。[提供方截图](docs/provider-quota.png) · [命名连接截图](docs/named-claude-quota.png)
 
 ### 智能体团队
 

@@ -447,7 +447,7 @@ function opencodeWindows(value) {
 }
 
 /**
- * createUsage({ store, secrets, env, now, fetchImpl, runCommand, ttlMs,
+ * createUsage({ store, secrets, connections, env, now, fetchImpl, runCommand, ttlMs,
  *   refreshTtlMs, timeoutMs, providers }) → usage manager
  *
  * `runCommand({ command, args, stdin, env, timeoutMs })` must resolve
@@ -461,6 +461,7 @@ function opencodeWindows(value) {
 export function createUsage({
   store = null,
   secrets = null,
+  connections = null,
   env = process.env,
   environmentFor = null,
   now = () => Date.now(),
@@ -475,6 +476,7 @@ export function createUsage({
 } = {}) {
   const cache = new Map();
   const inflight = new Map();
+  const connectionSlots = new Map();
   const preference = Array.isArray(providers) ? providers.filter((id) => typeof id === 'string') : null;
   const wallClock = () => Date.now();
 
@@ -791,8 +793,8 @@ export function createUsage({
     }
   }
 
-  function cachedEntry(provider) {
-    const saved = cache.get(provider);
+  function cachedEntry(provider, key = provider) {
+    const saved = cache.get(key);
     if (!saved) return uncheckedEntry(provider);
     const fresh = now() - (saved.checkedAt ?? 0) < ttlMs;
     return { ...saved, fromCache: true, fresh };
@@ -802,13 +804,17 @@ export function createUsage({
   async function get(provider, { force = false, refresh = false } = {}) {
     const id = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
     if (id.length === 0) return uncheckedEntry('unknown');
-    const saved = cache.get(id);
-    const ttl = force || refresh ? refreshTtlMs : ttlMs;
+    return getEntry(id, id, () => probe(id), force || refresh);
+  }
+
+  function getEntry(id, key, load, refresh) {
+    const saved = cache.get(key);
+    const ttl = refresh ? refreshTtlMs : ttlMs;
     if (saved && now() - (saved.checkedAt ?? 0) < ttl) return { ...saved, fromCache: true, fresh: true };
-    const pending = inflight.get(id);
+    const pending = inflight.get(key);
     if (pending) return pending;
     const promise = (async () => {
-      const next = await probe(id);
+      const next = await load();
       const previous = saved;
       let merged = next;
       // A failed refresh keeps the last real numbers, marked stale, rather
@@ -819,12 +825,48 @@ export function createUsage({
       }
       merged.fromCache = false;
       merged.fresh = true;
-      if (inflight.get(id) === promise) cache.set(id, merged);
+      if (inflight.get(key) === promise) cache.set(key, merged);
       return merged;
     })().catch(() => entry(id, { status: 'error', message: 'The usage check failed.', known: id in HTTP_SOURCES || id === 'claude' || id === 'codex', checkedAt: now() }))
-      .finally(() => { if (inflight.get(id) === promise) inflight.delete(id); });
-    inflight.set(id, promise);
+      .finally(() => { if (inflight.get(key) === promise) inflight.delete(key); });
+    inflight.set(key, promise);
     return promise;
+  }
+
+  function invalidateConnection(id) {
+    const slot = connectionSlots.get(id);
+    if (!slot) return;
+    cache.delete(slot);
+    inflight.delete(slot);
+    connectionSlots.delete(id);
+  }
+
+  async function connection(connectionId, { revision = null, refresh = false } = {}) {
+    const find = () => connections?.list().connections.find(row => row.id === connectionId && row.provider === 'claude');
+    const row = find();
+    if (!row) return null;
+    if (revision !== null && row.revision !== revision) return { changed: true };
+    let slot = connectionSlots.get(connectionId);
+    if (slot?.revision !== row.revision) {
+      invalidateConnection(connectionId);
+      slot = { revision: row.revision };
+      connectionSlots.set(connectionId, slot);
+    }
+    const read = () => {
+      let launch;
+      try {
+        launch = connections.launch(row);
+      } catch {
+        return entry('claude', { known: true, status: 'unavailable', checkedAt: now(),
+          message: 'The saved connection settings could not be read. Check the connection in Settings.' });
+      }
+      return claudeUsage(mergeChildEnv(process.platform, configuredEnv('claude'), launch.env));
+    };
+    const usage = refresh ? await getEntry('claude', slot, read, true) : cachedEntry('claude', slot);
+    const latest = find();
+    if (!latest) return null;
+    if (latest.revision !== row.revision || connectionSlots.get(connectionId) !== slot) return { changed: true };
+    return { connectionId, revision: row.revision, usage };
   }
 
   /**
@@ -890,12 +932,16 @@ export function createUsage({
       cache.delete(id);
       inflight.delete(id);
     }
+    if (id === 'claude') {
+      for (const connectionId of connectionSlots.keys()) invalidateConnection(connectionId);
+    }
   }
 
   function dispose() {
     cache.clear();
     inflight.clear();
+    connectionSlots.clear();
   }
 
-  return { snapshot, cached, get, invalidate, dispose, providers: () => providerList() };
+  return { snapshot, cached, get, connection, invalidateConnection, invalidate, dispose, providers: () => providerList() };
 }

@@ -4629,11 +4629,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       unsupported: '此配置没有可用的额度查询。', error: '额度查询失败，可重试。',
     });
 
-    function ProviderQuota({ provider }) {
+    function ProviderQuota({ provider, connection }) {
       const [state, setState] = useState({ loading: true, quota: null, error: '' });
       const pending = useRef(null);
-      const { id, name } = provider;
-      const label = PROVIDER_QUOTA_LABELS[id];
+      const { id } = provider;
+      const name = connection?.name ?? provider.name;
+      const label = connection ? '订阅额度' : PROVIDER_QUOTA_LABELS[id];
+      const connectionTarget = connection ? { connectionId: connection.id, revision: connection.revision } : null;
 
       async function load(refresh) {
         if (pending.current) return;
@@ -4642,12 +4644,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setState(previous => ({ ...previous, loading: true, error: '' }));
         try {
           const options = { signal: request.signal };
-          if (refresh) Object.assign(options, { method: 'POST', body: { providers: [id], force: true } });
-          const answer = await api(refresh ? '/usage/refresh' : '/usage', options);
-          const quota = answer.usage?.providers?.[id];
+          if (refresh) Object.assign(options, {
+            method: 'POST', body: connectionTarget ?? { providers: [id], force: true },
+          });
+          const path = connectionTarget
+            ? (refresh ? '/usage/connection/refresh' : '/usage/connection?' + new URLSearchParams(connectionTarget))
+            : (refresh ? '/usage/refresh' : '/usage');
+          const answer = await api(path, options);
+          const quota = connectionTarget
+            ? (answer.connectionId === connection.id && answer.revision === connection.revision ? answer.usage : null)
+            : answer.usage?.providers?.[id];
           if (!request.signal.aborted) setState({ loading: false, quota: quota?.provider === id ? quota : null, error: '' });
         } catch (failure) {
-          if (!request.signal.aborted) setState(previous => ({ ...previous, loading: false, error: messageOf(failure) }));
+          if (!request.signal.aborted) setState(previous => ({
+            loading: false,
+            quota: connectionTarget && (failure.status === 404 || failure.status === 409) ? null : previous.quota,
+            error: messageOf(failure),
+          }));
         } finally {
           if (pending.current === request) pending.current = null;
         }
@@ -4659,7 +4672,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           pending.current?.abort();
           pending.current = null;
         };
-      }, [id]);
+      }, [id, connection?.id, connection?.revision]);
 
       const { loading, quota, error } = state;
       const windows = Array.isArray(quota?.windows) ? quota.windows.filter(window => Number.isFinite(window?.usedPercent)) : [];
@@ -4672,7 +4685,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('div', { className: 'ah-quota-actions' },
           h('strong', { className: 'ah-quota-credits' }, activityGlyph, label),
           h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: loading,
-            'aria-label': '刷新 ' + name + ' 默认配置额度', onClick: () => void load(true) }, icons.refresh, '刷新额度')),
+            'aria-label': '刷新 ' + name + (connection ? ' 的额度' : ' 默认配置额度'),
+            onClick: () => void load(true) }, icons.refresh, '刷新额度')),
         status ? h('p', { className: 'ah-provider-quota-status', role: 'status' }, status) : null,
         balance ? h('p', { className: 'ah-provider-quota-balance' }, balance.replace(/^Balance\s+|\.$/g, '')) : null,
         windows.length ? h('div', { className: 'ah-quota-windows' }, windows.map((window, index) => {
@@ -5559,6 +5573,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [snapshot, setSnapshot] = useState(null);
       const [draft, setDraft] = useState(null);
       const [confirmDelete, setConfirmDelete] = useState('');
+      const [quotaConnectionId, setQuotaConnectionId] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
       const [signIn, setSignIn] = useState(null);
@@ -5643,6 +5658,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           setSnapshot(answer);
           setDraft(null);
           setConfirmDelete('');
+          if (method === 'DELETE') setQuotaConnectionId(current => current === body.id ? null : current);
         } catch (failure) {
           setError(messageOf(failure));
         } finally {
@@ -5683,12 +5699,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               h('strong', null, row.name),
               h('small', null, agents.find(({ id }) => id === row.provider)?.name ?? row.provider),
               h('div', { className: 'ah-provider-actions' },
+                row.provider === 'claude' ? h('button', {
+                  type: 'button', className: 'ah-btn', 'aria-expanded': quotaConnectionId === row.id,
+                  'aria-label': '查看 ' + row.name + ' 的额度',
+                  onClick: () => setQuotaConnectionId(current => current === row.id ? null : row.id),
+                }, activityGlyph, '额度') : null,
                 row.configDir && ['claude', 'codex'].includes(row.provider) && !signingIn
                   ? button('登录账号', () => void login('', { id: row.id })) : null,
                 button('编辑', () => edit(row)),
                 confirmDelete === row.id
                   ? [button('取消', () => setConfirmDelete('')), button('确认删除', () => void change('DELETE', { id: row.id }))]
-                  : button('删除', () => setConfirmDelete(row.id)))))),
+                  : button('删除', () => setConfirmDelete(row.id))),
+              row.provider === 'claude' && quotaConnectionId === row.id ? h(ProviderQuota, {
+                key: row.id + ':' + row.revision,
+                provider: { id: 'claude', name: 'Claude Code' }, connection: row,
+              }) : null))),
           draft ? h('div', { className: 'ah-provider' }, h('div', { className: 'ah-provider-body' },
             h('label', { className: 'ah-field' }, h('span', null, 'CLI'),
               h('select', {

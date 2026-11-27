@@ -132,7 +132,7 @@ DSH 的改名、归档和恢复菜单已同步绑定 Codex 线程。隔离安装
 
 右侧文件栏新增「项目内搜索」。Windows 安装版验证含中文目录、`#`、emoji 和 CRLF 的内容，点击命中后由宿主文件预览显示第 207 行，两个工作区中的同名文件分别返回各自的文本。左下角「智能体活动」从宿主实时读取运行与待处理状态。安装版用真实 Codex 验证并发运行、待审批和待回答，用宿主原生 DeepSeek 路由与本地模型端点验证待审阅计划。键盘跳转复用宿主交互，完成后活动条目自动移除。见 [ENGINE §10](ENGINE.md#10-后续功能候选)。
 
-提供方设置已显示默认 Claude Code、GLM、OpenCode Go 的剩余额度与重置时间，以及 DeepSeek API 余额。Windows 安装版配合模拟供应商数据验证逐项刷新、失败时保留上次结果和减少透明度。Claude 命名连接的额度仍待接入。[桌面截图](provider-quota.png)
+提供方设置已显示默认 Claude Code、GLM、OpenCode Go 的剩余额度与重置时间，以及 DeepSeek API 余额。Windows 安装版配合模拟供应商数据验证逐项刷新、失败时保留上次结果和减少透明度。Claude 命名连接也可逐个查看额度。安装版已核对两套独立登录配置、自定义端点及默认配置隔离。[桌面截图](named-claude-quota.png)
 
 右侧文件栏的「CLI 技能总览」汇总 Codex、Claude Code、Pi、DeepSeek、OpenCode、Kimi Code 和 Cline 的本地技能来源。Windows 安装版已验收同名归组、命名连接与默认目录、两个工作区隔离、筛选、Esc 焦点恢复及减少透明度。新加入的三个 CLI 已验证项目与用户来源、同名归组和筛选。浏览总览期间没有模型请求。[桌面截图](skill-inventory-extra-cli.png)
 
