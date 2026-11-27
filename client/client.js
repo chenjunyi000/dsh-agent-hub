@@ -704,6 +704,24 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-skill-inventory-source-label>small{padding:0 5px;border-radius:5px;background:var(--ah-accent-soft);color:var(--ah-text)}
 .ah-skill-inventory-source-label>span{color:var(--ah-muted)}
 .ah-skill-inventory-source code{display:block;margin-top:2px;color:var(--ah-muted);font:11px/1.45 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-command-matrix-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 14px 9px}
+.ah-command-matrix-toolbar>.ah-skill-inventory-status{padding:0 2px}
+.ah-command-matrix-toolbar>.ah-btn{flex:none}
+.ah-command-matrix-scroll{margin:0 12px 12px;padding:0;border:1px solid var(--ah-line-2);border-radius:12px;background:var(--ah-card-inner)}
+.ah-skill-inventory .ah-cli-command-matrix{table-layout:auto;border-collapse:separate;border-spacing:0}
+.ah-skill-inventory .ah-cli-command-matrix thead th:first-child{width:auto;min-width:128px}
+.ah-cli-command-matrix th,.ah-cli-command-matrix td{min-width:84px;padding-inline:9px;text-align:start}
+.ah-cli-command-matrix thead th{position:sticky;inset-block-start:0;z-index:2;background:color-mix(in srgb,var(--ah-accent) 6%,var(--ah-glass-solid))}
+.ah-cli-command-matrix thead th:first-child,.ah-cli-command-matrix tbody th{position:sticky;inset-inline-start:0;border-inline-end:1px solid var(--ah-line)}
+.ah-cli-command-matrix thead th:first-child{z-index:3}
+.ah-cli-command-matrix tbody th{z-index:1;background:var(--ah-glass-solid)}
+.ah-cli-command-matrix tbody tr:last-child>*{border-bottom:0}
+.ah-cli-command-matrix td>span{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.ah-cli-command-matrix td svg{width:12px;height:12px}
+.ah-cli-command-matrix td[data-state=native]{color:var(--ah-accent);font-weight:600}
+.ah-cli-command-matrix td[data-state=missing],.ah-cli-command-matrix td[data-state=pending],.ah-cli-command-matrix td[data-state=unsupported]{color:var(--ah-muted)}
+.ah-cli-command-matrix th[scope=row]{min-width:128px;max-width:188px;font-family:var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-cli-command-matrix th small{display:block;color:var(--ah-muted);font-weight:400}
 .ah-skill-inventory-error{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:0 14px 12px}
 .ah-skill-inventory-error>.ah-error{flex:1 1 180px;margin:0}
 .ah-skill-inventory :focus-visible,.ah-skill-inventory-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
@@ -13670,6 +13688,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [harness, setHarness] = useState('');
       const [view, setView] = useState('skills');
       const [inventory, setInventory] = useState({ result: null, error: '' });
+      const [commands, setCommands] = useState({ result: null, error: '' });
       const trigger = useRef(null);
       const field = useRef(null);
       const pending = useRef(null);
@@ -13700,6 +13719,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }
       }
 
+      async function loadCommands() {
+        pending.current?.abort();
+        const request = new AbortController();
+        pending.current = request;
+        setCommands({ result: null, error: '' });
+        try {
+          const result = await api(`/skill-inventory/commands?sessionId=${encodeURIComponent(sessionId)}`, { signal: request.signal });
+          if (!request.signal.aborted) setCommands({ result, error: '' });
+        } catch (failure) {
+          if (!request.signal.aborted) setCommands({ result: null, error: messageOf(failure) });
+        } finally {
+          if (pending.current === request) pending.current = null;
+        }
+      }
+
       function close() {
         pending.current?.abort();
         setOpen(false);
@@ -13714,21 +13748,32 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }
 
       if (!sessionId) return null;
-      const { result, error } = inventory;
       const showingSkills = view === 'skills';
+      const showingCommands = view === 'commands';
+      const { result, error } = showingCommands ? commands : inventory;
       const integrationKinds = { mcp: 'MCP', hook: 'Hook', plugin: '插件' };
-      const integrationInventory = result?.integrations;
-      const harnessNames = new Map((showingSkills ? result?.harnesses : integrationInventory?.harnesses)?.map(row => [row.id, row.name]));
-      const filterLabel = showingSkills ? '筛选技能' : '筛选配置';
+      const integrationInventory = inventory.result?.integrations;
+      const visibleInventory = view === 'integrations' ? integrationInventory : result;
+      const harnessNames = new Map(visibleInventory?.harnesses?.map(row => [row.id, row.name]));
+      const filterLabel = showingSkills ? '筛选技能' : showingCommands ? '筛选命令' : '筛选配置';
       const needle = query.trim().toLowerCase();
-      const items = showingSkills ? result?.skills : integrationInventory?.entries;
+      const items = showingSkills ? result?.skills : showingCommands ? [] : integrationInventory?.entries;
       const rows = (items ?? []).filter(row => row.name.toLowerCase().includes(needle))
         .map(row => harness ? { ...row, sources: row.sources.filter(source => source.harness === harness) } : row)
         .filter(row => row.sources.length);
       const loading = !result && !error;
+      const matrixColumns = showingCommands ? (result?.harnesses ?? []).filter(column => !harness || column.id === harness) : [];
+      const matrixRows = showingCommands ? (result?.rows ?? []).filter(row => row.name.toLowerCase().includes(needle)
+        && (!harness || Object.hasOwn(row.states, harness))) : [];
+      const cellLabels = { native: '原生', discovered: '已发现', missing: '未提供', pending: '待发现', unsupported: '无目录' };
       let status = '';
-      if (loading) status = '正在读取 CLI 技能…';
-      else if (result) {
+      if (loading) status = showingCommands ? '正在读取 CLI 命令目录…' : '正在读取 CLI 技能…';
+      else if (showingCommands && result) {
+        status = matrixRows.length ? matrixRows.length + ' 项命令' : '当前筛选条件下暂无命令。';
+        const pendingCount = matrixColumns.filter(column => column.status === 'pending').length;
+        if (pendingCount) status += ` · ${pendingCount} 个 CLI 待发现`;
+        if (result.truncated) status += ' · 命令目录已达到显示上限';
+      } else if (result) {
         const kind = showingSkills ? '技能' : '配置';
         if (rows.length) status = rows.length + ' 项' + kind;
         else status = query.trim() || harness ? '没有符合筛选条件的' + kind + '。' : '当前项目和本机 CLI 中未发现' + kind + '。';
@@ -13752,6 +13797,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 row.kind ? h('small', { className: 'ah-skill-inventory-kind' }, integrationKinds[row.kind]) : null),
               h('td', null, h('ul', null, sources)));
           })))) : null;
+      const matrix = matrixColumns.length ? h('div', { className: 'ah-skill-inventory-results ah-command-matrix-scroll',
+        role: 'region', 'aria-label': '斜杠命令列表', tabIndex: 0 },
+        h('table', { className: 'ah-cli-command-matrix', 'aria-label': 'CLI 命令矩阵' },
+          h('thead', null, h('tr', null, h('th', { scope: 'col' }, '命令'),
+            matrixColumns.map(column => h('th', { key: column.id, scope: 'col' }, column.name,
+              column.connection ? h('small', null, column.connection) : null,
+              cellLabels[column.status] ? h('small', null, cellLabels[column.status]) : null)))),
+          h('tbody', null, matrixRows.map(row => h('tr', { key: row.name }, h('th', { scope: 'row' }, row.name),
+            matrixColumns.map(column => {
+              const state = row.states[column.id] ?? (column.status === 'ready' ? 'missing' : column.status === 'unsupported' ? 'unsupported' : 'pending');
+              const stateIcon = state === 'native' ? icons.terminal : state === 'discovered' ? icons.check : null;
+              return h('td', { key: column.id, 'data-state': state }, h('span', null, stateIcon, cellLabels[state]));
+            })))))) : null;
 
       return h(React.Fragment, null,
         h('button', { ref: trigger, type: 'button', className: 'ah-root ah-skill-inventory-trigger',
@@ -13762,6 +13820,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               setQuery('');
               setHarness('');
               setView('skills');
+              setCommands({ result: null, error: '' });
               void loadInventory();
               setOpen(true);
             }
@@ -13783,15 +13842,24 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             }, h('option', { value: '' }, '全部 CLI'),
             [...harnessNames].map(([id, name]) => h('option', { key: id, value: id }, name))),
             integrationInventory ? h('select', { className: 'ah-input', value: view, 'aria-label': '查看内容',
-              onChange: event => { setView(event.target.value); setHarness(''); },
-            }, h('option', { value: 'skills' }, '技能'), h('option', { value: 'integrations' }, '集成配置')) : null),
-          h('p', { className: 'ah-skill-inventory-status', role: 'status' }, status),
+              onChange: event => {
+                const next = event.target.value;
+                setView(next);
+                setHarness('');
+                if (next === 'commands' && !commands.result && !pending.current) void loadCommands();
+              },
+            }, h('option', { value: 'skills' }, '技能'), h('option', { value: 'integrations' }, '集成配置'),
+            h('option', { value: 'commands' }, '斜杠命令')) : null),
+          h('div', { className: showingCommands && result ? 'ah-command-matrix-toolbar' : undefined },
+            h('p', { className: 'ah-skill-inventory-status', role: 'status' }, status),
+            showingCommands && result ? h('button', { type: 'button', className: 'ah-btn',
+              onClick: () => { field.current?.focus(); void loadCommands(); } }, icons.refresh, '刷新命令') : null),
           error ? h('div', { className: 'ah-skill-inventory-error' }, errorBox(error),
             h('button', { type: 'button', className: 'ah-btn', onClick: () => {
               field.current?.focus();
-              void loadInventory();
+              void (showingCommands ? loadCommands() : loadInventory());
             } }, '重试')) : null,
-          contents)) : null);
+          showingCommands ? matrix : contents)) : null);
     }
 
     function LocalServicesAction({ sessionId, openBrowser }) {

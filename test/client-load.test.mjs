@@ -7233,6 +7233,17 @@ test('CLI skill inventory groups sources, filters locally and follows the Files 
   });
   const { api, calls } = probeClient(runtime.hooks, { respond(url) {
     const sessionId = new URL(url, 'http://fixture').searchParams.get('sessionId');
+    if (url.includes('/skill-inventory/commands?')) return JSON.stringify({
+      harnesses: [
+        { id: 'codex', name: 'Codex', status: 'ready', connection: 'Codex 私有配置' },
+        { id: 'pi', name: 'Pi', status: 'ready' },
+        { id: 'claude', name: 'Claude Code', status: 'pending' },
+      ],
+      rows: [
+        { name: '/review', states: { codex: 'native' } },
+        { name: '/tidy', states: { pi: 'discovered' } },
+      ],
+    });
     if (sessionId === 'project:old') return stale.promise;
     if (sessionId === 'project:retry' && ++retryAttempts === 1) {
       return JSON.stringify({ ok: false, error: { message: '无法读取技能目录。' } });
@@ -7294,6 +7305,19 @@ test('CLI skill inventory groups sources, filters locally and follows the Files 
   assert.ok(view().texts.includes('search'));
   assert.equal(view().texts.includes('PreToolUse'), false);
   assert.equal(calls.length, 2);
+
+  node('select', '查看内容').onChange({ target: { value: 'commands' } });
+  assert.ok(view().texts.includes('正在读取 CLI 命令目录…'));
+  assert.match(calls[2].url, /\/skill-inventory\/commands\?sessionId=project%3Acurrent$/);
+  await flushAsync();
+  assert.ok(node('table', 'CLI 命令矩阵'));
+  const states = view().nodes.filter(([name]) => name === 'td').map(([, props]) => props['data-state']);
+  assert.deepEqual(states, ['native', 'missing', 'pending', 'missing', 'discovered', 'pending']);
+  assert.ok(view().texts.includes('Codex 私有配置'));
+  node('input', '筛选命令').onChange({ target: { value: 'tidy' } });
+  assert.ok(view().texts.includes('/tidy'));
+  assert.equal(view().texts.includes('/review'), false);
+  assert.equal(calls.length, 3);
 
   let restored = false;
   trigger().ref.current = { focus() { restored = true; } };

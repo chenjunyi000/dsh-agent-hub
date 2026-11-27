@@ -610,6 +610,68 @@ test('concurrent recipe checks share a pending probe only in the same session co
   assert.deepEqual(await retry, ['/fresh']);
 });
 
+test('command inventory reads the authorized checkout and connection and exposes safe command names only', async t => {
+  const cwd = path.resolve('first-checkout');
+  const named = { id: 'named', revision: 1, name: 'Pi work account' };
+  const launches = [];
+  const { engine, dir } = makeEngine({
+    installed: ['codex', 'pi', 'opencode', 'zcode'],
+    connections: {
+      find: (sessionId, harness) => sessionId === 'saved-session' && harness === 'pi' ? named : null,
+      launch: row => row ? { env: { PI_CODING_AGENT_DIR: '/fixture/private' } } : null,
+    },
+    models: {
+      readCodexSkills(options) {
+        assert.equal(options.cwd, cwd);
+        return [{ command: '/team-check', path: '/fixture/secret.md' }, { command: '/review' }];
+      },
+      readPiCommands(id, options) {
+        launches.push([id, options]);
+        return ['/team-check', 'daily', '/ghp_example', '/absolute/path', '/shell --password'];
+      },
+      readAcpCommands() { throw Error('Catalog unavailable'); },
+    },
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const matrix = await engine.commandInventory('saved-session', { cwd });
+  assert.deepEqual(matrix.harnesses, [
+    { id: 'codex', name: 'Codex', status: 'ready' },
+    { id: 'opencode', name: 'OpenCode', status: 'pending' },
+    { id: 'pi', name: 'Pi', status: 'ready', connection: 'Pi work account' },
+    { id: 'zcode', name: 'ZCode', status: 'unsupported' },
+  ]);
+  assert.deepEqual(matrix.rows, [
+    { name: '/compact', states: { codex: 'native' } },
+    { name: '/daily', states: { pi: 'discovered' } },
+    { name: '/goal', states: { codex: 'native' } },
+    { name: '/review', states: { codex: 'native' } },
+    { name: '/team-check', states: { codex: 'discovered', pi: 'discovered' } },
+  ]);
+  assert.equal(matrix.truncated, false);
+  assert.deepEqual(launches, [['pi', { cwd, connection: { env: { PI_CODING_AGENT_DIR: '/fixture/private' } } }]]);
+  assert.doesNotMatch(JSON.stringify(matrix), /fixture|ghp_example|password|absolute/);
+});
+
+test('command inventory discards metadata and connection label changed during its probe', async t => {
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  const cwd = path.resolve('second-checkout');
+  let current = { id: 'old', revision: 1, name: 'Old account' };
+  const { engine, dir } = makeEngine({
+    installed: ['pi', 'codex'],
+    connections: { find: (_session, id) => id === 'pi' ? current : null, launch: row => row },
+    models: { readPiCommands() { started.resolve(); return result.promise; } },
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pending = engine.commandInventory('saved-session', { cwd, onlyHarness: 'pi' });
+  await started.promise;
+  current = { id: 'new', revision: 1, name: 'New account' };
+  result.resolve(['/old-private-command']);
+  assert.deepEqual(await pending, {
+    harnesses: [{ id: 'pi', name: 'Pi', status: 'pending' }], rows: [], truncated: false,
+  });
+});
+
 test('Codex completion is scoped, deduplicated against host commands, and shares discovery across keystrokes', async () => {
   const session = fakeSession();
   const agent = { session, options: { provider: 'agent-hub:codex' } };

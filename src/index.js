@@ -659,6 +659,13 @@ export function apply(ctx, _config = {}, overrides = {}) {
           signal,
         });
       },
+      async commandInventory(id, onlyHarness, signal) {
+        const session = await readLocalSession(id, signal);
+        if (!session?.cwd || !path.isAbsolute(session.cwd)) return null;
+        const inventory = await engine.commandInventory(id, { cwd: session.cwd, onlyHarness, signal });
+        const latest = await readLocalSession(id, signal);
+        return latest?.cwd === session.cwd ? inventory : null;
+      },
       designReview,
       async designReviewRoot(id, signal) {
         const session = await readLocalSession(id, signal);

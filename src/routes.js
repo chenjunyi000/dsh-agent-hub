@@ -29,6 +29,7 @@ const LOCAL_SURFACES = new Map([
   ['/progress', '进度快照'],
   ['/project-content-search', '项目内搜索'],
   ['/skill-inventory', 'CLI 技能总览'],
+  ['/skill-inventory/commands', 'CLI 命令总览'],
   ['/design-review', '设计批注'],
   ['/design-review/comment', '设计批注'],
   ['/local-services', '本地服务'],
@@ -200,6 +201,7 @@ export function createRouteHandler({
   searchProjectContent,
   contentSearchRoot,
   skillInventory,
+  commandInventory,
   designReview,
   designReviewRoot,
   localServices,
@@ -661,14 +663,24 @@ export function createRouteHandler({
           return fail(503, 'LOCAL_SERVICES_UNAVAILABLE', '无法读取本机监听端口，请刷新重试。');
         }
       }
-      if (pathname === '/skill-inventory') {
+      if (pathname === '/skill-inventory' || pathname === '/skill-inventory/commands') {
         if (method !== 'GET') return methodNotAllowed(method);
-        if (!skillInventory) return missing('CLI skill inventory', false);
         const sessionId = query.get('sessionId');
         if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)) {
           return fail(400, 'INVALID_BODY', '请选择一个会话。');
         }
-        const inventory = await skillInventory(sessionId, request.signal);
+        let inventory;
+        if (pathname === '/skill-inventory/commands') {
+          if (!commandInventory) return missing('CLI command inventory', false);
+          const harness = query.get('harness');
+          if (harness !== null && getAgent(harness)?.id !== harness) {
+            return fail(400, 'INVALID_BODY', '请选择可用的 CLI。');
+          }
+          inventory = await commandInventory(sessionId, harness, request.signal);
+        } else {
+          if (!skillInventory) return missing('CLI skill inventory', false);
+          inventory = await skillInventory(sessionId, request.signal);
+        }
         if (!inventory) return fail(404, 'NOT_FOUND', '找不到此会话的项目目录。');
         return result(200, { ok: true, ...inventory });
       }
@@ -2439,7 +2451,7 @@ export async function serveHttp(req, res, handler) {
     const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host ?? '');
     const forwarded = req.headers.forwarded !== undefined || req.headers['x-forwarded-for'] !== undefined
       || req.headers['x-forwarded-host'] !== undefined;
-    const remoteServiceRequest = (localSurface === '/local-services' || localSurface === '/resource-usage')
+    const remoteServiceRequest = ['/local-services', '/resource-usage', '/skill-inventory/commands'].includes(localSurface)
       && (forwarded || (origin !== undefined && origin !== `http://${host}` && origin !== `https://${host}`));
     if (!loopback || !localHost || origin === 'null' || origin?.startsWith('file:') || isCrossSite({ origin, host })
       || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']) || remoteServiceRequest) {
@@ -2488,7 +2500,9 @@ export async function serveHttp(req, res, handler) {
   }
 
   let answer;
-  const scanLifetime = ['/project-content-search', '/skill-inventory', '/local-services'].includes(localSurface) ? new AbortController() : null;
+  const scanLifetime = ['/project-content-search', '/skill-inventory', '/skill-inventory/commands', '/local-services'].includes(localSurface)
+    ? new AbortController()
+    : null;
   const abortScan = () => scanLifetime?.abort();
   if (scanLifetime) {
     res.once?.('close', abortScan);

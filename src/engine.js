@@ -70,7 +70,8 @@ import { ACP_LAUNCH, acpMode, deepseekSavedSession, removeAgentTemp } from './ac
 import { MAX_TIMEOUT_MS } from './constants.js';
 import { contextRecoveryHistory, HISTORY_MESSAGES } from './context-recovery.js';
 import { effortArgs, normalizeEffort, normalizeHarnessEffort, parseOutput, parseUsage, supports } from './adapters.js';
-import { getAgent } from './catalog.js';
+import { CATALOG, getAgent } from './catalog.js';
+import { mapLimit } from './detect.js';
 import { ENGINE_ADAPTERS } from './engine-events.js';
 import { cancelledPromise, startStdoutTurn } from './engine-driver.js';
 import { startClaudeTurn } from './claude-driver.js';
@@ -156,6 +157,18 @@ const MAX_USAGE_SESSIONS = 1_000;
 const MAX_USAGE_LINKS = 32;
 const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'github-copilot', 'antigravity', 'grok', 'hermes', 'commandcode']);
+const RECIPE_SLASH_HARNESSES = new Set([
+  'codex', 'pi', 'omp', 'muse', 'deepseek', 'kimi', 'opencode', 'kilo', 'claude', 'glm', 'mimo',
+  'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin',
+]);
+const CODEX_NATIVE_COMMANDS = [
+  { name: 'compact', description: '压缩 Codex 会话上下文' },
+  { name: 'review', description: '启动 Codex 代码审查' },
+  { name: 'goal', description: '查看或更新 Codex 目标' },
+];
+const INVENTORY_PRIVATE_NAME = /ghp_|github_pat_|sk-|xox[bp]-|secret|token|api[_-]key/i;
+const COMMAND_INVENTORY_CONCURRENCY = 3;
+const MAX_COMMAND_INVENTORY_ROWS = 1000;
 
 /** Bounds on what a tool card and a context transcript carry into the session log. */
 const MAX_TOOL_FIELD_CHARS = 32 * 1024;
@@ -840,6 +853,7 @@ export function createEngine({
   const active = new Map();
   const activeCodex = new Map();
   const recipeProbes = new Map();
+  const inventoryProbes = new Set();
   const slashCompletionCatalogs = new Map();
   const selectingConnections = new Set();
   const connectionModelSelection = new AsyncLocalStorage();
@@ -1877,7 +1891,9 @@ export function createEngine({
     // Move older threads off that cached briefing through the usual history recovery.
     const legacyClaudeBriefing = scopedClaude && binding?.adapter === harness && binding.cliSessionId
       && !Object.hasOwn(binding, 'claudeTurnBriefing');
-    const recovering = Boolean(binding && (binding.adapter !== harness
+    // A host fork needs the saved history until its first native turn succeeds.
+    const forkSession = !binding && sessionId ? hostSession(sessionId) : null;
+    const recovering = forkSession?.header?.isSeeded === true || Boolean(binding && (binding.adapter !== harness
       || (binding.connectionKey ?? null) !== connectionKey || (binding.connectionEpoch ?? null) !== connectionEpoch
       || legacyClaudeBriefing || restoreDeepseek));
     const known = retry ? retry.known : recovering ? null : binding;
@@ -1890,7 +1906,7 @@ export function createEngine({
     }
     const delivery = known ?? (legacyClaudeBriefing || restoreDeepseek ? binding : null);
     const restoreHistory = recovering && !retry?.resumeId;
-    const input = turnInput(options.messages, delivery, restoreHistory, restoreHistory ? hostSession(sessionId) : null);
+    const input = turnInput(options.messages, delivery, restoreHistory, restoreHistory ? forkSession ?? hostSession(sessionId) : null);
     if (input.fresh.length === 0 && !delivery) {
       yield* turn.finish({ kind: 'error', failure: failureOf('the request carries no user message to answer', 'AGENT_HUB_ENGINE_NO_INPUT') });
       return;
@@ -2700,12 +2716,98 @@ export function createEngine({
     const reserved = new Set(registry.list(agent).map(row => row.name.toLowerCase()));
     for (const skill of hostCatalog?.skills ?? []) reserved.add(skill.name.toLowerCase());
     const commands = harness === 'codex' ? [
-      { name: 'compact', description: '压缩 Codex 会话上下文' },
-      { name: 'review', description: '启动 Codex 代码审查' },
-      { name: 'goal', description: '查看或更新 Codex 目标' },
+      ...CODEX_NATIVE_COMMANDS,
       ...(catalog ?? []).map(row => ({ name: row.command.slice(1), description: row.description || row.name, skill: true })),
     ] : catalog ?? [];
     return { harness, commands: commands.filter(row => !reserved.has(row.name.toLowerCase())) };
+  }
+
+  function recipeSlashCommands(sessionId, harness, { cwd: authorizedCwd } = {}) {
+    const binding = bindings.get(sessionId);
+    const currentCwd = () => sessionCwd(sessionId) ?? authorizedCwd ?? null;
+    const cwd = currentCwd();
+    if (!RECIPE_SLASH_HARNESSES.has(harness) || !cwd) return null;
+    const assigned = connections?.find(sessionId, harness);
+    const epoch = connections?.contextEpoch?.(sessionId);
+    const key = assigned ? `${assigned.id}#${assigned.revision}` : null;
+    if (harness !== 'codex' && binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
+      && (binding.connectionEpoch ?? null) === (epoch ?? null) && Array.isArray(binding.slashCommands)) return binding.slashCommands;
+    const contextKey = slashCatalogKey(sessionId, harness, cwd);
+    const probeKey = JSON.stringify([sessionId, contextKey]);
+    if (recipeProbes.has(probeKey)) return recipeProbes.get(probeKey);
+    const options = { cwd, connection: connections?.launch(assigned) };
+    let pending;
+    if (harness === 'deepseek') pending = deepseekCommands(cwd, deepseekEnvironment(options.connection));
+    else if (harness === 'codex') pending = models.readCodexSkills?.(options);
+    else if (baseOf(harness) === 'claude') pending = models.readClaudeCommands?.(options, harness);
+    else if (harness === 'muse') pending = models.readMuseCommands?.(options);
+    else if (harness === 'pi' || harness === 'omp') pending = models.readPiCommands?.(harness, options);
+    else pending = models.readAcpCommands?.(harness, options);
+    if (!pending) return null;
+    const probe = Promise.resolve(pending).then(commands => {
+      if (cwd !== currentCwd() || contextKey !== slashCatalogKey(sessionId, harness, cwd)) return null;
+      return commands;
+    }).finally(() => recipeProbes.delete(probeKey));
+    recipeProbes.set(probeKey, probe);
+    return probe;
+  }
+
+  async function commandInventory(sessionId, { cwd, onlyHarness, signal }) {
+    checkConnectionSession(sessionId);
+    if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) return null;
+    if ((sessionCwd(sessionId) ?? cwd) !== cwd) return null;
+    const candidates = CATALOG.filter(row => !onlyHarness || row.id === onlyHarness);
+    if (candidates.some(row => !detector.get?.(row.aliasOf ?? row.id))) await detector.snapshot?.();
+    signal?.throwIfAborted();
+    const installed = candidates.filter(row => {
+      const assigned = connections?.find(sessionId, row.id);
+      return detector.get?.(row.aliasOf ?? row.id)?.installed === true || Boolean(assigned?.executable);
+    });
+    const catalogs = await mapLimit(installed, COMMAND_INVENTORY_CONCURRENCY, async ({ id, name }) => {
+      if (!RECIPE_SLASH_HARNESSES.has(id)) return { id, name, status: 'unsupported' };
+      while (inventoryProbes.size >= COMMAND_INVENTORY_CONCURRENCY) await Promise.race(inventoryProbes);
+      signal?.throwIfAborted();
+      const key = slashCatalogKey(sessionId, id, cwd);
+      const assigned = connections?.find(sessionId, id);
+      const probe = Promise.resolve().then(() => recipeSlashCommands(sessionId, id, { cwd })).catch(() => null);
+      inventoryProbes.add(probe);
+      try {
+        const commands = await probe;
+        return { id, name, key, commands, connection: assigned?.name };
+      } finally {
+        inventoryProbes.delete(probe);
+      }
+    });
+    signal?.throwIfAborted();
+    checkConnectionSession(sessionId);
+    if ((sessionCwd(sessionId) ?? cwd) !== cwd) return null;
+    const rows = new Map();
+    const harnesses = [];
+    const add = (id, command, state) => {
+      if (typeof command !== 'string' || !/^\/?[\p{L}\p{N}_.:?-]+$/u.test(command)
+        || Buffer.byteLength(command) > 161 || INVENTORY_PRIVATE_NAME.test(command)) return;
+      const name = '/' + command.replace(/^\//, '');
+      const states = rows.get(name) ?? {};
+      states[id] ??= state;
+      rows.set(name, states);
+    };
+    for (const { id, name, status, key, commands, connection } of catalogs) {
+      const stable = key === slashCatalogKey(sessionId, id, cwd);
+      const ready = Array.isArray(commands) && stable;
+      harnesses.push({ id, name, status: status ?? (ready ? 'ready' : 'pending'),
+        ...(stable && connection ? { connection } : {}),
+      });
+      if (id === 'codex') for (const command of CODEX_NATIVE_COMMANDS) add(id, command.name, 'native');
+      if (ready) for (const command of commands.slice(0, 512)) {
+        add(id, typeof command === 'string' ? command : command?.command, 'discovered');
+      }
+    }
+    return {
+      harnesses,
+      rows: [...rows].sort(([a], [b]) => a.localeCompare(b))
+        .slice(0, MAX_COMMAND_INVENTORY_ROWS).map(([name, states]) => ({ name, states })),
+      truncated: rows.size > MAX_COMMAND_INVENTORY_ROWS,
+    };
   }
 
   return {
@@ -2794,37 +2896,8 @@ export function createEngine({
     },
     slashCompletions,
     async codexCompletions(sessionId) { return (await slashCompletions(sessionId, 'codex')).commands; },
-    /** The binding of one DSH session (diagnostics; tests). */
-    recipeSlashCommands(sessionId, harness) {
-      const binding = bindings.get(sessionId);
-      const cwd = sessionCwd(sessionId);
-      const assigned = connections?.find(sessionId, harness);
-      const epoch = connections?.contextEpoch?.(sessionId);
-      const key = assigned ? `${assigned.id}#${assigned.revision}` : null;
-      if (harness !== 'codex' && binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
-        && (binding.connectionEpoch ?? null) === (epoch ?? null) && Array.isArray(binding.slashCommands)) return binding.slashCommands;
-      if (!['codex', 'pi', 'omp', 'muse', 'deepseek', 'kimi', 'opencode', 'kilo', 'claude', 'glm', 'mimo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin'].includes(harness)) return null;
-      const probeKey = JSON.stringify([sessionId, harness, cwd, key, epoch]);
-      if (recipeProbes.has(probeKey)) return recipeProbes.get(probeKey);
-      const options = { cwd, connection: connections?.launch(assigned) };
-      let pending;
-      if (harness === 'deepseek') {
-        pending = deepseekCommands(cwd, deepseekEnvironment(options.connection));
-      } else if (harness === 'codex') pending = models.readCodexSkills?.(options);
-      else if (baseOf(harness) === 'claude') pending = models.readClaudeCommands?.(options, harness);
-      else if (harness === 'muse') pending = models.readMuseCommands?.(options);
-      else if (harness === 'pi' || harness === 'omp') pending = models.readPiCommands?.(harness, options);
-      else pending = models.readAcpCommands?.(harness, options);
-      if (!pending) return null;
-      const probe = pending.then((commands) => {
-        const current = connections?.find(sessionId, harness);
-        if (cwd !== sessionCwd(sessionId) || current?.id !== assigned?.id || current?.revision !== assigned?.revision
-          || epoch !== connections?.contextEpoch?.(sessionId)) return null;
-        return commands;
-      }).finally(() => recipeProbes.delete(probeKey));
-      recipeProbes.set(probeKey, probe);
-      return probe;
-    },
+    recipeSlashCommands,
+    commandInventory,
     contextPressure(sessionId, agent) {
       const selection = selectedModel(agent);
       const saved = bindings.get(sessionId);

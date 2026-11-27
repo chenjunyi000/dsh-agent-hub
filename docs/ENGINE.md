@@ -634,6 +634,8 @@ Windows 安装版从 npm 包加载插件，在「提供方 → CLI 程序与环�
 
 **CLI 集成配置总览**。按 PandaCode `src-tauri/src/capabilities.rs::scan_harness_configs`，右侧文件栏原有技能总览可以切换到「集成配置」，查看 MCP 服务器、Claude Hook 事件和已启用插件。列表标注项目、默认用户配置及当前会话的命名连接来源。配置读取仅返回名称与脱敏位置。隔离 Windows 安装版用两个工作区和真实 Codex 验证，默认服务器均可见，两个项目的 `.mcp.json` 独立显示，独立 Codex 配置只出现在绑定的会话。两个会话均未因查询和浏览追加模型请求。证据见 `dsh-cli-config-inventory-desktop-4B5sxL/report.json`。[桌面截图](cli-configuration-inventory.png)
 
+**CLI 斜杠命令对照**。对照 `src-tauri/src/slash_commands.rs::catalog` 和 `src-tauri/src/recipes.rs`，技能总览使用现有流程预检的目录发现，进入「斜杠命令」后才加载。服务端按当前会话的项目和连接版本读取，最多并发三项，返回命令名称与可用状态。Windows 安装版在两个隔离工作区核对项目私有命令、命名连接私有技能、原生 `/review` 和目录状态。两个项目浏览期间均为零模型请求。桌面分别滚动两个方向，核对了固定命令列、固定表头及 SVG 状态标记。见 `dsh-cli-command-matrix-desktop-lXI8WU/report.json`。[桌面截图](cli-command-matrix.png)
+
 **资源用量快照**。对照 `src/resource-usage-settings.ts` 与 `src-tauri/src/lib.rs::get_metrics`，「设置 → 智能体 → 资源用量」按需采集 DSH 后端常驻内存、运行中的 DSH 会话、活动的插件工作智能体、看板终端和插件数据文件的占用总量。路由只返回合计和采集时间。Windows 安装版验证了刷新时间、真实看板终端打开和关闭时计数变化，以及隔离 Codex 回合运行和完成时的会话计数。查看资源面板及刷新均无模型请求。减少透明度设置会关闭模糊。见 `dsh-resource-usage-desktop-1Xj1Hi/report.json`。[桌面截图](resource-usage.png)
 
 **CLI 提示缓存对照**。对照 `src-tauri/src/capabilities.rs::{cache_alignment,instruction_delivery}` 和 `src/capabilities-panel.ts`，「提供方 → 用量活动 → 提示缓存」按 7、30、365 天汇总本机日志已报告的读取和写入量，并通过框架能力表显示固定指引方式。复用用量日历中已去重的逐请求记录。Windows 安装版以真实 Codex、本地 Responses 端点及隔离 Claude 日志样本核对，30 天分别读取 30,017 和 12,500 Token。两者明确报告写入 0，Pi 显示未报告。切换到近 7 天排除旧记录，按 Claude 筛选只显示该框架，两个操作均未增加模型请求。见 `dsh-usage-cache-desktop-I1nU7m/proof.json`。[桌面截图](usage-cache-alignment.png)

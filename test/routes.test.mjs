@@ -1606,6 +1606,36 @@ test('skill inventory reads only an authorized session from a loopback request',
   assert.deepEqual(calls, ['mine', 'theirs']);
 });
 
+test('command inventory uses a local session and an optional exact harness selector', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const inventory = { harnesses: [{ id: 'pi', name: 'Pi', status: 'ready' }], rows: [], truncated: false };
+  const handler = createRouteHandler({ store, detector, runner, async commandInventory(id, harness, signal) {
+    assert.ok(signal instanceof AbortSignal);
+    calls.push([id, harness]);
+    return id === 'mine' ? inventory : null;
+  } });
+  async function serve({ query = '?sessionId=mine&harness=pi&cwd=untrusted', method = 'GET', headers = {},
+    address = '127.0.0.1' } = {}) {
+    let status;
+    let body;
+    await serveHttp({ url: ROUTE_PREFIX + '/skill-inventory/commands' + query, method,
+      socket: { remoteAddress: address }, headers: { host: '127.0.0.1:3000', ...headers } },
+    { writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); } }, handler);
+    return { status, body };
+  }
+  assert.deepEqual(await serve(), { status: 200, body: { ok: true, ...inventory } });
+  assert.equal((await serve({ query: '?sessionId=mine' })).status, 200);
+  assert.equal((await serve({ query: '?sessionId=theirs' })).status, 404);
+  assert.equal((await serve({ query: '?sessionId=mine&harness=unknown' })).status, 400);
+  assert.equal((await serve({ query: '?sessionId=../shop' })).status, 400);
+  assert.equal((await serve({ headers: { origin: 'http://elsewhere.test' } })).status, 403);
+  assert.equal((await serve({ headers: { 'x-forwarded-for': '192.0.2.1' } })).status, 403);
+  assert.equal((await serve({ address: '192.0.2.1' })).status, 403);
+  assert.deepEqual(calls, [['mine', 'pi'], ['mine', null], ['theirs', null]]);
+});
+
 test('resource usage aggregates owned files and serves only a local read', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
