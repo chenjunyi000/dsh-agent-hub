@@ -261,6 +261,92 @@ test('GitHub issue task creation keeps custom settings and deduplicates concurre
   assert.equal(tasks.list().length, 1);
 });
 
+test('board PR action tasks preserve the source and deduplicate only the same action and project', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { createTasks } = await import('../src/tasks.js');
+  const project = path.join(dir, 'project');
+  const otherProject = path.join(dir, 'other');
+  const sourceTree = { repo: project, path: path.join(dir, 'source'), status: 'active' };
+  const actionTree = { repo: project, path: path.join(dir, 'action'), status: 'active' };
+  const foreignTree = { repo: otherProject, path: path.join(dir, 'foreign'), status: 'active' };
+  const worktrees = { get: id => new Map([['source', sourceTree], ['action', actionTree], ['foreign', foreignTree]]).get(id) };
+  const tasks = createTasks({ store, worktrees });
+  const anchor = tasks.create({ cwd: sourceTree.path, title: 'Original', description: 'Keep me', worktreeId: 'source' });
+  const pull = { number: 81, title: 'Original remote title', url: 'https://github.com/fixture-labs/project/pull/81', state: 'open', updatedAt: '' };
+  const source = tasks.linkGithubPull(anchor.id, pull);
+  const remote = { ...pull, title: 'Refreshed remote title' };
+  let gate = Promise.withResolvers();
+  let found = remote;
+  const reads = [];
+  const boardGithub = {
+    async readPullRequest(cwd, reference) {
+      reads.push([cwd, reference]);
+      await gate.promise;
+      return found;
+    },
+  };
+  const handle = createRouteHandler({ store, detector, runner, tasks, worktrees, boardGithub, workspaceRoots: () => [project, otherProject] });
+  const send = (patch = {}) => handle(request('POST', '/tasks/github/pull/task', {
+    sourceTaskId: source.id, expectedUrl: pull.url, action: 'review',
+    title: 'Review changes', description: 'A custom draft', agent: 'codex', model: 'gpt-fixture', effort: 'medium',
+    approval: 'plan', worktreeId: 'action', cwd: otherProject, ...patch,
+  }));
+  assert.equal((await send({ action: 'merge' })).status, 400);
+  assert.equal((await send({ sourceTaskId: 'missing' })).status, 404);
+  assert.equal((await send({ expectedUrl: 'https://github.com/fixture-labs/project/pull/82' })).status, 409);
+  assert.equal((await send({ worktreeId: 'foreign' })).status, 404);
+  assert.deepEqual(reads, []);
+
+  const first = send();
+  const duplicate = send({ title: 'Do not overwrite' });
+  gate.resolve();
+  const [created, reused] = await Promise.all([first, duplicate]);
+  assert.equal(created.status, 200);
+  assert.equal(created.body.existing, false);
+  assert.equal(reused.body.existing, true);
+  assert.deepEqual(reused.body.task, created.body.task);
+  assert.deepEqual(reads, [[sourceTree.path, pull.url], [sourceTree.path, pull.url]]);
+  const { task } = created.body;
+  assert.notEqual(task.id, source.id);
+  assert.equal(task.githubPullAction, 'review');
+  assert.deepEqual(task.githubPullRequest, remote);
+  assert.deepEqual([task.title, task.description, task.cwd, task.worktreeId, task.stage, task.workerId],
+    ['Review changes', 'A custom draft', project, 'action', 'pending', null]);
+  assert.deepEqual([task.agent, task.model, task.effort, task.approval], ['codex', 'gpt-fixture', 'medium', 'plan']);
+  assert.deepEqual(tasks.get(source.id), source);
+  assert.equal(createTasks({ store }).get(task.id).githubPullAction, 'review');
+
+  const different = await send({ action: 'feedback', worktreeId: null });
+  assert.equal(different.body.existing, false);
+  assert.equal(different.body.task.worktreeId, null);
+  assert.notEqual(different.body.task.id, task.id);
+  const twin = tasks.linkGithubPull(tasks.create({ cwd: otherProject, title: 'Other checkout' }).id, pull);
+  const acrossProjects = await send({ sourceTaskId: twin.id, worktreeId: null });
+  assert.equal(acrossProjects.body.existing, false);
+  assert.equal(acrossProjects.body.task.cwd, otherProject);
+
+  tasks.linkGithubPull(task.id, { ...pull, state: 'merged' });
+  assert.equal(tasks.get(task.id).githubPullAction, 'review', 'refreshing the same PR keeps its task action');
+  tasks.unlinkGithubPull(task.id, pull.url);
+  assert.equal(tasks.get(task.id).githubPullAction, undefined);
+
+  gate = Promise.withResolvers();
+  const staleDestination = send({ action: 'checks' });
+  actionTree.path = path.join(dir, 'replaced');
+  gate.resolve();
+  assert.equal((await staleDestination).status, 409);
+  gate = Promise.withResolvers();
+  const staleSource = send({ action: 'checks' });
+  tasks.unlinkGithubPull(source.id, pull.url);
+  gate.resolve();
+  assert.equal((await staleSource).status, 409);
+  tasks.linkGithubPull(source.id, pull);
+  found = { ...pull, number: 82, url: 'https://github.com/fixture-labs/project/pull/82' };
+  assert.equal((await send({ action: 'checks' })).status, 409);
+  assert.equal(tasks.list().length, 5);
+});
+
 test('board PR linking follows the bound worktree and rejects a checkout change during lookup', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

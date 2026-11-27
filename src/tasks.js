@@ -19,6 +19,7 @@ import { DEFAULT_AGENT, DEFAULT_MODEL, MAX_PROMPT_CHARS } from './constants.js';
 
 export const TASK_STAGES = ['pending', 'in_progress', 'review', 'completed'];
 export const TASK_APPROVALS = ['ask', 'auto', 'review', 'plan', 'full'];
+export const GITHUB_PULL_TASK_ACTIONS = Object.freeze(['thread', 'review', 'checks', 'feedback']);
 /** Reasoning-effort levels a task may request; `null` means the CLI default. */
 export const TASK_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -300,7 +301,8 @@ export function normalizeTask(input, now = Date.now()) {
     queueEditing: storedText(input.queueEditing, MAX_ID_CHARS),
     queuePriority: queuedPriority(input.queuePriority),
     ...(githubIssue ? { githubIssue, ...(input.githubIssueDraft === true ? { githubIssueDraft: true } : {}) } : {}),
-    ...(githubPullRequest ? { githubPullRequest } : {}),
+    ...(githubPullRequest ? { githubPullRequest, ...(GITHUB_PULL_TASK_ACTIONS.includes(input.githubPullAction)
+      ? { githubPullAction: input.githubPullAction } : {}) } : {}),
   };
 }
 
@@ -510,6 +512,23 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     return { task: clone(task), existing: false };
   }
 
+  function createGithubPullTask(cwd, pull, action, input) {
+    const project = taskProjectPathKey(cwd);
+    const source = githubLinkOf(pull, true);
+    if (!project || !source || !GITHUB_PULL_TASK_ACTIONS.includes(action)) throw fail('Pull Request 任务信息不可用。');
+    const fields = resolveFields({ ...input, cwd }, defaultsOf());
+    const list = readAll();
+    const pullUrl = source.url.toLowerCase();
+    const existing = list.find(task => taskProjectPathKey(task.cwd) === project && task.githubPullAction === action
+      && task.githubPullRequest?.url?.toLowerCase() === pullUrl);
+    if (existing) return { task: clone(existing), existing: true };
+    if (list.length >= MAX_TASKS) throw fail('看板已达到任务数量上限，请腾出空间后再添加。');
+    const task = { ...newPendingTask(fields, clock()), githubPullRequest: source, githubPullAction: action };
+    list.push(task);
+    writeAll(list);
+    return { task: clone(task), existing: false };
+  }
+
   function linkGithubPull(id, value) {
     const source = githubLinkOf(value, true);
     if (!source) throw fail('Pull Request 信息不可用。');
@@ -517,6 +536,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     const index = indexOf(list, id);
     if (index < 0) return null;
     const task = { ...list[index], githubPullRequest: source, updatedAt: clock() };
+    if (list[index].githubPullRequest?.url?.toLowerCase() !== source.url.toLowerCase()) delete task.githubPullAction;
     list[index] = task;
     writeAll(list);
     pullLookups.delete(id);
@@ -531,6 +551,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     if (!current.githubPullRequest || current.githubPullRequest.url !== expectedUrl) return null;
     const task = { ...current, updatedAt: clock() };
     delete task.githubPullRequest;
+    delete task.githubPullAction;
     list[index] = task;
     writeAll(list);
     pullLookups.delete(id);
@@ -1227,7 +1248,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     return clone(next);
   }
 
-  return { create, importGithubIssues, createGithubIssueTask, linkGithubPull, unlinkGithubPull, updateGithubLinkStates, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
+  return { create, importGithubIssues, createGithubIssueTask, createGithubPullTask, linkGithubPull, unlinkGithubPull, updateGithubLinkStates, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
     updateQueuedReply, reorderQueue, steerReply, sendQueuedReply, sendQueuedNow, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

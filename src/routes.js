@@ -13,7 +13,7 @@ import { MAX_PROMPT_CHARS, PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
 import { providerRows } from './providers.js';
 import { modelHealthClear } from './model-health.js';
 import { searchTaskFiles } from './task-file-search.js';
-import { canRefreshGithubIssue, taskProjectPathKey } from './tasks.js';
+import { canRefreshGithubIssue, GITHUB_PULL_TASK_ACTIONS, taskProjectPathKey } from './tasks.js';
 import { ROUTING_MODES, availablePool, modelRoutingTierModels, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
 
 export { ROUTE_PREFIX };
@@ -62,6 +62,10 @@ function agentsWith(snapshot) {
 /** Fields a task write may carry; everything else on a task is internal. */
 const TASK_FIELDS = ['title', 'description', 'agent', 'model', 'providerId', 'approval', 'cwd', 'files', 'worktreeId', 'effort'];
 
+function validTaskWorktreeId(value) {
+  return value == null || (typeof value === 'string' && value.length <= 200 && value === value.trim() && !value.includes('\0'));
+}
+
 /** Copy only the named fields that the caller actually sent. */
 function pickFields(source, keys) {
   const picked = {};
@@ -86,13 +90,26 @@ export function createBoardGithubScope(workspaceRoots, worktrees) {
     const key = taskProjectPathKey(value);
     return key ? attempt(workspaceRoots, []).find(root => taskProjectPathKey(root) === key) : null;
   };
-  const githubTaskCheckout = task => {
+  const githubTaskLocation = task => {
     if (!task) return null;
-    if (!task.worktreeId) return registeredProject(task.cwd);
+    if (!task.worktreeId) {
+      const project = registeredProject(task.cwd);
+      return project ? { project, checkout: project } : null;
+    }
     const tree = worktrees?.get?.(task.worktreeId);
-    return tree?.status === 'active' && registeredProject(tree.repo) && taskProjectPathKey(tree.path) ? tree.path : null;
+    const project = tree?.status === 'active' ? registeredProject(tree.repo) : null;
+    return project && taskProjectPathKey(tree.path) ? { project, checkout: tree.path } : null;
   };
-  return { registeredProject, githubTaskCheckout };
+  const githubTaskCheckout = task => githubTaskLocation(task)?.checkout ?? null;
+  const projectCheckoutKey = (project, worktreeId) => {
+    const root = registeredProject(project);
+    if (!root) return '';
+    const projectKey = taskProjectPathKey(root);
+    if (!worktreeId) return projectKey;
+    const tree = worktrees?.get?.(worktreeId);
+    return tree?.status === 'active' && taskProjectPathKey(tree.repo) === projectKey ? taskProjectPathKey(tree.path) : '';
+  };
+  return { registeredProject, githubTaskCheckout, githubTaskLocation, projectCheckoutKey };
 }
 
 /** The empty usage snapshot: what /overview shows when usage is unavailable. */
@@ -162,7 +179,7 @@ export function createRouteHandler({
   const missing = (label, plural = true) => fail(500, 'INTERNAL', `${label} ${plural ? 'are' : 'is'} unavailable`);
   const methodNotAllowed = (method) => fail(405, 'METHOD_NOT_ALLOWED', `${method} is not supported`);
   const idIn = (body) => (typeof body.id === 'string' && body.id.trim().length > 0 ? body.id.trim() : '');
-  const { registeredProject, githubTaskCheckout } = createBoardGithubScope(workspaceRoots, worktrees);
+  const { registeredProject, githubTaskCheckout, githubTaskLocation, projectCheckoutKey } = createBoardGithubScope(workspaceRoots, worktrees);
   const githubLinkRefresh = new Map();
   const githubMergingPulls = new Set();
   const linkKey = (kind, url) => `${kind}:${url.toLowerCase()}`;
@@ -1432,6 +1449,39 @@ export function createRouteHandler({
         } finally { githubPullWrites.delete(id); }
       }
 
+      if (pathname === '/tasks/github/pull/task') {
+        if (!boardGithub || !tasks) return missing('GitHub pull request task creation', false);
+        if (method !== 'POST') return methodNotAllowed(method);
+        const id = idIn({ id: body.sourceTaskId });
+        const { expectedUrl, action, worktreeId } = body;
+        if (!id || !GITHUB_PULL_TASK_ACTIONS.includes(action) || typeof expectedUrl !== 'string' || !expectedUrl
+          || expectedUrl.length > 1024 || !validTaskWorktreeId(worktreeId)) {
+          return fail(400, 'INVALID_BODY', '请选择有效的 Pull Request、任务操作和工作树。');
+        }
+        const source = tasks.get(id);
+        const location = githubTaskLocation(source);
+        if (!location) return fail(404, 'NOT_FOUND', '任务的项目目录或工作树不可用。');
+        if (source.githubPullRequest?.url !== expectedUrl || githubPullWrites.has(id)) {
+          return fail(409, 'CONFLICT', 'Pull Request 关联已变更或正在更新，请重新打开详情。');
+        }
+        const { project, checkout } = location;
+        const target = projectCheckoutKey(project, worktreeId);
+        if (!target) return fail(404, 'NOT_FOUND', '所选工作树不可用。');
+        const pull = await boardGithub.readPullRequest(checkout, expectedUrl);
+        const current = tasks.get(id);
+        const currentLocation = githubTaskLocation(current);
+        if (current?.githubPullRequest?.url !== expectedUrl || current.worktreeId !== source.worktreeId || githubPullWrites.has(id)
+          || taskProjectPathKey(currentLocation?.project) !== taskProjectPathKey(project)
+          || taskProjectPathKey(currentLocation?.checkout) !== taskProjectPathKey(checkout)
+          || projectCheckoutKey(project, worktreeId) !== target) {
+          return fail(409, 'CONFLICT', '项目、工作树或 Pull Request 关联已变更，请重新打开详情。');
+        }
+        if (pull?.number !== source.githubPullRequest.number || pull.url?.toLowerCase() !== expectedUrl.toLowerCase()) {
+          return fail(409, 'CONFLICT', '无法确认当前 Pull Request，请重新打开详情。');
+        }
+        return result(200, { ok: true, ...tasks.createGithubPullTask(project, pull, action, pickFields(body, TASK_FIELDS)) });
+      }
+
       if (pathname === '/tasks/github/issue/task') {
         if (!boardGithub || !tasks) return missing('GitHub issue task creation', false);
         if (method !== 'POST') return methodNotAllowed(method);
@@ -1440,21 +1490,13 @@ export function createRouteHandler({
         const { number, repoUrl } = body;
         const worktreeId = body.worktreeId;
         if (!Number.isSafeInteger(number) || number <= 0 || typeof repoUrl !== 'string' || !repoUrl || repoUrl.length > 1024
-          || (worktreeId != null && (typeof worktreeId !== 'string' || worktreeId.length > 200
-            || worktreeId !== worktreeId.trim() || worktreeId.includes('\0')))) {
+          || !validTaskWorktreeId(worktreeId)) {
           return fail(400, 'INVALID_BODY', '请选择有效的仓库、问题和工作树。');
         }
-        const projectKey = taskProjectPathKey(cwd);
-        const checkoutKey = () => {
-          if (!registeredProject(cwd)) return '';
-          if (!worktreeId) return projectKey;
-          const tree = worktrees?.get?.(worktreeId);
-          return tree?.status === 'active' && taskProjectPathKey(tree.repo) === projectKey ? taskProjectPathKey(tree.path) : '';
-        };
-        const checkout = checkoutKey();
+        const checkout = projectCheckoutKey(cwd, worktreeId);
         if (!checkout) return fail(404, 'NOT_FOUND', '工作树不可用。');
         const [issue] = await boardGithub.read(cwd, [number], { repoUrl });
-        if (checkoutKey() !== checkout) return fail(409, 'CONFLICT', '项目或工作树已变更，请重新打开任务草稿。');
+        if (projectCheckoutKey(cwd, worktreeId) !== checkout) return fail(409, 'CONFLICT', '项目或工作树已变更，请重新打开任务草稿。');
         if (issue?.number !== number) return fail(400, 'INVALID_BODY', 'GitHub 问题信息不可用。');
         return result(200, { ok: true, ...tasks.createGithubIssueTask(cwd, issue, pickFields(body, TASK_FIELDS)) });
       }

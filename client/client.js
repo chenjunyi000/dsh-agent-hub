@@ -994,6 +994,8 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-pull-detail{width:min(860px,100%);gap:12px;border-radius:18px;box-shadow:inset 0 1px 0 var(--ah-line-2),var(--ah-shadow-pop);backdrop-filter:blur(24px) saturate(1.22)}
 @media(prefers-reduced-transparency:reduce){.ah-board-pull-detail{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-board-pull-toolbar,.ah-board-pull-meta,.ah-board-pull-tabs{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.ah-board-pull-task-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.ah-board-pull-task-actions .ah-btn{min-height:28px}
 .ah-board-pull-merge{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
 .ah-board-pull-merge select{min-height:32px}
 .ah-board-pull-merge p{margin:0}
@@ -7026,6 +7028,28 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       commented: '审查评论', dismissed: '已撤销的审查', pending: '待提交的审查' };
     const boardPullMergeMethods = { squash: '压缩并合并', merge: '创建合并提交', rebase: '变基并合并' };
 
+    function boardPullTaskDraft(action, pull) {
+      const reference = 'PR #' + pull.number;
+      const context = reference + '：' + pull.title + '\n' + pull.url
+        + (pull.head && pull.base ? '\n分支：' + JSON.stringify(pull.head) + ' → ' + JSON.stringify(pull.base) : '');
+      const view = 'gh pr view ' + pull.number;
+      const titles = { thread: '讨论', review: '审查', checks: '修复失败检查', feedback: '处理审查意见' };
+      const instructions = {
+        thread: '围绕这个 PR 讨论变更、测试及待确认事项。',
+        review: '读取完整差异（gh pr diff ' + pull.number + '），核对与目标分支的差异并运行相关测试。'
+          + '按文件和行号报告缺陷、行为回归和缺少的测试，给出修复建议。',
+        checks: '用 gh pr checks ' + pull.number + ' 查看失败检查，在对应分支的工作树中复现、修复并运行测试。'
+          + '保留工作区已有改动，总结失败原因和已验证的修复。',
+        feedback: '用 ' + view + ' --comments 和 PR 的审查记录查找意见，在对应分支的工作树中处理并运行测试。'
+          + '按评论逐项总结如何处理，标出仍需确认的意见。',
+      };
+      return {
+        title: clip(titles[action] + ' ' + reference + ' ' + pull.title, 120),
+        description: context + '\n\n' + instructions[action]
+          + (action === 'thread' ? '' : '推送、评论与合并需要另外确认。'),
+      };
+    }
+
     function boardPullFilePatches(patch) {
       const paths = new Map();
       const decodePath = value => {
@@ -7137,7 +7161,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : h('p', { className: 'ah-board-pull-meta' }, '没有可显示的文本补丁。'));
     }
 
-    function BoardGithubPullDetail({ task, onClose, onMerged, onUnlinked, busyRef }) {
+    function BoardGithubPullDetail({ task, onClose, onMerged, onUnlinked, onTask, suspended, busyRef }) {
       const source = task.githubPullRequest;
       const query = new URLSearchParams({ taskId: task.id, expectedUrl: source.url }).toString();
       const [revision, setRevision] = useState(0);
@@ -7154,6 +7178,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const tabRefs = useRef({});
       const mergeStart = useRef(null);
       const mergeCancel = useRef(null);
+      const taskTrigger = useRef(null);
+      useEffect(() => {
+        if (!suspended) taskTrigger.current?.focus({ preventScroll: true });
+      }, [suspended]);
       useEffect(() => {
         const controller = new AbortController();
         void api('/tasks/github/pull/details?' + query, { signal: controller.signal }).then(answer => {
@@ -7259,7 +7287,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             } }, icons.changes, h('span', null, entry.path),
             h('span', { className: 'ah-board-pull-amount ah-board-pull-count' }, '+' + entry.additions + ' −' + entry.deletions)),
           file === entry.path ? h('div', { className: 'ah-board-pull-section' }, h(BoardPullPatch, { file, diff, onRetry: loadDiff })) : null))));
-      return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => { if (event.target === event.currentTarget) onClose(); } },
+      const pullActive = ['open', 'draft'].includes(detail?.state);
+      const taskActions = [
+        ['thread', '打开为任务', icons.sideChat], ['review', '审查 PR', icons.changes],
+        ...(pullActive ? [['checks', '修复失败检查', icons.check], ['feedback', '处理审查意见', icons.editPrompt]] : []),
+      ];
+      return h('div', { className: 'ah-board-dialog-wrap', style: suspended ? { display: 'none' } : undefined,
+        onMouseDown: event => { if (event.target === event.currentTarget) onClose(); } },
         h('div', { className: 'ah-board-dialog ah-board-pull-detail', role: 'dialog', 'aria-modal': true, 'aria-label': 'Pull Request 详情' },
           h('div', { className: 'ah-board-dialog-head' }, h('h2', null, detail?.title || source.title || 'Pull Request #' + source.number),
             h('div', { className: 'ah-board-pull-toolbar' },
@@ -7282,6 +7316,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           errorBox(write.error),
           !read ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取 Pull Request…') : errorBox(read.error),
           detail ? h(React.Fragment, null,
+            onTask && !staleBinding ? h('div', { className: 'ah-board-pull-task-actions', role: 'group', 'aria-label': 'PR 任务操作' },
+              taskActions.map(([action, label, mark]) => h('button', { key: action, type: 'button', className: 'ah-btn',
+                disabled: Boolean(write.busy), onClick: event => {
+                  taskTrigger.current = event.currentTarget;
+                  onTask(action, detail);
+                } }, mark, label))) : null,
             h('div', { className: 'ah-board-pull-tabs', role: 'tablist', 'aria-label': 'PR 详情视图' }, boardPullTabs.map(([id, label], index) =>
               h('button', { key: id, id: 'ah-pr-tab-' + id, className: 'ah-btn', type: 'button', role: 'tab',
                 'aria-controls': 'ah-pr-panel', 'aria-selected': tab === id, tabIndex: tab === id ? 0 : -1,
@@ -7817,6 +7857,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [pullTask, setPullTask] = useState(null);
       const [createPullTask, setCreatePullTask] = useState(null);
       const [viewPullTask, setViewPullTask] = useState(null);
+      const viewPullProject = viewPullTask ? projectsByPath.get(projectKey(taskProject(viewPullTask))) : null;
+      const canOpenPullTask = viewPullProject && hostProjects.some(item => projectKey(item.path) === viewPullProject.key);
       const githubTrigger = useRef(null);
       const actionsTrigger = useRef(null);
       const pullTrigger = useRef(null);
@@ -7896,7 +7938,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setError('');
         setGithubDraft({ project, previous: draft, ...options });
         setDraft({ ...fields, agent: data?.defaults?.agent ?? '', providerId: data?.defaults?.providerId ?? null,
-          model: data?.defaults?.model ?? 'default', effort: data?.defaults?.effort ?? null, approval: 'ask', worktreeId: '' });
+          model: data?.defaults?.model ?? 'default', effort: data?.defaults?.effort ?? null, approval: 'ask', worktreeId: options.worktreeId ?? '' });
       };
       const openGithubIssueDraft = ({ repo, issue, start }) => {
         const reference = '#' + issue.number;
@@ -7907,6 +7949,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           title: clip((start ? '解决 ' : '讨论 ') + reference + ' ' + issue.title, 120),
           description: context + instruction,
         }, { start, issue: { number: issue.number, repoUrl: repo.url } });
+      };
+      const openGithubPullDraft = (action, detail) => {
+        openGithubDraft(viewPullProject, boardPullTaskDraft(action, detail), {
+          start: action !== 'thread',
+          worktreeId: viewPullTask.worktreeId,
+          pull: { sourceTaskId: viewPullTask.id, expectedUrl: viewPullTask.githubPullRequest.url, action },
+        });
       };
       const closeGithubDraft = () => {
         if (submittingGithubDraft.current) return;
@@ -7955,10 +8004,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if (event.key !== 'Escape' || event.defaultPrevented) return;
           // An open model picker consumes Escape on its own.
           if ((dialogOpen || githubDraft) && dialogPickerOpen) return;
-          if (viewPullTask) closeViewPull();
+          if (githubDraft) closeGithubDraft();
+          else if (viewPullTask) closeViewPull();
           else if (createPullTask) { if (!githubBusy.current) closeCreatePull(); }
           else if (pullTask) { if (!githubBusy.current) closePull(); }
-          else if (githubDraft) closeGithubDraft();
           else if (githubProject) { if (!githubBusy.current) closeGithub(); }
           else if (actionsProject) closeGithubActions();
           else if (edit) { if (!busy) closeEdit(); }
@@ -8090,7 +8139,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         // mismatch is sent as null so a stale id can never leak into a task.
         body.providerId = providerIdForSend(buildModelCatalog(data), draft.agent || data?.defaults?.agent, draft.providerId);
         if (draftTree) body.worktreeId = draftTree.id;
-        if (!githubDraft?.issue && draftCwd && (!body.worktreeId || draftProject)) body.cwd = draftCwd;
+        if (!githubDraft?.issue && !githubDraft?.pull && draftCwd && (!body.worktreeId || draftProject)) body.cwd = draftCwd;
         if (githubDraft) submittingGithubDraft.current = true;
         try {
           await act('create', async () => {
@@ -8102,19 +8151,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               ? await api('/tasks/github/issue/task', { method: 'POST', body: {
                 ...body, projectPath: draftCwd, ...githubDraft.issue,
               } })
-              : await api('/tasks', { method: 'POST', body });
+              : githubDraft?.pull ? await api('/tasks/github/pull/task', { method: 'POST', body: { ...body, ...githubDraft.pull } })
+                : await api('/tasks', { method: 'POST', body });
             setDialogPickerOpen(false);
             if (githubDraft) {
               setDraft(githubDraft.previous);
               setGithubDraft(null);
               setActionsProject(null);
               setGithubProject(null);
+              setViewPullTask(null);
             } else {
               setDraft({ title: '', description: '', agent: '', providerId: null, model: '', effort: null, approval: 'ask', worktreeId: '' });
               setDialogOpen(false);
             }
             if (answer?.task?.id) selectTask(answer.task.id);
-            if (answer.existing && answer.task?.id) setNotice({ taskId: answer.task.id, title: '此问题已有任务', detail: '已打开关联任务。' });
+            if (answer.existing && answer.task?.id) setNotice({ taskId: answer.task.id,
+              title: githubDraft?.issue ? '此问题已有任务' : '此 PR 已有同类任务', detail: '已打开关联任务。' });
             if (githubDraft?.start && answer?.task?.id && !answer.existing) await start(answer.task);
             else await reload();
           });
@@ -8304,7 +8356,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       viewPullTask ? h(BoardGithubPullDetail, {
         key: viewPullTask.id + ':' + viewPullTask.githubPullRequest.url, task: viewPullTask, onClose: closeViewPull,
         onMerged: updateViewedPull, onUnlinked: unlinkViewedPull, busyRef: githubBusy,
-      }) : createPullTask ? h(BoardGithubCreatePullDialog, {
+        onTask: canOpenPullTask ? openGithubPullDraft : null, suspended: Boolean(githubDraft),
+      }) : null,
+      createPullTask ? h(BoardGithubCreatePullDialog, {
         key: createPullTask.id, task: createPullTask, onClose: closeCreatePull, busyRef: githubBusy,
         onCreated: openLinkedPull,
       }) : pullTask ? h(BoardGithubPullDialog, {
