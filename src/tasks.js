@@ -4,8 +4,8 @@
  * A task is a unit of work for a CLI worker, tracked through PandaCode's stages
  * (`pending` → `in_progress` → `review` → `completed`). The board lives in the
  * injected store's `tasks` section, so nothing is written to the workspace and
- * no timer, process or network call is created here: the worker layer owns the
- * actual turns and this module only records their outcome.
+ * no timer or process is created here. The worker layer owns turns, and the
+ * optional GitHub adapter checks links after successful turns are persisted.
  *
  * Stops and failures stay `in_progress` with an `error`, so a task can be
  * restarted instead of being archived.
@@ -241,8 +241,8 @@ function githubLinkOf(value, pull = false) {
   } catch { return null; }
 }
 
-function issueProjectKey(value) {
-  if (typeof value !== 'string' || !path.isAbsolute(value)) return '';
+export function taskProjectPathKey(value) {
+  if (typeof value !== 'string' || value.includes('\0') || !path.isAbsolute(value)) return '';
   const resolved = path.resolve(value);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
@@ -332,13 +332,14 @@ function promptOf(task) {
  * `setSection('tasks', value)`; both section methods are optional-tolerant on
  * read so a fresh state file works without migration.
  *
- * The optional `worktrees` manager (additive) only affects `start()`: a task
+ * The optional `worktrees` manager affects `start()`: a task
  * with a `worktreeId` runs in that checkout and refuses a missing/removed one.
  */
-export function createTasks({ store, workers, worktrees, now = () => Date.now() } = {}) {
+export function createTasks({ store, workers, worktrees, github, now = () => Date.now() } = {}) {
   if (!store || typeof store !== 'object') throw new Error('createTasks requires a store');
   const inflight = new Set();
   const priorityStops = new Map();
+  const pullLookups = new Map();
 
   // Retained replies from an earlier host process require an explicit resume.
   // A reply claimed before a crash might already be in the worker transcript.
@@ -450,10 +451,10 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
   }
 
   function importGithubIssues(cwd, issues, { refresh = false } = {}) {
-    const project = issueProjectKey(cwd);
+    const project = taskProjectPathKey(cwd);
     if (!project || !Array.isArray(issues) || issues.length === 0 || issues.length > 50) throw fail('请选择要导入的 GitHub 问题。');
     const list = readAll();
-    const linked = new Map(list.filter(task => typeof task.githubIssue?.url === 'string' && issueProjectKey(task.cwd) === project)
+    const linked = new Map(list.filter(task => typeof task.githubIssue?.url === 'string' && taskProjectPathKey(task.cwd) === project)
       .map(task => [task.githubIssue.url.toLowerCase(), task]));
     const defaults = defaultsOf();
     const at = clock();
@@ -497,6 +498,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     const task = { ...list[index], githubPullRequest: source, updatedAt: clock() };
     list[index] = task;
     writeAll(list);
+    pullLookups.delete(id);
     return clone(task);
   }
 
@@ -510,6 +512,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     delete task.githubPullRequest;
     list[index] = task;
     writeAll(list);
+    pullLookups.delete(id);
     return clone(task);
   }
 
@@ -807,6 +810,33 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     return true;
   }
 
+  function detectTurnPull(task, run, info) {
+    const previous = task.githubPullRequest;
+    const workerCwd = taskProjectPathKey(info.cwd);
+    if (!github?.detect || !workerCwd || info.status !== 'idle' || !info.output?.includes('/pull/')
+      || ['open', 'draft'].includes(previous?.state)) return;
+    const token = {};
+    pullLookups.set(task.id, token);
+    const checkoutOfCurrent = () => {
+      if (pullLookups.get(task.id) !== token) return null;
+      const current = get(task.id);
+      if (!current || current.workerId !== run.workerId || current.worktreeId !== task.worktreeId
+        || current.githubPullRequest?.url !== previous?.url || current.githubPullRequest?.state !== previous?.state) return null;
+      const checkout = github.checkout(current);
+      return taskProjectPathKey(checkout) === workerCwd ? checkout : null;
+    };
+    void Promise.resolve().then(async () => {
+      const checkout = checkoutOfCurrent();
+      if (!checkout) return;
+      const pull = await github.detect(checkout, { messages: [info.output], startedAt: run.startedAt });
+      if (pull && pull.url !== previous?.url && checkoutOfCurrent()) linkGithubPull(task.id, pull);
+    }).catch(() => {
+      // The agent turn has already settled. GitHub availability can't change its result.
+    }).finally(() => {
+      if (pullLookups.get(task.id) === token) pullLookups.delete(task.id);
+    });
+  }
+
   /**
    * Apply a worker outcome. `settled: false` only records the worker identity
    * (a `wait: false` start); a settled turn moves the task to review, or leaves
@@ -869,6 +899,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
     next.runs = runs;
     list[index] = next;
     writeAll(list);
+    if (status === 'done') detectTurnPull(next, runs[runIndex], info);
     return clone(next);
   }
 
@@ -1001,6 +1032,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       workerId: typeof result?.id === 'string' && result.id.length > 0 ? result.id : null,
       sessionId: typeof result?.sessionId === 'string' && result.sessionId.length > 0 ? result.sessionId : null,
       output: typeof result?.lastOutput === 'string' ? result.lastOutput : '',
+      cwd: result?.cwd,
       error: result?.error ?? null,
       at: clock(),
     });
@@ -1111,6 +1143,7 @@ export function createTasks({ store, workers, worktrees, now = () => Date.now() 
       workerId: worker.id,
       sessionId: worker.sessionId ?? null,
       output: worker.lastOutput ?? '',
+      cwd: worker.cwd,
       error: worker.error ?? null,
       at: clock(),
     }) ?? unchanged;

@@ -51,7 +51,7 @@ import { createPrompt } from './prompt.js';
 import { detectionOf, repoLanguages, routeTask, routingByDefault, routingPool } from './router.js';
 import { resolveCard } from './keyword-router.js';
 import { recordFailure, recordSuccess, sameModelAlternatives } from './model-health.js';
-import { createRouteHandler, serveHttp } from './routes.js';
+import { createBoardGithubScope, createRouteHandler, serveHttp } from './routes.js';
 import { createHarnessSettings } from './harness-settings.js';
 import { TELEMETRY_OPT_OUT_ENV, telemetryArguments } from './harness-privacy.js';
 import { createRtk } from './rtk.js';
@@ -80,6 +80,7 @@ function warn(ctx, message) {
 }
 
 export function apply(ctx, _config = {}, overrides = {}) {
+  let disposed = false;
   const stateFile = typeof process.env.DSH_AGENT_HUB_STATE === 'string' && process.env.DSH_AGENT_HUB_STATE.trim().length > 0
     ? process.env.DSH_AGENT_HUB_STATE.trim()
     : defaultStateFile();
@@ -249,7 +250,14 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const toolWorkers = withWorkerMcp(workers);
 
   const worktrees = overrides.worktrees ?? createWorktrees({ store });
-  const tasks = overrides.tasks ?? createTasks({ store, workers: toolWorkers, worktrees });
+  const boardGithub = overrides.boardGithub ?? createBoardGithub();
+  const workspaceRoots = () => ctx.get('workspaceRegistry')?.list?.()?.map(workspace => workspace.path) ?? [];
+  const githubPullWrites = new Set();
+  const { githubTaskCheckout } = createBoardGithubScope(workspaceRoots, worktrees);
+  const tasks = overrides.tasks ?? createTasks({ store, workers: toolWorkers, worktrees, github: {
+    checkout: task => disposed || githubPullWrites.has(task.id) ? null : githubTaskCheckout(task),
+    detect: (cwd, turn) => boardGithub.detectPullRequest?.(cwd, turn),
+  } });
   const approvals = overrides.approvals ?? createApprovals({ store });
   const models = overrides.models ?? createModelDiscovery({
     store, detector, secrets, environmentFor: harnessEnvironment, argumentsFor,
@@ -596,8 +604,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       architectDrafts,
       tasks,
       worktrees,
-      workspaceRoots: () => ctx.get('workspaceRegistry')?.list?.()?.map(workspace => workspace.path) ?? [],
-      boardGithub: overrides.boardGithub ?? createBoardGithub(),
+      workspaceRoots, boardGithub, githubPullWrites,
       approvals,
       models,
       coordination,
@@ -718,7 +725,6 @@ export function apply(ctx, _config = {}, overrides = {}) {
     }
   });
 
-  let disposed = false;
   let drainingTaskReplies = false;
   const taskReplyTimer = typeof tasks.drainQueuedReplies === 'function' ? setInterval(async () => {
     if (disposed || drainingTaskReplies) return;

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { TASK_STAGES, TASK_APPROVALS, normalizeTask, createTasks } from '../src/tasks.js';
 
 const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
@@ -53,7 +54,7 @@ function makeWorkers() {
       if (state.throwStart) throw new Error(state.throwStart);
       if (state.gate) await state.gate;
       counter += 1;
-      const record = outcome(input, { id: `worker-${counter}`, status: 'running', lastOutput: '', error: null, sessionId: null });
+      const record = outcome(input, { id: `worker-${counter}`, cwd: input.cwd, status: 'running', lastOutput: '', error: null, sessionId: null });
       state.records.set(record.id, record);
       return { ...record };
     },
@@ -99,7 +100,7 @@ function fixture(options = {}) {
       return current;
     },
   };
-  const tasks = createTasks({ store, workers, now: clock.now });
+  const tasks = createTasks({ store, workers, worktrees: options.worktrees, github: options.github, now: clock.now });
   return { store, workers, calls, state, clock, tasks };
 }
 
@@ -279,6 +280,79 @@ test('start with wait=true moves a fresh task to review and records the run', as
   assert.equal(started.runs[0].endedAt, START);
   assert.equal(started.runs[0].error, null);
   assert.equal(tasks.get(task.id).stage, 'review');
+});
+
+test('successful board turns detect PRs from assistant output once and keep task review independent of GitHub', async () => {
+  const repo = path.resolve('project-fixture');
+  const tree = path.resolve('worktree-fixture');
+  const pull = { number: 71, title: 'Changes', state: 'open', url: 'https://github.com/local/board/pull/71', updatedAt: '' };
+  const output = 'Opened ' + pull.url;
+  const pending = Promise.withResolvers();
+  const checks = [];
+  const { tasks, state, clock } = fixture({
+    worktrees: { get: id => id === 'tree' ? { path: tree, repo, status: 'active' } : null },
+    github: {
+      checkout: task => task.worktreeId === 'tree' ? tree : task.cwd,
+      detect(cwd, turn) { checks.push({ cwd, turn }); return pending.promise; },
+    },
+  });
+  const task = tasks.create({ title: 'Board', cwd: repo, worktreeId: 'tree',
+    description: 'Prompt only https://github.com/local/board/pull/99' });
+  assert.equal((await tasks.start(task.id, { wait: false })).stage, 'in_progress');
+  const record = state.records.get('worker-1');
+  clock.advance(2000);
+  Object.assign(record, { status: 'idle', lastOutput: output });
+  assert.equal(tasks.sync(task.id).stage, 'review');
+  tasks.sync(task.id);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(checks, [{ cwd: tree, turn: { messages: [output], startedAt: START } }]);
+  assert.equal(tasks.get(task.id).githubPullRequest, undefined);
+  pending.resolve(pull);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(tasks.get(task.id).githubPullRequest, pull);
+  state.output = 'Another ' + pull.url;
+  await tasks.followup(task.id, 'Keep working');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(checks.length, 1, 'a linked open PR is preserved');
+});
+
+test('automatic PR association is discarded after manual re-link, checkout changes or failed turns', async () => {
+  const repo = path.resolve('project-fixture');
+  const other = path.resolve('other-fixture');
+  const pull = { number: 71, title: 'Changes', state: 'open', url: 'https://github.com/local/board/pull/71', updatedAt: '' };
+  const manual = { ...pull, number: 42, url: 'https://github.com/local/board/pull/42' };
+  let lookup = Promise.withResolvers();
+  let calls = 0;
+  const { tasks, state } = fixture({ github: {
+    checkout: task => task.cwd,
+    detect: () => { calls += 1; return lookup.promise; },
+  } });
+  const task = tasks.create({ title: 'Board', description: 'Run the work', cwd: repo });
+  state.output = pull.url;
+  assert.equal((await tasks.start(task.id)).stage, 'review');
+  assert.equal(calls, 1);
+  tasks.linkGithubPull(task.id, manual);
+  tasks.unlinkGithubPull(task.id, manual.url);
+  lookup.resolve(pull);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tasks.get(task.id).githubPullRequest, undefined, 'manual link and unlink invalidate a pending lookup');
+
+  lookup = Promise.withResolvers();
+  await tasks.followup(task.id, 'Try again');
+  assert.equal(calls, 2);
+  tasks.update(task.id, { cwd: other });
+  lookup.resolve(pull);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tasks.get(task.id).githubPullRequest, undefined);
+  await tasks.followup(task.id, 'Worker still runs in its original checkout');
+  assert.equal(calls, 2);
+
+  tasks.update(task.id, { cwd: repo });
+  state.status = 'failed';
+  await tasks.followup(task.id, 'Do not detect from a failed run');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 2);
+  assert.equal(tasks.get(task.id).githubPullRequest, undefined);
 });
 
 test('start reuses an idle linked worker through followup', async () => {

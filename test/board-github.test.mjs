@@ -307,6 +307,61 @@ test('GitHub pull lookup validates pasted references, resolved ownership and ret
   await assert.rejects(github.readPullRequest(cwd, 15), /无法确认.*#15/);
 });
 
+test('automatic PR detection checks recent agent-turn links newest first in the task checkout', async () => {
+  const { github, calls } = createFixture(args => {
+    if (args[1] !== 'view' || args[0] !== 'pr') return undefined;
+    switch (args[2]) {
+      case '14': return { code: 1, stderr: 'failed' };
+      case '13': return pull(13, { headRefName: 'feature/other', createdAt: '2026-11-27T09:58:59Z' });
+      case '12': return pull(12, { headRefName: feature, createdAt: '2025-01-01T00:00:00Z', isDraft: true });
+      default: return assert.fail(JSON.stringify(args));
+    }
+  });
+  const startedAt = Date.parse('2026-11-27T10:00:00Z');
+  const answer = await github.detectPullRequest(cwd, { startedAt, messages: [
+    'The task opened HTTPS://GITHUB.COM/tools/Workspace/pull/12/files',
+    'Links: github.com/Tools/Workspace/pull/13, https://github.com/Tools/Workspace/pull/14 and its duplicate (github.com/tools/workspace/pull/14).',
+    'Ignored https://github.com/Tools/elsewhere/pull/20 and https://notgithub.com/Tools/Workspace/pull/21',
+  ] });
+  assert.deepEqual(answer, { number: 12, state: 'draft', title: 'Pull request 12', url: repo.url + '/pull/12',
+    author: 'maintainer', updatedAt: '2026-11-27T00:00:00Z' });
+  assert.deepEqual(calls.map(call => call.args.slice(0, 3)), [
+    ['repo', 'view', '--json'], ['symbolic-ref', '--quiet', '--short'], ['pr', 'view', '14'], ['pr', 'view', '13'], ['pr', 'view', '12'],
+  ]);
+  assert.equal(calls[1].program, gitExecutable);
+  for (const call of calls.slice(2)) {
+    assert.equal(call.program, executable);
+    assert.equal(call.args[3], '--repo=github.com/Tools/Workspace');
+    assert.match(call.args.at(-1), /headRefName,createdAt$/);
+    assert.equal(call.cwd, cwd);
+  }
+});
+
+test('automatic PR detection accepts turn-window PRs without a branch and limits scoped reads', async () => {
+  const { github, calls } = createFixture(args => {
+    if (args[0] === 'symbolic-ref') return { code: 1 };
+    if (args[0] !== 'pr') return undefined;
+    const number = Number(args[2]);
+    if (number === 18) return pull(number, { url: 'https://github.com/Other/Workspace/pull/18', createdAt: '2026-11-27T10:00:01Z' });
+    if (number === 17) return pull(number, { createdAt: '2026-11-27' });
+    if (number === 16) return pull(number, { createdAt: '2026-11-27T09:59:00Z' });
+    if (number === 15) return pull(number, { headRefName: feature, createdAt: '2025-01-01T00:00:00Z' });
+    return assert.fail(JSON.stringify(args));
+  });
+  const startedAt = Date.parse('2026-11-27T10:00:00Z');
+  const urls = numbers => numbers.map(number => repo.url + '/pull/' + number).join(' ');
+  assert.equal(await github.detectPullRequest(cwd, { startedAt, messages: [
+    'No pull request: #23 or /pull/23.',
+    'False scopes: https://other.invalid/path/github.com/Tools/Workspace/pull/21 and https://other.invalid/?target=https://github.com/Tools/Workspace/pull/22.',
+  ] }), null);
+  assert.deepEqual(calls, []);
+  assert.equal(await github.detectPullRequest(cwd, { startedAt, messages: [urls([99, 17, 18, 18, 17, 15])] }), null);
+  assert.deepEqual(calls.filter(({ args }) => args[0] === 'pr').map(({ args }) => args[2]), ['15', '17', '18']);
+  calls.length = 0;
+  assert.equal((await github.detectPullRequest(cwd, { startedAt, messages: [urls([16, 17, 18])] })).number, 16);
+  assert.deepEqual(calls.filter(({ args }) => args[0] === 'pr').map(({ args }) => args[2]), ['18', '17', '16']);
+});
+
 test('linked pull details normalize overview, files, commits, checks and reviews', async () => {
   const { github, calls } = fixture(args => args[0] === 'repo' ? repo : pull(12, {
     isDraft: true, body: '## Change\nA description', baseRefName: 'main', headRefName: 'feature',

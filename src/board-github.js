@@ -25,6 +25,9 @@ const ISSUE_FIELDS = 'number,title,state,url,labels,assignees,updatedAt';
 const PULL_FIELDS = 'number,title,state,isDraft,url,author,updatedAt';
 const PULL_DETAIL_FIELDS = PULL_FIELDS + ',body,baseRefName,headRefName,additions,deletions,changedFiles,createdAt,mergedAt,mergeable,reviewDecision,labels,statusCheckRollup,files,commits,comments,reviews';
 const PULL_MERGE_FIELDS = PULL_FIELDS + ',mergeable,headRefOid';
+const PULL_DETECT_FIELDS = PULL_FIELDS + ',headRefName,createdAt';
+const PULL_DETECT_LIMIT = 3;
+const PULL_TURN_SLACK_MS = 60_000;
 export const PULL_MERGE_METHODS = Object.freeze(['squash', 'merge', 'rebase']);
 // Preserve the original's 50-issue list without overflowing the shared runner's
 // output buffer. Issue bodies and full titles are read individually on import.
@@ -109,6 +112,26 @@ function pullReference(reference) {
 function asPullRequest(value, repo) {
   const state = asLinkState(value, repo, 'pull');
   return state ? { ...state, author: field(value.author?.login, 100) } : null;
+}
+
+function* turnPullMentions(messages) {
+  // Also accept the host/path form used by terminal output and reference labels.
+  // The left boundary avoids treating a host, path, or query fragment as a PR URL.
+  const mention = /(?<![\w./@%?=\\:+-])(?:https:\/\/)?([a-z0-9.-]+)\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/pull\/(\d+)(?=$|[/?#\s)\]}>.,;:!"'\x60])/gi;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (typeof messages[index] !== 'string') continue;
+    for (const [, hostname, nameWithOwner, digits] of Array.from(messages[index].matchAll(mention)).reverse()) {
+      const number = Number(digits);
+      if (Number.isSafeInteger(number) && number > 0) yield { hostname, nameWithOwner, number };
+    }
+  }
+}
+
+function pullBelongsToTurn(value, branch, startedAt) {
+  if (branch && textOf(value.headRefName) === branch) return true;
+  const created = textOf(value.createdAt);
+  return /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i.test(created)
+    && Date.parse(created) >= startedAt - PULL_TURN_SLACK_MS;
 }
 
 function checkUrl(value) {
@@ -480,6 +503,33 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
 
     async readPullRequest(cwd, reference, { repoUrl } = {}) {
       return viewPull(cwd, reference, repoUrl);
+    },
+
+    async detectPullRequest(cwd, { messages, startedAt } = {}) {
+      if (!Array.isArray(messages) || !Number.isSafeInteger(startedAt) || startedAt <= 0) return null;
+      const mentions = turnPullMentions(messages);
+      const first = mentions.next();
+      if (first.done) return null;
+      const repo = await repository(cwd).catch(() => null);
+      if (!repo) return null;
+      const hostname = new URL(repo.url).hostname;
+      const name = repo.nameWithOwner.toLowerCase();
+      const candidates = new Set();
+      function collect(mention) {
+        if (mention.hostname.toLowerCase() === hostname && mention.nameWithOwner.toLowerCase() === name) candidates.add(mention.number);
+      }
+      collect(first.value);
+      for (const mention of mentions) {
+        collect(mention);
+        if (candidates.size === PULL_DETECT_LIMIT) break;
+      }
+      if (!candidates.size) return null;
+      const branch = textOf(await git(cwd, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { missingRef: true }).catch(() => ''));
+      for (const number of candidates) {
+        const found = await readScopedPull(cwd, repo, number, PULL_DETECT_FIELDS).catch(() => null);
+        if (found && pullBelongsToTurn(found.value, branch, startedAt)) return found.pull;
+      }
+      return null;
     },
 
     async readPullDetails(cwd, reference) {

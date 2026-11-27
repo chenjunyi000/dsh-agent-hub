@@ -6,7 +6,6 @@
  * `createRouteHandler` consumes, so the same logic is unit-testable without a
  * socket.
  */
-import path from 'node:path';
 import { architectDraftDestination } from './architect.js';
 import { PULL_MERGE_METHODS } from './board-github.js';
 import { CATALOG, publicAgent } from './catalog.js';
@@ -14,6 +13,7 @@ import { MAX_PROMPT_CHARS, PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
 import { providerRows } from './providers.js';
 import { modelHealthClear } from './model-health.js';
 import { searchTaskFiles } from './task-file-search.js';
+import { taskProjectPathKey } from './tasks.js';
 import { ROUTING_MODES, availablePool, modelRoutingTierModels, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
 
 export { ROUTE_PREFIX };
@@ -81,10 +81,18 @@ function attempt(read, fallback) {
   }
 }
 
-function taskProjectPathKey(value) {
-  if (typeof value !== 'string' || !value || value.includes('\0') || !path.isAbsolute(value)) return '';
-  const normalized = path.resolve(value);
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+export function createBoardGithubScope(workspaceRoots, worktrees) {
+  const registeredProject = value => {
+    const key = taskProjectPathKey(value);
+    return key ? attempt(workspaceRoots, []).find(root => taskProjectPathKey(root) === key) : null;
+  };
+  const githubTaskCheckout = task => {
+    if (!task) return null;
+    if (!task.worktreeId) return registeredProject(task.cwd);
+    const tree = worktrees?.get?.(task.worktreeId);
+    return tree?.status === 'active' && registeredProject(tree.repo) && taskProjectPathKey(tree.path) ? tree.path : null;
+  };
+  return { registeredProject, githubTaskCheckout };
 }
 
 /** The empty usage snapshot: what /overview shows when usage is unavailable. */
@@ -145,6 +153,7 @@ export function createRouteHandler({
   isConnectionActive = engine?.isActive,
   workspaceRoots = () => [],
   boardGithub,
+  githubPullWrites = new Set(),
   now = Date.now,
   updatesCheckTimeoutMs = UPDATES_CHECK_TIMEOUT_MS,
 } = {}) {
@@ -153,18 +162,8 @@ export function createRouteHandler({
   const missing = (label, plural = true) => fail(500, 'INTERNAL', `${label} ${plural ? 'are' : 'is'} unavailable`);
   const methodNotAllowed = (method) => fail(405, 'METHOD_NOT_ALLOWED', `${method} is not supported`);
   const idIn = (body) => (typeof body.id === 'string' && body.id.trim().length > 0 ? body.id.trim() : '');
-  const registeredProject = value => {
-    const key = taskProjectPathKey(value);
-    return key ? attempt(workspaceRoots, []).find(root => taskProjectPathKey(root) === key) : null;
-  };
-  const githubTaskCheckout = task => {
-    if (!task) return null;
-    if (!task.worktreeId) return registeredProject(task.cwd);
-    const tree = worktrees?.get?.(task.worktreeId);
-    return tree?.status === 'active' && registeredProject(tree.repo) && taskProjectPathKey(tree.path) ? tree.path : null;
-  };
+  const { registeredProject, githubTaskCheckout } = createBoardGithubScope(workspaceRoots, worktrees);
   const githubLinkRefresh = new Map();
-  const githubPullWrites = new Set();
   const githubMergingPulls = new Set();
   const linkKey = (kind, url) => `${kind}:${url.toLowerCase()}`;
   const tasksInProject = key => tasks.list({ limit: 200 }).filter(task => {
