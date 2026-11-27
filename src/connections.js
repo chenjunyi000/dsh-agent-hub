@@ -32,19 +32,36 @@ function configDirOf(provider, value) {
 
 /** Local counterpart of connections.rs. The public snapshot contains secret names only. */
 export function createConnections({ store, secrets }) {
+  const pendingEpochs = new Map();
   function persist(snapshot, changedTasks = []) {
     const epochs = new Map(Object.entries(store.getSection('connections')?.contextEpochs ?? {}));
+    for (const [id, epoch] of pendingEpochs) {
+      epochs.delete(id);
+      epochs.set(id, epoch);
+    }
     for (const id of changedTasks) {
       epochs.delete(id);
       epochs.set(id, randomUUID());
     }
     while (epochs.size > 5000) epochs.delete(epochs.keys().next().value);
     store.setSection('connections', { ...snapshot, contextEpochs: Object.fromEntries(epochs) });
+    pendingEpochs.clear();
   }
 
   function contextEpoch(id) {
+    if (pendingEpochs.has(id)) return pendingEpochs.get(id);
     const epochs = store.getSection('connections')?.contextEpochs ?? {};
     return Object.hasOwn(epochs, id) && connectionId(epochs[id]) ? epochs[id] : null;
+  }
+
+  function invalidateContext(id) {
+    if (!taskId(id)) return;
+    // The host has already recorded its model selection. Stop reuse in this
+    // process even if storage fails, and retry with the next connection write.
+    pendingEpochs.delete(id);
+    pendingEpochs.set(id, randomUUID());
+    if (pendingEpochs.size > 5000) pendingEpochs.delete(pendingEpochs.keys().next().value);
+    persist(list());
   }
 
   function list() {
@@ -263,7 +280,7 @@ export function createConnections({ store, secrets }) {
   }
 
   return {
-    list, find, launch, save, assign, remove, addAccount, contextEpoch, setPool, setPoolMember, setPoolHold,
+    list, find, launch, save, assign, remove, addAccount, contextEpoch, invalidateContext, setPool, setPoolMember, setPoolHold,
     transfer: (id, connection) => assign(id, connection, null, true),
   };
 }

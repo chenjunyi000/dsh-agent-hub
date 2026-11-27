@@ -8,6 +8,32 @@ import { carryConnectionSession, createConnectionPool } from '../src/connection-
 import { createSecrets } from '../src/secrets.js';
 import { createStore } from '../src/store.js';
 
+test('context invalidated by a committed selection stays invalid when the sidecar write fails', () => {
+  let saved;
+  let failWrite = false;
+  const store = {
+    getSection: () => saved,
+    setSection(_name, state) {
+      if (failWrite) throw new Error('Disk full');
+      saved = state;
+    },
+  };
+  const connections = createConnections({ store });
+  const [row] = connections.save({ provider: 'codex', name: 'Work' }).connections;
+  connections.assign('session', row.id);
+  const priorEpoch = connections.contextEpoch('session');
+  failWrite = true;
+  assert.throws(() => connections.invalidateContext('session'), /Disk full/);
+  const nextEpoch = connections.contextEpoch('session');
+  assert.notEqual(nextEpoch, priorEpoch);
+  assert.equal(saved.contextEpochs.session, priorEpoch);
+  assert.equal(connections.find('session', 'codex').id, row.id);
+  failWrite = false;
+  connections.transfer('session', row.id);
+  assert.equal(saved.contextEpochs.session, nextEpoch);
+  assert.equal(connections.contextEpoch('session'), nextEpoch);
+});
+
 test('a pool ignores unsigned, duplicate and excluded connections and keeps failures on their original assignment', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-connection-pool-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

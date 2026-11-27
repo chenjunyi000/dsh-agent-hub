@@ -13290,6 +13290,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // The mark is the harness that answers the composer: the CLI of a harness
       // route, else DSH's own agent. Never the team's default CLI.
       const answering = routeHarnessOf(catalog, view.current?.provider) ?? CONVERSATION_AGENT;
+      const savedConnectionId = connectionInventory?.sessionId === sessionId ? connectionInventory?.tasks?.[sessionId] : null;
+      const currentConnectionId = connectionInventory?.connections?.some(row =>
+        row.id === savedConnectionId && row.provider === answering.id) ? savedConnectionId : null;
       const busy = view.status === 'selecting';
       const title = namedTeam
         ? `${namedTeam.name} · ${rosterSize} 个模型`
@@ -13439,7 +13442,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             namedConnections: connectionInventory?.sessionId === sessionId
               ? (connectionInventory?.connections ?? []).filter(row => catalog.harnesses.some(item =>
                 item.id === row.provider && (item.installed || row.executable) && item.adapter)) : [],
-            currentConnectionId: connectionInventory?.sessionId === sessionId ? connectionInventory?.tasks?.[sessionId] : null,
+            currentConnectionId,
           },
           connectionControl: sessionId && answering.id !== CONVERSATION_AGENT.id
             ? h(React.Fragment, null,

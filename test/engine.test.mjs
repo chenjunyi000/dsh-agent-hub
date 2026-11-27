@@ -229,11 +229,13 @@ test('named model selection previews a Pi connection without assigning it and co
   const name = '5adf3788-7b53-48fc-a7b2-d9f6a3f63cfb';
   const previous = { provider: 'agent-hub:codex', model: 'old-model' };
   const session = fakeSession();
+  session.id = 'sess-1';
   let withinMaintenance = false;
   let activeSelection = previous;
   let assigned = null;
   let refuse = false;
   let failWrite = false;
+  let invalidations = 0;
   const pending = Promise.withResolvers();
   const validating = Promise.withResolvers();
   const agent = {
@@ -252,10 +254,13 @@ test('named model selection previews a Pi connection without assigning it and co
   const catalog = { ok: true, models: [{ id: 'named-only' }] };
   const { engine, dir } = makeEngine({
     session, drivers: { pi() {} },
+    store: { get: () => ({}), getSection: name => name === 'codexSettings' ? { 'sess-1': { fast: true } } : null },
     connections: {
       list: () => ({ connections: [named], tasks: assigned ? { 'sess-1': assigned } : {} }),
       find: (id, harness) => id === 'sess-1' && harness === 'pi' && assigned === name ? named : null,
       launch: (row) => ({ id: row.id }),
+      contextEpoch: () => null,
+      invalidateContext() { invalidations++; },
       assign(sessionId, next) {
         assert.equal(sessionId, 'sess-1');
         assert.equal(withinMaintenance, true);
@@ -277,6 +282,7 @@ test('named model selection previews a Pi connection without assigning it and co
           await pending.promise;
         }
         activeSelection = request;
+        engine.observeModelSelection(session, session.append('model/selection', request));
         return { selected: request };
       },
     } },
@@ -303,6 +309,7 @@ test('named model selection previews a Pi connection without assigning it and co
   assert.equal(assigned, null);
   assert.equal(activeSelection.provider, previous.provider);
   assert.equal(activeSelection.model, previous.model);
+  assert.equal(invalidations, 0, 'provisional host selections leave the old Codex context alone');
 
   failWrite = false;
   assert.equal((await engine.selectConnectionModel('sess-1', pick)).connectionId, name);
@@ -920,6 +927,70 @@ test('deleting an assigned connection invalidates even a cached default thread a
   assert.match(calls[1].prompt, /Saved answer/);
   assert.match(calls[2].prompt, /Saved answer.*Please continue.*Try again/s);
   assert.doesNotMatch(calls[3].prompt, /Saved answer/);
+});
+
+test('cross-CLI model selections invalidate Codex context before a send and keep history for recovery', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-provider-context-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = createStore({ file: path.join(root, 'state.json') });
+  const secrets = createSecrets({ file: path.join(root, 'secrets.json') });
+  const connections = createConnections({ store, secrets });
+  const sessionId = 'sess-1';
+  const session = Object.assign(fakeSession(), { id: sessionId });
+  const codexProvider = engineProviderId('codex');
+  const piProvider = engineProviderId('pi');
+  const [named] = connections.save({ provider: 'codex', name: 'Saved Codex' }).connections;
+  connections.assign(sessionId, named.id);
+  const epoch = connections.contextEpoch(sessionId);
+  store.setSection('codexSettings', { [sessionId]: { plan: true, fast: true, connectionEpoch: epoch } });
+  const goal = { objective: 'Original objective', status: 'paused', tokensUsed: 3 };
+  const calls = [];
+  const drivers = {
+    codex(options) {
+      calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: options.resumeSessionId ?? `native-${calls.length}`, goal: calls.length === 1 ? goal : null },
+        events: (async function* () { return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    },
+  };
+  const history = [user('q1', 'Original prompt'), assistant('a1', 'Recovered answer')];
+  const request = (messages, model = 'gpt') => ({ provider: codexProvider, model, sessionId, messages });
+  const { engine, dir } = makeEngine({ session, store, connections, drivers });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await collect(engine.stream(request(history.slice(0, 1))));
+  assert.equal(calls[0].codexSettings.fast, true);
+
+  const observe = (type, provider, model) => engine.observeModelSelection(session, session.append(type, { provider, model }));
+  observe('request/header', piProvider, 'suggestion');
+  observe('model/selection', codexProvider, 'gpt-alt');
+  assert.equal(connections.contextEpoch(sessionId), epoch);
+  assert.deepEqual(engine.codexTaskState(sessionId).goal, goal);
+
+  observe('model/selection', piProvider, 'pi-model');
+  assert.equal(engine.codexTaskState(sessionId).goal, null);
+  observe('model/selection', codexProvider, 'gpt-alt');
+  assert.notEqual(connections.contextEpoch(sessionId), epoch);
+  assert.equal(connections.find(sessionId, 'codex').id, named.id);
+  assert.match(engine.codexCommand(sessionId, 'compact').error, /restore the conversation/);
+
+  const reopenedStore = createStore({ file: store.file });
+  const reopenedConnections = createConnections({ store: reopenedStore, secrets });
+  const reopened = createEngine({
+    store: reopenedStore, connections: reopenedConnections, detector: fakeDetector(),
+    runner: fakeRunner(async () => []), models: fakeModels(), drivers,
+    sessionFile: path.join(dir, 'engine-sessions.json'),
+  });
+  assert.equal(reopened.codexTaskState(sessionId).goal, null);
+  const followup = user('q2', 'First send after switching back');
+  await collect(reopened.stream(request([...history, followup], 'gpt-alt')));
+  assert.equal(calls[1].resumeSessionId, null);
+  assert.equal(calls[1].codexSettings, undefined);
+  assert.match(calls[1].prompt, /Recovered answer/);
+  await collect(reopened.stream(request([...history, followup, user('q3', 'Next prompt')], 'gpt-alt')));
+  assert.equal(calls[2].resumeSessionId, 'native-2');
+  assert.doesNotMatch(calls[2].prompt, /Recovered answer/);
 });
 
 test('Codex child details stay in the owning session and survive reloading its binding', async () => {

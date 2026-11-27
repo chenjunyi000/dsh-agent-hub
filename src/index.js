@@ -507,6 +507,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     onError: (error) => warn(ctx, `task limit recovery: ${error?.message ?? error}`) });
   const engine = overrides.engine ?? createEngine({
     taskLimits, turnChanges, tokenSaverContext,
+    onWarn: message => warn(ctx, message),
     store,
     detector,
     runner,
@@ -675,6 +676,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     onError: (error) => warn(ctx, `project check failed to run: ${error?.message ?? error}`),
   });
   ctx.on('session/event', (session, event) => {
+    engine.observeModelSelection?.(session, event);
     boardAttachments.event(session, event);
     taskLimits.event(session, event);
     turnChecks.event(session, event);

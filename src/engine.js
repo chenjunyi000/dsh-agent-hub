@@ -790,6 +790,7 @@ export function createEngine({
   harnesses = null,
   drivers = null,
   environmentFor = null,
+  onWarn = null,
 } = {}) {
   if (!store || !detector || !runner || !models) {
     throw new Error('createEngine requires store, detector, runner and models');
@@ -830,12 +831,13 @@ export function createEngine({
   /** The host scope, once `llm` is there. Optional services are read with `get`. */
   let scope = null;
   let registration = null;
-  /** DSH session id -> run id of the turn in flight. */
+  /** DSH session id -> identity of the turn in flight. */
   const active = new Map();
   const activeCodex = new Map();
   const recipeProbes = new Map();
   const slashCompletionCatalogs = new Map();
   const selectingConnections = new Set();
+  const connectionModelSelection = new AsyncLocalStorage();
   const pausingCodexTurns = new WeakSet();
   const suspended = new Map();
   const privateQuestions = createPrivateQuestions();
@@ -954,16 +956,44 @@ export function createEngine({
       && (binding.connectionEpoch ?? null) === epoch ? binding : null;
   }
 
+  function activeCodexDriver(sessionId) {
+    const turn = activeCodex.get(sessionId);
+    return turn && turn.epoch === (connections?.contextEpoch?.(sessionId) ?? null) ? turn.driver : null;
+  }
+
+  function acceptModelSelection(sessionId, provider) {
+    if (!sessionId || typeof provider !== 'string' || !connections?.invalidateContext) return;
+    const epoch = connections.contextEpoch(sessionId);
+    const binding = bindings.get(sessionId);
+    const rows = store.getSection?.('codexSettings') ?? {};
+    const settings = Object.hasOwn(rows, sessionId) ? rows[sessionId] : null;
+    const resumeFromOtherProvider = binding && (binding.connectionEpoch ?? null) === epoch
+      && engineProviderId(binding.adapter) !== provider;
+    const codexSettingsFromOtherProvider = settings && (settings.connectionEpoch ?? null) === epoch
+      && provider !== engineProviderId('codex');
+    const activeHarness = active.get(sessionId)?.harness;
+    if (resumeFromOtherProvider || codexSettingsFromOtherProvider || activeHarness && engineProviderId(activeHarness) !== provider) {
+      try {
+        connections.invalidateContext(sessionId);
+      } catch (error) {
+        // The in-memory epoch is already invalidated. Do not reject the host
+        // selection that was committed before it emitted its event.
+        onWarn?.(`model selection context: ${error?.message ?? error}`);
+      }
+    }
+  }
+
   function codexTaskState(sessionId, childId) {
     const saved = savedCodexBinding(sessionId);
-    const live = activeCodex.get(sessionId)?.state;
+    const driver = activeCodexDriver(sessionId);
+    const live = driver?.state;
     const childThreads = codexChildren(saved?.childThreads, live?.children);
     if (childId !== null && childId !== undefined) {
       return childThreads.find(({ id }) => id === childId) ?? null;
     }
     return {
       running: active.has(sessionId),
-      pauseSettling: pausingCodexTurns.has(activeCodex.get(sessionId)),
+      pauseSettling: pausingCodexTurns.has(driver),
       goal: live && Object.hasOwn(live, 'goal') ? live.goal : saved?.goal ?? null,
       childThreads: childThreads.map(({ id, name, number, status, parent }) => ({ id, name, number, status, parent })),
     };
@@ -991,7 +1021,7 @@ export function createEngine({
       return { ok: false, error: 'This task changed while its goal was being refreshed. Open the goal again.' };
     }
     if (active.has(sessionId)) {
-      const driver = activeCodex.get(sessionId);
+      const driver = activeCodexDriver(sessionId);
       return typeof driver?.controlGoal === 'function' ? driver.controlGoal('get')
         : { ok: false, error: 'The Codex session is starting. Try refreshing again.' };
     }
@@ -1017,7 +1047,7 @@ export function createEngine({
       command += `${prefix} ${name}`;
     }
     if (active.has(sessionId)) {
-      const driver = activeCodex.get(sessionId);
+      const driver = activeCodexDriver(sessionId);
       if (typeof driver?.controlGoal === 'function') {
         if (action === 'resume' && pausingCodexTurns.has(driver)) {
           return { ok: false, error: 'Wait for the paused Codex turn to finish before resuming.' };
@@ -1146,7 +1176,8 @@ export function createEngine({
         const select = (request, catalog) => {
           const args = { sessionId, provider: request.provider, model: request.model,
             ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}) };
-          return catalog ? piSelection.run(catalog.models, () => controller.selectModel(args)) : controller.selectModel(args);
+          return connectionModelSelection.run(sessionId,
+            () => catalog ? piSelection.run(catalog.models, () => controller.selectModel(args)) : controller.selectModel(args));
         };
         assertChoice();
         const catalog = harness === 'pi' ? await previewPiConnection(sessionId, connectionId) : null;
@@ -1184,11 +1215,13 @@ export function createEngine({
             const restored = await select(previous, previousCatalog);
             if (!restored?.selected || restored.ok === false) throw new Error('Model rollback refused.');
           } catch {
+            acceptModelSelection(sessionId, selectedModel(agent)?.provider);
             throw connectionSelectionError('Could not finish changing the connection or restore the model. Check the current selection before sending.', 'AGENT_HUB_CONFLICT');
           }
           if (error?.code?.startsWith('AGENT_HUB_')) throw error;
           throw connectionSelectionError('The connection could not be saved. The previous model was restored.', 'AGENT_HUB_CONFLICT');
         }
+        if (choice.current === connectionId) acceptModelSelection(sessionId, answer.selected.provider ?? provider);
         return { ...answer, connectionId };
       });
     } finally {
@@ -1668,7 +1701,7 @@ export function createEngine({
       yield* converseAttempt(turn, options, signal, claim, retry);
     } finally {
       claim.release?.();
-      if (claim.owner && active.get(claim.sessionId) === claim.owner) active.delete(claim.sessionId);
+      if (claim.owner && active.get(claim.sessionId)?.id === claim.owner) active.delete(claim.sessionId);
     }
   }
 
@@ -1676,7 +1709,7 @@ export function createEngine({
     const harness = turn.harness;
     const name = harnessName(harness);
     const sessionId = cleanId(options.sessionId) || null;
-    if (sessionId && active.has(sessionId) && active.get(sessionId) !== retry?.owner) {
+    if (sessionId && active.has(sessionId) && active.get(sessionId)?.id !== retry?.owner) {
       yield* turn.finish({ kind: 'error', failure: failureOf(`a ${name} turn is already running in this session`, 'AGENT_HUB_ENGINE_BUSY') });
       return;
     }
@@ -1772,7 +1805,7 @@ export function createEngine({
       claim.sessionId = sessionId;
       claim.owner = runId;
       claim.release = connectionPool.begin(harness, memberId);
-      active.set(sessionId, runId);
+      active.set(sessionId, { id: runId, harness });
     }
     const secretsToRedact = [...(connection?.secrets ?? [])];
     const redact = (message) => secretsToRedact.reduce(
@@ -1873,7 +1906,7 @@ export function createEngine({
     }
     // Attachment reads and listener startup yield, so reserve this session
     // before opening the tool transport and release it even on a failed start.
-    if (sessionId && active.has(sessionId) && active.get(sessionId) !== runId) {
+    if (sessionId && active.has(sessionId) && active.get(sessionId)?.id !== runId) {
       for (const file of scratch) void removeAgentTemp(file);
       yield* turn.finish({ kind: 'error', failure: failureOf(`a ${name} turn is already running in this session`, 'AGENT_HUB_ENGINE_BUSY') });
       return;
@@ -1885,7 +1918,7 @@ export function createEngine({
       yield* turn.finish({ kind: 'error', failure: failureOf('The connection changed while opening the turn. Send the message again.', 'AGENT_HUB_ENGINE_CONNECTION') });
       return;
     }
-    if (sessionId) active.set(sessionId, runId);
+    if (sessionId) active.set(sessionId, { id: runId, harness });
     const cwd = sessionId ? sessionCwd(sessionId) : null;
     if ((skill && skillCwd !== cwd) || ((slashPrompt || museSkill) && slashCwd !== cwd)) {
       if (sessionId) active.delete(sessionId);
@@ -1991,7 +2024,7 @@ export function createEngine({
             if (binding?.adapter === 'codex' && (binding.connectionKey ?? null) === connectionKey
               && (binding.connectionEpoch ?? null) === connectionEpoch
               && (!goal || binding.cliSessionId === goal.threadId)
-              && (!active.has(sessionId) || active.get(sessionId) === runId)) {
+              && (!active.has(sessionId) || active.get(sessionId)?.id === runId)) {
               setBinding(sessionId, { ...binding, goal });
             }
           },
@@ -2002,7 +2035,7 @@ export function createEngine({
         hookEvents: ready.detection?.hookEvents === true,
         timeoutMs: MAX_TIMEOUT_MS,
       });
-      if (sessionId && harness === 'codex') activeCodex.set(sessionId, driver);
+      if (sessionId && harness === 'codex') activeCodex.set(sessionId, { driver, epoch: connectionEpoch });
     } catch (error) {
       claim.release?.();
       tracking?.close();
@@ -2184,7 +2217,8 @@ export function createEngine({
       yield* turn.finish({ kind: 'aborted', failure: failureOf('the turn was cancelled', 'ABORTED') });
       return;
     }
-    if (!ok && limit && pooled && !signal?.aborted) {
+    const contextChanged = sessionId && (connections?.contextEpoch?.(sessionId) ?? null) !== connectionEpoch;
+    if (!ok && limit && pooled && !contextChanged && !signal?.aborted) {
       const resumeId = cleanId(state.sessionId ?? resume) || null;
       const move = connectionPool.choose(harness, assigned, resumeId, { failed: true, attempted });
       if (move) {
@@ -2196,17 +2230,17 @@ export function createEngine({
           steered: keepSteered([...(delivery?.steered ?? []), ...(steer?.delivered() ?? [])]),
         } : known;
         transferConnection(sessionId, move, snapshot ? retryKnown : null, resumeId);
-        active.set(sessionId, runId);
+        active.set(sessionId, { id: runId, harness });
         try {
           yield* converse(turn, options, signal, { owner: runId, known: retryKnown, resumeId, attempted, choice: move });
         } finally {
-          if (active.get(sessionId) === runId) active.delete(sessionId);
+          if (active.get(sessionId)?.id === runId) active.delete(sessionId);
         }
         return;
       }
     }
     if (!ok) {
-      if (limit && sessionId && taskLimits) {
+      if (limit && sessionId && taskLimits && !contextChanged) {
         taskLimits.record(sessionId, harness, options.model, assigned?.id ?? null,
           connectionEpoch, limit.resetsAt, hostSession(sessionId)?.seq, assigned?.revision ?? null);
         // The rejected turn was submitted to this native session. A later
@@ -2433,7 +2467,7 @@ export function createEngine({
   function dispose() {
     privateQuestions.clear();
     for (const sessionId of suspended.keys()) closeSuspended(sessionId);
-    for (const driver of activeCodex.values()) driver.cancel?.();
+    for (const { driver } of activeCodex.values()) driver.cancel?.();
     activeCodex.clear();
     for (const runId of active.values()) {
       try {
@@ -2524,6 +2558,11 @@ export function createEngine({
     scopedModels,
     selectConnectionModel,
     isSelectingConnection: sessionId => selectingConnections.has(sessionId),
+    observeModelSelection(session, event) {
+      if (event?.type !== 'model/selection' || !session?.id
+        || connectionModelSelection.getStore() === session.id) return;
+      acceptModelSelection(session.id, event.data?.provider);
+    },
     trackModelRequest(event, next) {
       // prepareCall receives this same request signal, without a session id.
       if (event.signal && event.agent?.id) modelRequestSessions.set(event.signal, event.agent.id);
@@ -2566,7 +2605,7 @@ export function createEngine({
       return queueCodexCommand(sessionId, review ? `/review ${review}` : `/${action}`);
     },
     codexChangeSettings(sessionId, action, enabled) {
-      const driver = activeCodex.get(sessionId);
+      const driver = activeCodexDriver(sessionId);
       if (typeof driver?.controlSettings === 'function') return driver.controlSettings(action, enabled);
       return { ok: false, error: 'This session does not have an active Codex thread.' };
     },
