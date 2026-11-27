@@ -22,7 +22,7 @@ const JSON_LIMIT = 64 * 1024;
 const VERSION = '0.1.0';
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
 const TERMINAL_ROUTES = new Set(['tasks', 'projects'].flatMap(owner =>
-  ['', '/output', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
+  ['', '/output', '/activity', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
 
 function routePath(value) {
   return `/${String(value ?? '/').replace(/^\/+|\/+$/g, '')}`;
@@ -208,7 +208,8 @@ export function createRouteHandler({
     if (!boardTerminal || (!project && !tasks)) return missing(project ? 'Project terminal' : 'Task terminal', false);
     const list = pathname.endsWith('/terminals');
     const output = pathname.endsWith('/output');
-    if (list ? !['GET', 'POST', 'DELETE'].includes(method) : method !== (output ? 'GET' : 'POST')) {
+    const activity = pathname.endsWith('/activity');
+    if (list ? !['GET', 'POST', 'DELETE'].includes(method) : method !== (output || activity ? 'GET' : 'POST')) {
       return methodNotAllowed(method);
     }
     const field = key => method === 'GET' ? query.get(key) : body[key];
@@ -252,6 +253,7 @@ export function createRouteHandler({
       if (!/^\d{1,16}$/.test(after)) return fail(400, 'INVALID_BODY', '终端输出位置无效。');
       return result(200, { ok: true, ...boardTerminal.read(owner, terminalId, Number(after)) });
     }
+    if (activity) return result(200, { ok: true, activity: await boardTerminal.activity(owner, terminalId) });
     if (pathname.endsWith('/input')) await boardTerminal.input(owner, terminalId, body.data);
     else await boardTerminal.resize(owner, terminalId, { cols: body.cols, rows: body.rows });
     return result(200, { ok: true });

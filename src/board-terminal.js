@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
+import { inspectBoardTerminalActivity, terminalActivityResult } from './board-terminal-activity.js';
 import { taskProjectPathKey } from './tasks.js';
 
 const MAX_TERMINALS = 24;
@@ -100,6 +101,7 @@ export function createBoardTerminal({ subprocess } = {}) {
     const environment = await service.terminalEnvironment(signal);
     const defaultShell = environment.defaultShell || (environment.platform === 'windows' ? 'cmd.exe' : '/bin/sh');
     const shell = await service.resolveExecutable(defaultShell, undefined, signal);
+    record.shellNames = [shell, await realpath(shell).catch(() => shell)];
     signal.throwIfAborted();
     if (!current(record)) throw scopeChanged(record.scope);
     const handle = await service.spawnTerminal({ argv: [shell], cwd: root, ...size, terminalType: 'xterm-256color', graceMs: 1500, signal });
@@ -223,6 +225,15 @@ export function createBoardTerminal({ subprocess } = {}) {
     resize(owner, id, size) {
       const { cols, rows } = dimensions(size);
       return operate(recordFor(owner, id), handle => handle.resize(cols, rows));
+    },
+    async activity(owner, id) {
+      const record = recordFor(owner, id);
+      if (record.status !== 'running' || record.handle?.running === false) return terminalActivityResult('idle');
+      record.activityPending ??= inspectBoardTerminalActivity(record.handle, record.shellNames)
+        .finally(() => { record.activityPending = undefined; });
+      const activity = await record.activityPending;
+      recordFor(owner, id);
+      return record.status !== 'running' || record.handle?.running === false ? terminalActivityResult('idle') : activity;
     },
     async close(owner, id) {
       const record = records.get(id);

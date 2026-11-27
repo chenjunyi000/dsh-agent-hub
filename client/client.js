@@ -1090,7 +1090,8 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-change-commit{display:flex;align-items:end;flex-wrap:wrap;gap:8px;padding:8px;border-top:1px solid var(--ah-line)}
 .ah-board-change-commit label{flex:1 1 300px;min-width:0}
 .ah-board-change-commit textarea{min-height:48px}
-.ah-board-terminal{width:min(950px,100%);min-height:min(540px,86vh);overflow:hidden}
+.ah-board-terminal{position:relative;width:min(950px,100%);min-height:min(540px,86vh);overflow:hidden}
+.ah-board-terminal-content{display:flex;flex:1;flex-direction:column;gap:10px;min-width:0}
 .ah-board-terminal-tabs{display:flex;align-items:center;gap:6px;overflow:auto}
 .ah-board-terminal-tab{display:flex;align-items:center;gap:2px;flex:0 0 auto;padding:2px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card-inner)}
 .ah-board-terminal-tab [role=tab]{box-shadow:none;background:transparent;border:0}
@@ -1102,6 +1103,14 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-terminal-screen{height:min(52vh,430px);padding:8px;border-radius:12px;overflow:hidden}
 .ah-board-terminal-pane .ah-error{margin:5px 8px}
 .ah-board-terminal-note{align-self:center;margin:auto;padding:12px;color:var(--ah-muted)}
+.ah-board-terminal-confirm-wrap{position:absolute;inset:0;z-index:1;display:grid;place-items:center;padding:16px;background:color-mix(in srgb,var(--ah-glass-solid) 32%,transparent);backdrop-filter:blur(3px)}
+.ah-board-terminal-confirm{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 12px;width:min(390px,100%);max-height:100%;overflow:auto;padding:18px;border:1px solid var(--ah-line-2);border-radius:16px;background:var(--ah-glass);backdrop-filter:blur(20px) saturate(1.2);box-shadow:var(--ah-shadow-pop),inset 0 1px 0 var(--ah-line)}
+.ah-board-terminal-confirm-icon{display:grid;place-items:center;width:32px;height:32px;border-radius:9px;background:color-mix(in srgb,var(--ah-warn) 14%,transparent);color:var(--ah-warn)}
+.ah-board-terminal-confirm h3{margin:2px 0 4px;font-size:15px;line-height:1.4}
+.ah-board-terminal-confirm p{margin:0;color:var(--ah-muted);overflow-wrap:anywhere}
+.ah-board-terminal-confirm-actions{grid-column:1/-1;display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
+.ah-board-terminal-confirm-actions .ah-terminal-danger{color:var(--ah-danger)}
+@media(prefers-reduced-transparency:reduce){.ah-board-terminal-confirm-wrap{backdrop-filter:none}.ah-board-terminal-confirm{background:var(--ah-glass-solid);backdrop-filter:none}}
 @media(max-width:660px){.ah-board-workspace-changes{grid-template-columns:minmax(0,1fr)}.ah-board-change-list{max-height:200px}}
 .ah-board-panel-btn{display:inline-flex;align-items:center;gap:6px;min-height:34px;padding:0 12px;border:1px solid var(--ah-line);border-radius:8px;background:transparent;color:var(--ah-muted);font-size:14px;cursor:pointer}
 .ah-board-panel-btn:hover{border-color:var(--ah-line-2);color:var(--ah-text)}
@@ -7494,9 +7503,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [focusOnActivate, setFocusOnActivate] = useState(true);
       const [busy, setBusy] = useState(true);
       const [error, setError] = useState('');
+      const [confirmation, setConfirmation] = useState(null);
+      const [inspecting, setInspecting] = useState('');
       const pending = useRef(false);
       const mounted = useRef(true);
+      const inspection = useRef(null);
+      const terminalContent = useRef(null);
+      const createButton = useRef(null);
+      const minimizeButton = useRef(null);
+      const confirmButton = useRef(null);
+      const cancelInspection = () => {
+        inspection.current?.controller.abort();
+        inspection.current = null;
+        setInspecting('');
+      };
       const activate = (id, focus = true) => {
+        cancelInspection();
         setFocusOnActivate(focus);
         setActive(id);
         if (projectKey) {
@@ -7516,8 +7538,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           setActive(items.find(item => item.id === previous)?.id ?? items.at(-1)?.id ?? '');
         }).catch(failure => { if (!controller.signal.aborted) setError(messageOf(failure)); })
           .finally(() => { if (!controller.signal.aborted) setBusy(false); });
-        return () => { mounted.current = false; controller.abort(); };
+        return () => {
+          mounted.current = false;
+          controller.abort();
+          inspection.current?.controller.abort();
+          inspection.current = null;
+        };
       }, [projectKey, route, scope]);
+      useLayout(() => {
+        const content = terminalContent.current;
+        if (!content) return;
+        content.inert = Boolean(confirmation);
+        if (confirmation) minimizeButton.current?.focus({ preventScroll: true });
+      }, [confirmation]);
       const update = useCallback(terminal => {
         setTerminals(items => items.map(item => item.id !== terminal.id || (item.status === terminal.status
           && item.exitCode === terminal.exitCode) ? item : { ...item, ...terminal }));
@@ -7532,6 +7565,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         finally { pending.current = false; if (mounted.current) setBusy(false); }
       };
       const create = () => act(async () => {
+        cancelInspection();
         await loadBoardTerminalRuntime();
         if (!mounted.current) return;
         const terminal = await startBoardTerminal(route, scope);
@@ -7539,15 +7573,75 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setTerminals(items => [...items, terminal]);
         activate(terminal.id);
       });
-      const close = terminalId => act(async () => {
-        await api(route, { method: 'DELETE', body: { ...scope, terminalId } });
+      const remove = (terminalId, anchor) => act(async () => {
+        try { await api(route, { method: 'DELETE', body: { ...scope, terminalId } }); }
+        catch (failure) {
+          requestAnimationFrame(() => anchor?.focus({ preventScroll: true }));
+          throw failure;
+        }
         if (!mounted.current) return;
+        const index = terminals.findIndex(item => item.id === terminalId);
         const remaining = terminals.filter(item => item.id !== terminalId);
         setTerminals(remaining);
-        if (active === terminalId) activate(remaining.at(-1)?.id ?? '');
+        if (active === terminalId) activate(remaining[Math.min(index, remaining.length - 1)]?.id ?? '');
+        if (active !== terminalId || !remaining.length) requestAnimationFrame(() => {
+          const fallback = remaining.length
+            ? terminalContent.current?.querySelector('[role="tab"][aria-selected="true"]')
+            : createButton.current;
+          fallback?.focus({ preventScroll: true });
+        });
       });
+      const requestClose = async (terminal, anchor) => {
+        if (pending.current || confirmation || inspection.current?.id === terminal.id) return;
+        cancelInspection();
+        setError('');
+        if (terminal.status !== 'running') { await remove(terminal.id, anchor); return; }
+        const controller = new AbortController();
+        inspection.current = { controller, anchor, id: terminal.id };
+        setInspecting(terminal.id);
+        let activity;
+        try {
+          const params = new URLSearchParams({ ...scope, terminalId: terminal.id });
+          ({ activity } = await api(route + '/activity?' + params, { signal: controller.signal }));
+        } catch (failure) {
+          if (controller.signal.aborted) return;
+          if (failure.status === 404 || failure.status === 409) {
+            setError(messageOf(failure));
+            return;
+          }
+        } finally {
+          if (inspection.current?.controller === controller) {
+            inspection.current = null;
+            setInspecting('');
+          }
+        }
+        if (controller.signal.aborted || !mounted.current) return;
+        if (activity?.running === false && activity?.uncertain === false) { await remove(terminal.id, anchor); return; }
+        setConfirmation({
+          terminal, anchor,
+          uncertain: activity?.uncertain !== false || activity?.running !== true,
+          names: Array.isArray(activity?.processNames) ? activity.processNames.filter(name => typeof name === 'string' && name).slice(0, 3) : [],
+        });
+      };
+      const dismissConfirmation = () => {
+        const anchor = confirmation?.anchor ?? inspection.current?.anchor;
+        cancelInspection();
+        setConfirmation(null);
+        requestAnimationFrame(() => anchor?.focus({ preventScroll: true }));
+      };
+      const onTerminalKey = event => {
+        if (event.key === 'Escape' && (confirmation || inspection.current)) {
+          event.preventDefault();
+          event.stopPropagation();
+          dismissConfirmation();
+        } else if (event.key === 'Tab' && confirmation) {
+          event.preventDefault();
+          const other = document.activeElement === minimizeButton.current ? confirmButton : minimizeButton;
+          other.current?.focus({ preventScroll: true });
+        }
+      };
       const moveTab = event => {
-        if (!event.target.matches?.('[role="tab"]')) return;
+        if (pending.current || !event.target.matches?.('[role="tab"]')) return;
         const index = terminals.findIndex(item => 'ah-terminal-tab-' + item.id === event.target.id);
         let next;
         switch (event.key) {
@@ -7563,11 +7657,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       };
       const selected = terminals.find(item => item.id === active);
       const directory = selected?.cwd ?? projectPath;
-      return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => { if (event.target === event.currentTarget) onClose(); } },
-        h('div', { className: 'ah-board-dialog ah-board-actions-dialog ah-board-terminal', role: 'dialog', 'aria-modal': true, 'aria-label': label },
+      return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: event => {
+        if (event.target !== event.currentTarget) return;
+        if (confirmation) dismissConfirmation();
+        else onClose();
+      } },
+        h('div', { className: 'ah-board-dialog ah-board-actions-dialog ah-board-terminal', role: 'dialog', 'aria-modal': true,
+          'aria-label': label, onKeyDown: onTerminalKey },
+          h('div', { className: 'ah-board-terminal-content', ref: terminalContent },
           h('div', { className: 'ah-board-dialog-head' }, h('h2', null, label),
             h('div', { className: 'ah-board-pull-toolbar' },
-              h('button', { type: 'button', className: 'ah-btn', disabled: busy, autoFocus: true, onClick: create }, icons.plus, '新建终端'),
+              h('button', { type: 'button', className: 'ah-btn', disabled: busy, ref: createButton, autoFocus: true, onClick: create }, icons.plus, '新建终端'),
               h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭' + label, title: '收起' + label,
                 onClick: onClose }, icons.close))),
           h('div', { className: 'ah-board-pull-meta' }, project?.name ?? task?.title, directory ? h('code', null, directory) : null),
@@ -7576,16 +7676,34 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             terminals.map(terminal => h('div', { className: 'ah-board-terminal-tab', key: terminal.id },
               h('button', { type: 'button', className: 'ah-btn', role: 'tab', id: 'ah-terminal-tab-' + terminal.id,
                 'aria-controls': 'ah-terminal-pane-' + terminal.id, 'aria-selected': terminal.id === active,
-                tabIndex: terminal.id === active ? 0 : -1, onClick: () => activate(terminal.id) },
+                tabIndex: terminal.id === active ? 0 : -1, onClick: () => { if (!pending.current) activate(terminal.id); } },
               icons.terminal, terminal.title, terminal.status === 'running' ? null : ' · 已结束'),
               h('button', { type: 'button', className: 'ah-icon-btn', disabled: busy, 'aria-label': '关闭终端 ' + terminal.title,
-                title: '关闭终端', onClick: () => close(terminal.id) }, icons.close)))) : null,
+                'aria-busy': inspecting === terminal.id || undefined, 'aria-haspopup': 'dialog',
+                'aria-expanded': confirmation?.terminal.id === terminal.id,
+                title: '关闭终端', onClick: event => { void requestClose(terminal, event.currentTarget); } }, icons.close)))) : null,
           terminals.length ? h('div', { className: 'ah-board-terminal-surface' }, terminals.map(terminal =>
             h(BoardTerminalPane, { key: terminal.id, route, scope, terminal, active: terminal.id === active, focusOnActivate, onUpdate: update })))
             : h('p', { className: 'ah-board-terminal-note', role: 'status' }, busy ? '正在准备终端…'
               : project ? '在项目目录中新建一个终端。' : '在任务工作树中新建一个终端。'),
           selected && selected.status !== 'running' ? h('p', { className: 'ah-board-pull-meta', role: 'status' },
-            selected.status === 'failed' ? '终端运行失败。' : '终端已退出' + (selected.exitCode == null ? '' : '，退出码 ' + selected.exitCode) + '。') : null));
+            selected.status === 'failed' ? '终端运行失败。' : '终端已退出' + (selected.exitCode == null ? '' : '，退出码 ' + selected.exitCode) + '。') : null),
+          confirmation ? h('div', { className: 'ah-board-terminal-confirm-wrap', onMouseDown: event => {
+            if (event.target === event.currentTarget) dismissConfirmation();
+          } },
+          h('section', { className: 'ah-board-terminal-confirm', role: 'alertdialog', 'aria-modal': true,
+            'aria-label': '关闭终端确认', 'aria-describedby': 'ah-terminal-confirm-' + confirmation.terminal.id },
+          h('span', { className: 'ah-board-terminal-confirm-icon' }, icons.alert),
+          h('div', null, h('h3', null, confirmation.uncertain ? '无法确认终端活动' : '终端仍有进程在运行'),
+            h('p', { id: 'ah-terminal-confirm-' + confirmation.terminal.id },
+              confirmation.names.length ? '关闭可能停止 ' + confirmation.names.join('、') + '。收起可继续运行。'
+                : '关闭可能停止正在运行的进程。收起可继续运行。')),
+          h('div', { className: 'ah-board-terminal-confirm-actions' },
+            h('button', { type: 'button', className: 'ah-btn ah-btn-primary', ref: minimizeButton, onClick: onClose }, '收起面板'),
+            h('button', { type: 'button', className: 'ah-btn ah-terminal-danger', ref: confirmButton, onClick: () => {
+              setConfirmation(null);
+              void remove(confirmation.terminal.id, confirmation.anchor);
+            } }, '确认关闭')))) : null));
     }
 
     function BoardGithubPullDetail({ task, projectPull, onClose, onMerged, onUnlinked, onTask, suspended, busyRef }) {

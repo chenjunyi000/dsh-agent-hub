@@ -5,6 +5,7 @@ import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import test from 'node:test';
 import { createBoardTerminal } from '../src/board-terminal.js';
+import { inspectBoardTerminalActivity } from '../src/board-terminal-activity.js';
 import { createRouteHandler, ROUTE_PREFIX, serveHttp } from '../src/routes.js';
 
 function fakePty() {
@@ -85,11 +86,16 @@ test('terminal routes use the task worktree and serialize user input, resize and
   assert.deepEqual((await route('GET', '', { taskId: 'a' })).body.terminals, [{ ...terminal, replayUntil: 0 }]);
   assert.deepEqual((await route('GET', '', { taskId: 'b' })).body.terminals, []);
   assert.equal((await route('GET', '/output', { taskId: 'b', terminalId, after: 0 })).status, 404);
+  assert.equal((await route('GET', '/activity', { taskId: 'b', terminalId })).status, 404);
   assert.equal((await route('POST', '/input', { taskId: 'b', terminalId, data: 'blocked' })).status, 404);
   assert.equal((await route('GET', '/output', { taskId: 'a', terminalId, after: '1e4' })).status, 400);
   assert.equal((await route('POST', '/input', { taskId: 'a', terminalId, data: 'x'.repeat(8193) })).status, 400);
   assert.equal((await route('DELETE', '', { taskId: 'b', terminalId })).body.closed, false);
   const { handle: pty, operations } = ptys[0];
+  const activity = () => route('GET', '/activity', { taskId: 'a', terminalId });
+  assert.deepEqual((await activity()).body, { ok: true, activity: { running: false, uncertain: true, processNames: [] } });
+  pty.inspectActivity = async () => ({ state: 'busy' });
+  assert.deepEqual((await activity()).body, { ok: true, activity: { running: true, uncertain: false, processNames: [] } });
   const bytes = Buffer.from('中😀');
   pty.output.write(bytes.subarray(0, 2));
   pty.output.write(bytes.subarray(2));
@@ -103,7 +109,21 @@ test('terminal routes use the task worktree and serialize user input, resize and
   ]);
   assert.ok(sent.every(reply => reply.status === 200));
   assert.deepEqual(operations, [['input', 'hello\r'], ['resize', 100, 32], ['input', '\x03']]);
+  const inspecting = Promise.withResolvers();
+  const observed = Promise.withResolvers();
+  let checks = 0;
+  pty.inspectActivity = () => {
+    checks += 1;
+    inspecting.resolve();
+    return observed.promise;
+  };
+  const stale = activity();
+  await inspecting.promise;
+  const concurrent = activity();
   await handle({ pathname: '/tasks', method: 'PUT', body: { id: 'a', worktreeId: null } });
+  observed.resolve({ state: 'idle' });
+  assert.ok((await Promise.all([stale, concurrent])).every(result => [404, 409].includes(result.status)));
+  assert.equal(checks, 1, 'concurrent reads share the same in-flight inspection');
   assert.equal(signal.aborted, true);
   assert.deepEqual((await route('GET', '', { taskId: 'a' })).body.terminals, []);
   await boardTerminal.dispose();
@@ -153,6 +173,11 @@ test('project terminals isolate registered projects, managed worktrees and task 
   assert.deepEqual((await route('GET', '', task, 'tasks')).body.terminals, [{ ...taskTerminal, replayUntil: 0 }]);
   assert.deepEqual((await route('GET', '', { projectPath: otherProject })).body.terminals, []);
   assert.equal((await route('GET', '/output', { ...project, terminalId })).status, 404);
+  assert.equal((await route('GET', '/activity', { ...project, terminalId })).status, 404);
+  assert.equal((await route('POST', '/activity', { ...managed, terminalId })).status, 405);
+  ptys[1].handle.inspectActivity = async () => ({ state: 'idle' });
+  assert.deepEqual((await route('GET', '/activity', { ...managed, terminalId })).body.activity,
+    { running: false, uncertain: false, processNames: [] });
   assert.equal((await route('GET', '/output', { ...task, terminalId }, 'tasks')).status, 404);
   assert.equal((await route('GET', '/output', { ...managed, terminalId: taskTerminal.id })).status, 404);
   assert.equal((await route('POST', '/input', { ...project, terminalId, data: 'blocked' })).status, 404);
@@ -173,6 +198,68 @@ test('project terminals isolate registered projects, managed worktrees and task 
   await boardTerminal.dispose();
   assert.deepEqual(ptys[1].operations, [['input', 'allowed'], ['terminate']]);
   assert.deepEqual(ptys[0].operations, [['terminate']]);
+});
+
+test('local terminal activity reports descendants and a replaced shell for the verified process only', async () => {
+  const rootIdentity = { pid: 10, started: '1:2' };
+  let rootAlive = true;
+  const handle = {
+    ...rootIdentity,
+    platform: 'win32', running: true, rootIdentity,
+    inspector: { isAlive: identity => identity === rootIdentity && rootAlive },
+    inspectActivity: async () => ({ state: 'unknown' }),
+  };
+  const processRow = (pid, parent, name, exited = false) => ({ pid, parent, name, exited });
+  const root = processRow(handle.pid, 2, 'cmd.exe');
+  const rows = [root, processRow(11, 10, 'ConHost.exe'), processRow(15, 10, 'closed.exe', true),
+    processRow(25, 2, 'unrelated.exe')];
+  const inspect = () => inspectBoardTerminalActivity(handle, ['C:\\Windows\\System32\\CMD.EXE', 'actual-shell.exe'], {
+    platform: 'win32', readSnapshot: async () => rows,
+  });
+  assert.deepEqual(await inspect(), { running: false, uncertain: false, processNames: [] });
+  root.name = 'actual-shell.exe';
+  assert.deepEqual(await inspect(), { running: false, uncertain: false, processNames: [] });
+  rows.push(processRow(12, 11, 'C:\\Program Files\\job\t runner.exe'), processRow(13, 12, 'ping.exe'));
+  assert.deepEqual(await inspect(), {
+    running: true, uncertain: false, processNames: ['job runner.exe', 'ping.exe'],
+  });
+  root.name = 'replacement.exe';
+  assert.deepEqual((await inspect()).processNames, ['job runner.exe', 'ping.exe', 'replacement.exe']);
+  rows.push(rows.at(-1));
+  assert.deepEqual(await inspect(), { running: false, uncertain: true, processNames: [] });
+  rows.pop();
+  rootAlive = false;
+  assert.deepEqual(await inspect(), { running: false, uncertain: true, processNames: [] });
+  rootAlive = true;
+  rows.length = 0;
+  assert.deepEqual(await inspect(), { running: false, uncertain: true, processNames: [] });
+});
+
+test('Windows terminal activity validates the late ConPTY PID even if the provider captured zero', async () => {
+  const identity = { pid: 10, started: '1:2' };
+  const handle = {
+    pid: 0, platform: 'win32', running: true, terminal: { pid: 0 },
+    inspector: {
+      snapshot: () => ({ tree: pid => pid === identity.pid ? [identity] : [] }),
+      isAlive: checked => checked === identity,
+    },
+  };
+  const rows = [{ pid: 10, parent: 1, name: 'cmd.exe', exited: false }];
+  let snapshotReads = 0;
+  const inspect = (readSnapshot = async () => {
+    snapshotReads += 1;
+    return rows;
+  }) => inspectBoardTerminalActivity(handle, ['cmd.exe'], { platform: 'win32', readSnapshot });
+  assert.deepEqual(await inspect(), { running: false, uncertain: true, processNames: [] });
+  assert.equal(snapshotReads, 0);
+  handle.terminal.pid = 10;
+  assert.deepEqual(await inspect(), { running: false, uncertain: false, processNames: [] });
+  rows.push({ pid: 11, parent: 10, name: 'powershell.exe', exited: false });
+  assert.deepEqual(await inspect(), { running: true, uncertain: false, processNames: ['powershell.exe'] });
+  assert.deepEqual(await inspect(async () => {
+    handle.terminal.pid = 20;
+    return rows;
+  }), { running: false, uncertain: true, processNames: [] });
 });
 
 test('terminal replay retains valid UTF-8 under rollover and drains trailing chunks after exit', async t => {
