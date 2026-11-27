@@ -26,6 +26,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { getAgent } from './catalog.js';
 import { launchEnv, launchFailure, resolveCommandPath, toSpawnTarget } from './detect.js';
+import { childEnvValue, mergeChildEnv } from './child-env.js';
 
 export const ACCOUNT_PROVIDERS = Object.freeze(['codex', 'claude']);
 /** Harnesses whose session/login can follow a task to another account. */
@@ -66,9 +67,9 @@ function providerOf(value) {
   return value;
 }
 
-export function defaultHome(provider, env = process.env) {
+export function defaultHome(provider, env = process.env, platform = process.platform) {
   const name = ACCOUNT_ENV[providerOf(provider)];
-  const configured = env?.[name];
+  const configured = childEnvValue(env, name, platform);
   if (typeof configured === 'string' && configured.trim().length > 0) return path.resolve(configured.trim());
   return path.join(os.homedir(), provider === 'codex' ? '.codex' : '.claude');
 }
@@ -166,7 +167,7 @@ export function readClaudeStatus(home, env = process.env, now = Date.now()) {
   let value = { signedIn: false, email: '', plan: '', accountId: '', authMode: '', lastRefresh: '', loginFile: '' };
   try {
     const output = execFileSync('claude', ['auth', 'status'], {
-      env: { ...env, CLAUDE_CONFIG_DIR: key },
+      env: mergeChildEnv(process.platform, env, { CLAUDE_CONFIG_DIR: key }),
       encoding: 'utf8',
       timeout: 3_000,
       windowsHide: true,
@@ -414,10 +415,11 @@ export function createAccounts({
   let disposed = false;
 
   const poolKey = (provider, id) => `${provider}\u0000${id}`;
-  const probe = (provider, home, at = now()) => probeProvider(provider, home, { ...env, ...environmentFor(provider) }, at);
+  const providerEnv = provider => mergeChildEnv(platform, env, environmentFor(provider));
+  const probe = (provider, home, at = now()) => probeProvider(provider, home, providerEnv(provider), at);
 
   function native(provider) {
-    const home = defaultHome(provider, { ...env, ...environmentFor(provider) });
+    const home = defaultHome(provider, providerEnv(provider), platform);
     const detection = probe(provider, home);
     return {
       id: `native-${provider}`,
@@ -898,7 +900,7 @@ export function createAccounts({
     };
     run.finish = finish;
     const command = named?.executable ?? launch(provider, folder).command;
-    const childEnv = { ...env, ...environmentFor(provider), ...named?.env, [ACCOUNT_ENV[provider]]: folder };
+    const childEnv = mergeChildEnv(platform, providerEnv(provider), named?.env, { [ACCOUNT_ENV[provider]]: folder });
     let target;
     try {
       const resolved = await resolveCommand(command, { env: childEnv, platform });
@@ -918,7 +920,7 @@ export function createAccounts({
     let child;
     try {
       child = spawnImpl(target.command, target.args, {
-        env: launchEnv(target, childEnv),
+        env: launchEnv(target, childEnv, platform),
         cwd: folder,
         windowsHide: true,
         windowsVerbatimArguments: Boolean(target.windowsVerbatimArguments),

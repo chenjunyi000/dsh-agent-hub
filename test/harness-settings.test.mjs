@@ -34,12 +34,12 @@ const NAME_ERROR = 'Environment variable names use letters, digits and underscor
 const VALUE_ERROR = 'The value of AGENT_HUB_TEST is too long or contains NUL.';
 const CAP_ERROR = `Use up to ${MAX_ENV} environment variables.`;
 
-function fixture({ realPath, modeOf } = {}) {
+function fixture({ realPath, modeOf, platform = process.platform } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-settings-'));
   const store = createStore({ file: path.join(dir, 'state.json') });
   const invalidated = [];
   const detector = { invalidate: (ids) => invalidated.push([...ids]) };
-  const settings = createHarnessSettings({ store, detector, realPath, modeOf, platform: process.platform });
+  const settings = createHarnessSettings({ store, detector, realPath, modeOf, platform });
   const clean = () => fs.rmSync(dir, { recursive: true, force: true });
   return { store, settings, invalidated, clean };
 }
@@ -197,6 +197,21 @@ test('the global environment reaches every harness unless it opted out, and a ha
     // The same after a fresh manager: it is in the store.
     const again = createHarnessSettings({ store });
     assert.deepEqual(again.environment('pi'), { HTTPS_PROXY: 'http://other:1' });
+  } finally {
+    clean();
+  }
+});
+
+test('Windows provider settings replace and remove case aliases within each environment layer', () => {
+  const { settings, clean } = fixture({ platform: 'win32' });
+  try {
+    settings.setGlobalEnvironmentVariable('CATALOG_HOME', 'global');
+    settings.setEnvironmentVariable('pi', 'catalog_home', 'old');
+    settings.setEnvironmentVariable('pi', 'Catalog_Home', 'provider');
+    assert.deepEqual(settings.configuration().environment.pi, { Catalog_Home: 'provider' });
+    assert.deepEqual(settings.environment('pi'), { Catalog_Home: 'provider' });
+    settings.removeEnvironmentVariable('pi', 'catalog_HOME');
+    assert.deepEqual(settings.environment('pi'), { CATALOG_HOME: 'global' });
   } finally {
     clean();
   }

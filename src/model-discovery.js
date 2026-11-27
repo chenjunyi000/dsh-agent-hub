@@ -47,6 +47,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { CATALOG, getAgent } from './catalog.js';
 import { mapLimit, launchEnv, launchFailure, resolveCommandPath, toSpawnTarget } from './detect.js';
 import { widenPath } from './launch.js';
+import { childEnvValue, mergeChildEnv, removeChildEnv } from './child-env.js';
 import { ACP_LAUNCH, acpDiscoveryEnvironment } from './acp-harnesses.js';
 import { normalizeHarnessEffort } from './adapters.js';
 import { MUSE_CLIENT_INFO, museCommandId } from './muse-driver.js';
@@ -136,20 +137,28 @@ const CLAUDE_REQUEST = `${JSON.stringify({
   request: { subtype: 'initialize', hooks: null },
 })}\n`;
 
-/**
- * Default command runner. On Windows `opencode` is an npm `.cmd` shim, which
- * `execFile` cannot start directly; the shim is resolved and started as the
- * runner starts a CLI (`toSpawnTarget`, `launch.js`). The command and args
- * are fixed probe arguments and an internally created working directory.
- */
-async function defaultRunCommand(command, args = [], { timeoutMs = RUN_TIMEOUT_MS, maxBuffer = MAX_BODY_BYTES, cwd, env } = {}) {
-  let target = { command, args };
-  try {
-    const resolved = await resolveCommandPath(command, { env: process.env });
-    target = toSpawnTarget(resolved ?? command, args);
-  } catch {
-    target = toSpawnTarget(command, args);
+function discoveryChildEnv(baseEnv, options) {
+  const childEnv = mergeChildEnv(process.platform, baseEnv, options?.env);
+  for (const name of Array.isArray(options?.envRemove) ? options.envRemove : []) {
+    removeChildEnv(childEnv, name, process.platform);
   }
+  return childEnv;
+}
+
+/** Both probe protocols resolve npm shims with the environment they launch. */
+async function probeSpawnTarget(command, args, env) {
+  try {
+    const resolved = await resolveCommandPath(command, { env });
+    return toSpawnTarget(resolved ?? command, args, process.platform, env);
+  } catch {
+    return toSpawnTarget(command, args, process.platform, env);
+  }
+}
+
+async function defaultRunCommand(command, args = [], options = {}) {
+  const { timeoutMs = RUN_TIMEOUT_MS, maxBuffer = MAX_BODY_BYTES, cwd } = options;
+  const env = widenPath(discoveryChildEnv(process.env, options));
+  const target = await probeSpawnTarget(command, args, env);
   // A launch `toSpawnTarget` refuses is a probe that could not start.
   const refused = launchFailure(target);
   if (refused) return { ok: false, code: null, stdout: '', stderr: refused, timedOut: false };
@@ -167,7 +176,7 @@ async function defaultRunCommand(command, args = [], { timeoutMs = RUN_TIMEOUT_M
         windowsVerbatimArguments: Boolean(target.windowsVerbatimArguments),
         stdio: ['ignore', 'pipe', 'pipe'],
         // The harness's saved variables, and only what the launch itself implies (`ELECTRON_RUN_AS_NODE`).
-        ...(env ? { env: launchEnv(target, { ...process.env, ...env }) } : target.env ? { env: launchEnv(target, process.env) } : {}),
+        env: launchEnv(target, env),
       },
       (error, stdout, stderr) => {
         const code = error && typeof error.code === 'number' ? error.code : error ? null : 0;
@@ -360,31 +369,8 @@ class ProbeLaunchRefused extends Error {}
  * this module is ever passed — never user text.
  */
 async function defaultSpawnProcess(command, args, spawnOptions = {}) {
-  let target = { command, args };
-  try {
-    const resolved = await resolveCommandPath(command, { env: process.env });
-    target = toSpawnTarget(resolved ?? command, args);
-  } catch {
-    target = toSpawnTarget(command, args);
-  }
-  const extraEnv = spawnOptions && typeof spawnOptions.env === 'object' && spawnOptions.env !== null
-    ? spawnOptions.env
-    : null;
-  const removedEnv = spawnOptions && Array.isArray(spawnOptions.envRemove) ? spawnOptions.envRemove : null;
-  let childEnv;
-  if (extraEnv || (removedEnv && removedEnv.length > 0)) {
-    childEnv = { ...process.env, ...(extraEnv ?? {}) };
-    // Only fixed probe variables; a removed host variable must not leak in.
-    for (const name of removedEnv ?? []) {
-      if (process.platform === 'win32') {
-        for (const key of Object.keys(childEnv)) if (key.toUpperCase() === name.toUpperCase()) delete childEnv[key];
-      } else delete childEnv[name];
-    }
-  }
-  // The child inherits this process's environment unless something is added or
-  // taken out, as before; what the launch implies is applied on top.
-  const base = childEnv ?? { ...process.env };
-  const launchChildEnv = launchEnv(target, widenPath(base));
+  const env = widenPath(discoveryChildEnv(process.env, spawnOptions));
+  const target = await probeSpawnTarget(command, args, env);
   // Reject before returning a child, so listeners cannot miss the refusal.
   const refused = launchFailure(target);
   if (refused) throw new ProbeLaunchRefused(refused);
@@ -395,7 +381,7 @@ async function defaultSpawnProcess(command, args, spawnOptions = {}) {
     stdio: ['pipe', 'pipe', 'ignore'],
     shell: false,
     windowsVerbatimArguments: Boolean(target.windowsVerbatimArguments),
-    ...(childEnv || launchChildEnv !== base ? { env: launchChildEnv } : {}),
+    env: launchEnv(target, env),
   });
   child.on?.('error', () => {});
   return child;
@@ -675,9 +661,9 @@ function httpOrigin(value) {
 }
 
 function piRelay(env) {
-  const origin = httpOrigin(env.ANTHROPIC_BASE_URL);
+  const origin = httpOrigin(childEnvValue(env, 'ANTHROPIC_BASE_URL'));
   if (!origin || origin === 'https://api.anthropic.com') return null;
-  const remove = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].filter(key => env[key]);
+  const remove = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].filter(key => childEnvValue(env, key));
   return remove.length ? { origin, remove } : null;
 }
 
@@ -977,7 +963,7 @@ export function createModelDiscovery(options = {}) {
     const given = spawnOptions && typeof spawnOptions === 'object' ? spawnOptions : undefined;
     const argv = probe ? argumentsFor?.(probe.harness, args) ?? args : args;
     return [probe?.executable || command, argv, vars && Object.keys(vars).length > 0
-      ? { ...given, env: { ...vars, ...(given?.env ?? {}) } }
+      ? { ...given, env: mergeChildEnv(process.platform, vars, given?.env) }
       : given];
   };
   const withHarnessSettings = (start) => environmentFor === null && executableFor === null && argumentsFor === null
@@ -1017,7 +1003,7 @@ export function createModelDiscovery(options = {}) {
     };
     // Discard old relay-derived Pi lists before the seat can paint them. A
     // missing agent entry also lets engine.warm schedule a fresh native read.
-    const origin = piRelay({ ...env, ...environmentFor?.('pi') })?.origin;
+    const origin = piRelay(mergeChildEnv(process.platform, env, environmentFor?.('pi')))?.origin;
     for (const entries of [section.agents, section.providers]) {
       for (const [id, entry] of Object.entries(entries)) {
         const stale = entry?.piRelayOrigin !== undefined ? entry.piRelayOrigin !== origin
@@ -1090,7 +1076,7 @@ export function createModelDiscovery(options = {}) {
       saved = '';
     }
     if (typeof saved === 'string' && saved.trim().length > 0) return saved.trim();
-    const fromEnv = env?.[name];
+    const fromEnv = childEnvValue(env, name);
     return typeof fromEnv === 'string' ? fromEnv.trim() : '';
   }
 
@@ -1751,7 +1737,7 @@ export function createModelDiscovery(options = {}) {
 
   async function probePiAvailableModels({ cwd, connection } = {}) {
     const executable = connection?.executable ?? pathOfProbe('pi') ?? 'pi';
-    const vars = { ...env, ...environmentFor?.('pi'), ...connection?.env };
+    const vars = mergeChildEnv(process.platform, env, environmentFor?.('pi'), connection?.env);
     const relay = piRelay(vars);
     const spawnOptions = cwd || connection?.env ? { cwd, env: connection?.env } : undefined;
     return probing.run({ harness: 'pi', executable }, () => probePiCatalog('pi', spawnOptions, connection, relay, executable));
@@ -1900,7 +1886,7 @@ export function createModelDiscovery(options = {}) {
       timeoutMs: MUSE_TIMEOUT_MS,
       maxBytes: 4 * 1024 * 1024,
       // A memory-only host: no session log and no sign-in prompt.
-      spawnOptions: { ...(cwd ? { cwd } : {}), env: { ...env, MUSE_LOGIN: '0' } },
+      spawnOptions: { ...(cwd ? { cwd } : {}), env: mergeChildEnv(process.platform, env, { MUSE_LOGIN: '0' }) },
       start: (handle) => {
         handle.write(jsonLine({
           jsonrpc: '2.0',
@@ -1937,11 +1923,11 @@ export function createModelDiscovery(options = {}) {
     if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin'].includes(harness)) return null;
     const spec = ACP_AGENTS[harness] ?? { command: harness, args: harness === 'grok' ? GROK_ACP_ARGS : ['acp'] };
     const executable = connection?.executable ?? pathOfProbe(harness);
-    const baseEnv = { ...env, ...environmentFor?.(harness), ...connection?.env };
+    const baseEnv = mergeChildEnv(process.platform, env, environmentFor?.(harness), connection?.env);
     const given = acpDiscoveryEnvironment(harness, { baseEnv, keys: harness === 'commandcode' ? savedKeys() : undefined });
-    const spawnOptions = spawnOptionsFor(spec, given, { cwd, env: { ...spec.env, ...given.env, ...connection?.env } });
+    const spawnOptions = spawnOptionsFor(spec, given, { cwd, env: connection?.env });
     const exchange = await probing.run({ harness, executable }, async () => {
-      const target = await acpArgv(spec);
+      const target = await acpArgv(spec, spawnOptions);
       return acpExchange(executable || target.command, [...target.args, ...(connection?.args ?? [])], {
         kilo: harness === 'kilo',
         label: `${harness} command discovery`, timeoutMs: harness === 'kimi' ? 20_000 : 60_000,
@@ -2036,10 +2022,10 @@ export function createModelDiscovery(options = {}) {
   /* ------------------------------------------------------------ ACP probes */
 
   /** The installed executable's stem (`agy_acp_server.exe` → `agy_acp_server`). */
-  async function commandStem(name) {
+  async function commandStem(name, env) {
     let resolved;
     try {
-      resolved = probing.getStore()?.executable || await resolveExecutable(name);
+      resolved = probing.getStore()?.executable || await resolveExecutable(name, env);
     } catch {
       return '';
     }
@@ -2053,10 +2039,12 @@ export function createModelDiscovery(options = {}) {
    * `hermes-acp` takes no subcommand; Antigravity's standalone server takes no
    * subcommand while its `agy` CLI serves ACP from `agy acp`.
    */
-  async function acpArgv(spec) {
+  async function acpArgv(spec, spawnOptions) {
     if (Array.isArray(spec.candidates)) {
+      const settings = environmentFor?.(probing.getStore()?.harness);
+      const searchEnv = discoveryChildEnv(mergeChildEnv(process.platform, env, settings), spawnOptions);
       for (const candidate of spec.candidates) {
-        const stem = await commandStem(candidate);
+        const stem = await commandStem(candidate, searchEnv);
         if (stem.length === 0) continue;
         const argv = candidate === 'hermes-acp' || stem === 'hermes-acp'
           ? []
@@ -2114,7 +2102,7 @@ export function createModelDiscovery(options = {}) {
     // Freeze the executable, arguments and effective data directory before awaiting
     // the gate. Changing a connection while it waits cannot relocate this probe.
     const launch = kilo ? launchWithHarnessSettings(command, args, spawnOptions) : null;
-    const startup = launch ? reserveKiloStartup({ ...process.env, ...launch[2]?.env }) : null;
+    const startup = launch ? reserveKiloStartup(discoveryChildEnv(process.env, launch[2])) : null;
     if (startup) await startup.wait;
     const start = launch ? () => spawn(...launch) : startProcess;
     return runCliExchange(start, command, args, {
@@ -2233,8 +2221,8 @@ export function createModelDiscovery(options = {}) {
    * terminals) would make `devin acp` wait for a host that is not there.
    * `given` is what the reference's `models()` adds for this one.
    */
-  function spawnOptionsFor(spec, given = {}, extra = {}) {
-    const env = { ...(spec.env ?? {}), ...(given.env ?? {}) };
+  function spawnOptionsFor(spec, given = {}, { env: overrideEnv, ...extra } = {}) {
+    const env = mergeChildEnv(process.platform, spec.env, given.env, overrideEnv);
     const options = {
       ...(Object.keys(env).length > 0 ? { env } : {}),
       ...(Array.isArray(spec.envRemove) ? { envRemove: [...spec.envRemove] } : {}),
@@ -2441,18 +2429,19 @@ export function createModelDiscovery(options = {}) {
     // What the reference gives the server before it asks for its models: Cline's
     // stored sign-in (`cline.rs:372-374`), a key saved in the hub for DeepSeek or
     // Command Code (`deepseek.rs:63-66`, `commandcode.rs:55-62`).
-    const baseEnv = id === 'cline' ? { ...env, ...environmentFor?.(id) } : env;
+    const baseEnv = mergeChildEnv(process.platform, env, environmentFor?.(id));
     const given = acpDiscoveryEnvironment(id, { baseEnv, keys: savedKeys() });
     if (given.error !== undefined) return failEntry(given.error);
-    const target = await acpArgv(spec);
+    const spawnOptions = spawnOptionsFor(spec, given);
+    const target = await acpArgv(spec, spawnOptions);
     const label = `${spec.label} model discovery`;
     // Devin reports a model's reasoning levels only once that model is selected (`devin.rs` `models`).
     const exchange = id === 'devin'
       ? await devinModels(target.command, target.args, { spec, given })
       : await acpExchange(target.command, target.args, {
-      kilo: id === 'kilo',
+        kilo: id === 'kilo',
         label,
-        spawnOptions: spawnOptionsFor(spec, given),
+        spawnOptions,
       });
     if (exchange.error) {
       // What the server said is read to name the cause, and never shown: it may
@@ -2475,15 +2464,15 @@ export function createModelDiscovery(options = {}) {
     const spec = ACP_AGENTS[harness];
     const configured = pathOfProbe(harness);
     const revision = agentRevisions.get(harness);
-    const runtimeEnv = { ...environmentFor?.(harness) };
-    const launchEnv = { ...env, ...runtimeEnv };
+    const runtimeEnv = environmentFor?.(harness);
+    const searchEnv = mergeChildEnv(process.platform, env, runtimeEnv);
     const readiness = { acpReady: false, authenticationRequired: false };
     const status = (state, message) => ({
       installed: state !== 'missing', acpReady: readiness.acpReady, sessionReady: state === 'ready', state, message,
     });
     let command;
     for (const candidate of configured ? [configured] : spec.candidates) {
-      try { command = await resolveExecutable(candidate, launchEnv); } catch { command = null; }
+      try { command = await resolveExecutable(candidate, searchEnv); } catch { command = null; }
       if (typeof command === 'string' && command) break;
       command = null;
     }
@@ -2501,7 +2490,7 @@ export function createModelDiscovery(options = {}) {
         startProcess: spawn,
         spawnOptions: {
           cwd,
-          env: { ...runtimeEnv, ...(process.platform === 'win32' ? { TEMP: cwd, TMP: cwd } : {}) },
+          env: mergeChildEnv(process.platform, runtimeEnv, process.platform === 'win32' ? { TEMP: cwd, TMP: cwd } : null),
         },
       });
       if (exchange.session) {

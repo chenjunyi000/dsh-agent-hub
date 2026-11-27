@@ -27,6 +27,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { killTree, launchEnv, launchFailure, toSpawnTarget } from './detect.js';
+import { mergeChildEnv, removeChildEnv } from './child-env.js';
 import { refusedStart, widenPath } from './launch.js';
 
 /** A failed request: the other side's error answer, or the process going away. */
@@ -106,17 +107,20 @@ function createFrameReader() {
 export function openJsonRpcProcess(options = {}) {
   const platform = options.platform ?? process.platform;
   const spawnImpl = typeof options.spawnImpl === 'function' ? options.spawnImpl : nodeSpawn;
-  const target = toSpawnTarget(options.command, Array.isArray(options.args) ? options.args : [], platform, process.env);
   const idleMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 0;
   // The child inherits this process's environment; what the caller passes is
   // added on top (a caller that passes only its own variables must not lose PATH or HOME).
-  const env = { ...process.env, ...(options.env && typeof options.env === 'object' ? options.env : {}) };
+  const env = mergeChildEnv(platform, process.env, options.env);
+  for (const name of Array.isArray(options.envRemove) ? options.envRemove : []) {
+    removeChildEnv(env, name, platform);
+  }
+  const target = toSpawnTarget(options.command, Array.isArray(options.args) ? options.args : [], platform, env);
 
   // A launch `toSpawnTarget` refuses ends the exchange as a program that failed to start.
   const refused = launchFailure(target);
   const child = refused ? refusedStart(refused) : spawnImpl(target.command, target.args, {
     cwd: options.cwd ?? undefined,
-    env: launchEnv(target, widenPath(env, { platform })),
+    env: launchEnv(target, widenPath(env, { platform }), platform),
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: platform !== 'win32',

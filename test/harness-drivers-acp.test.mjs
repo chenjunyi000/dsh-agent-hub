@@ -145,6 +145,7 @@ test('An ACP turn starts with its launch table entry, and the variables the laun
     return true;
   }));
   const devinTurn = await collect(turn(drivers, 'devin', devin, {
+    platform: process.platform,
     env: { Acp_Backend: 'saved-marker' },
     connection: { env: { ACP_Backend: 'named-marker', ACP_BACKEND: 'canonical', OTHER: '1' } },
   }));

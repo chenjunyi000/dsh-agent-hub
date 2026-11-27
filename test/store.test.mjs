@@ -35,6 +35,34 @@ test('a missing state file starts from defaults', () => {
   assert.equal(store.activeProfile().id, 'default');
 });
 
+test('a failed section write keeps the previous connection assignment and context in memory and on disk', (t) => {
+  const file = tempFile();
+  t.after(() => {
+    fs.rmSync(file, { force: true });
+    fs.rmdirSync(path.dirname(file));
+  });
+  const store = createStore({ file });
+  const previous = { tasks: { task: 'old' }, contextEpochs: { task: 'old-epoch' } };
+  const next = { tasks: { task: 'new' }, contextEpochs: { task: 'new-epoch' } };
+  store.setSection('connections', previous);
+
+  const write = t.mock.method(fs, 'writeFileSync', () => {
+    throw Object.assign(new Error('Disk full'), { code: 'ENOSPC' });
+  });
+  try {
+    assert.throws(() => store.setSection('connections', next), { code: 'ENOSPC' });
+  } finally {
+    write.mock.restore();
+  }
+
+  assert.deepEqual(store.getSection('connections'), previous);
+  assert.deepEqual(createStore({ file }).getSection('connections'), previous);
+  store.setDefaults({ agent: 'codex' });
+  assert.deepEqual(createStore({ file }).getSection('connections'), previous);
+  assert.deepEqual(store.setSection('connections', next), next);
+  assert.deepEqual(createStore({ file }).getSection('connections'), next);
+});
+
 test('setDefaults validates and persists', () => {
   const file = tempFile();
   const store = createStore({ file, now: () => 100 });

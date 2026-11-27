@@ -52,6 +52,7 @@ import { claudePromptCommands, slashCommandNames } from './slash-catalog.js';
 import { createEngineEventParser } from './engine-events.js';
 import { createEventStream } from './engine-driver.js';
 import { planReadOnly } from './plan-reads.js';
+import { mergeChildEnv, removeChildEnv } from './child-env.js';
 
 /** The raw output kept for the fallbacks; the reply text is far smaller than this. */
 const STDOUT_KEEP_BYTES = 2 * 1024 * 1024;
@@ -739,7 +740,10 @@ export function startClaudeTurn(options = {}) {
   const plan = options.approval === 'plan';
   const cwd = typeof options.cwd === 'string' && options.cwd.length > 0 ? options.cwd : process.cwd();
   /** Where the home folder is read for those reads: the environment the run has. */
-  const env = { ...process.env, ...(options.env && typeof options.env === 'object' ? options.env : {}) };
+  const env = mergeChildEnv(process.platform, process.env, options.env);
+  for (const name of Array.isArray(options.envRemove) ? options.envRemove : []) {
+    removeChildEnv(env, name, process.platform);
+  }
 
   const result = (extra) => ({ id, ok: false, error: null, cancelled: false, timedOut: false, ...(parser.state.sessionId ? { sessionId: parser.state.sessionId } : {}), ...extra });
 

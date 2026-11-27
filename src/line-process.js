@@ -24,6 +24,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { killTree, launchEnv, launchFailure, toSpawnTarget } from './detect.js';
 import { refusedStart, widenPath } from './launch.js';
+import { mergeChildEnv, removeChildEnv } from './child-env.js';
 
 const MAX_PENDING_CHARS = 64 * 1024 * 1024;
 
@@ -34,22 +35,22 @@ function isRecord(value) {
 export function openLineProcess(options = {}) {
   const platform = options.platform ?? process.platform;
   const spawnImpl = typeof options.spawnImpl === 'function' ? options.spawnImpl : nodeSpawn;
-  const target = toSpawnTarget(options.command, Array.isArray(options.args) ? options.args : [], platform, process.env);
   // Variables taken out of the child's environment: a relay's own key must not
   // be replaced by an inherited credential for the same program.
   // The child inherits this process's environment; what the caller passes is
   // added on top, as `src/runner.js` adds a run's variables. (A caller that
   // passes only its own variables must not lose PATH or HOME.)
-  const env = { ...process.env, ...(options.env && typeof options.env === 'object' ? options.env : {}) };
+  const env = mergeChildEnv(platform, process.env, options.env);
   for (const name of Array.isArray(options.envRemove) ? options.envRemove : []) {
-    if (typeof name === 'string' && name.length > 0) delete env[name];
+    removeChildEnv(env, name, platform);
   }
+  const target = toSpawnTarget(options.command, Array.isArray(options.args) ? options.args : [], platform, env);
 
   // A launch `toSpawnTarget` refuses ends as a program that failed to start.
   const refused = launchFailure(target);
   const child = refused ? refusedStart(refused) : spawnImpl(target.command, target.args, {
     cwd: options.cwd ?? undefined,
-    env: launchEnv(target, widenPath(env, { platform })),
+    env: launchEnv(target, widenPath(env, { platform }), platform),
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: platform !== 'win32',

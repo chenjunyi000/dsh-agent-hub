@@ -1,5 +1,6 @@
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from './constants.js';
 import { claudeAccountEvent } from './claude-driver.js';
+import { mergeChildEnv } from './child-env.js';
 
 const CONTINUE = 'Continue where you left off.';
 const JSONL_LINE_LIMIT = 2 * 1024 * 1024;
@@ -63,7 +64,7 @@ export function createPooledRunner({ connections, pool, now = Date.now }) {
     if (legacy) {
       // An older worker can resume from a home that predates named connections.
       const attached = pooled && pool.attach(harness, legacy, input.resumeSessionId);
-      if (!attached) return next({ ...input, env: { ...input.env, ...legacy } });
+      if (!attached) return next({ ...input, env: mergeChildEnv(process.platform, input.env, legacy) });
       connection = attached.connection;
       if (connection) connections.transfer(task, connection.id);
     }
@@ -115,7 +116,7 @@ export function createPooledRunner({ connections, pool, now = Date.now }) {
           result = await next({
             ...input,
             entry: launch?.executable ? { ...input.entry, command: launch.executable } : input.entry,
-            env: { ...input.env, ...launch?.env },
+            env: mergeChildEnv(process.platform, input.env, launch?.env),
             extraArgs: [...(launch?.args ?? []), ...(input.extraArgs ?? [])],
             resumeSessionId: resumeId,
             prompt,

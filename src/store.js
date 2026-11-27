@@ -622,9 +622,9 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
   let state;
   let disposed = false;
 
-  function persist() {
+  function persist(snapshot = state) {
     if (disposed) throw new Error('store is disposed');
-    atomicWrite(file, state);
+    atomicWrite(file, snapshot);
   }
 
   function read() {
@@ -1053,8 +1053,9 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
     if (!SECTION_NAMES.includes(name)) {
       throw fail(`unknown state section ${JSON.stringify(name)}; expected one of ${SECTION_NAMES.join(', ')}`);
     }
-    state[name] = value === undefined ? undefined : clone(value);
-    persist();
+    const next = { ...state, [name]: value === undefined ? undefined : clone(value) };
+    persist(next);
+    state = next;
     return value === undefined ? undefined : clone(state[name]);
   }
 

@@ -51,6 +51,7 @@ import { Buffer } from 'node:buffer';
 import { createEventStream } from './engine-driver.js';
 import { openLineProcess } from './line-process.js';
 import { telemetryArguments } from './harness-privacy.js';
+import { mergeChildEnv } from './child-env.js';
 
 /** Shown when Muse reports `authRequired` (`muse.rs::SIGN_IN`). */
 export const SIGN_IN = 'Muse Code is not signed in. Run `muse login` in a terminal, then send again.';
@@ -1581,12 +1582,9 @@ export function startMuseTurn(options = {}) {
     ],
     cwd: options.cwd ?? undefined,
     // A named launch's environment wins over the global one, as the reference's connection does (`Connection::apply`).
-    env: {
-      ...(options.mcpServer ? { MUSE_EXPERIMENTAL_SESSION_MCP_ADMISSION: '1' } : {}),
-      ...(options.env ?? process.env),
-      ...MUSE_ENV,
-      ...(isRecord(options.launch?.env) ? options.launch.env : {}),
-    },
+    env: mergeChildEnv(options.platform ?? process.platform,
+      options.mcpServer ? { MUSE_EXPERIMENTAL_SESSION_MCP_ADMISSION: '1' } : null,
+      options.env ?? process.env, MUSE_ENV, options.launch?.env),
     envRemove: options.envRemove,
     spawnImpl: (command, args, spawnOptions) => {
       const child = (options.spawnImpl ?? nodeSpawn)(command, args, spawnOptions);

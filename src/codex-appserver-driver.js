@@ -32,6 +32,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
+import { childEnvValue, mergeChildEnv } from './child-env.js';
 
 /* ------------------------------------------------------------------ limits */
 
@@ -453,7 +454,8 @@ function tomlLimitsThreads(text) {
 function homeDirectory(env, platform) {
   const names = platform === 'win32' ? ['USERPROFILE', 'HOME'] : ['HOME', 'USERPROFILE'];
   for (const name of names) {
-    if (typeof env?.[name] === 'string' && env[name].length > 0 && path.isAbsolute(env[name])) return env[name];
+    const value = childEnvValue(env, name, platform);
+    if (typeof value === 'string' && value.length > 0 && path.isAbsolute(value)) return value;
   }
   return null;
 }
@@ -473,8 +475,9 @@ export function codexAppServerArgs({
   readFileSync = fs.readFileSync,
 } = {}) {
   const args = ['app-server', '--enable', 'goals'];
+  const configuredHome = childEnvValue(env, 'CODEX_HOME', platform);
   const home = (typeof configDir === 'string' && configDir.length > 0 ? configDir : null)
-    ?? (typeof env?.CODEX_HOME === 'string' && env.CODEX_HOME.length > 0 ? env.CODEX_HOME : null)
+    ?? (typeof configuredHome === 'string' && configuredHome.length > 0 ? configuredHome : null)
     ?? (homeDirectory(env, platform) ? path.join(homeDirectory(env, platform), '.codex') : null);
   const dirs = home === null ? [] : [home];
   if (typeof cwd === 'string' && cwd.length > 0) dirs.push(path.join(cwd, '.codex'));
@@ -2581,7 +2584,7 @@ export function startCodexAppServerTurn(options = {}) {
   /* ------------------------------------------------------------------- the process */
 
   const extra = Object.fromEntries(Object.entries(launch.env ?? {}).filter(([, value]) => typeof value === 'string' && value.length > 0));
-  const env = { ...process.env, ...extra };
+  const env = mergeChildEnv(platform, process.env, extra);
   const args = [
     ...(Array.isArray(launch.args) ? launch.args.map(String) : []),
     ...codexAppServerArgs({ configDir: options.configDir, cwd, env, platform, readFileSync }),

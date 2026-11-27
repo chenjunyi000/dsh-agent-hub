@@ -29,6 +29,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { CATALOG } from './catalog.js';
+import { childEnvValue, mergeChildEnv, removeChildEnv } from './child-env.js';
 
 export const MAX_ENV = 64;
 export const MAX_ENV_VALUE = 4096;
@@ -222,10 +223,8 @@ export function createHarnessSettings({ store, detector = null, realPath = defau
   /** The harness's effective environment (`effective_environment`): the global list unless it opted out, its own overriding shared names, in name order. */
   function environment(provider) {
     const settings = read();
-    const merged = {
-      ...(settings.globalEnvironmentDisabled.includes(provider) ? {} : settings.globalEnvironment),
-      ...settings.environment[provider] ?? {},
-    };
+    const global = settings.globalEnvironmentDisabled.includes(provider) ? null : settings.globalEnvironment;
+    const merged = mergeChildEnv(platform, global, settings.environment[provider]);
     return Object.fromEntries(Object.keys(merged).sort().map((name) => [name, merged[name]]));
   }
 
@@ -235,14 +234,17 @@ export function createHarnessSettings({ store, detector = null, realPath = defau
     if (!validEnvValue(value)) {
       throw fail(`The value of ${name} is too long or contains NUL.`);
     }
-    if (Object.keys(vars).length >= MAX_ENV && !Object.hasOwn(vars, name)) throw fail(`Use up to ${MAX_ENV} environment variables.`);
+    if (Object.keys(vars).length >= MAX_ENV && childEnvValue(vars, name, platform) === undefined) {
+      throw fail(`Use up to ${MAX_ENV} environment variables.`);
+    }
+    removeChildEnv(vars, name, platform);
     Object.defineProperty(vars, name, { value, enumerable: true, configurable: true, writable: true });
   }
 
   /** `drop_var`: whether the variable existed. */
   function dropVar(vars, name) {
-    if (!validEnvName(name) || !Object.hasOwn(vars, name)) return false;
-    delete vars[name];
+    if (!validEnvName(name) || childEnvValue(vars, name, platform) === undefined) return false;
+    removeChildEnv(vars, name, platform);
     return true;
   }
 

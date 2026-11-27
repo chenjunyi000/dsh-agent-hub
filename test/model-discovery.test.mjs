@@ -1244,6 +1244,58 @@ test('pi: refreshes legacy cached relay catalogs before showing their models', (
   assert.equal(makeDiscovery({ store }).list().agents.pi.models[0].id, 'anthropic/old');
 });
 
+test('Windows discovery uses saved and named paths for both probe launches and removes relay aliases', {
+  skip: process.platform !== 'win32',
+}, async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ah-probe-env-'));
+  t.after(() => fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 2 }));
+  const fixturePath = `${directory};${path.dirname(process.execPath)}`;
+  const saveShim = (name, source) => {
+    fs.writeFileSync(path.join(directory, `${name}.cmd`), `@echo off\r\n"%node%" "%~dp0${name}-probe.js" %*\r\n`);
+    fs.writeFileSync(path.join(directory, `${name}-probe.js`), source);
+  };
+  saveShim('opencode', `
+    const dir = require('node:path').dirname(__filename).toLowerCase();
+    if (process.env.PATH?.split(';')[0].toLowerCase() !== dir) process.exit(1);
+    if (process.argv[2] === '--version') console.log('1.19.6');
+    else if (process.env.OPENCODE_CONFIG === 'saved-config') console.log('fixture/saved-cli');
+  `);
+  saveShim('pi', `
+    const dir = require('node:path').dirname(__filename).toLowerCase();
+    if (process.env.PATH?.split(';')[0].toLowerCase() !== dir) process.exit(1);
+    const input = require('node:readline').createInterface({ input: process.stdin });
+    input.once('line', (line) => {
+      const { id } = JSON.parse(line);
+      const models = [{ provider: 'fixture', id: process.env.PI_CODING_AGENT_DIR }];
+      if (process.env.ANTHROPIC_AUTH_TOKEN === 'named-token') {
+        models.push({ provider: 'anthropic', id: 'relay-only', baseUrl: 'https://api.anthropic.com' });
+        models.push({ provider: 'fixture', id: 'named-token-was-used' });
+      }
+      console.log(JSON.stringify({ type: 'response', id, success: true, data: { models } }));
+      input.close();
+      process.stdin.destroy();
+    });
+  `);
+  const discovery = createModelDiscovery({
+    store: makeStore(),
+    environmentFor: (harness) => harness === 'opencode'
+      ? { pAtH: fixturePath, opencode_config: 'saved-config' }
+      : { PATH: path.join(directory, 'missing'), PI_CODING_AGENT_DIR: 'saved-cli', ANTHROPIC_AUTH_TOKEN: 'saved-token' },
+  });
+  const opencode = await discovery.discoverAgent('opencode');
+  assert.equal(opencode.ok, true, opencode.error);
+  assert.ok(opencode.models.some(({ id }) => id === 'fixture/saved-cli'));
+
+  const pi = await discovery.readPiAvailableModels({ connection: { env: {
+    pAtH: fixturePath, pi_coding_agent_dir: 'named-cli', anthropic_auth_token: 'named-token',
+    anthropic_base_url: 'https://fixture.invalid',
+  } } });
+  assert.equal(pi.ok, true, pi.error);
+  assert.ok(pi.models.some(({ id }) => id === 'fixture/named-cli'));
+  assert.ok(pi.models.some(({ id }) => id === 'fixture/named-token-was-used'));
+  assert.ok(pi.models.every(({ id }) => id !== 'anthropic/relay-only'));
+});
+
 test('omp: ready frame, protocol v2 chunks and a refused catalog', async () => {
   const writes = [];
   const payload = Buffer.from(JSON.stringify(PI_MODELS_RESPONSE), 'utf8');

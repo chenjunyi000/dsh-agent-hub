@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { childEnvValue, mergeChildEnv } from './child-env.js';
 import { ACCOUNT_ENV, defaultHome, MAX_HOLD, NEAR_PERCENT, POOLED_PROVIDERS, UNKNOWN_RESET_HOLD } from './accounts.js';
 
 const TOKEN = { claude: 'CLAUDE_CODE_OAUTH_TOKEN', codex: 'CODEX_API_KEY' };
@@ -107,8 +108,8 @@ export function createConnectionPool({ connections, environmentFor, now = Date.n
     return Math.min(at + MAX_HOLD, Number.isFinite(reset) && reset > at ? reset : at + UNKNOWN_RESET_HOLD);
   }
   const home = (provider, connection) => connection?.configDir
-    || connection?.env?.[ACCOUNT_ENV[provider]]
-    || defaultHome(provider, { ...process.env, ...environmentFor?.(provider) });
+    || childEnvValue(connection?.env, ACCOUNT_ENV[provider])
+    || defaultHome(provider, mergeChildEnv(process.platform, process.env, environmentFor?.(provider)));
   function signedIn(provider, dir, token) {
     if (token) return true;
     try {
@@ -229,7 +230,7 @@ export function createConnectionPool({ connections, environmentFor, now = Date.n
       return Boolean(row.configDir && signedIn(row.provider, row.configDir, false));
     },
     attach(provider, env, resumeId) {
-      const source = env[ACCOUNT_ENV[provider]];
+      const source = childEnvValue(env, ACCOUNT_ENV[provider]);
       if (!source) return null;
       const available = members(provider).filter((row) => !row.excluded && row.sameAs === null && row.signedIn);
       const matching = available.find((row) => identityPath(row.dir) === identityPath(source));

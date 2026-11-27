@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { BY_ID, CATALOG, capabilitiesOf, getAgent } from './catalog.js';
 import { bundledCommand, resolveLaunch, searchDirectories } from './launch.js';
+import { childEnvValue, mergeChildEnv } from './child-env.js';
 import {
   DETECT_TIMEOUT_MS,
   UPDATE_FETCH_TIMEOUT_MS,
@@ -179,13 +180,16 @@ export function toSpawnTarget(command, args = [], platform = process.platform, e
 }
 
 /** The environment a target starts with: the caller's, and what the launch choice implies (`target.env`). */
-export function launchEnv(target, env) {
-  if (!target?.envDefaults) return target?.env ? { ...env, ...target.env } : env;
-  const result = { ...env, ...target.env };
+export function launchEnv(target, env, platform = process.platform) {
+  if (!target?.env && !target?.envDefaults) return env;
+  const result = mergeChildEnv(platform, env, target?.env);
+  if (!target?.envDefaults) return result;
+  const defaults = {};
   for (const [name, value] of Object.entries(target.envDefaults)) {
-    if (typeof result[name] !== 'string' || result[name].trim().length === 0) result[name] = value;
+    const existing = childEnvValue(result, name, platform);
+    if (typeof existing !== 'string' || existing.trim().length === 0) defaults[name] = value;
   }
-  return result;
+  return mergeChildEnv(platform, result, defaults);
 }
 
 /** Why a launch is refused (`toSpawnTarget`'s `error`), or null when it is not. */
@@ -206,7 +210,7 @@ export function defaultIsFile(file, { executable = false } = {}) {
 
 /** PATH entries from an environment object, in order, without empty slots. */
 export function pathDirectories(env = process.env, platform = process.platform) {
-  const raw = env?.PATH ?? env?.Path ?? env?.path ?? '';
+  const raw = childEnvValue(env, 'PATH', platform) ?? env?.Path ?? env?.path ?? '';
   if (typeof raw !== 'string' || raw.length === 0) return [];
   const separator = IS_WINDOWS(platform) ? ';' : ':';
   return raw
@@ -217,7 +221,8 @@ export function pathDirectories(env = process.env, platform = process.platform) 
 
 function extensionsFor(env, platform) {
   if (!IS_WINDOWS(platform)) return [''];
-  const fromEnv = typeof env?.PATHEXT === 'string' ? env.PATHEXT.split(';') : [];
+  const pathExt = childEnvValue(env, 'PATHEXT', platform);
+  const fromEnv = typeof pathExt === 'string' ? pathExt.split(';') : [];
   const normalized = fromEnv
     .map((item) => item.trim().toLowerCase())
     .filter((item) => item.startsWith('.') && item.length > 1);
@@ -288,7 +293,7 @@ export function createRunCommand({ platform = process.platform, spawnFn = spawn 
       : DETECT_TIMEOUT_MS;
     const maxStdoutBytes = options.maxStdoutBytes;
     const boundedStdout = Number.isSafeInteger(maxStdoutBytes) && maxStdoutBytes > 0;
-    const env = options.env ?? process.env;
+    const env = mergeChildEnv(platform, options.env ?? process.env);
     const target = toSpawnTarget(command, args, platform, env);
     const refused = launchFailure(target);
     if (refused) return Promise.resolve({ code: null, stdout: '', stderr: '', timedOut: false, launchError: refused });
@@ -298,7 +303,7 @@ export function createRunCommand({ platform = process.platform, spawnFn = spawn 
       try {
         child = spawnFn(target.command, target.args, {
           cwd: options.cwd,
-          env: launchEnv(target, env),
+          env: launchEnv(target, env, platform),
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: !IS_WINDOWS(platform),
@@ -511,7 +516,7 @@ export function createDetector(options = {}) {
     let version = null;
     // The environment the harness's own processes get is what its probe runs with too.
     const saved = environmentFor === null ? {} : environmentFor(entry.id);
-    const probeEnv = saved && typeof saved === 'object' ? { ...env, ...saved } : env;
+    const probeEnv = mergeChildEnv(platform, env, saved);
     try {
       const result = await runCommand(executable, argumentsFor(entry.id, entry.versionArgs ?? ['--version']), {
         timeoutMs: DETECT_TIMEOUT_MS,

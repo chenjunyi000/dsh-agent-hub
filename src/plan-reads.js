@@ -13,6 +13,7 @@
  * what a symlink is followed with (the real one unless a test says otherwise).
  */
 import fs from 'node:fs';
+import { childEnvValue } from './child-env.js';
 
 const READ_ONLY = Object.freeze(['Read', 'Grep', 'Glob', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch']);
 /** Hidden names that are ordinary project files; every other dot-name may hold secrets. */
@@ -133,7 +134,8 @@ function allowed(tool, input, cwd, home, realPath) {
 /** planReadOnly(tool, input, cwd, { env, realPath }) -> whether Plan mode runs this read-only tool without asking. */
 export function planReadOnly(tool, input, cwd, { env = process.env, realPath = defaultRealPath } = {}) {
   if (!READ_ONLY.includes(tool)) return false;
-  const home = ['HOME', 'USERPROFILE'].map((key) => env?.[key]).find((value) => typeof value === 'string' && value.length > 0) ?? null;
+  const home = ['HOME', 'USERPROFILE'].map((key) => childEnvValue(env, key))
+    .find((value) => typeof value === 'string' && value.length > 0) ?? null;
   return allowed(tool, input && typeof input === 'object' ? input : {}, String(cwd), home, realPath);
 }
 

@@ -306,13 +306,18 @@ test('Antigravity CLI enables HTTP MCP only for a turn with a host server', () =
 test('Antigravity on Windows gets a TEMP of its own under the data folder', () => {
   // `providers.rs` `AgentTemp::redirect` (3015-3025), made for a run at 3553-3561.
   const disk = memoryFs();
-  const result = launch('antigravity', { platform: 'win32', dataDir: DATA, fsImpl: disk });
+  const result = launch('antigravity', {
+    platform: 'win32', dataDir: DATA, fsImpl: disk,
+    env: { ...BASE, Temp: 'inherited-temp' }, connection: { env: { tmp: 'named-temp' } },
+  });
   const temp = result.tempDirs[0];
   assert.equal(result.tempDirs.length, 1);
   assert.ok(temp.startsWith(path.join(DATA, 'agent-temp') + path.sep), temp);
   assert.ok(disk.dirs.has(temp));
   assert.equal(result.env.TEMP, temp);
   assert.equal(result.env.TMP, temp);
+  assert.equal(Object.hasOwn(result.env, 'Temp'), false);
+  assert.equal(Object.hasOwn(result.env, 'tmp'), false);
   // Off Windows, or with no data folder to keep it in, the agent uses the system TEMP.
   for (const options of [{ platform: 'linux', dataDir: DATA }, { platform: 'darwin', dataDir: DATA }, { platform: 'win32' }]) {
     const plain = launch('antigravity', { ...options, fsImpl: disk });
@@ -553,6 +558,15 @@ test('Cline uses the selected profile for credential discovery after applying na
   assert.equal(named.env.CLINE_PROVIDER, 'openai-compatible');
   assert.equal(named.env.CLINE_API_KEY, 'isolated-fixture');
   assert.equal(named.env.CLINE_MODEL, 'gpt-4o');
+  const windows = launch('cline', {
+    platform: 'win32', fsImpl: disk, model: 'task-model',
+    savedEnv: { CLINE_DATA_DIR: path.join(DATA, 'global-empty'), Cline_Model: 'provider-model' },
+    connection: { env: { cline_data_dir: active, cline_model: 'connection-model' } },
+  });
+  assert.equal(windows.env.CLINE_API_KEY, 'isolated-fixture');
+  assert.equal(windows.env.cline_model, 'connection-model');
+  assert.equal(Object.hasOwn(windows.env, 'CLINE_MODEL'), false);
+  assert.equal(Object.hasOwn(windows.env, 'Cline_Model'), false);
   const blank = launch('cline', { fsImpl: disk, connection: { env: { CLINE_DIR: path.join(DATA, 'empty') } } });
   assert.equal(blank.env.CLINE_API_KEY, undefined);
   const explicit = clineConfigureEnvironment({ CLINE_PROVIDER_SETTINGS_PATH: settings(active) }, { fsImpl: disk });
@@ -627,6 +641,33 @@ test('a named connection wins over the global setup, and what must come last sti
   // The keys are the last thing a launch adds.
   const deepseek = launch('deepseek', { connection: { env: { DEEPSEEK_API_KEY: 'sk-connection' } }, keys: { deepseek: 'sk-saved' } });
   assert.equal(deepseek.env.DEEPSEEK_API_KEY, 'sk-saved');
+});
+
+test('Windows ACP launches use the newest environment layer across different spellings', () => {
+  const options = {
+    env: { ...BASE, DSH_PARITY_PROBE: 'host-marker', DSH_SECOND_PROBE: 'host-marker' },
+    savedEnv: { DSH_PARITY_PROBE: 'provider-marker', dsh_second_probe: 'provider-marker' },
+    connection: { env: { dsh_parity_probe: 'named-marker', DSH_SECOND_PROBE: 'named-marker' } },
+  };
+  const windows = launch('commandcode', { ...options, platform: 'win32' });
+  assert.equal(windows.env.dsh_parity_probe, 'named-marker');
+  assert.equal(windows.env.DSH_SECOND_PROBE, 'named-marker');
+  assert.equal(Object.hasOwn(windows.env, 'DSH_PARITY_PROBE'), false);
+  assert.equal(Object.hasOwn(windows.env, 'dsh_second_probe'), false);
+
+  const posix = launch('commandcode', { ...options, platform: 'linux' });
+  assert.equal(posix.env.DSH_PARITY_PROBE, 'provider-marker');
+  assert.equal(posix.env.dsh_parity_probe, 'named-marker');
+  assert.equal(posix.env.DSH_SECOND_PROBE, 'named-marker');
+  assert.equal(posix.env.dsh_second_probe, 'provider-marker');
+
+  const withKey = launch('commandcode', {
+    platform: 'win32', connection: { env: { command_code_api_key: 'named-fixture' } },
+    keys: { commandcode: 'saved-fixture' },
+  });
+  assert.equal(withKey.env.COMMAND_CODE_API_KEY, 'saved-fixture');
+  assert.equal(Object.hasOwn(withKey.env, 'command_code_api_key'), false);
+  assert.deepEqual(withKey.redact, ['saved-fixture']);
 });
 
 test('Devin: acp without the desktop host\'s credentials; the bundled CLI is the one in a macOS app folder', () => {

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { mergeChildEnv } from './child-env.js';
 import { CATALOG } from './catalog.js';
 import { POOLED_PROVIDERS } from './accounts.js';
 import { MAX_ENV, MAX_ENV_VALUE, validEnvName, validatedExecutablePath, validVars } from './harness-settings.js';
@@ -104,8 +105,8 @@ export function createConnections({ store, secrets }) {
       values.push(value);
       Object.defineProperty(env, name, { value, enumerable: true, configurable: true, writable: true });
     }
-    if (row.configDir) env[CONNECTION_CONFIG_DIR[row.provider]] = row.configDir;
-    return { executable: validatedExecutablePath(row.executable), args: row.args, env, secrets: values };
+    const configEnv = row.configDir ? { [CONNECTION_CONFIG_DIR[row.provider]]: row.configDir } : null;
+    return { executable: validatedExecutablePath(row.executable), args: row.args, env: mergeChildEnv(process.platform, env, configEnv), secrets: values };
   }
 
   function save(input) {
@@ -140,7 +141,7 @@ export function createConnections({ store, secrets }) {
         throw invalid(`The value of ${variable} is too long or contains NUL.`);
       }
       if (entry.secret === true) {
-        if (CONNECTION_CONFIG_DIR[provider] === variable) throw invalid(`${variable} is a folder, not a secret. Set it as the config folder instead.`);
+        if (CONNECTION_CONFIG_DIR[provider] === unique) throw invalid(`${variable} is a folder, not a secret. Set it as the config folder instead.`);
         if (value) changed.set(variable, value);
         else if (!old?.secretEnv.includes(variable)) throw invalid(`Enter a value for ${variable}.`);
         secretEnv.push(variable);

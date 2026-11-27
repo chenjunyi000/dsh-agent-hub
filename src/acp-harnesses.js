@@ -29,6 +29,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { childEnvValue, mergeChildEnv, removeChildEnv } from './child-env.js';
 
 const isRecord = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 /** A string with something other than whitespace in it. */
@@ -49,15 +50,6 @@ function parseObject(text) {
   } catch {
     return {};
   }
-}
-
-/** `Object.assign` for environments: `__proto__` is treated as an ordinary variable name. */
-function assignEnv(target, source) {
-  if (!isRecord(source)) return target;
-  for (const [name, value] of Object.entries(source)) {
-    Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true });
-  }
-  return target;
 }
 
 /** Takes a variable off the command and records it (`Command::env_remove`). */
@@ -246,6 +238,8 @@ function redirectAgentTemp(env, dataDir, fsImpl, platform) {
   }
   const dir = createAgentTemp(root, fsImpl);
   if (dir === undefined) return undefined;
+  removeChildEnv(env, 'TEMP', platform);
+  removeChildEnv(env, 'TMP', platform);
   env.TEMP = dir;
   env.TMP = dir;
   return dir;
@@ -265,7 +259,7 @@ export const CLINE = Object.freeze({
 export function homeDirectory(env = process.env, platform = process.platform) {
   const names = platform === 'win32' ? ['USERPROFILE', 'HOME'] : ['HOME', 'USERPROFILE'];
   return names
-    .map((name) => env?.[name])
+    .map((name) => childEnvValue(env, name, platform))
     .find((value) => typeof value === 'string' && value !== '' && path.isAbsolute(value));
 }
 
@@ -277,9 +271,9 @@ function clineDataDirectory(variable, home) {
 }
 
 /** `cline.rs::user_mcp_settings_path`, using the environment the run will see. */
-export function clineUserMcpSettingsPath(env = process.env, home, removed = []) {
+export function clineUserMcpSettingsPath(env = process.env, home, removed = [], platform = process.platform) {
   const variable = (name) => {
-    const value = removed.includes(name) ? undefined : env?.[name];
+    const value = removed.includes(name) ? undefined : childEnvValue(env, name, platform);
     return nonBlank(value) ? value : undefined;
   };
   const named = variable(CLINE.MCP_SETTINGS_ENV);
@@ -351,7 +345,7 @@ export function clineMcpSettings({
   const failed = () => new Error(CLINE.MCP_SETTINGS_FAILED);
   const entry = clineLoopbackEntry(server);
   if (!nonBlank(dataDir) || entry === undefined) throw failed();
-  const userPath = clineUserMcpSettingsPath(env, home, removed);
+  const userPath = clineUserMcpSettingsPath(env, home, removed, platform);
   let user;
   if (userPath !== undefined) {
     try {
@@ -389,9 +383,9 @@ const PROVIDER_KEYS = Object.freeze({
 });
 const PROVIDER_GUESSES = Object.freeze(['openrouter', 'anthropic', 'openai', 'gemini', 'deepseek']);
 
-function envKeyForProvider(provider, env) {
+function envKeyForProvider(provider, env, platform) {
   if (!Object.hasOwn(PROVIDER_KEYS, provider)) return undefined;
-  const value = env?.[PROVIDER_KEYS[provider]];
+  const value = childEnvValue(env, PROVIDER_KEYS[provider], platform);
   return nonBlank(value) ? value : undefined;
 }
 
@@ -412,15 +406,18 @@ function firstSetting(value, names) {
 }
 
 /**
- * detectClineCredentials(home, env, fsImpl) -> [provider, key, model] | undefined
+ * detectClineCredentials(home, env, fsImpl, platform) -> [provider, key, model] | undefined
  *
  * `cline.rs` `detect_credentials`: Cline's stored provider and API key, from
  * `settings/providers.json`, `globalState.json` and `secrets.json` in the
  * selected profile, in the reference's order of fallbacks. Any of the three may
  * be missing; the result is `undefined` when nothing is found.
  */
-export function detectClineCredentials(home, env = process.env, fsImpl = fs) {
-  const variable = (name) => nonBlank(env?.[name]) ? env[name] : undefined;
+export function detectClineCredentials(home, env = process.env, fsImpl = fs, platform = process.platform) {
+  const variable = (name) => {
+    const value = childEnvValue(env, name, platform);
+    return nonBlank(value) ? value : undefined;
+  };
   const data = clineDataDirectory(variable, home);
   const providerSettings = variable('CLINE_PROVIDER_SETTINGS_PATH')
     ?? (data === undefined ? undefined : path.join(data, 'settings', 'providers.json'));
@@ -449,7 +446,7 @@ export function detectClineCredentials(home, env = process.env, fsImpl = fs) {
     key = Object.entries(stored)
       .find(([name, value]) => name.replace(/[-_]/g, '').toLowerCase() === target && nonBlank(value))?.[1];
   }
-  if (key === undefined && provider !== undefined) key = envKeyForProvider(provider, env);
+  if (key === undefined && provider !== undefined) key = envKeyForProvider(provider, env, platform);
   // Another provider in providers.json that has a key.
   if (key === undefined && providerMap !== undefined) {
     for (const [name, value] of Object.entries(providerMap)) {
@@ -474,10 +471,10 @@ export function detectClineCredentials(home, env = process.env, fsImpl = fs) {
     }
   }
   if (key === undefined) {
-    const guessed = PROVIDER_GUESSES.find((name) => envKeyForProvider(name, env) !== undefined);
+    const guessed = PROVIDER_GUESSES.find((name) => envKeyForProvider(name, env, platform) !== undefined);
     if (guessed !== undefined) {
       provider = guessed;
-      key = envKeyForProvider(guessed, env);
+      key = envKeyForProvider(guessed, env, platform);
     }
   }
   if (model === undefined) {
@@ -497,14 +494,14 @@ export function detectClineCredentials(home, env = process.env, fsImpl = fs) {
  */
 export function clineConfigureEnvironment(processEnv = process.env, { platform = process.platform, fsImpl = fs } = {}) {
   const found = {};
-  if (nonBlank(processEnv?.CLINE_API_KEY)) return found;
+  if (nonBlank(childEnvValue(processEnv, 'CLINE_API_KEY', platform))) return found;
   const home = homeDirectory(processEnv, platform);
-  const detected = detectClineCredentials(home, processEnv, fsImpl);
+  const detected = detectClineCredentials(home, processEnv, fsImpl, platform);
   if (detected === undefined) return found;
   const [provider, key, model] = detected;
   if (key !== undefined) found.CLINE_API_KEY = key;
-  if (provider !== undefined && !nonBlank(processEnv?.CLINE_PROVIDER)) found.CLINE_PROVIDER = provider;
-  if (model !== undefined && !nonBlank(processEnv?.CLINE_MODEL)) found.CLINE_MODEL = model;
+  if (provider !== undefined && !nonBlank(childEnvValue(processEnv, 'CLINE_PROVIDER', platform))) found.CLINE_PROVIDER = provider;
+  if (model !== undefined && !nonBlank(childEnvValue(processEnv, 'CLINE_MODEL', platform))) found.CLINE_MODEL = model;
   return found;
 }
 
@@ -662,8 +659,8 @@ function grokConfigure(launch) {
 }
 
 /** `cline.rs` `configure` (18-30). The reasoning effort is a launch flag because Cline has no ACP option for it. */
-function clineConfigure(launch) {
-  if (launch.model) launch.env.CLINE_MODEL = launch.model;
+function clineConfigure(launch, { platform }) {
+  if (launch.model) launch.env = mergeChildEnv(platform, launch.env, { CLINE_MODEL: launch.model });
   launch.args.push('--acp');
   if (launch.effort !== undefined) launch.args.push('--thinking', launch.effort);
   // Full access skips Cline's per-tool prompts; every other mode keeps them so
@@ -678,8 +675,8 @@ function antigravityArgs(program, platform) {
 }
 
 /** `hermes.rs` `configure` (5-11). */
-function hermesConfigure(launch) {
-  if (launch.mode === 'full') launch.env.HERMES_YOLO_MODE = '1';
+function hermesConfigure(launch, { platform }) {
+  if (launch.mode === 'full') launch.env = mergeChildEnv(platform, launch.env, { HERMES_YOLO_MODE: '1' });
   // `configure_command` (13-17): `hermes-acp` takes no subcommand.
   if (fileStem(launch.command) !== 'hermes-acp') launch.args.push('acp');
 }
@@ -707,8 +704,7 @@ function applyInlinePolicy(launch, { baseEnv, platform, options }, prefix, confi
     }
   }
   const config = configuration(launch.mode, inherited);
-  launch.env[configName] = config;
-  Object.assign(launch.env, fixedEnv);
+  launch.env = mergeChildEnv(platform, launch.env, { [configName]: config }, fixedEnv);
   if (isRecord(options.connection)) launch.redact.push(config);
 }
 
@@ -716,26 +712,28 @@ function applyInlinePolicy(launch, { baseEnv, platform, options }, prefix, confi
 function deepseekAfter(launch, { baseEnv, platform, options }) {
   // The host's selected sandbox takes precedence over every launch layer.
   if (platform === 'win32') {
-    for (const name of Object.keys(launch.env)) {
+    const sources = { ...baseEnv, ...options.savedEnv, ...options.connection?.env };
+    for (const name of Object.keys(sources)) {
       if (name !== 'DSH_PERMISSION_MODE' && name.toUpperCase() === 'DSH_PERMISSION_MODE') removeEnv(launch, name);
     }
   }
-  launch.env.DSH_PERMISSION_MODE = deepseekSandbox(launch.mode);
+  const env = { DSH_PERMISSION_MODE: deepseekSandbox(launch.mode) };
   const keys = isRecord(options.keys) ? options.keys : {};
-  const resolved = deepseekKey(keys.deepseek, keys.storeError, baseEnv.DEEPSEEK_API_KEY);
+  const resolved = deepseekKey(keys.deepseek, keys.storeError, childEnvValue(baseEnv, 'DEEPSEEK_API_KEY', platform));
   if (resolved.error !== undefined) throw new Error(resolved.error);
   if (resolved.key !== undefined) {
-    launch.env.DEEPSEEK_API_KEY = resolved.key;
+    env.DEEPSEEK_API_KEY = resolved.key;
     launch.redact.push(resolved.key);
   }
+  launch.env = mergeChildEnv(platform, launch.env, env);
 }
 
 /** `commandcode.rs` `key_environment` (38-47): the CLI reads the key ahead of its own stored login. */
-function commandcodeAfter(launch, { baseEnv, options }) {
+function commandcodeAfter(launch, { baseEnv, options, platform }) {
   const keys = isRecord(options.keys) ? options.keys : {};
-  const key = commandcodeKey(keys.commandcode, baseEnv.COMMAND_CODE_API_KEY);
+  const key = commandcodeKey(keys.commandcode, childEnvValue(baseEnv, 'COMMAND_CODE_API_KEY', platform));
   if (key === undefined) return;
-  launch.env.COMMAND_CODE_API_KEY = key;
+  launch.env = mergeChildEnv(platform, launch.env, { COMMAND_CODE_API_KEY: key });
   launch.redact.push(key);
 }
 
@@ -755,16 +753,16 @@ export function acpDiscoveryEnvironment(harness, { baseEnv = process.env, keys =
   const env = {};
   const redact = [];
   if (harness === 'cline') {
-    assignEnv(env, clineConfigureEnvironment(baseEnv, { platform, fsImpl }));
+    Object.assign(env, clineConfigureEnvironment(baseEnv, { platform, fsImpl }));
   } else if (harness === 'deepseek') {
-    const resolved = deepseekKey(keys?.deepseek, keys?.storeError, baseEnv?.DEEPSEEK_API_KEY);
+    const resolved = deepseekKey(keys?.deepseek, keys?.storeError, childEnvValue(baseEnv, 'DEEPSEEK_API_KEY', platform));
     if (resolved.error !== undefined) return { error: resolved.error };
     if (resolved.key !== undefined) {
       env.DEEPSEEK_API_KEY = resolved.key;
       redact.push(resolved.key);
     }
   } else if (harness === 'commandcode') {
-    const key = commandcodeKey(keys?.commandcode, baseEnv?.COMMAND_CODE_API_KEY);
+    const key = commandcodeKey(keys?.commandcode, childEnvValue(baseEnv, 'COMMAND_CODE_API_KEY', platform));
     if (key !== undefined) {
       env.COMMAND_CODE_API_KEY = key;
       redact.push(key);
@@ -874,7 +872,7 @@ export const ACP_LAUNCH = Object.freeze({
     mcpSettings: true,
     configure: clineConfigure,
     after(launch, { platform, fsImpl }) {
-      assignEnv(launch.env, clineConfigureEnvironment(launch.env, { platform, fsImpl }));
+      launch.env = mergeChildEnv(platform, launch.env, clineConfigureEnvironment(launch.env, { platform, fsImpl }));
     },
   }),
   kilo: entry({
@@ -913,7 +911,7 @@ export const ACP_LAUNCH = Object.freeze({
       removeEnv(launch, 'ACP_BACKEND');
       if (platform !== 'win32') return;
       // The spawn layers merge their environments again. Record each Windows alias.
-      const sources = { ...baseEnv, ...options.savedEnv, ...launch.env };
+      const sources = { ...baseEnv, ...options.savedEnv, ...options.connection?.env };
       for (const name of Object.keys(sources)) {
         if (name.toUpperCase() === 'ACP_BACKEND') removeEnv(launch, name);
       }
@@ -1011,18 +1009,17 @@ export function acpLaunch(harness, options = {}) {
     model: nonBlank(options.model) && options.model !== 'default' ? options.model : '',
     effort: nonBlank(options.effort) ? options.effort : undefined,
     args: [...spec.args],
-    env: { ...baseEnv },
+    // The provider's saved environment goes on first (`provider_command`).
+    env: mergeChildEnv(platform, baseEnv, options.savedEnv),
     envRemove: [...spec.envRemove],
     redact: [],
     tempDirs: [],
   };
   const context = { baseEnv, home: homeDirectory(baseEnv, platform), platform, fsImpl, options };
-  // The provider's saved environment goes on first (`provider_command`).
-  assignEnv(launch.env, options.savedEnv);
   spec.configure?.(launch, context);
   // A named connection's arguments and environment win over the global setup.
   launch.args.push(...(Array.isArray(connection.args) ? connection.args.filter((arg) => typeof arg === 'string') : []));
-  assignEnv(launch.env, connection.env);
+  launch.env = mergeChildEnv(platform, launch.env, connection.env);
   spec.after?.(launch, context);
   // Host tools for Cline go through a private copy of its settings (providers.rs:3542-3551).
   if (spec.mcpSettings && isRecord(options.mcpServer)) {
@@ -1036,7 +1033,7 @@ export function acpLaunch(harness, options = {}) {
         fsImpl,
         platform,
       });
-      launch.env[CLINE.MCP_SETTINGS_ENV] = settings.file;
+      launch.env = mergeChildEnv(platform, launch.env, { [CLINE.MCP_SETTINGS_ENV]: settings.file });
       launch.tempDirs.push(settings.folder);
     } catch (error) {
       // Optional host tools are dropped; required ones fail the run.

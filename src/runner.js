@@ -16,6 +16,7 @@ import {
 import { adapterSupports, buildInvocation, parseOutput, parseSessionId, parseUsage, stripAnsi } from './adapters.js';
 import { killTree, launchEnv, launchFailure, lookupAgent, resolveCommandPath, toSpawnTarget } from './detect.js';
 import { widenPath } from './launch.js';
+import { mergeChildEnv, removeChildEnv } from './child-env.js';
 
 /** Default `runMany` concurrency (contract: 4, capped at 8). */
 const DEFAULT_CONCURRENCY = 4;
@@ -145,7 +146,7 @@ export function createRunner(options = {}) {
     ? options.resolveCommand
     : options.spawnImpl
       ? null
-      : (command) => resolveCommandPath(command, { platform, env });
+      : resolveCommandPath;
   // The environment saved for a harness (`harness-settings.js`): every run of it starts with it.
   const environmentFor = typeof options.environmentFor === 'function' ? options.environmentFor : null;
   const argumentsFor = options.argumentsFor ?? ((_, args) => args);
@@ -221,22 +222,16 @@ export function createRunner(options = {}) {
     const onEvent = typeof input.onEvent === 'function' ? input.onEvent : null;
     // The harness's saved variables first; what this run adds for itself comes
     // after them and wins (a sign-in, an endpoint).
-    let childEnv = env;
     const saved = environmentFor === null ? null : environmentFor(entry);
-    if (saved && typeof saved === 'object' && Object.keys(saved).length > 0) childEnv = { ...env, ...saved };
-    if (input.env && typeof input.env === 'object' && !Array.isArray(input.env)) {
-      const extra = {};
-      for (const [name, value] of Object.entries(input.env)) {
-        if (typeof value === 'string' && value.length > 0) extra[name] = value;
-      }
-      childEnv = { ...childEnv, ...extra };
-    }
+    const extra = input.env && typeof input.env === 'object' && !Array.isArray(input.env)
+      ? Object.fromEntries(Object.entries(input.env).filter(([, value]) => typeof value === 'string' && value.length > 0))
+      : null;
+    const childEnv = mergeChildEnv(platform, env, saved, extra);
     // Variables a caller takes out of the child's environment: a relay's own
     // key must not be replaced by an inherited credential for the same CLI.
     if (Array.isArray(input.envRemove) && input.envRemove.length > 0) {
-      childEnv = { ...childEnv };
       for (const name of input.envRemove) {
-        if (typeof name === 'string' && name.length > 0) delete childEnv[name];
+        removeChildEnv(childEnv, name, platform);
       }
     }
 
@@ -244,7 +239,7 @@ export function createRunner(options = {}) {
     let args = invocation.args;
     if (resolveCommand) {
       try {
-        const resolved = await resolveCommand(command, { platform, env });
+        const resolved = await resolveCommand(command, { platform, env: childEnv });
         if (typeof resolved === 'string' && resolved.length > 0) {
           command = resolved;
         } else if (resolved && typeof resolved.command === 'string') {
@@ -278,7 +273,7 @@ export function createRunner(options = {}) {
           // What the launch implies (`ELECTRON_RUN_AS_NODE`), and the installed-tool
           // folders appended to PATH: an agent finds `gh`, `node` or `git` where the
           // user's shell does (`launch.js` `widenPath`).
-          env: launchEnv(target, widenPath(childEnv, { platform })),
+          env: launchEnv(target, widenPath(childEnv, { platform }), platform),
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
           detached: !WINDOWS(platform),

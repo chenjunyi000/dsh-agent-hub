@@ -276,6 +276,8 @@ test('the Windows ZCode bundle finds the shipped provider file without overridin
   assert.equal(launchEnv(target, {}).ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, bundled);
   const explicit = { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: win('C:/config/custom.json') };
   assert.deepEqual(launchEnv(target, explicit), { ...explicit, ELECTRON_RUN_AS_NODE: '1' });
+  assert.deepEqual(launchEnv(target, { zcode_builtin_provider_config_file: '/custom', electron_run_as_node: '0' }, 'win32'),
+    { zcode_builtin_provider_config_file: '/custom', ELECTRON_RUN_AS_NODE: '1' });
   const withAdjacent = resolveLaunch(script, { ...options, io: windowsDisk({ ...files, [adjacent]: '' }) });
   assert.deepEqual(launchEnv(withAdjacent, {}), { ELECTRON_RUN_AS_NODE: '1' });
 });

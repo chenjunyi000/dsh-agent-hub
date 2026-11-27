@@ -2,6 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openJsonRpcProcess } from './jsonrpc-stdio.js';
 import { resolveCommandPath } from './detect.js';
+import { mergeChildEnv } from './child-env.js';
 
 const outcomes = new Set(['reset', 'alreadyRedeemed', 'noCredit', 'nothingToReset']);
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -74,7 +75,7 @@ export function createCodexQuota({
   async function exchange(account, signal, work) {
     const home = accountHome(account);
     if (signal?.aborted) throw failure('ABORTED', 'The Codex account request was cancelled.');
-    const launchEnv = { ...process.env, ...configured(env, account), CODEX_HOME: home };
+    const launchEnv = mergeChildEnv(process.platform, process.env, configured(env, account), { CODEX_HOME: home });
     const extraArgs = configured(args, account) ?? [];
     if (!Array.isArray(extraArgs) || extraArgs.some((arg) => typeof arg !== 'string' || arg.includes('\0'))) {
       throw failure('INVALID_ARGS', 'Codex account launch arguments must be strings.');

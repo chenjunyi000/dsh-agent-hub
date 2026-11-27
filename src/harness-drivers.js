@@ -22,7 +22,7 @@
  * cards). There are none today; the list stays for a harness that gets a
  * catalog row before it gets a driver.
  */
-import { spawn as nodeSpawn } from 'node:child_process';
+import { mergeChildEnv } from './child-env.js';
 import path from 'node:path';
 import { normalizeProviders } from './providers.js';
 import { startClaudeTurn } from './claude-driver.js';
@@ -96,7 +96,7 @@ function claudeFamilyDriver(family, { store, secrets }) {
         ? options.model
         : launch.defaultModel,
       extraArgs,
-      env: { ...(options.env ?? {}), ...launch.env },
+      env: mergeChildEnv(options.platform ?? process.platform, options.env, launch.env),
       envRemove: launch.envRemove,
     });
   };
@@ -112,15 +112,6 @@ function savedKeys(secrets) {
       : undefined
   );
   return { deepseek: saved('DEEPSEEK_API_KEY'), commandcode: saved('COMMAND_CODE_API_KEY') };
-}
-
-/** A copy of an environment without the names a launch took out of it. */
-function withoutKeys(env, names) {
-  const kept = { ...(env && typeof env === 'object' ? env : {}) };
-  for (const name of Array.isArray(names) ? names : []) {
-    if (typeof name === 'string' && name.length > 0) delete kept[name];
-  }
-  return kept;
 }
 
 /** A failure with every value the launch marked as secret replaced. */
@@ -172,14 +163,14 @@ function withLaunchCleanup(driver, launch) {
  *    `options.approve` (DSH's approval card) when the host has one, and is
  *    declined otherwise.
  *  - The launch takes some variables out of the child's environment (Devin's
- *    `ACP_BACKEND`, Kilo's `KILO_PERMISSION`). The driver builds that
- *    environment by merging, which cannot delete, so they are taken out where
- *    the process is started.
+ *    `ACP_BACKEND`, Kilo's `KILO_PERMISSION`). The ACP transport applies
+ *    removals after layering the inherited environment.
  */
 function acpDriver(harness, { secrets, store }) {
   return (options) => {
     const launch = acpLaunch(harness, {
       path: options.entry?.command,
+      platform: options.platform,
       sandbox: options.sandbox,
       model: options.model,
       effort: options.effort,
@@ -210,16 +201,10 @@ function acpDriver(harness, { secrets, store }) {
         }) === true ? 'once' : 'reject')
         : undefined,
     });
-    const spawn = typeof options.spawnImpl === 'function' ? options.spawnImpl : nodeSpawn;
-    const spawnImpl = (command, args, spawnOptions) => spawn(command, args, {
-      ...spawnOptions,
-      env: withoutKeys(spawnOptions?.env, launch.envRemove),
-    });
     const driver = startAcpTurn({
       ...options,
       launch,
       ...(harness === 'cline' ? { mcpServer: null } : {}),
-      spawnImpl,
       handleRequest: (method, params, protocol) => {
         // What the permission rules read of this turn's state.
         current = protocol;
@@ -309,7 +294,7 @@ export function createHarnessDrivers({
   if (environmentFor) {
     for (const [harness, start] of Object.entries(drivers)) {
       drivers[harness] = (options) => start({
-        ...options, env: { ...environmentFor(harness), ...options.env },
+        ...options, env: mergeChildEnv(options.platform ?? process.platform, environmentFor(harness), options.env),
       });
     }
   }

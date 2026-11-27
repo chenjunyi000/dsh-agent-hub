@@ -57,6 +57,7 @@ import { resolveCard } from './keyword-router.js';
 import { recordFailure, recordSuccess, sameModelAlternatives } from './model-health.js';
 import { createBoardGithubScope, createRouteHandler, serveHttp } from './routes.js';
 import { createHarnessSettings } from './harness-settings.js';
+import { mergeChildEnv } from './child-env.js';
 import { TELEMETRY_OPT_OUT_ENV, telemetryArguments } from './harness-privacy.js';
 import { createRtk } from './rtk.js';
 import { createTokenSaver, tokenSaverNotice } from './token-saver.js';
@@ -100,10 +101,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
   });
   const executableOverride = (id) => harnessSettings.executableOverride(id);
   const telemetryOff = () => harnessSettings.telemetryOff?.() === true;
-  const harnessEnvironment = (harness) => ({
-    ...harnessSettings.environment(harness),
-    ...(telemetryOff() ? TELEMETRY_OPT_OUT_ENV : {}),
-  });
+  const harnessEnvironment = (harness) => mergeChildEnv(process.platform,
+    harnessSettings.environment(harness), telemetryOff() ? TELEMETRY_OPT_OUT_ENV : null);
   const argumentsFor = (harness, args) => telemetryArguments(harness, args, telemetryOff());
   detector ??= createDetector({
     executableOverride,
@@ -271,7 +270,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   });
   const accountQuota = createAccountQuotaPanel({ accounts, connections, connectionPool, quota: overrides.codexQuota ?? createCodexQuota({
     command: account => account.launch?.executable || executableOverride('codex') || detector.get('codex')?.path,
-    env: account => ({ ...harnessEnvironment('codex'), ...account.launch?.env }),
+    env: account => mergeChildEnv(process.platform, harnessEnvironment('codex'), account.launch?.env),
     args: account => account.launch?.args ?? [],
   }) });
   const usage = overrides.usage ?? createUsage({ store, secrets });

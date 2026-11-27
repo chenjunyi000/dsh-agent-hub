@@ -55,6 +55,7 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { createEventStream } from './engine-driver.js';
 import { openLineProcess } from './line-process.js';
+import { mergeChildEnv } from './child-env.js';
 
 /** `zcode.rs`: this driver's own request ids. Prompts continue the sequence, so `turn.completed` echoes them back as `inputId`. */
 const ID_CREATE = 1;
@@ -1319,7 +1320,7 @@ export function startZCodeTurn(options = {}) {
       ],
       cwd,
       // The caller's variables are added to the inherited environment, not put in place of it.
-      env: { ...process.env, ...(isRecord(launch.env) ? launch.env : {}), ...(isRecord(options.env) ? options.env : {}) },
+      env: mergeChildEnv(options.platform ?? process.platform, launch.env, options.env),
       envRemove: options.envRemove,
       // The handle is kept for `endProcess`: `openLineProcess` ends stdin and the tree at once.
       spawnImpl: (command, args, spawnOptions) => {

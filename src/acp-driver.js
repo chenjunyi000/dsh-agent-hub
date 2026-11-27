@@ -45,6 +45,7 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { reserveKiloStartup } from './kilo-startup.js';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
+import { childEnvValue, mergeChildEnv, removeChildEnv } from './child-env.js';
 import { acpPromptCommands, isAcpPermissionCommand, isAcpReadOnlyDiagnostic, slashCommandNames } from './slash-catalog.js';
 import { ACP_LAUNCH, deepseekResumeId, deepseekSavedSession } from './acp-harnesses.js';
 
@@ -1189,15 +1190,22 @@ export function startAcpTurn(options = {}) {
     stop(false);
   }
 
+  // Some launch removals describe an old case alias of a variable the policy
+  // has already replaced. Only forward removals of values actually absent.
+  const envRemove = Array.isArray(launch.envRemove)
+    ? launch.envRemove.filter(name => typeof name === 'string' && childEnvValue(launch.env, name, platform) === undefined)
+    : [];
+
   /** Start the agent (`run_process_with_tools`): the process, its watchers, and the answers to its own requests. */
   function open() {
     const spawn = typeof options.spawnImpl === 'function' ? options.spawnImpl : nodeSpawn;
-    const env = { ...process.env, ...(isRecord(options.env) ? options.env : {}), ...(isRecord(launch.env) ? launch.env : {}) };
+    const env = mergeChildEnv(platform, options.env, launch.env);
     client = openJsonRpcProcess({
       command: launch.command,
       args: Array.isArray(launch.args) ? launch.args : [],
       cwd,
       env,
+      envRemove,
       platform,
       spawnImpl: (command, args, spawnOptions) => {
         childProcess = spawn(command, args, spawnOptions);
@@ -1599,7 +1607,9 @@ export function startAcpTurn(options = {}) {
     }
     status('Starting agent');
     if (harness === 'kilo') {
-      kiloStartup = reserveKiloStartup({ ...process.env, ...options.env, ...launch.env });
+      const env = mergeChildEnv(platform, process.env, options.env, launch.env);
+      for (const name of envRemove) removeChildEnv(env, name, platform);
+      kiloStartup = reserveKiloStartup(env, platform);
       signal?.addEventListener?.('abort', onAbort, { once: true });
       if (timeoutMs > 0) {
         turnTimer = setTimeout(() => stop(true), timeoutMs);

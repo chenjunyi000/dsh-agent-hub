@@ -47,6 +47,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { childEnvValue } from './child-env.js';
 
 /** `package.json` and a shim are read no further than this (`launch.rs`). */
 const METADATA_LIMIT = 64 * 1024;
@@ -84,8 +85,8 @@ const NODE_REQUIRED = 'Node.js is required by this harness. Install Node.js or u
 const isWindows = (platform) => platform === 'win32';
 /** Path operations for the platform asked about, which need not be this one. */
 const pathsOf = (platform) => (isWindows(platform) ? path.win32 : path.posix);
-const valueOf = (env, name) => {
-  const value = env?.[name];
+const valueOf = (env, name, platform) => {
+  const value = childEnvValue(env, name, platform);
   return typeof value === 'string' && value.length > 0 ? value : null;
 };
 
@@ -133,7 +134,7 @@ const ioOf = (io) => (io && typeof io === 'object' ? { ...diskIo, ...io } : disk
 
 /** PATH entries from an environment object, in order, without empty slots. */
 function pathEntries(env, platform) {
-  const raw = env?.PATH ?? env?.Path ?? env?.path ?? '';
+  const raw = childEnvValue(env, 'PATH', platform) ?? env?.Path ?? env?.path ?? '';
   if (typeof raw !== 'string' || raw.length === 0) return [];
   return raw
     .split(isWindows(platform) ? ';' : ':')
@@ -144,10 +145,10 @@ function pathEntries(env, platform) {
 /** `home_directory`: the user's home as the platform names it. */
 export function homeDirectory({ platform = process.platform, env = process.env } = {}) {
   const windows = isWindows(platform);
-  const first = valueOf(env, windows ? 'USERPROFILE' : 'HOME') ?? valueOf(env, windows ? 'HOME' : 'USERPROFILE');
+  const first = valueOf(env, windows ? 'USERPROFILE' : 'HOME', platform) ?? valueOf(env, windows ? 'HOME' : 'USERPROFILE', platform);
   if (first) return first;
-  const drive = windows ? valueOf(env, 'HOMEDRIVE') : null;
-  const rest = windows ? valueOf(env, 'HOMEPATH') : null;
+  const drive = windows ? valueOf(env, 'HOMEDRIVE', platform) : null;
+  const rest = windows ? valueOf(env, 'HOMEPATH', platform) : null;
   return drive && rest ? `${drive}${rest}` : null;
 }
 
@@ -187,15 +188,15 @@ function nodeManagerDirs({ platform, env, home, io }) {
   /** On Windows the folder itself holds `node.exe`; elsewhere its `bin` does. */
   const bin = (dir) => (windows ? dir : join(dir, 'bin'));
   const dirs = [];
-  const appData = windows ? valueOf(env, 'APPDATA') : null;
-  for (const root of [valueOf(env, 'FNM_DIR'), underHome('.local/share/fnm'), underHome('Library/Application Support/fnm'), appData ? join(appData, 'fnm') : null]) {
+  const appData = windows ? valueOf(env, 'APPDATA', platform) : null;
+  for (const root of [valueOf(env, 'FNM_DIR', platform), underHome('.local/share/fnm'), underHome('Library/Application Support/fnm'), appData ? join(appData, 'fnm') : null]) {
     if (!root) continue;
     // Its default alias when there is one, else its newest version.
     const alias = join(root, 'aliases/default');
     const version = io.exists(alias) ? alias : join(newestVersion(join(root, 'node-versions'), '', { platform, io }) ?? '', 'installation');
     if (version) dirs.push(bin(version));
   }
-  const nvm = valueOf(env, 'NVM_DIR') ?? underHome('.nvm');
+  const nvm = valueOf(env, 'NVM_DIR', platform) ?? underHome('.nvm');
   if (nvm) {
     const versions = join(nvm, 'versions/node');
     // `nvm alias default` names a version, a major one included (`22`).
@@ -205,16 +206,16 @@ function nodeManagerDirs({ platform, env, home, io }) {
     if (version) dirs.push(join(version, 'bin'));
   }
   for (const [root, installs] of [
-    [valueOf(env, 'MISE_DATA_DIR') ?? underHome('.local/share/mise'), 'installs/node'],
-    [valueOf(env, 'ASDF_DATA_DIR') ?? underHome('.asdf'), 'installs/nodejs'],
+    [valueOf(env, 'MISE_DATA_DIR', platform) ?? underHome('.local/share/mise'), 'installs/node'],
+    [valueOf(env, 'ASDF_DATA_DIR', platform) ?? underHome('.asdf'), 'installs/nodejs'],
   ]) {
     const version = root ? newestVersion(join(root, installs), '', { platform, io }) : null;
     if (version) dirs.push(bin(version));
   }
   if (windows) {
-    const link = valueOf(env, 'NVM_SYMLINK');
+    const link = valueOf(env, 'NVM_SYMLINK', platform);
     if (link) dirs.push(link);
-    const managed = valueOf(env, 'NVM_HOME');
+    const managed = valueOf(env, 'NVM_HOME', platform);
     const version = managed ? newestVersion(managed, '', { platform, io }) : null;
     if (version) dirs.push(version);
   }
@@ -231,7 +232,7 @@ function nodeManagerDirs({ platform, env, home, io }) {
 function npmGlobalBin({ platform, env, home, dirs, io }) {
   const paths = pathsOf(platform);
   const absolute = (value) => (value ? paths.isAbsolute(value) : false);
-  const configured = ['NPM_CONFIG_PREFIX', 'npm_config_prefix'].map((key) => valueOf(env, key)).find(Boolean) ?? npmrcPrefix(home, { platform, io });
+  const configured = ['NPM_CONFIG_PREFIX', 'npm_config_prefix'].map((key) => valueOf(env, key, platform)).find(Boolean) ?? npmrcPrefix(home, { platform, io });
   if (isWindows(platform)) return absolute(configured) ? configured : null;
   if (absolute(configured)) return paths.join(configured, 'bin');
   const node = findInDirectories('node', dirs, { platform, io });
@@ -256,9 +257,9 @@ function npmrcPrefix(home, { platform, io }) {
 /** `pnpm_global_dir`: `PNPM_HOME` when `pnpm setup` configured the shell, else pnpm's own default. */
 function pnpmGlobalDir({ platform, env, home }) {
   const join = (base, ...rest) => (base ? pathsOf(platform).join(base, ...rest) : null);
-  const configured = valueOf(env, 'PNPM_HOME');
+  const configured = valueOf(env, 'PNPM_HOME', platform);
   if (configured && pathsOf(platform).isAbsolute(configured)) return configured;
-  if (isWindows(platform)) return join(valueOf(env, 'LOCALAPPDATA') ?? join(home, 'AppData/Local'), 'pnpm');
+  if (isWindows(platform)) return join(valueOf(env, 'LOCALAPPDATA', platform) ?? join(home, 'AppData/Local'), 'pnpm');
   return join(home, platform === 'darwin' ? 'Library/pnpm' : '.local/share/pnpm');
 }
 
@@ -273,16 +274,16 @@ export function searchDirectories({ platform = process.platform, env = process.e
   if (isWindows(platform)) {
     // Where `npm i -g` writes its shims, the WinGet links, the Node the pi.dev
     // installer adds, Node's own folder and PowerShell.
-    const roaming = valueOf(env, 'APPDATA') ?? join(home, 'AppData/Roaming');
+    const roaming = valueOf(env, 'APPDATA', platform) ?? join(home, 'AppData/Roaming');
     if (roaming) dirs.push(join(roaming, 'npm'));
-    const local = valueOf(env, 'LOCALAPPDATA') ?? join(home, 'AppData/Local');
+    const local = valueOf(env, 'LOCALAPPDATA', platform) ?? join(home, 'AppData/Local');
     if (local) {
       dirs.push(join(local, 'Microsoft/WinGet/Links'));
       dirs.push(join(local, 'pi-node/current'));
     }
-    const programs = valueOf(env, 'ProgramFiles');
+    const programs = valueOf(env, 'ProgramFiles', platform);
     if (programs) dirs.push(join(programs, 'nodejs'));
-    const systemRoot = valueOf(env, 'SystemRoot');
+    const systemRoot = valueOf(env, 'SystemRoot', platform);
     if (systemRoot) dirs.push(join(systemRoot, 'System32/WindowsPowerShell/v1.0'));
   } else {
     dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin');
@@ -350,7 +351,7 @@ export function bundledCandidates(id, { platform = process.platform, env = proce
     }
     if (platform === 'win32') {
       // Per-user under %LOCALAPPDATA%\Programs, per-machine under %ProgramFiles%.
-      const roots = [join(valueOf(env, 'LOCALAPPDATA'), 'Programs'), valueOf(env, 'ProgramFiles')].filter(Boolean);
+      const roots = [join(valueOf(env, 'LOCALAPPDATA', platform), 'Programs'), valueOf(env, 'ProgramFiles', platform)].filter(Boolean);
       return roots.flatMap((root) => ['ZCode', 'zcode'].map((name) => join(root, name, 'resources/glm/zcode.cjs')));
     }
     if (platform === 'linux') return ['/opt/ZCode', '/opt/zcode'].map((root) => join(root, 'resources/glm/zcode.cjs'));

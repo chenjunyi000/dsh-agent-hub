@@ -63,6 +63,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { skillHash } from './codex-skills.js';
+import { childEnvValue, mergeChildEnv } from './child-env.js';
 import { deepseekCommands, deepseekSkillCompletions, quoteDeepseekSkillTokens } from './deepseek-skills.js';
 import { ACP_LAUNCH, acpMode, deepseekSavedSession, removeAgentTemp } from './acp-harnesses.js';
 import { MAX_TIMEOUT_MS } from './constants.js';
@@ -809,7 +810,7 @@ export function createEngine({
   function startTurn(harness, turnOptions) {
     const connection = turnOptions.connection;
     const options = connection && !Object.hasOwn(ACP_LAUNCH, harness)
-      ? { ...turnOptions, env: { ...turnOptions.env, ...connection.env } }
+      ? { ...turnOptions, env: mergeChildEnv(process.platform, turnOptions.env, connection.env) }
       : turnOptions;
     if (typeof protocolDrivers[harness] === 'function') return protocolDrivers[harness](options);
     if (options.liveInput === true && baseOf(harness) === 'claude') return startClaudeTurn(options);
@@ -1906,7 +1907,7 @@ export function createEngine({
         return;
       }
       const savedEnvironment = harnessEnvironment(harness);
-      cliHome = usageHome(harness, { ...process.env, ...savedEnvironment.env, ...connection?.env }, connection?.secrets);
+      cliHome = usageHome(harness, mergeChildEnv(process.platform, process.env, savedEnvironment.env, connection?.env), connection?.secrets);
       let hub = { extraArgs: [], tools: [] };
       // Every team turn loads only the host tools attached to this invocation.
       const team = teamState();
@@ -2450,7 +2451,7 @@ export function createEngine({
     registration = null;
   }
 
-  const deepseekEnvironment = connection => ({ ...process.env, ...harnessEnvironment('deepseek').env, ...connection?.env });
+  const deepseekEnvironment = connection => mergeChildEnv(process.platform, process.env, harnessEnvironment('deepseek').env, connection?.env);
 
   function readSlashPromptCatalog(harness, cwd, connection, includeMcp = true) {
     const options = { cwd, connection, forCompletion: true };
@@ -2658,9 +2659,7 @@ function usageHome(harness, env, secrets) {
   const provider = baseOf(harness);
   if (provider !== 'codex' && provider !== 'claude') return null;
   const variable = provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
-  const envKey = process.platform === 'win32'
-    ? Object.keys(env).sort().find(key => key.toUpperCase() === variable) : variable;
-  const configured = env[envKey];
+  const configured = childEnvValue(env, variable);
   if (configured) return secrets?.includes(configured) ? null : usageHomePath(configured);
   const home = homeDirectory({ env }) ?? os.homedir();
   return usageHomePath(path.join(home, provider === 'codex' ? '.codex' : '.claude'));

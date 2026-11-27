@@ -41,6 +41,7 @@ import { fileURLToPath } from 'node:url';
 import { ARCHITECT_SILENCE_MS } from './constants.js';
 import { createEventStream } from './engine-driver.js';
 import { openLineProcess } from './line-process.js';
+import { mergeChildEnv } from './child-env.js';
 
 const BRIDGE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'agent-hub-pi-bridge.mjs');
 
@@ -630,7 +631,7 @@ export function startPiRpcTurn(options = {}) {
       ...(Array.isArray(options.extraArgs) ? options.extraArgs : []),
     ],
     cwd: options.cwd ?? undefined,
-    env: { ...(options.env ?? {}), [BRIDGE_ENV]: JSON.stringify(bridgeConfig) },
+    env: mergeChildEnv(options.platform ?? globalThis.process.platform, options.env, { [BRIDGE_ENV]: JSON.stringify(bridgeConfig) }),
     envRemove: options.envRemove,
     spawnImpl: options.spawnImpl,
     platform: options.platform,
