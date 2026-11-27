@@ -63,3 +63,34 @@ test('editing uses the exclusive native branch, clears its inbox and keeps sourc
   source.status = 'running';
   await assert.rejects(rewind.fork('source', 2), /Stop the conversation/);
 });
+
+test('rewind omits the new turn and its queued prompt while keeping earlier work before an interjection', async () => {
+  const initial = user(4, 'initial prompt');
+  initial.data.id = 'queued-initial';
+  const events = [
+    { type: 'turn/end', seq: 0 },
+    { type: 'agent/inbox/spliced', seq: 1, data: { inserted: [initial.data] } },
+    { type: 'turn/start', seq: 2 },
+    { type: 'step/start', seq: 3 },
+    initial,
+    { type: 'assistant/message', seq: 5 },
+    { type: 'step/start', seq: 6 },
+    user(7, 'interjection'),
+  ];
+  const source = {
+    status: 'idle', session: {},
+    runMaintenance: run => run(new AbortController().signal),
+  };
+  const child = { inbox: { clear() {} } };
+  const forks = [];
+  const controller = {
+    resolveAgent: async id => ({ agent: id === 'parent' ? source : child }),
+    inspect: async () => ({ events, meta: { cwd: 'fixture' } }),
+    fork: async input => { forks.push(input); return { sessionId: 'child' }; },
+    rename: async () => {},
+  };
+  const rewind = createPromptRewind({ ctx: { get: name => name === 'sessionController' ? controller : undefined } });
+  await rewind.fork('parent', 4);
+  await rewind.fork('parent', 7);
+  assert.deepEqual(forks, [{ sessionId: 'parent', atSeq: 0 }, { sessionId: 'parent', atSeq: 6 }]);
+});

@@ -19,6 +19,30 @@ export function savedPrompt(event) {
   return text.trim() ? text : '';
 }
 
+function beforePrompt(events, event) {
+  let cut = event.seq - 1;
+  for (let index = cut; index >= 0; index -= 1) {
+    const previous = events[index];
+    if (previous.type === 'turn/end' || savedPrompt(previous) !== null || previous.type === 'assistant/message') break;
+    if (previous.type !== 'turn/start') continue;
+    cut = previous.seq - 1;
+    // A prompt queued between turns can be omitted from the child's journal
+    // too. A prompt queued during the previous turn must leave that turn intact.
+    const id = event.data.id;
+    if (id) {
+      for (let offset = cut; offset >= 0; offset -= 1) {
+        const queued = events[offset];
+        if (queued.type === 'turn/end') break;
+        if (queued.type === 'agent/inbox/spliced' && queued.data?.inserted?.some(message => message.id === id)) {
+          cut = queued.seq - 1;
+        }
+      }
+    }
+    break;
+  }
+  return cut;
+}
+
 export function createPromptRewind({ ctx, connections, store }) {
   const get = (name) => ctx.get?.(name);
 
@@ -57,6 +81,7 @@ export function createPromptRewind({ ctx, connections, store }) {
       const event = events[seq];
       const draft = event?.seq === seq ? savedPrompt(event) : null;
       if (draft === null || !meta?.cwd) throw invalid('This prompt cannot be edited.');
+      const atSeq = beforePrompt(events, event);
       const projected = get('sessionProjections')?.stateOf?.(agent.session, 'modelSelection')?.pending;
       const choice = projected ?? agent.session.requestHeader?.()?.config ?? agent.options;
       const copyModel = controller.agents?.selectForNextRequest;
@@ -69,15 +94,15 @@ export function createPromptRewind({ ctx, connections, store }) {
       const title = get('sessionTitle')?.get?.(agent.session)?.title ?? 'Conversation';
       signal?.throwIfAborted();
       let branch;
-      if (seq === 0) {
+      if (atSeq < 0) {
         const workspace = get('workspaceRegistry')?.list?.().find((item) => item.path === meta.cwd && item.sessionIds.includes(sessionId));
         branch = await controller.create({
           ...(workspace ? { workspaceId: workspace.id } : { cwd: meta.cwd }),
           ...(meta.agentPreset ? { agentPreset: meta.agentPreset } : {}),
         });
       } else {
-        // The host cut is inclusive. Its native seed closes any open step/turn at the cut.
-        branch = await controller.fork({ sessionId, atSeq: seq - 1 });
+        // The host seed takes an inclusive cut. Steers can retain a partial turn.
+        branch = await controller.fork({ sessionId, atSeq });
       }
       const childId = branch.sessionId;
       const { agent: child } = await controller.resolveAgent(childId);

@@ -2032,6 +2032,45 @@ test('a harness switch keeps recovery pending until the new native thread accept
   assert.equal(engine.bindingOf('sess-1').cliSessionId, 'codex-2');
 });
 
+test('a host fork restores saved conversation until its first native reply succeeds', async () => {
+  const calls = [];
+  const session = fakeSession();
+  session.header.isSeeded = true;
+  const { engine } = makeEngine({ session, drivers: {
+    codex(options) {
+      const attempt = calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: attempt === 1 ? 'failed-native-child' : 'native-child' },
+        events: { next: async () => ({ done: true, value: { result: { ok: attempt !== 1, error: 'startup failed' } } }) },
+        stdout: () => '',
+        cancel() {},
+      };
+    },
+  } });
+  const history = [
+    user('first', 'Inherited question'),
+    message('skills', 'user', ['Skill catalog entry\n'.repeat(32)], { kind: 'skill-catalog' }),
+    assistant('first-answer', 'Inherited answer'),
+  ];
+  const edited = user('edited', 'Edited question');
+  const followUp = user('follow-up', 'Follow up');
+  const send = (messages) => collect(engine.stream(request(messages, { provider: 'agent-hub:codex', model: 'gpt' })));
+  assert.equal(finishOf(await send([...history, edited])).kind, 'error');
+  assert.equal(engine.bindingOf('sess-1'), null);
+  assert.equal(finishOf(await send([...history, edited])).kind, 'stop');
+  assert.equal(finishOf(await send([...history, edited, followUp])).kind, 'stop');
+  assert.deepEqual(calls.map(({ resumeSessionId }) => resumeSessionId), [null, null, 'native-child']);
+  for (const { prompt } of calls.slice(0, 2)) {
+    const [encoded, current] = prompt.split('历史对话（JSON）\n')[1].split('\n\n<user_message>\n');
+    assert.deepEqual(JSON.parse(encoded), [
+      { role: 'user', content: 'Inherited question' },
+      { role: 'assistant', content: 'Inherited answer' },
+    ]);
+    assert.equal(current.trim(), 'Edited question\n</user_message>');
+  }
+  assert.equal(calls[2].prompt, 'Follow up');
+});
+
 test('native usage links persist across failed recovery, connection changes and reload without seeding a fork', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-usage-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

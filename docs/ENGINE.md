@@ -403,7 +403,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - GLM 和 MiMo 的路由候选按原版 `team-catalog.ts` 与两家计划的 Rust 模型目录补齐。替身测试验证从自动派单到 Claude Code 启动，核对两家的端点与隔离配置。独立 DSH 桌面用测试密钥验证模型分级和路由预览，MiMo 配置集群后显示于分级列表。
 - 回合后检查依据原版 `checks.rs` 和 `turn-checks.ts`。独立 DSH 桌面使用替身 Codex 和临时项目，真实执行了 npm 脚本。失败时可以编辑、删除原生队列里的修复消息；修复再次失败时停止；通过和只读回合没有新增修复消息，只读回合也没有执行脚本。Cargo 的选择、超时、权限变化和新消息打断由替身测试覆盖。
 - `/btw` 依据原版 `btw.ts`、`btw-panel.ts` 接入 DSH 原生命令和独立会话。独立桌面用替身 Codex 验证了用斜杠打开面板、继承主会话文本、重启后续接、增量追问、打开完整会话、新建旁路以及主回合生成中并行作答。
-- 编辑已发提示依据原版 `conversation_fork.rs::before_message`。独立 DSH 桌面用替身 Codex 验证了原提示预填、运行中不可编辑、选中之后的内容未出现在分支、改稿启动新的原生会话并收到保留的前文。原会话仍显示原回复，工作区测试文件一致。
+- 编辑已发提示依据原版 `conversation_fork.rs::before_message`。安装版 Windows 桌面搭配真实 Codex CLI 和本地 Responses 端点，验证草稿预填时零模型请求、仅继承此前一个完成回合，以及首轮问答和改稿各送达新原生线程一次。原第二轮问答未送入新线程。首轮问答通过历史恢复发送，宿主生成的技能列表等记录不占历史配额。单测覆盖首次启动失败后重试，以及成功后仅发送新的续接提示。见 `dsh-rewind-desktop-OMwpot/report.json` 和 [1280 × 820 桌面截图](rewind-edited-reply.png)。
 - 按原版 `muse.rs::muse_user_input` 对齐多选约束。独立 DSH 桌面连接替身 Muse，验证选择不足时不能提交、达到上限时不能继续勾选、正确回传两个标签，以及 Esc 发送取消帧。
 - Hermes 的原生 ACP 初始化回包省略 MCP 能力字段。仅对报出 `hermes-agent` 身份的 Hermes 允许按原生会话支持注册 HTTP MCP，回归用例覆盖新会话、恢复会话和显式拒绝。
 - Muse Code 1.4.25 按 MSP SS1.4.1 验证客户端标识，拒绝连字符。探测和对话现在共用 `dsh_agent_hub`，显示名仍为 DSH Agent Hub。
