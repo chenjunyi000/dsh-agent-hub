@@ -7,7 +7,7 @@ const fail = (message, conflict = false) => Object.assign(new Error(message),
   { code: conflict ? 'AGENT_HUB_CONFLICT' : 'AGENT_HUB_INVALID' });
 
 /** PandaCode usage-limit.ts / continueAfterLimit, using DSH's durable session inbox. */
-export function createTaskLimits({ ctx, store, connections, isActive, now = Date.now, onError = () => {} }) {
+export function createTaskLimits({ ctx, store, connections, isActive, isSelectingModel, now = Date.now, onError = () => {} }) {
   const locks = new Set();
   const retryAfter = new Map();
   let timer;
@@ -21,12 +21,12 @@ export function createTaskLimits({ ctx, store, connections, isActive, now = Date
   const assignment = (row) => connections.find(row.sessionId, row.harness);
   const assigned = (row) => assignment(row)?.id ?? null;
   const epoch = (id) => connections.contextEpoch(id);
-  const busy = (id) => isActive?.(id) === true || liveAgent(id)?.status === 'running';
+  const busy = (id) => isSelectingModel?.(id) === true || isActive?.(id) === true || liveAgent(id)?.status === 'running';
+  const matchesModel = (model, row) => model?.provider === 'agent-hub:' + row.harness && model.model === row.model;
   const matchesAgent = (agent, row) => {
     if (!agent) return true;
     const model = selected(agent);
-    return agent.session?.id === row.sessionId && agent.session.header?.origin !== 'subagent'
-      && model?.provider === 'agent-hub:' + row.harness && model.model === row.model;
+    return agent.session?.id === row.sessionId && agent.session.header?.origin !== 'subagent' && matchesModel(model, row);
   };
   const sameConnection = (row) => {
     const connection = assignment(row);
@@ -37,10 +37,8 @@ export function createTaskLimits({ ctx, store, connections, isActive, now = Date
     // its new epoch was committed to the pending recovery.
     return Boolean(row.pending?.target && row.pending.target === connection?.id && row.pending.revision === connection.revision);
   };
-  const superseded = (row, event) => event.seq >= row.seq && (
-    (event.type === 'user/message' && event.data?.source?.kind === 'user')
-    || (event.type === 'model/selection' && (event.data?.provider !== 'agent-hub:' + row.harness || event.data?.model !== row.model))
-  );
+  const newUserWork = (row, event) => event.seq >= row.seq
+    && event.type === 'user/message' && event.data?.source?.kind === 'user';
   const receiptId = (row) => 'agent-hub-limit-' + row.id;
 
   function persist(id, value) {
@@ -99,8 +97,10 @@ export function createTaskLimits({ ctx, store, connections, isActive, now = Date
     const row = find(sessionId);
     if (!row || archived(sessionId)) return null;
     const agent = liveAgent(sessionId);
-    if (!matchesAgent(agent, row) || !sameConnection(row)
-      || agent?.session?.snapshotEvents(row.seq).some((event) => superseded(row, event))) {
+    // A selection being applied may still roll back. Its durable intermediate
+    // model events are not proof of new work when reopening the conversation.
+    if ((!isSelectingModel?.(sessionId) && (!matchesAgent(agent, row) || !sameConnection(row)))
+      || agent?.session?.snapshotEvents(row.seq).some((event) => newUserWork(row, event))) {
       persist(sessionId, null);
       return null;
     }
@@ -127,13 +127,13 @@ export function createTaskLimits({ ctx, store, connections, isActive, now = Date
       if (!agent) throw fail('The conversation is unavailable.', true);
       // Archiving during cold resolution suspends this recovery without cancelling the opt-in.
       if (archived(id)) return null;
-      if (!get(id) || agent.session.snapshotEvents(row.seq).some((event) => superseded(row, event))) {
+      if (!get(id) || agent.session.snapshotEvents(row.seq).some((event) => newUserWork(row, event))) {
         if (find(id)?.id === row.id) persist(id, null);
         throw fail('The conversation has moved past this usage limit.', true);
       }
       assertCurrent(row, agent);
       const messageId = receiptId(row);
-      if (agent.status !== 'idle' || isActive?.(id)) throw fail('Wait for the current turn to finish.', true);
+      if (agent.status !== 'idle' || busy(id)) throw fail('Wait for the current turn to finish.', true);
       let text = row.pending?.text ?? 'Continue where you left off.';
       let targetRevision = row.pending?.revision ?? null;
       if (target && !row.pending) {
@@ -207,12 +207,29 @@ export function createTaskLimits({ ctx, store, connections, isActive, now = Date
     throw fail('Unknown usage limit action.');
   }
 
+  function selectionCommitted(sessionId, model, previousEpoch) {
+    const row = find(sessionId);
+    if (!row || !model) return;
+    if (!matchesModel(model, row)) {
+      persist(sessionId, null);
+    } else if (previousEpoch === row.epoch && !row.pending && !sameConnection(row)) {
+      // A confirmed connection-only switch leaves the task's existing reset
+      // time and opt-in intact, while recovery must use the new connection.
+      const connection = assignment(row);
+      persist(sessionId, { ...row, connectionId: connection?.id ?? null,
+        revision: connection?.revision ?? null, epoch: epoch(sessionId) });
+    }
+  }
+
   function event(session, event) {
     if (!['user/message', 'model/selection'].includes(event?.type)) return;
     const row = find(session.id);
-    if (row && superseded(row, event)) persist(session.id, null);
+    if (!row || !(event.seq >= row.seq)) return;
+    if (newUserWork(row, event)) persist(session.id, null);
+    else if (event.type === 'model/selection') selectionCommitted(session.id, event.data);
   }
 
   schedule();
-  return { get, act, record, event, dispose() { disposed = true; clearTimeout(timer); } };
+  return { get, act, record, event, selectionCommitted, isRecovering: id => locks.has(id),
+    dispose() { disposed = true; clearTimeout(timer); } };
 }

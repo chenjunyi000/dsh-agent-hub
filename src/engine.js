@@ -1153,7 +1153,8 @@ export function createEngine({
     const harness = engineHarnessOf(provider);
     if (!routes.includes(harness)) throw connectionSelectionError('Choose an available CLI model.');
     checkConnectionSession(sessionId);
-    if (selectingConnections.has(sessionId) || active.has(sessionId) || isConnectionActive?.(sessionId)) {
+    if (selectingConnections.has(sessionId) || active.has(sessionId) || isConnectionActive?.(sessionId)
+      || taskLimits?.isRecovering?.(sessionId)) {
       throw connectionSelectionError('Wait for the current operation to finish.', 'AGENT_HUB_CONFLICT');
     }
     const choice = connectionChoice(sessionId, connectionId, harness);
@@ -1166,7 +1167,8 @@ export function createEngine({
         throw connectionSelectionError(error.message, 'AGENT_HUB_CONFLICT');
       }
       if (!agent?.session) throw connectionSelectionError('Unknown conversation.', 'AGENT_HUB_NOT_FOUND');
-      if (agent.status !== 'idle' || typeof agent.runMaintenance !== 'function' || isConnectionActive?.(sessionId)) {
+      if (agent.status !== 'idle' || typeof agent.runMaintenance !== 'function' || isConnectionActive?.(sessionId)
+        || taskLimits?.isRecovering?.(sessionId)) {
         throw connectionSelectionError('Wait for the conversation to become idle.', 'AGENT_HUB_CONFLICT');
       }
       return await agent.runMaintenance(async signal => {
@@ -1192,6 +1194,13 @@ export function createEngine({
         const previous = selectedModel(agent);
         const answer = await select({ provider, model, reasoningEffort }, catalog);
         if (!answer?.selected || answer.ok === false) throw connectionSelectionError('The host rejected this model.');
+        const settleLimit = (selection, previousEpoch) => {
+          try {
+            taskLimits?.selectionCommitted?.(sessionId, selection, previousEpoch);
+          } catch (failure) {
+            onWarn?.(`model selection limit: ${failure?.message ?? failure}`);
+          }
+        };
         let writing = false;
         try {
           assertChoice();
@@ -1219,13 +1228,16 @@ export function createEngine({
             const restored = await select(previous, previousCatalog);
             if (!restored?.selected || restored.ok === false) throw new Error('Model rollback refused.');
           } catch {
-            acceptModelSelection(sessionId, selectedModel(agent)?.provider);
+            const current = selectedModel(agent);
+            acceptModelSelection(sessionId, current?.provider);
+            settleLimit(current);
             throw connectionSelectionError('Could not finish changing the connection or restore the model. Check the current selection before sending.', 'AGENT_HUB_CONFLICT');
           }
           if (error?.code?.startsWith('AGENT_HUB_')) throw error;
           throw connectionSelectionError('The connection could not be saved. The previous model was restored.', 'AGENT_HUB_CONFLICT');
         }
         if (choice.current === connectionId) acceptModelSelection(sessionId, answer.selected.provider ?? provider);
+        settleLimit(answer.selected, choice.epoch);
         return { ...answer, connectionId };
       });
     } finally {
@@ -2574,9 +2586,10 @@ export function createEngine({
     selectConnectionModel,
     isSelectingConnection: sessionId => selectingConnections.has(sessionId),
     observeModelSelection(session, event) {
-      if (event?.type !== 'model/selection' || !session?.id
-        || connectionModelSelection.getStore() === session.id) return;
+      if (event?.type !== 'model/selection' || !session?.id) return false;
+      if (connectionModelSelection.getStore() === session.id) return true;
       acceptModelSelection(session.id, event.data?.provider);
+      return false;
     },
     trackModelRequest(event, next) {
       // prepareCall receives this same request signal, without a session id.

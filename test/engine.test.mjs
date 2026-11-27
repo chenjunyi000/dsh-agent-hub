@@ -10,6 +10,7 @@ import { createConnectionPool } from '../src/connection-pool.js';
 import { createConnections } from '../src/connections.js';
 import { createSecrets } from '../src/secrets.js';
 import { createStore } from '../src/store.js';
+import { createTaskLimits } from '../src/task-limits.js';
 import { createRouteHandler } from '../src/routes.js';
 import {
   activeStep,
@@ -114,7 +115,7 @@ function fakeSession() {
   };
 }
 
-function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, turnChanges, mcp, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, services: extra } = {}) {
+function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, turnChanges, mcp, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, taskLimits, services: extra } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-'));
   const state = store ?? (() => {
     // Only `get()` and `file` are read; a tiny stand-in keeps the test independent of the store.
@@ -122,7 +123,7 @@ function makeEngine({ runner = fakeRunner(async () => []), installed, session, s
     fs.writeFileSync(file, '{}');
     return { file, get: () => ({ profiles: [{ id: 'default', name: 'Core', maxParallel: 2, workers: [{ name: 'Reviewer', provider: 'codex', model: 'gpt' }] }], activeProfileId: 'default' }) };
   })();
-  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, turnChanges, mcp, sessionFile: path.join(dir, 'engine-sessions.json') });
+  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, taskLimits, turnChanges, mcp, sessionFile: path.join(dir, 'engine-sessions.json') });
   const services = { sessions: session ? { get: (id) => (id === 'sess-1' ? session : undefined) } : undefined };
   if (sandbox) services.sandboxPolicy = { resolve: () => ({ mode: sandbox }) };
   // Any other host service a test stands in (`agents`, `userQuestions`, …).
@@ -253,22 +254,26 @@ test('named model selection previews a Pi connection without assigning it and co
   };
   const named = { id: name, provider: 'pi', revision: 1 };
   const catalog = { ok: true, models: [{ id: 'named-only' }] };
-  const { engine, dir } = makeEngine({
-    session, drivers: { pi() {} },
-    store: { get: () => ({}), getSection: name => name === 'codexSettings' ? { 'sess-1': { fast: true } } : null },
-    connections: {
-      list: () => ({ connections: [named], tasks: assigned ? { 'sess-1': assigned } : {} }),
-      find: (id, harness) => id === 'sess-1' && harness === 'pi' && assigned === name ? named : null,
-      launch: (row) => ({ id: row.id }),
-      contextEpoch: () => null,
-      invalidateContext() { invalidations++; },
-      assign(sessionId, next) {
-        assert.equal(sessionId, 'sess-1');
-        assert.equal(withinMaintenance, true);
-        assigned = next;
-        if (failWrite) throw new Error('disk full');
-      },
+  const rows = new Map([['codexSettings', { 'sess-1': { fast: true } }]]);
+  const store = { get: () => ({}), getSection: key => rows.get(key), setSection: (key, value) => rows.set(key, value) };
+  const connections = {
+    list: () => ({ connections: [named], tasks: assigned ? { 'sess-1': assigned } : {} }),
+    find: (id, harness) => id === 'sess-1' && harness === 'pi' && assigned === name ? named : null,
+    launch: (row) => ({ id: row.id }),
+    contextEpoch: () => null,
+    invalidateContext() { invalidations++; },
+    assign(sessionId, next) {
+      assert.equal(sessionId, 'sess-1');
+      assert.equal(withinMaintenance, true);
+      assigned = next;
+      if (failWrite) throw new Error('disk full');
     },
+  };
+  const taskLimits = createTaskLimits({ store, connections, ctx: { get: key => key === 'agents' ? { get: () => agent } : null },
+    isSelectingModel: id => engine.isSelectingConnection(id) });
+  t.after(() => taskLimits.dispose());
+  const { engine, dir } = makeEngine({
+    session, drivers: { pi() {} }, store, connections, taskLimits,
     models: { ...fakeModels(), async readPiAvailableModels({ connection }) {
       return connection ? catalog : { ok: true, models: [{ id: 'pi-model' }] };
     } },
@@ -285,12 +290,17 @@ test('named model selection previews a Pi connection without assigning it and co
           await pending.promise;
         }
         activeSelection = request;
-        engine.observeModelSelection(session, session.append('model/selection', request));
+        const event = session.append('model/selection', request);
+        if (!engine.observeModelSelection(session, event)) taskLimits.event(session, event);
+        assert.equal(taskLimits.get(session.id)?.busy, true);
         return { selected: request };
       },
     } },
   });
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  taskLimits.record(session.id, 'codex', previous.model, null, null, Date.now() + 60_000, 0);
+  const limit = taskLimits.get(session.id);
+  await taskLimits.act(session.id, { id: limit.id, action: 'schedule', enabled: true });
 
   assert.deepEqual(await engine.scopedModels('sess-1', name), catalog);
   assert.equal(assigned, null);
@@ -319,11 +329,14 @@ test('named model selection previews a Pi connection without assigning it and co
   assert.equal(activeSelection.provider, previous.provider);
   assert.equal(activeSelection.model, previous.model);
   assert.equal(invalidations, 0, 'provisional host selections leave the old Codex context alone');
+  assert.equal(taskLimits.get(session.id).id, limit.id);
+  assert.equal(taskLimits.get(session.id).resumeAtReset, true);
 
   failWrite = false;
   assert.equal((await engine.selectConnectionModel('sess-1', pick)).connectionId, name);
   assert.equal(assigned, name);
   assert.equal(activeSelection.model, pick.model);
+  assert.equal(taskLimits.get(session.id), null);
 });
 
 async function collect(iterable) {

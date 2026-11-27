@@ -504,6 +504,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     return tokenSaver.context(id, { routeKey, messageId: message.id, rtkAvailable: rtk.cached().available });
   };
   const taskLimits = createTaskLimits({ ctx, store, connections, isActive: (id) => engine.isActive?.(id),
+    isSelectingModel: (id) => engine.isSelectingConnection?.(id),
     onError: (error) => warn(ctx, `task limit recovery: ${error?.message ?? error}`) });
   const engine = overrides.engine ?? createEngine({
     taskLimits, turnChanges, tokenSaverContext,
@@ -676,9 +677,9 @@ export function apply(ctx, _config = {}, overrides = {}) {
     onError: (error) => warn(ctx, `project check failed to run: ${error?.message ?? error}`),
   });
   ctx.on('session/event', (session, event) => {
-    engine.observeModelSelection?.(session, event);
+    const provisionalModelSelection = engine.observeModelSelection?.(session, event);
     boardAttachments.event(session, event);
-    taskLimits.event(session, event);
+    if (!provisionalModelSelection) taskLimits.event(session, event);
     turnChecks.event(session, event);
     workerReviews.event(session, event);
     if (event?.type === 'turn/end' && session?.id && Number.isSafeInteger(event.data?.turn)) {
