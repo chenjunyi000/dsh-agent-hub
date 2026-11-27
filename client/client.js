@@ -1028,6 +1028,33 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-pull-table th{background:var(--ah-raised)}
 .ah-board-pull-plain,.ah-board-pull-truncated{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .ah-board-pull-truncated{color:var(--ah-muted)}
+.ah-board-actions-dialog{width:min(880px,100%);gap:12px;border-radius:18px;box-shadow:inset 0 1px 0 var(--ah-line-2),var(--ah-shadow-pop);backdrop-filter:blur(24px) saturate(1.22)}
+@media(prefers-reduced-transparency:reduce){.ah-board-actions-dialog{background:var(--ah-glass-solid);backdrop-filter:none}}
+.ah-board-actions-filter{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.ah-board-actions-filter .ah-input{flex:1 1 190px;min-height:34px}
+.ah-board-actions-filter .ah-select{min-height:34px}
+.ah-board-actions-filter label{display:flex;align-items:center;gap:4px;font-size:13px;color:var(--ah-muted)}
+.ah-board-actions-filter label input{accent-color:var(--ah-accent)}
+.ah-board-action-runs,.ah-board-action-jobs,.ah-board-action-steps{display:grid;gap:6px;min-width:0;padding:0;margin:0;list-style:none}
+.ah-board-action-run{min-width:0;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
+.ah-board-action-run-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;align-items:center;gap:8px;padding:8px}
+.ah-board-action-run-head strong,.ah-board-action-job-head strong{min-width:0;overflow-wrap:anywhere}
+.ah-board-action-title{display:grid;gap:3px;min-width:0}
+.ah-board-action-state{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border:1px solid var(--ah-line);border-radius:999px;color:var(--ah-muted);font-size:12px;white-space:nowrap}
+.ah-board-action-state svg{width:12px;height:12px}
+.ah-board-action-state[data-state=passed]{color:var(--ah-success)}
+.ah-board-action-state[data-state=failed]{color:var(--ah-danger)}
+.ah-board-action-state[data-state=in_progress],.ah-board-action-state[data-state=queued]{color:var(--ah-info)}
+.ah-board-action-detail{display:grid;gap:8px;padding:9px;border-top:1px solid var(--ah-line)}
+.ah-board-action-detail h3{margin:0;font-size:13px}
+.ah-board-action-detail p{margin:0}
+.ah-board-action-job{display:grid;gap:6px;padding:7px;border-radius:8px;background:var(--ah-card-inner)}
+.ah-board-action-job-head,.ah-board-action-steps li{display:flex;align-items:center;gap:7px;min-width:0}
+.ah-board-action-steps li{padding-inline-start:8px;color:var(--ah-muted);overflow-wrap:anywhere}
+.ah-board-action-duration{margin-inline-start:auto;color:var(--ah-muted);font-size:12px;white-space:nowrap}
+.ah-board-action-title .ah-board-action-duration{margin-inline-start:0}
+.ah-board-action-run-head [aria-expanded=true] svg{transform:rotate(90deg)}
+@media(max-width:720px){.ah-board-action-run-head{grid-template-columns:auto minmax(0,1fr) auto}.ah-board-action-run-head time{display:none}}
 .ah-board-pull-count{font-variant-numeric:tabular-nums;white-space:nowrap}
 .ah-board-pull-row [data-state=success]{color:var(--ah-success)}
 .ah-board-pull-row [data-state=failure]{color:var(--ah-danger)}
@@ -1577,6 +1604,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       merge: icon([h('path', { key: 'stem', d: 'M4 5.5V11m8 0V8a2.5 2.5 0 0 0-2.5-2.5H8m1.5-1.5L8 5.5 9.5 7' }),
         h('circle', { key: 'top', cx: 4, cy: 4, r: 1.5 }), h('circle', { key: 'left', cx: 4, cy: 12.5, r: 1.5 }), h('circle', { key: 'right', cx: 12, cy: 12.5, r: 1.5 })]),
       unlink: icon(h('path', { d: 'm6.8 11.9-1.1 1.2a2 2 0 0 1-2.9-2.8l2.3-2.4m4.2-3.8L10.4 3a2 2 0 0 1 2.9 2.8l-2.4 2.4M3 3l10 10' })),
+      workflow: icon([h('rect', { key: 'frame', x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
+        h('path', { key: 'wave', d: 'M3.8 8h2l1.3-2.3L9 10.2l1.2-2.2h2' })]),
+      external: icon(h('path', { d: 'M8.5 3H13v4.5M13 3 7 9M6.5 4H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V9.5' })),
       alert: icon([h('path', { d: 'M8 2.5l6 10.5H2L8 2.5z', key: 'a' }), h('path', { d: 'M8 6v3.2M8 11.4v.1', key: 'b' })]),
       team: icon([h('circle', { cx: 6, cy: 5.2, r: 2.1, key: 'a' }), h('path', { d: 'M2.4 13.2c0-2 1.7-3.3 3.6-3.3s3.6 1.3 3.6 3.3', key: 'b' }), h('path', { d: 'M10.5 4.7a1.8 1.8 0 0 1 0 3.5M11.6 10.4c1.3.4 2.2 1.4 2.2 2.8', key: 'c' })]),
       search: icon([h('circle', { cx: 7, cy: 7, r: 4.4, key: 'c' }), h('path', { d: 'M10.4 10.4L13.6 13.6', key: 'p' })]),
@@ -7366,6 +7396,186 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: saving || !repo || !reference.trim() }, saving ? '正在关联…' : '关联 PR'))));
     }
 
+    const boardActionStates = {
+      passed: ['通过', icons.check], failed: ['失败', icons.close], in_progress: ['运行中', icons.refresh],
+      queued: ['排队中', null], cancelled: ['已取消', null], not_started: ['未启动', icons.alert],
+    };
+    const boardActionEvents = {
+      pull_request: 'Pull Request', pull_request_target: 'PR 目标分支', push: '推送', schedule: '定时',
+      workflow_dispatch: '手动', release: '发布', merge_group: '合并队列',
+    };
+    const boardActionEvent = value => boardActionEvents[value] ?? value.replace(/_/g, ' ');
+
+    function BoardActionState({ value }) {
+      const [label, mark] = boardActionStates[value] ?? [value || '未知', null];
+      return h('span', { className: 'ah-board-action-state', 'data-state': value }, mark, label);
+    }
+
+    function BoardActionDuration({ start, end, state }) {
+      const elapsed = (state === 'in_progress' ? Date.now() : Date.parse(end)) - Date.parse(start);
+      if (state === 'queued' || state === 'not_started' || !Number.isFinite(elapsed) || elapsed < 0) return null;
+      const total = Math.round(elapsed / 1000);
+      const seconds = total % 60;
+      const minutes = Math.floor(total / 60);
+      const label = minutes >= 60 ? Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分'
+        : minutes > 0 ? minutes + ' 分 ' + seconds + ' 秒' : seconds + ' 秒';
+      return h('span', { className: 'ah-board-action-duration' }, label);
+    }
+
+    function BoardActionExternal({ url, label }) {
+      return /^https:\/\//i.test(url || '') ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer',
+        className: 'ah-icon-btn', 'aria-label': label, title: label }, icons.external) : null;
+    }
+
+    function boardArtifactSize(bytes) {
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      let index = 0;
+      while (bytes >= 1024 && index < units.length - 1) { bytes /= 1024; index += 1; }
+      return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: index > 0 ? 1 : 0 }).format(bytes) + ' ' + units[index];
+    }
+
+    function BoardActionDetail({ load, retry, id }) {
+      if (!load) return h('div', { className: 'ah-board-action-detail', id }, h('p', { role: 'status' }, '正在读取作业…'));
+      if (load.error) return h('div', { className: 'ah-board-action-detail', id }, errorBox(load.error),
+        h('div', null, h('button', { className: 'ah-btn', type: 'button', onClick: retry }, '重试读取作业')));
+      const { jobs, artifacts = [], artifactError, truncated } = load.detail;
+      return h('div', { className: 'ah-board-action-detail', id },
+        truncated ? h('p', { role: 'status', className: 'ah-board-pull-meta' }, '较长的运行只显示部分作业、步骤或产物。') : null,
+        h('h3', null, '作业和步骤'),
+        jobs.length ? h('ul', { className: 'ah-board-action-jobs' }, jobs.map(job =>
+          h('li', { className: 'ah-board-action-job', key: job.id },
+            h('div', { className: 'ah-board-action-job-head' },
+              h(BoardActionState, { value: job.state }), h('strong', null, job.name),
+              h(BoardActionDuration, { start: job.startedAt, end: job.completedAt, state: job.state }),
+              h(BoardActionExternal, { url: job.url, label: '在 GitHub 打开作业 ' + job.name })),
+            job.steps.length ? h('ol', { className: 'ah-board-action-steps', 'aria-label': job.name + ' 的步骤' }, job.steps.map((step, index) =>
+              h('li', { key: index }, h(BoardActionState, { value: step.state }), h('span', null, step.name),
+                h(BoardActionDuration, { start: step.startedAt, end: step.completedAt, state: step.state })))) : null)))
+          : h('p', { className: 'ah-board-pull-meta' }, '没有作业记录。'),
+        h('h3', null, '产物'),
+        artifactError ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, artifactError)
+          : artifacts.length ? h('ul', { className: 'ah-board-action-jobs' }, artifacts.map((artifact, index) =>
+            h('li', { key: index, className: 'ah-board-pull-row' }, icons.download, h('span', null, artifact.name),
+              h('span', { className: 'ah-board-action-duration' }, artifact.expired ? '已过期' : boardArtifactSize(artifact.size)))))
+            : h('p', { className: 'ah-board-pull-meta' }, '没有上传的产物。'));
+    }
+
+    function BoardGithubActionsDialog({ project, onClose }) {
+      const [read, setRead] = useState(null);
+      const [revision, setRevision] = useState(0);
+      const [query, setQuery] = useState('');
+      const [event, setEvent] = useState('');
+      const [pullFilter, setPullFilter] = useState(0);
+      const [latest, setLatest] = useState(false);
+      const [expanded, setExpanded] = useState(new Set());
+      const [details, setDetails] = useState({});
+      const requests = useRef(new Map());
+      useEffect(() => {
+        const controller = new AbortController();
+        const active = requests.current;
+        void api('/tasks/github/actions?' + new URLSearchParams({ projectPath: project.path }), { signal: controller.signal }).then(answer => {
+          if (controller.signal.aborted) return;
+          setRead(answer);
+          setEvent(previous => answer.runs.some(run => run.event === previous) ? previous : '');
+          setPullFilter(previous => answer.runs.some(run => run.pulls.includes(previous)) ? previous : 0);
+        }).catch(error => { if (!controller.signal.aborted) setRead({ error: messageOf(error) }); });
+        return () => {
+          controller.abort();
+          for (const request of active.values()) request.abort();
+          active.clear();
+        };
+      }, [project.path, revision]);
+      const refresh = () => {
+        setRead(null);
+        setExpanded(new Set());
+        setDetails({});
+        setRevision(value => value + 1);
+      };
+      const loadRun = run => {
+        if (!read?.repo || details[run.id]?.detail || requests.current.has(run.id)) return;
+        const controller = new AbortController();
+        requests.current.set(run.id, controller);
+        setDetails(previous => ({ ...previous, [run.id]: null }));
+        const params = new URLSearchParams({ projectPath: project.path, runId: run.id, expectedRepoUrl: read.repo.url });
+        void api('/tasks/github/actions/run?' + params, { signal: controller.signal }).then(({ detail }) => {
+          if (!controller.signal.aborted) setDetails(previous => ({ ...previous, [run.id]: { detail } }));
+        }).catch(error => {
+          if (!controller.signal.aborted) setDetails(previous => ({ ...previous, [run.id]: { error: messageOf(error) } }));
+        }).finally(() => { if (requests.current.get(run.id) === controller) requests.current.delete(run.id); });
+      };
+      const toggleRun = run => {
+        const isOpen = expanded.has(run.id);
+        const next = new Set(expanded);
+        if (isOpen) next.delete(run.id);
+        else { next.add(run.id); loadRun(run); }
+        setExpanded(next);
+      };
+      const runs = read?.runs ?? [];
+      const wanted = query.trim().toLowerCase();
+      const seen = new Set();
+      const shown = runs.filter(run => {
+        if ((event && run.event !== event) || (pullFilter && !run.pulls.includes(pullFilter))) return false;
+        const keywords = [run.id, run.workflow, run.title, run.branch, run.event, boardActionEvent(run.event), run.state,
+          boardActionStates[run.state]?.[0], ...run.pulls.map(number => '#' + number)];
+        if (wanted && !keywords.join(' ').toLowerCase().includes(wanted)) return false;
+        if (!latest) return true;
+        const key = JSON.stringify([pullFilter || run.pulls[0] || run.branch, run.workflow]);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      const events = [...new Set(runs.map(run => run.event).filter(Boolean))].sort();
+      const pulls = [...new Set(runs.flatMap(run => run.pulls))].sort((left, right) => right - left);
+      const keepFocus = e => {
+        if (e.key !== 'Tab') return;
+        const elements = e.currentTarget.querySelectorAll('button:not(:disabled),input:not(:disabled),select:not(:disabled),a[href]');
+        const from = e.shiftKey ? elements[0] : elements[elements.length - 1];
+        if (e.target !== from) return;
+        e.preventDefault();
+        (e.shiftKey ? elements[elements.length - 1] : elements[0])?.focus();
+      };
+      return h('div', { className: 'ah-board-dialog-wrap', onMouseDown: e => { if (e.target === e.currentTarget) onClose(); } },
+        h('div', { className: 'ah-board-dialog ah-board-actions-dialog', role: 'dialog', 'aria-modal': true, 'aria-label': 'GitHub Actions', onKeyDown: keepFocus },
+          h('div', { className: 'ah-board-dialog-head' }, h('h2', null, 'GitHub Actions'),
+            h('div', { className: 'ah-board-pull-toolbar' },
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '刷新工作流运行', title: '刷新工作流运行', onClick: refresh }, icons.refresh),
+              h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 GitHub Actions', title: '关闭 GitHub Actions', onClick: onClose }, icons.close))),
+          h('div', { className: 'ah-board-pull-meta' }, icons.workflow, h('span', null, project.name),
+            read?.repo ? h('code', null, read.repo.nameWithOwner) : null),
+          h('div', { className: 'ah-board-actions-filter' },
+            h('input', { className: 'ah-input', type: 'search', value: query, autoFocus: true,
+              placeholder: '搜索工作流运行', 'aria-label': '搜索工作流运行', onChange: e => setQuery(e.target.value) }),
+            h('select', { className: 'ah-select', 'aria-label': '按事件筛选', value: event, onChange: e => setEvent(e.target.value) },
+              h('option', { value: '' }, '所有事件'), events.map(value => h('option', { key: value, value }, boardActionEvent(value)))),
+            h('select', { className: 'ah-select', 'aria-label': '按 PR 筛选', value: pullFilter, onChange: e => setPullFilter(Number(e.target.value)) },
+              h('option', { value: 0 }, '所有 PR'), pulls.map(number => h('option', { key: number, value: number }, '#' + number))),
+            h('label', null, h('input', { type: 'checkbox', checked: latest, onChange: e => setLatest(e.target.checked) }), '每个 PR 或分支仅显示最新运行'),
+            query || event || pullFilter || latest ? h('button', { className: 'ah-btn', type: 'button', onClick: () => {
+              setQuery(''); setEvent(''); setPullFilter(0); setLatest(false);
+            } }, '清除筛选') : null),
+          errorBox(read?.error),
+          !read ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, '正在读取工作流运行…') : null,
+          read && !read.error && !shown.length ? h('p', { className: 'ah-board-pull-meta', role: 'status' }, runs.length ? '没有匹配的工作流运行。' : '此仓库没有工作流运行。') : null,
+          shown.length ? h('ul', { className: 'ah-board-action-runs', 'aria-label': '工作流运行' }, shown.map(run => {
+            const open = expanded.has(run.id);
+            const detailId = 'ah-board-action-run-' + run.id;
+            return h('li', { key: run.id, className: 'ah-board-action-run' },
+              h('div', { className: 'ah-board-action-run-head' }, h(BoardActionState, { value: run.state }),
+                h('div', { className: 'ah-board-action-title' }, h('strong', null, run.workflow || run.title || '运行 #' + run.id),
+                  run.title && run.title !== run.workflow ? h('span', null, run.title) : null,
+                  h('div', { className: 'ah-board-pull-meta' }, boardActionEvent(run.event), run.branch ? h('code', null, run.branch) : null,
+                    run.pulls.map(number => h('button', { className: 'ah-btn', type: 'button', key: number, onClick: () => setPullFilter(number) }, '#' + number)),
+                    run.attempt > 1 ? '第 ' + run.attempt + ' 次尝试' : null,
+                    h(BoardActionDuration, { start: run.startedAt || run.createdAt, end: run.updatedAt, state: run.state }))),
+                h(BoardPullDate, { value: run.createdAt }),
+                h('div', { className: 'ah-board-pull-toolbar' },
+                  h('button', { className: 'ah-icon-btn', type: 'button', 'aria-label': '查看运行 #' + run.id + ' 的详情',
+                    title: '运行详情', 'aria-expanded': open, 'aria-controls': open ? detailId : undefined, onClick: () => toggleRun(run) }, icons.chevron),
+                  h(BoardActionExternal, { url: run.url, label: '在 GitHub 打开运行 #' + run.id }))),
+              open ? h(BoardActionDetail, { load: details[run.id], retry: () => loadRun(run), id: detailId }) : null);
+          })) : null));
+    }
+
     function BoardGithubImport({ project, onClose, onImported, busyRef }) {
       const [status, setStatus] = useState(null);
       const [mine, setMine] = useState(false);
@@ -7520,10 +7730,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [dialogOpen, setDialogOpen] = useState(false);
       const [dialogPickerOpen, setDialogPickerOpen] = useState(false);
       const [githubProject, setGithubProject] = useState(null);
+      const [actionsProject, setActionsProject] = useState(null);
       const [pullTask, setPullTask] = useState(null);
       const [createPullTask, setCreatePullTask] = useState(null);
       const [viewPullTask, setViewPullTask] = useState(null);
       const githubTrigger = useRef(null);
+      const actionsTrigger = useRef(null);
       const pullTrigger = useRef(null);
       const createPullTrigger = useRef(null);
       const viewPullTrigger = useRef(null);
@@ -7590,6 +7802,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setGithubProject(null);
         githubTrigger.current?.focus?.({ preventScroll: true });
       };
+      const closeGithubActions = () => {
+        setActionsProject(null);
+        actionsTrigger.current?.focus?.({ preventScroll: true });
+      };
       const closePull = () => {
         setPullTask(null);
         pullTrigger.current?.focus?.({ preventScroll: true });
@@ -7634,6 +7850,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           else if (createPullTask) { if (!githubBusy.current) closeCreatePull(); }
           else if (pullTask) { if (!githubBusy.current) closePull(); }
           else if (githubProject) { if (!githubBusy.current) closeGithub(); }
+          else if (actionsProject) closeGithubActions();
           else if (edit) { if (!busy) closeEdit(); }
           else if (filterOpen) { setFilterOpen(false); filterRef.current?.focus?.(); }
           else if (dialogOpen) setDialogOpen(false);
@@ -7642,7 +7859,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [viewPullTask, createPullTask, pullTask, githubProject, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [viewPullTask, createPullTask, pullTask, githubProject, actionsProject, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -7863,6 +8080,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: () => setDialogOpen(true) }, icons.plus, '添加任务'),
           githubAvailable ? h('button', { type: 'button', className: 'ah-icon-btn', ref: githubTrigger, 'aria-label': '从 GitHub 导入',
             title: '从 GitHub 导入', 'aria-haspopup': 'dialog', onClick: () => setGithubProject(targetProject) }, icons.download) : null,
+          githubAvailable ? h('button', { type: 'button', className: 'ah-icon-btn', ref: actionsTrigger, 'aria-label': 'GitHub Actions',
+            title: 'GitHub Actions', 'aria-haspopup': 'dialog', onClick: () => setActionsProject(targetProject) }, icons.workflow) : null,
           h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务看板' }, icons.close))),
       errorBox(error),
       h('div', { className: 'ah-board-body' },
@@ -7948,6 +8167,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }) : githubProject ? h(BoardGithubImport, {
         key: githubProject.key, project: githubProject, onClose: closeGithub, busyRef: githubBusy,
         onImported: async close => { await reload(); if (close) closeGithub(); },
+      }) : actionsProject ? h(BoardGithubActionsDialog, {
+        key: actionsProject.key, project: actionsProject, onClose: closeGithubActions,
       }) : edit ? h(BoardDialog, {
         editing: true,
         draft: edit,

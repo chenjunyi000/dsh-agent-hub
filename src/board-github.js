@@ -13,6 +13,10 @@ const ISSUE_BODY_LIMIT = 16 * 1024;
 const PULL_BODY_LIMIT = 64 * 1024;
 const PULL_COMMENT_LIMIT = 16 * 1024;
 const PULL_OUTPUT_LIMIT = 2 * 1024 * 1024;
+const ACTION_RUN_LIMIT = 50;
+const ACTION_DETAIL_LIMIT = 100;
+const ACTION_STEP_LIMIT = 200;
+const ACTION_OUTPUT_LIMIT = 2 * 1024 * 1024;
 const TIMEOUT_MS = 30_000;
 const PUSH_TIMEOUT_MS = 180_000;
 const PULL_COMMAND_TIMEOUT_MS = 60_000;
@@ -112,6 +116,57 @@ function pullReference(reference) {
 function asPullRequest(value, repo) {
   const state = asLinkState(value, repo, 'pull');
   return state ? { ...state, author: field(value.author?.login, 100) } : null;
+}
+
+function actionId(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function actionState(value) {
+  const status = textOf(value?.status).toLowerCase();
+  const conclusion = textOf(value?.conclusion).toLowerCase();
+  if (status === 'in_progress') return 'in_progress';
+  if (status !== 'completed') return 'queued';
+  if (['success', 'neutral', 'skipped'].includes(conclusion)) return 'passed';
+  if (conclusion === 'cancelled') return 'cancelled';
+  return conclusion === 'startup_failure' ? 'not_started' : 'failed';
+}
+
+function actionLink(value, repo, paths) {
+  const link = secureUrl(value);
+  const base = new URL(repo.url);
+  return link?.origin === base.origin && paths.some(suffix => link.pathname.toLowerCase() === (base.pathname + suffix).toLowerCase())
+    ? link.href : '';
+}
+
+function asActionRun(value, repo) {
+  const id = value?.id;
+  if (!actionId(id)) return null;
+  const url = actionLink(value.html_url, repo, ['/actions/runs/' + id]);
+  if (!url) return null;
+  const pulls = Array.isArray(value.pull_requests) ? value.pull_requests.map(pull => pull?.number).filter(actionId) : [];
+  return {
+    id, url, workflow: field(value.name, 256), title: field(value.display_title, 512), branch: field(value.head_branch, 256),
+    event: field(value.event, 64), state: actionState(value), createdAt: field(value.created_at, 50),
+    startedAt: field(value.run_started_at, 50), updatedAt: field(value.updated_at, 50),
+    attempt: actionId(value.run_attempt) ? value.run_attempt : 1, pulls: [...new Set(pulls)].slice(0, ACTION_RUN_LIMIT),
+  };
+}
+
+function asActionJob(value, repo, runId) {
+  const id = value?.id;
+  if (!actionId(id) || (value.run_id != null && value.run_id !== runId)) return null;
+  const timing = row => ({ name: field(row?.name, 256), state: actionState(row),
+    startedAt: field(row?.started_at, 50), completedAt: field(row?.completed_at, 50) });
+  const steps = Array.isArray(value.steps) ? value.steps.slice(0, ACTION_STEP_LIMIT).map(timing) : [];
+  const url = actionLink(value.html_url, repo, ['/actions/runs/' + runId + '/job/' + id, '/runs/' + runId + '/jobs/' + id]);
+  return { id, url, ...timing(value), steps };
+}
+
+function actionRows(value, key) {
+  const rows = value?.[key];
+  if (!Array.isArray(rows)) throw failure(UNEXPECTED);
+  return rows;
 }
 
 function* turnPullMentions(messages) {
@@ -297,6 +352,14 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
   }
 
   const repoArgument = (repo) => `--repo=${new URL(repo.url).hostname}/${repo.nameWithOwner}`;
+
+  async function actionResponse(cwd, repo, endpoint) {
+    const hostname = new URL(repo.url).hostname;
+    const result = await runGh(cwd, ['api', '--hostname', hostname, '--method', 'GET',
+      'repos/' + repo.nameWithOwner + '/actions/' + endpoint], { maxStdoutBytes: ACTION_OUTPUT_LIMIT });
+    if (result.stdoutTruncated) throw failure('GitHub Actions 响应超出读取上限。');
+    return readJson(result.stdout ?? '');
+  }
 
   async function resolvePullReference(cwd, reference, repoUrl) {
     const { number, repositoryUrl } = pullReference(reference);
@@ -485,6 +548,47 @@ export function createBoardGithub({ runCommand = createRunCommand(), env = proce
         result.push(...await Promise.all(selected.slice(index, index + 5).map(readIssue)));
       }
       return result;
+    },
+
+    async listActionRuns(cwd) {
+      const repo = await repository(cwd);
+      const value = await actionResponse(cwd, repo, 'runs?per_page=' + ACTION_RUN_LIMIT);
+      const runs = new Map();
+      for (const row of actionRows(value, 'workflow_runs').slice(0, ACTION_RUN_LIMIT)) {
+        const run = asActionRun(row, repo);
+        if (run && !runs.has(run.id)) runs.set(run.id, run);
+      }
+      return { repo, runs: [...runs.values()] };
+    },
+
+    async readActionRun(cwd, runId, { repoUrl } = {}) {
+      if (!actionId(runId)) throw failure('请选择有效的 GitHub Actions 运行。');
+      const repo = await repository(cwd);
+      if (repoUrl !== undefined && repoUrl !== repo.url) {
+        throw Object.assign(new Error('项目的 GitHub 仓库已更改，请刷新运行列表。'), { code: 'AGENT_HUB_CONFLICT' });
+      }
+      const query = '?per_page=' + ACTION_DETAIL_LIMIT;
+      const jobsRequest = async () => {
+        const response = await actionResponse(cwd, repo, 'runs/' + runId + '/jobs' + query);
+        const rows = actionRows(response, 'jobs');
+        const jobs = rows.slice(0, ACTION_DETAIL_LIMIT).map(row => asActionJob(row, repo, runId)).filter(Boolean);
+        const truncated = rows.length > ACTION_DETAIL_LIMIT || response.total_count > rows.length
+          || rows.slice(0, ACTION_DETAIL_LIMIT).some(row => row?.steps?.length > ACTION_STEP_LIMIT);
+        return { jobs, truncated };
+      };
+      const artifactsRequest = async () => {
+        const response = await actionResponse(cwd, repo, 'runs/' + runId + '/artifacts' + query);
+        const rows = actionRows(response, 'artifacts');
+        return {
+          artifacts: rows.slice(0, ACTION_DETAIL_LIMIT).map(row => ({ name: field(row?.name, 256),
+            size: actionId(row?.size_in_bytes) ? row.size_in_bytes : 0, expired: row?.expired === true })).filter(row => row.name),
+          truncated: rows.length > ACTION_DETAIL_LIMIT || response.total_count > rows.length,
+        };
+      };
+      const [jobs, artifacts] = await Promise.all([jobsRequest(), artifactsRequest().catch(error => ({
+        artifacts: [], truncated: false, artifactError: error.message,
+      }))]);
+      return { ...jobs, ...artifacts, truncated: jobs.truncated || artifacts.truncated };
     },
 
     async listPullRequests(cwd, { repoUrl } = {}) {

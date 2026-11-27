@@ -114,7 +114,7 @@ Grok Build 和 Hermes Agent 已接入斜杠菜单。Grok 的私有技能和只�
 
 Command Code 项目命令已通过 Windows 安装版斜杠补全及真实 ACP 派发，原生展开命令模板和单行参数。Cline 3.0.75 的真实 ACP 实测未公布目录，收到的斜杠文本进入普通推理。见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
-当前工作区实测 1701 项测试，1698 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 180 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+当前工作区实测 1705 项测试，1702 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 180 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 
@@ -484,4 +484,6 @@ node tools/preview/serve.mjs        # http://127.0.0.1:4173/
 
 看板在后台回合成功后可从当前智能体输出识别 PR。实际工作目录须与登记项目或活动工作树一致，并按原版的源分支或创建时间判断。保留现有开放 PR 及草稿，异步查询期间手动链接或变更目录时丢弃旧结果。
 
-最近一次全量结果为 `npm test` **1701 项，1698 通过，0 失败，3 跳过**，`npm run check` **180 个文件**通过。
+看板已接入当前项目的 GitHub Actions。可按事件和 PR 筛选、搜索及查看每个 PR 或分支的最新运行，按需读取作业、步骤和产物元数据。历史尝试、作业摘要和从失败运行派发修复仍需对照原版继续接入。
+
+最近一次全量结果为 `npm test` **1705 项，1702 通过，0 失败，3 跳过**，`npm run check` **180 个文件**通过。

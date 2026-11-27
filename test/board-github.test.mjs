@@ -54,6 +54,92 @@ function createFixture(answer, options) {
 
 const createInput = { repoUrl: repo.url, branch: feature, head: commit, base: 'main', title: 'Board change', body: 'Review text', confirm: true };
 
+test('GitHub Actions lists recent scoped runs and normalizes source states', async () => {
+  const enterprise = { ...repo, url: 'https://git.example.test/Tools/Workspace' };
+  const createRun = (id, status, conclusion, extra) => ({
+    id, name: 'CI', display_title: '修复看板', head_branch: feature, event: 'pull_request', status, conclusion,
+    created_at: '2026-11-27T01:00:00Z', run_started_at: '2026-11-27T01:02:00Z', updated_at: '2026-11-27T01:04:00Z',
+    html_url: enterprise.url + '/actions/runs/' + id, pull_requests: [{ number: 71 }, { number: 71 }, { number: 0 }], ...extra,
+  });
+  const { github, calls } = fixture(args => args[0] === 'repo' ? enterprise : { workflow_runs: [
+    createRun(81, 'completed', 'success', { run_attempt: 2 }),
+    createRun(82, 'completed', 'startup_failure'),
+    createRun(80, 'completed', 'cancelled'),
+    createRun(79, 'completed', 'failure'),
+    createRun(78, 'in_progress'),
+    createRun(77, 'waiting'),
+    createRun(76, 'completed', 'success', { html_url: 'https://github.com/Tools/Workspace/actions/runs/76' }),
+    createRun(81, 'completed', 'failure'),
+    createRun(75, 'completed', 'success', { html_url: enterprise.url + '/actions/runs/999' }),
+  ] });
+  const result = await github.listActionRuns(cwd);
+  assert.deepEqual(result.repo, { nameWithOwner: repo.nameWithOwner, defaultBranch: 'main', url: enterprise.url });
+  assert.deepEqual(result.runs.map(run => [run.id, run.state]), [
+    [81, 'passed'], [82, 'not_started'], [80, 'cancelled'], [79, 'failed'], [78, 'in_progress'], [77, 'queued'],
+  ]);
+  assert.deepEqual(result.runs[0], {
+    id: 81, workflow: 'CI', title: '修复看板', branch: feature, event: 'pull_request', state: 'passed',
+    createdAt: '2026-11-27T01:00:00Z', startedAt: '2026-11-27T01:02:00Z', updatedAt: '2026-11-27T01:04:00Z',
+    url: enterprise.url + '/actions/runs/81', attempt: 2, pulls: [71],
+  });
+  assert.equal(result.runs[1].attempt, 1);
+  assert.deepEqual(calls[1].args, ['api', '--hostname', 'git.example.test', '--method', 'GET', 'repos/Tools/Workspace/actions/runs?per_page=50']);
+  assert.equal(calls[1].cwd, cwd);
+  assert.equal(calls[1].maxStdoutBytes, 2 * 1024 * 1024);
+});
+
+test('GitHub Actions lazily reads scoped jobs, steps and artifact metadata', async () => {
+  const detailPath = 'repos/Tools/Workspace/actions/runs/81';
+  const timing = { started_at: '2026-11-27T01:02:00Z', completed_at: '2026-11-27T01:04:00Z' };
+  const legacy = repo.url + '/runs/81/jobs/271';
+  const modern = repo.url + '/actions/runs/81/job/272';
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    if (args.at(-1) === detailPath + '/jobs?per_page=100') return { total_count: 4, jobs: [
+      { id: 271, run_id: 81, name: 'Windows', status: 'completed', conclusion: 'failure', html_url: legacy, ...timing, steps: [
+        { name: 'Checkout', status: 'completed', conclusion: 'success', ...timing },
+        { name: 'Tests', status: 'completed', conclusion: 'failure' },
+      ] },
+      { id: 272, run_id: 81, name: 'Linux', status: 'in_progress', html_url: modern },
+      { id: 273, run_id: 99, name: 'Foreign run', html_url: repo.url + '/actions/runs/99/job/273' },
+      { id: 274, run_id: 81, name: 'Unsafe link', html_url: 'javascript:alert(1)' },
+    ] };
+    assert.equal(args.at(-1), detailPath + '/artifacts?per_page=100');
+    return { total_count: 5, artifacts: [
+      { name: 'Coverage.zip', size_in_bytes: 2048, expired: false, archive_download_url: 'https://example.test/must-not-leak' },
+      { name: 'Outdated', size_in_bytes: 99, expired: true },
+    ] };
+  });
+  const result = await github.readActionRun(cwd, 81, { repoUrl: repo.url });
+  assert.deepEqual(result.jobs[0], {
+    id: 271, name: 'Windows', state: 'failed', url: legacy, startedAt: timing.started_at, completedAt: timing.completed_at,
+    steps: [{ name: 'Checkout', state: 'passed', startedAt: timing.started_at, completedAt: timing.completed_at },
+      { name: 'Tests', state: 'failed', startedAt: '', completedAt: '' }],
+  });
+  assert.deepEqual(result.jobs.map(job => [job.id, job.url]), [[271, legacy], [272, modern], [274, '']]);
+  assert.deepEqual(result.artifacts, [{ name: 'Coverage.zip', size: 2048, expired: false }, { name: 'Outdated', size: 99, expired: true }]);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(calls.slice(1).map(call => call.args), [
+    ['api', '--hostname', 'github.com', '--method', 'GET', detailPath + '/jobs?per_page=100'],
+    ['api', '--hostname', 'github.com', '--method', 'GET', detailPath + '/artifacts?per_page=100'],
+  ]);
+});
+
+test('GitHub Actions refuses invalid or stale run identifiers and keeps jobs when artifact metadata fails', async () => {
+  const { github, calls } = fixture(args => {
+    if (args[0] === 'repo') return repo;
+    if (args.at(-1).includes('/jobs?')) return { jobs: [] };
+    return { code: 1, stderr: 'Bad credentials with private details' };
+  });
+  await assert.rejects(github.readActionRun(cwd, '81/../../pulls', { repoUrl: repo.url }), /请选择有效/);
+  assert.deepEqual(calls, []);
+  await assert.rejects(github.readActionRun(cwd, 81, { repoUrl: 'https://github.com/other/repo' }), /仓库已更改/);
+  assert.deepEqual(calls.map(call => call.args[0]), ['repo']);
+  assert.deepEqual(await github.readActionRun(cwd, 81, { repoUrl: repo.url }), {
+    jobs: [], artifacts: [], artifactError: '当前 GitHub CLI 登录不可用。', truncated: false,
+  });
+});
+
 test('GitHub PR merge guards the scoped current head and supports exactly the original three methods', async () => {
   const url = repo.url + '/pull/81';
   for (const method of ['squash', 'merge', 'rebase']) {

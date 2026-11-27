@@ -876,6 +876,25 @@ export function createRouteHandler({
           }
           return result(200, { ok: true, status, pulls, listError });
         }
+        if (pathname === '/tasks/github/actions' || pathname === '/tasks/github/actions/run') {
+          if (!boardGithub) return missing('GitHub Actions', false);
+          const cwd = registeredProject(query.get('projectPath'));
+          if (!cwd) return fail(404, 'NOT_FOUND', '请选择已登记的项目。');
+          let payload;
+          if (pathname.endsWith('/run')) {
+            const value = query.get('runId') ?? '';
+            const runId = Number(value);
+            const repoUrl = query.get('expectedRepoUrl');
+            if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(runId) || !repoUrl || repoUrl.length > 1024) {
+              return fail(400, 'INVALID_BODY', '请选择当前仓库中的工作流运行。');
+            }
+            payload = { detail: await boardGithub.readActionRun(cwd, runId, { repoUrl }) };
+          } else {
+            payload = await boardGithub.listActionRuns(cwd);
+          }
+          if (!registeredProject(cwd)) return fail(409, 'CONFLICT', '项目已变更，请重新打开 GitHub Actions。');
+          return result(200, { ...payload, ok: true });
+        }
         if (pathname === '/tasks/github/status' || pathname === '/tasks/github/issues') {
           if (!boardGithub || !tasks) return missing('GitHub issue import', false);
           const cwd = registeredProject(query.get('projectPath'));

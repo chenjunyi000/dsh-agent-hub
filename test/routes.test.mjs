@@ -113,6 +113,42 @@ test('task file mentions resolve project and task worktree scope on the server',
   assert.equal((await find({ taskId: 'draft' })).status, 404);
 });
 
+test('board Actions reads only a registered project and validates the scoped run reference', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const project = path.join(dir, 'registered');
+  const repo = { url: 'https://github.com/fixture/board' };
+  const board = { repo, runs: [{ id: 71 }] };
+  const detail = { jobs: [], artifacts: [] };
+  const pending = Promise.withResolvers();
+  const calls = [];
+  let roots = [project];
+  const boardGithub = {
+    listActionRuns: cwd => { calls.push(['list', cwd]); return board; },
+    readActionRun: (cwd, id, options) => {
+      calls.push(['run', cwd, id, options]);
+      if (id === 72) return pending.promise;
+      return detail;
+    },
+  };
+  const handle = createRouteHandler({ store, detector, runner, boardGithub, workspaceRoots: () => roots });
+  const get = (suffix, params) => handle(request('GET', '/tasks/github/actions' + suffix, {},
+    new URLSearchParams({ projectPath: project, ...params })));
+  assert.equal((await get('', { projectPath: dir })).status, 404);
+  for (const runId of ['', '-1', '1e3', '9007199254740992', '5/jobs']) {
+    assert.equal((await get('/run', { runId, expectedRepoUrl: repo.url })).status, 400);
+  }
+  assert.equal((await get('/run', { runId: 71 })).status, 400);
+  assert.deepEqual(calls, []);
+  assert.deepEqual((await get('', {})).body, { ...board, ok: true });
+  assert.deepEqual((await get('/run', { runId: 71, expectedRepoUrl: repo.url })).body, { detail, ok: true });
+  assert.deepEqual(calls, [['list', project], ['run', project, 71, { repoUrl: repo.url }]]);
+  const delayed = get('/run', { runId: 72, expectedRepoUrl: repo.url });
+  roots = [];
+  pending.resolve(detail);
+  assert.equal((await delayed).status, 409);
+});
+
 test('GitHub issues import atomically into an approved workspace and refresh only before starting', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
