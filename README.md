@@ -222,10 +222,10 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 #### 订阅额度（`src/usage.js`）
 
 - `GET /usage` 读缓存，`POST /usage/refresh`（可带 `providers`、`force`）主动读；默认缓存 60 秒，强制刷新仍会 10 秒合并，单次超时 8 秒、上限 256 KiB。
-- 已知来源只有 5 个：`claude`（Claude Code 登录的 OAuth usage 端点）、`codex`（`codex app-server` 的 `account/read` + `account/rateLimits/read`）、`glm`（Z.AI quota API）、`deepseek`（balance API）、`opencode`（OpenCode Go usage API）。其余 harness 一律 `known:false` + 一句原因（例如 “Grok does not expose subscription usage through this agent”），不给百分比、不给重置时间。
+- 额度来源包括 Claude Code OAuth、Codex app-server、GLM Coding Plan、DeepSeek API 余额、OpenCode Go、Kimi Code 和 Antigravity 独立 CLI。无公开来源的 CLI 显示原因。
 - 状态是 `known`（有没有可读来源）/ `status`（`ready` / `signedOut` / `unavailable` / `error`）/ `windows[]`（vendor 真的发了才有）/ `stale`：刷新失败时保留上一次真实数字并标 `stale`，不拿 0 覆盖。
 - 凭据只在本模块内使用，不写进快照、不写日志、不进 `state.json`。
-- 在「设置 → 智能体 → 提供方」展开默认的 Claude Code、GLM、DeepSeek 或 OpenCode，查看缓存和上次成功查询时间。点「刷新额度」读取该提供方。订阅计划显示剩余百分比和重置时间，DeepSeek 显示 API 余额。在「命名连接」点击对应 Claude Code 连接的「额度」可分别查询其订阅。[提供方截图](docs/provider-quota.png) · [命名连接截图](docs/named-claude-quota.png)
+- 在「设置 → 智能体 → 提供方」展开默认的 Claude Code、GLM、DeepSeek 或 OpenCode，查看缓存和上次成功查询时间。点「刷新额度」读取该提供方。订阅计划显示剩余百分比和重置时间，GLM 区分额度周期和月度 MCP 用量。DeepSeek 保留各币种原始余额精度，并显示赠金和充值拆分。在「CLI 程序与环境变量」展开 Kimi Code 或 Antigravity，可刷新其原生额度。在「命名连接」点击对应 Claude Code 连接的「额度」可分别查询其订阅。[提供方截图](docs/provider-quota.png) · [命名连接截图](docs/named-claude-quota.png)
 
 ### 智能体团队
 
@@ -520,7 +520,7 @@ Host plugin                               ▼
   worktrees.js git worktree 创建/状态/移除/prune，不强制
   approvals.js 权限模式 → CLI 原生参数；持久审批队列
   model-discovery.js 每个 harness 一个探测器（20 行）+ Provider /models
-  usage.js     Claude/Codex/GLM/DeepSeek/OpenCode 订阅额度，其余 known:false
+  usage.js     CLI 订阅额度、API 余额和缓存
   subagents.js 一层子智能体 roster + dependsOn 状态机（200 行上限）
   coordination.js teamNotes / teamMessages / checkpoint
   mcp.js       127.0.0.1 MCP server + 0600 discovery file
@@ -580,7 +580,7 @@ Host plugin                               ▼
 - 审批队列是插件级的（full 任务、强制移除 worktree）；CLI 自己的权限提示仍由各 CLI 的原生模式决定。
 - 原生 Agent Teams roster 仍未接入 CLI Worker；需要 DSH 暴露注册 API，当前不猜内部接口。
 - 模型发现覆盖 20 个 harness 探测器（Claude / Codex / OpenCode / Kimi / Pi / omp / Muse / ZCode / Grok / 8 个 ACP / GLM+MiMo 静态阵容）+ Provider `/models`；只有 Harbor Agent 明确回答“没有已验证的模型源”。探测器全部依赖本机真的装了那个 CLI，没装就只得到一句错误，不会回退到写死的旧 id。
-- 订阅额度有 5 个可读来源（Claude / Codex / GLM / DeepSeek / OpenCode）。其余 harness 返回 `known:false`。
+- 订阅额度与余额有 7 种可读来源。
 - 如果组合里没有 `webServer` 或 `settings.section`，设置页/状态卡会降级；模型工具仍可用。
 
 ---
@@ -589,7 +589,7 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1864 项，1861 通过，0 失败，3 跳过（98 个测试文件）
+npm test          # 2026-11-27 本机实测：1876 项，1873 通过，0 失败，3 跳过（101 个测试文件）
 npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
@@ -721,7 +721,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1864 项，1861 通过，0 失败，3 跳过**（98 个测试文件，2026-11-27 本机实测）
+- `npm test` **1876 项，1873 通过，0 失败，3 跳过**（101 个测试文件，2026-11-27 本机实测）
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

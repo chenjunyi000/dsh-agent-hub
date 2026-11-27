@@ -610,7 +610,7 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-token-defaults span{min-width:0;overflow-wrap:anywhere}
 .ah-token-defaults button{min-height:26px;padding:3px 7px;font-size:12px}
 .ah-token-feedback{margin:0;color:var(--ah-muted);font-size:12px}
-.ah-recipes.ah-pop{width:min(408px,calc(100vw - 32px));padding:18px;border-radius:20px;color:var(--ah-text)}
+.ah-recipes.ah-pop{width:min(465px,calc(100vw - 32px));padding:18px;border-radius:20px;color:var(--ah-text)}
 .ah-recipes .ah-pop-head{margin-bottom:6px;font-size:17px}
 .ah-recipes.ah-pop .ah-btn{border-radius:999px;box-shadow:none}
 .ah-recipes .ah-recipe-new{margin-inline-start:auto}
@@ -620,9 +620,21 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-recipe-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--ah-line)}
 .ah-recipe-name{flex:1;min-width:0;display:grid;gap:3px;text-align:start;background:transparent;border:0;color:inherit;padding:4px 6px;cursor:pointer;border-radius:8px}
 .ah-recipe-name:hover{background:var(--ah-hover)}
+.ah-recipe-name[aria-pressed=true]{background:var(--ah-accent-soft)}
 .ah-recipe-name strong{font-size:14px;overflow-wrap:anywhere}.ah-recipe-name small,.ah-recipe-report small{font-size:12px;color:var(--ah-muted)}
-.ah-recipe-report{background:var(--ah-card-inner);border:1px solid var(--ah-line);border-radius:12px;padding:12px;margin:10px 0;overflow-wrap:anywhere}
-.ah-recipe-report p{display:flex;align-items:baseline;justify-content:space-between;margin:0 0 8px}.ah-recipe-report ol{margin:0;padding-inline-start:22px}.ah-recipe-report li{padding:3px 0;font-size:13px;line-height:1.55}
+.ah-recipe-report{background:var(--ah-card-inner);border:1px solid var(--ah-line);border-radius:12px;padding:12px;overflow-wrap:anywhere}
+.ah-recipe-detail-head{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 12px}
+.ah-recipe-detail-head h3{margin:0;font-size:15px}
+.ah-recipe-description{margin:5px 0 0;color:var(--ah-muted);white-space:pre-wrap}
+.ah-recipe-result{display:flex;align-items:center;justify-content:space-between;margin:9px 0 0;font-size:12px}
+.ah-recipe-steps{margin:9px 0 0;padding-inline-start:24px}
+.ah-recipe-steps li{padding:8px 0;color:var(--ah-text);font-size:13px}
+.ah-recipe-steps li+li{border-top:1px solid var(--ah-line)}
+.ah-recipe-step-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.ah-recipe-steps p{margin:3px 0 0;white-space:pre-wrap}
+.ah-recipe-status[data-status=阻断]{color:var(--ah-danger)}
+.ah-recipe-status[data-status=支持]{color:var(--ah-success)}
+.ah-recipe-status[data-status=替代],.ah-recipe-status[data-status=人工确认]{color:var(--ah-info)}
 .ah-recipes :focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
 
 .ah-thread-find.ah-pop{width:min(440px,calc(100vw - 36px));padding:14px;gap:10px;border-radius:20px;background:linear-gradient(150deg,color-mix(in srgb,var(--ah-accent) 8%,transparent),transparent 46%),var(--ah-glass);backdrop-filter:blur(28px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
@@ -4715,6 +4727,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     const PROVIDER_QUOTA_LABELS = Object.freeze({
       claude: '默认订阅额度', glm: '默认 Coding Plan 额度', deepseek: '默认 API 余额', opencode: '默认 OpenCode Go 额度',
     });
+    const CLI_QUOTA_LABELS = Object.freeze({
+      kimi: '默认 Kimi Code 额度', antigravity: '独立 CLI 额度',
+    });
     const PROVIDER_QUOTA_STATUS = Object.freeze({
       unchecked: '尚未读取。', signedOut: '需要登录或配置密钥。', unavailable: '当前账号未返回可读的额度或余额。',
       unsupported: '此配置没有可用的额度查询。', error: '额度查询失败，可重试。',
@@ -4725,7 +4740,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const pending = useRef(null);
       const { id } = provider;
       const name = connection?.name ?? provider.name;
-      const label = connection ? '订阅额度' : PROVIDER_QUOTA_LABELS[id];
+      const label = connection ? '订阅额度' : (PROVIDER_QUOTA_LABELS[id] ?? CLI_QUOTA_LABELS[id]);
       const connectionTarget = connection ? { connectionId: connection.id, revision: connection.revision } : null;
 
       async function load(refresh) {
@@ -6529,6 +6544,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                     }, '清除') : null)),
               id === 'antigravity' ? h(AntigravityReadiness, { key: configurationRevision, disabled: busy }) : null,
               id === 'opencode' ? h(OpenCodeModelRange, { overview, disabled: busy, configurationRevision }) : null,
+              Object.hasOwn(CLI_QUOTA_LABELS, id)
+                ? h(ProviderQuota, { provider: agent, key: id + ':' + configurationRevision }) : null,
               h('label', { className: 'ah-check' },
                 h('input', {
                   type: 'checkbox',
@@ -13016,15 +13033,41 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               changeFileTree(turn.files, diff?.file.id, select)))),
             h('div', { className: 'ah-change-view', 'aria-live': 'polite' }, patchView()))) : null);
     }
+    const recipeStepNames = { prompt: '提示', slash: '斜杠命令', check: '检查', approval: '人工确认' };
+    const recipeEditGlyph = icon(h('path', { d: 'm3 10 .2 2.8 2.8-.2 6.8-6.8-2.6-2.6zM9 4.4l2.6 2.6' }));
+
+    function RecipePreview({ recipe, plan, checking }) {
+      return h('section', { className: 'ah-recipe-report', 'aria-label': '流程详情' },
+        h('div', { className: 'ah-recipe-detail-head' }, h('h3', null, recipe.name),
+          h('small', null, `${recipe.scope} · ${recipe.steps.length} 步`)),
+        recipe.description ? h('p', { className: 'ah-recipe-description' }, recipe.description) : null,
+        plan?.steps ? h('p', { className: 'ah-recipe-result', role: 'status', 'aria-label': '预检结果' },
+          h('strong', null, plan.heading), h('small', null, plan.harness))
+          : checking ? h('p', { className: 'ah-recipe-result', role: 'status' }, '正在预检…') : null,
+        h('ol', { className: 'ah-recipe-steps', 'aria-label': '流程步骤' }, recipe.steps.map((step, index) => {
+          const outcome = plan?.steps?.[index];
+          const content = (step.kind === 'slash' ? step.command : step.text)?.trim();
+          return h('li', { key: index },
+            h('div', { className: 'ah-recipe-step-head' }, h('strong', null, recipeStepNames[step.kind]),
+              outcome ? h('b', { className: 'ah-recipe-status', 'data-status': outcome.status }, outcome.status) : null),
+            content ? h('p', null, content) : null,
+            step.requires?.length ? h('small', null, '依赖 ', step.requires.join('、')) : null,
+            outcome?.reason && outcome.reason !== content ? h('p', null, outcome.reason) : null);
+        })),
+        plan && !plan.steps ? h('p', { role: 'status' }, plan.text) : null);
+    }
+
     function RecipeAction({ sessionId }) {
       const [open, setOpen] = useState(false);
       const [rows, setRows] = useState([]);
       const [draft, setDraft] = useState(null);
       const [scope, setScope] = useState('项目');
       const [selected, setSelected] = useState(null);
+      const [viewed, setViewed] = useState(null);
       const [plan, setPlan] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
+      const trigger = useRef(null);
       const button = (label, onClick, style = '') => h('button', { type: 'button', className: `ah-btn ${style}`, disabled: busy, onClick }, label);
       async function request(method, body) {
         setPlan(null);
@@ -13036,24 +13079,27 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           setRows(response.recipes);
           setDraft(null);
           setSelected(null);
+          setViewed(null);
         } catch (failure) { setError(messageOf(failure)); }
         finally { setBusy(false); }
       }
       async function act(row, action) {
         setBusy(true);
         setError('');
-        if (action === 'check') setPlan(null);
+        if (action === 'check') {
+          setViewed(row);
+          setPlan(null);
+        }
         try {
           const result = await api('/recipes', { method: 'POST', body: {
             sessionId, action, name: row.name,
             ...(action === 'run' ? { requestId: plan.requestId, revision: plan.revision } : {}),
           } });
-          setPlan({ ...result, row, requestId: action === 'check' ? crypto.randomUUID() : plan.requestId });
+          setPlan({ ...result, requestId: action === 'check' ? crypto.randomUUID() : plan.requestId });
         } catch (failure) { setError(messageOf(failure)); }
         finally { setBusy(false); }
       }
       function edit(row) {
-        setPlan(null);
         setSelected(row);
         setScope(row?.scope ?? '项目');
         setDraft(JSON.stringify(row ? { name: row.name, description: row.description, steps: row.steps }
@@ -13066,28 +13112,33 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           void request('PUT', { scope, name: recipe?.name, recipe });
         } catch { setError('JSON 格式无效，请检查后再保存。'); }
       }
+      function close() {
+        setOpen(false);
+        trigger.current?.focus();
+      }
       if (!sessionId) return null;
       return h(React.Fragment, null,
-        h('button', { type: 'button', className: 'ah-root ah-trigger ah-tool-trigger', title: '任务流程', 'aria-label': '任务流程', 'aria-expanded': open, disabled: busy,
-          onClick: () => { if (!open) void request('GET'); setOpen(!open); } }, icons.flow, h('span', { className: 'ah-tool-label' }, '任务流程')),
+        h('button', { ref: trigger, type: 'button', className: 'ah-root ah-trigger ah-tool-trigger', title: '任务流程', 'aria-label': '任务流程',
+          'aria-expanded': open, disabled: !open && busy,
+          onClick: () => { if (open) close(); else { void request('GET'); setOpen(true); } } }, icons.flow, h('span', { className: 'ah-tool-label' }, '任务流程')),
         open ? h('section', { className: 'ah-root ah-pop ah-btw ah-recipes', role: 'region', 'aria-label': '任务流程',
-          onKeyDown: (event) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); } } },
+          onKeyDown: (event) => { if (event.key === 'Escape' && !isImeKey(event.nativeEvent ?? event)) { event.stopPropagation(); close(); } } },
           h('div', { className: 'ah-pop-head' }, h('strong', null, '任务流程'),
             draft === null ? button('新建流程', () => edit(null), 'ah-recipe-new') : null,
-            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭流程编辑器', onClick: () => setOpen(false) }, icons.close)),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭流程编辑器', onClick: close }, icons.close)),
           errorBox(error),
           draft === null ? h(React.Fragment, null,
             h('div', { className: 'ah-btw-transcript' }, rows.map((row) => h('div', {
               key: row.name, className: 'ah-recipe-row',
-            }, h('button', { type: 'button', className: 'ah-recipe-name', disabled: busy, onClick: () => edit(row),
-              'aria-label': `编辑 ${row.name}` }, h('strong', null, row.name), h('small', null, `${row.scope} · ${row.steps.length} 步`)),
+            }, h('button', { type: 'button', className: 'ah-recipe-name', disabled: busy, onClick: () => void act(row, 'check'),
+              'aria-pressed': viewed?.name === row.name, 'aria-label': `查看 ${row.name}` },
+            h('strong', null, row.name), h('small', null, `${row.scope} · ${row.steps.length} 步`)),
+            h('button', { type: 'button', className: 'ah-icon-btn', disabled: busy,
+              'aria-label': `编辑 ${row.name}`, title: `编辑 ${row.name}`, onClick: () => edit(row) }, recipeEditGlyph),
             h('button', { type: 'button', className: 'ah-btn', disabled: busy, 'aria-label': `预检 ${row.name}`,
               onClick: () => void act(row, 'check') }, '预检')))),
-            plan ? h(React.Fragment, null, plan.steps ? h('div', { className: 'ah-recipe-report', 'aria-label': '预检结果' },
-              h('p', { role: 'status' }, h('strong', null, plan.heading), h('small', null, plan.harness)),
-              h('ol', null, plan.steps.map((step, index) => h('li', { key: index },
-                h('strong', null, step.status), ' ', step.reason)))) : h('p', { role: 'status' }, plan.text),
-              plan.runnable ? button(`运行 ${plan.row.name}`, () => void act(plan.row, 'run'), 'ah-btn-primary') : null) : null) : h('div', { className: 'ah-btw-form' },
+            viewed ? h(RecipePreview, { recipe: viewed, plan, checking: busy && !plan }) : null,
+            plan?.runnable ? button(`运行 ${viewed.name}`, () => void act(viewed, 'run'), 'ah-btn-primary') : null) : h('div', { className: 'ah-btw-form' },
             h('label', null, '保存位置 ', h('select', { value: scope, disabled: busy, onChange: (event) => setScope(event.target.value) },
               ['项目', '全局'].map((value) => h('option', { key: value, value }, value)))),
             h('textarea', { className: 'ah-input', 'aria-label': '流程 JSON', rows: 12, value: draft,

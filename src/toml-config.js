@@ -1,7 +1,7 @@
-/** Walk the key paths of a local TOML config without exposing its values. */
+/** Walk local TOML key paths. Values are included only when the caller opts in. */
 const TOML_SCALAR = /^(?:true|false|[+-]?(?:inf|nan)|0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9]+)?|\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
 
-export function visitTomlKeys(text, visit) {
+export function visitTomlKeys(text, visit, { includeValues = false } = {}) {
   let index = 0;
   const end = text.length;
   const broken = () => { throw new Error('config.toml'); };
@@ -102,8 +102,7 @@ export function visitTomlKeys(text, visit) {
         if (text[index] !== '=') broken();
         index += 1;
         skip(false);
-        visit(parts, 'value', text[index] === '{');
-        value(parts, depth + 1);
+        assignment(parts, depth + 1);
         skip(false);
         if (text[index] === ',') {
           index += 1;
@@ -122,6 +121,13 @@ export function visitTomlKeys(text, visit) {
       if (!TOML_SCALAR.test(scalar)) broken();
       index += end;
     }
+  };
+  const assignment = (keys, depth) => {
+    const start = index;
+    const tableValue = text[index] === '{';
+    if (!includeValues || tableValue) visit(keys, 'value', tableValue);
+    value(keys, depth);
+    if (includeValues && !tableValue) visit(keys, 'value', false, text.slice(start, index));
   };
   let table = [];
   for (;;) {
@@ -143,8 +149,7 @@ export function visitTomlKeys(text, visit) {
       if (text[index] !== '=') broken();
       index += 1;
       skip(false);
-      visit(keys, 'value', text[index] === '{');
-      value(keys);
+      assignment(keys, 0);
     }
     skip(false);
     endOfLine();

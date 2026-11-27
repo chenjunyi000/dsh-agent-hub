@@ -32,6 +32,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { childEnvValue, mergeChildEnv } from './child-env.js';
 import { resolveOpenCodeUsageKey } from './opencode-usage-auth.js';
+import { ANTIGRAVITY_USAGE_SOURCE, readAntigravityUsage } from './antigravity-usage.js';
+import { readKimiUsage } from './kimi-usage.js';
 
 export const USAGE_TTL_MS = 60_000;
 /** A forced refresh is still coalesced for ten seconds, as PandaCode does. */
@@ -84,8 +86,6 @@ const KEY_ENV = Object.freeze({
  * answer: the limits exist, this host cannot read them.
  */
 const NO_SOURCE = Object.freeze({
-  kimi: 'Kimi reports coding-plan limits to its CLI login; open the Kimi console to read them.',
-  antigravity: 'Antigravity reports usage through the standalone agy CLI, which this host does not run.',
   grok: 'Grok does not expose subscription usage through this agent. Check your account dashboard.',
   mimo: 'MiMo does not expose account limits through this agent. View your Token Plan dashboard.',
   pi: 'Pi uses the model provider you configured for it. Check that provider’s dashboard for limits.',
@@ -165,9 +165,9 @@ function windowOf(key, label, usedPercent, resetsAt = null) {
   return { key: key ?? null, label, usedPercent, resetsAt: resetsAt ?? null };
 }
 
-function shortText(value) {
+function shortText(value, maxLength = 160) {
   if (typeof value !== 'string') return '';
-  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 160);
+  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, maxLength);
 }
 
 /** The public shape, so a caller can never see an internal failure mode. */
@@ -186,7 +186,8 @@ function entry(provider, fields = {}) {
   limits.resetAt = resetAt;
   const rateLimited = windows.some((window) => window.usedPercent >= 100);
   const status = typeof fields.status === 'string' ? fields.status : 'unavailable';
-  const message = fields.message === undefined ? null : (fields.message === null ? null : shortText(fields.message) || null);
+  const messageLimit = provider === 'deepseek' && status === 'ready' ? 512 : 160;
+  const message = shortText(fields.message, messageLimit) || null;
   return {
     provider,
     known: fields.known === true,
@@ -212,12 +213,22 @@ function entry(provider, fields = {}) {
   };
 }
 
+const LOCAL_USAGE_SOURCES = Object.freeze({
+  claude: 'Claude OAuth usage',
+  codex: 'Codex account service',
+  kimi: 'Kimi Code usage API',
+  antigravity: ANTIGRAVITY_USAGE_SOURCE,
+});
+
+const usageSource = provider => HTTP_SOURCES[provider]?.label ?? LOCAL_USAGE_SOURCES[provider];
+
 function uncheckedEntry(provider) {
-  if (HTTP_SOURCES[provider] || provider === 'claude' || provider === 'codex') {
+  const source = usageSource(provider);
+  if (typeof source === 'string') {
     return entry(provider, {
       known: true,
       status: 'unchecked',
-      source: HTTP_SOURCES[provider]?.label ?? (provider === 'claude' ? 'Claude OAuth usage' : 'Codex account service'),
+      source,
       dashboardUrl: DASHBOARD[provider] ?? null,
       message: 'Usage has not been read yet.',
     });
@@ -395,6 +406,10 @@ function codexAnswers(stdout) {
   return answers;
 }
 
+const GLM_WINDOW_LABELS = new Map([
+  ['3:5', '5 hours'], ['6:1', '7 days'], ['1:7', '7 days'], ['1:1', 'Daily'], ['5:1', '1 minute'],
+]);
+
 function glmWindows(value) {
   const windows = [];
   const entries = Array.isArray(value?.data?.limits) ? value.data.limits.slice(0, 16) : [];
@@ -411,10 +426,17 @@ function glmWindows(value) {
     }
     if (used === null) used = numberAt(item.percentage);
     const percent = used === null ? null : Math.min(100, Math.max(0, used));
-    const label = kind === 'TOKENS_LIMIT' ? 'Tokens' : kind === 'CREDIT_LIMIT' ? 'Credits' : 'Time';
-    windows.push(windowOf(null, label, percent, numberAt(item.nextResetTime)));
+    const label = kind === 'TIME_LIMIT' ? 'Monthly MCP tools' : GLM_WINDOW_LABELS.get(`${item.unit}:${item.number}`) ?? 'Coding quota';
+    const reset = Number.isSafeInteger(item.nextResetTime) && item.nextResetTime > 0 ? item.nextResetTime : null;
+    windows.push(windowOf(null, label, percent, reset));
   }
   return windows;
+}
+
+function deepseekAmount(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return text.length <= 24 && /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(text) ? text : null;
 }
 
 function deepseekMessage(value) {
@@ -423,10 +445,13 @@ function deepseekMessage(value) {
   }
   const parts = [];
   for (const item of Array.isArray(value?.balance_infos) ? value.balance_infos.slice(0, 4) : []) {
-    const currency = shortText(item?.currency).slice(0, 8);
-    const total = numberAt(item?.total_balance);
-    if (currency.length === 0 || !/^[A-Za-z0-9]+$/.test(currency) || total === null) continue;
-    parts.push(`${total.toFixed(2)} ${currency}`);
+    const currency = typeof item?.currency === 'string' ? item.currency.trim() : '';
+    const total = deepseekAmount(item?.total_balance);
+    if (!/^[A-Za-z0-9]{1,8}$/.test(currency) || total === null) continue;
+    const granted = deepseekAmount(item.granted_balance);
+    const toppedUp = deepseekAmount(item.topped_up_balance);
+    const breakdown = [granted === null ? null : 'granted ' + granted, toppedUp === null ? null : 'topped up ' + toppedUp].filter(Boolean);
+    parts.push(`${total} ${currency}${breakdown.length ? ' (' + breakdown.join(', ') + ')' : ''}`);
   }
   if (parts.length === 0) return { ok: false, message: 'DeepSeek did not return a readable balance. Check the DeepSeek platform.' };
   return { ok: true, message: `Balance ${parts.join(' · ')}.` };
@@ -467,6 +492,7 @@ export function createUsage({
   now = () => Date.now(),
   fetchImpl = globalThis.fetch,
   runCommand = null,
+  antigravityUsage = readAntigravityUsage,
   ttlMs = USAGE_TTL_MS,
   refreshTtlMs = USAGE_REFRESH_TTL_MS,
   timeoutMs = USAGE_TIMEOUT_MS,
@@ -492,6 +518,8 @@ export function createUsage({
     if (ids.size === 0) {
       add('claude');
       add('codex');
+      add('kimi');
+      add('antigravity');
       try {
         for (const row of store?.get?.()?.providers ?? []) add(row?.id);
       } catch {
@@ -780,11 +808,18 @@ export function createUsage({
     try {
       if (provider === 'claude') return await claudeUsage(configuredEnv(provider));
       if (provider === 'codex') return await codexUsage();
+      if (provider === 'kimi' || provider === 'antigravity') {
+        const shell = configuredEnv(provider);
+        const fields = provider === 'kimi'
+          ? await readKimiUsage({ env: shell, now: now(), getJson })
+          : await antigravityUsage(shell);
+        return entry(provider, { source: usageSource(provider), ...fields, known: true, checkedAt: now() });
+      }
       if (HTTP_SOURCES[provider]) return await httpUsage(provider);
       return uncheckedEntry(provider);
     } catch {
       return entry(provider, {
-        known: Boolean(HTTP_SOURCES[provider] || provider === 'claude' || provider === 'codex'),
+        known: typeof usageSource(provider) === 'string',
         status: 'error',
         message: 'The usage check failed.',
         dashboardUrl: DASHBOARD[provider] ?? null,
@@ -827,7 +862,7 @@ export function createUsage({
       merged.fresh = true;
       if (inflight.get(key) === promise) cache.set(key, merged);
       return merged;
-    })().catch(() => entry(id, { status: 'error', message: 'The usage check failed.', known: id in HTTP_SOURCES || id === 'claude' || id === 'codex', checkedAt: now() }))
+    })().catch(() => entry(id, { status: 'error', message: 'The usage check failed.', known: typeof usageSource(id) === 'string', checkedAt: now() }))
       .finally(() => { if (inflight.get(key) === promise) inflight.delete(key); });
     inflight.set(key, promise);
     return promise;

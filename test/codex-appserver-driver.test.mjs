@@ -102,6 +102,8 @@ test('codex launches without its thread limit unless the user set one', () => {
   assert.deepEqual(configFiles(homeConfig('[ agents ]\n"max_threads" = 4 # comment\n')).args, PLAIN);
   assert.deepEqual(configFiles(homeConfig('[tools]\nname = "[agents]"\nmax_threads = 1\n')).args, LIFTED, 'inside a string');
   assert.deepEqual(configFiles(homeConfig('[[agents]]\nmax_threads = 3\n')).args, LIFTED, 'an array of tables is not the table');
+  assert.deepEqual(configFiles(homeConfig('[[unrelated]]\nfoo = "bar"\n[agents]\nmax_threads = 3\n')).args, PLAIN);
+  assert.deepEqual(configFiles(homeConfig('agents = [{ max_threads = 3 }]\n')).args, LIFTED);
 
   // The home this launch uses: $CODEX_HOME, else ~/.codex; then the project's .codex.
   const first = configFiles(homeConfig('[agents]\nmax_threads = 3\n'));
