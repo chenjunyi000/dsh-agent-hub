@@ -56,6 +56,7 @@ export const TIERS = Object.freeze(['S', 'A', 'B', 'C', 'D']);
 export const HARNESSES = Object.freeze([
   'claude', 'codex', 'kimi', 'opencode', 'glm', 'antigravity', 'grok', 'mimo', 'pi', 'deepseek',
   'commandcode', 'cline', 'kilo', 'omp', 'github-copilot', 'muse', 'devin', 'hermes',
+  'minimax',
 ]);
 
 /** `providers.rs:100-119`: each harness's display name, which a pool entry's name may end with. */
@@ -79,6 +80,7 @@ export const PROVIDERS = Object.freeze([
   ['devin', 'Devin CLI'],
   ['zcode', 'ZCode'],
   ['hermes', 'Hermes Agent'],
+  ['minimax', 'MiniMax Code'],
 ].map((row) => Object.freeze(row)));
 
 const MAX_EXCLUDED_PROVIDERS = 64;

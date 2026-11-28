@@ -894,10 +894,15 @@ test("file names, bounds and tables are the reference's", () => {
   assert.equal(routing.OFF, 'Model routing is off (Settings → Agents → Model routing).');
   assert.deepEqual(routing.MODES, ['balanced', 'cheapest', 'quality']);
   assert.deepEqual(routing.TIERS, ['S', 'A', 'B', 'C', 'D']);
-  // Eighteen harnesses (architect.rs:99-118); ZCode is a provider row (providers.rs:118), not one.
-  assert.equal(routing.HARNESSES.length, 18);
+  // Nineteen harnesses (architect.rs:99-118, with MiniMax Code); ZCode is a provider row
+  // (providers.rs:118), not one.
+  assert.equal(routing.HARNESSES.length, 19);
   assert.equal(routing.HARNESSES.includes('zcode'), false);
-  assert.equal(routing.PROVIDERS.length, 19);
+  assert.equal(routing.PROVIDERS.length, 20);
   assert.deepEqual(routing.PROVIDERS[17], ['zcode', 'ZCode']);
   assert.deepEqual(routing.PROVIDERS[0], ['claude', 'Claude Code']);
+  // MiniMax Code is a team harness with its own provider row, last like the others' order.
+  assert.deepEqual(routing.PROVIDERS.at(-1), ['minimax', 'MiniMax Code']);
+  assert.deepEqual(routing.validatePool([entry('minimax', 'm', 'n')]), { ok: true });
+  assert.equal(routing.validateExclusions({ providers: ['minimax'], models: [] }).ok, true);
 });

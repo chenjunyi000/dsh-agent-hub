@@ -820,7 +820,11 @@ export function createWorkers({
     const assignmentId = taskIdOf(taskId);
     const isChild = isRosterTask(assignmentId);
     if (requireSubagentApproval) checkSubagentApproval(entry, mode);
-    else if (mode !== 'ask' && !permissionSupported(entry.adapter)) {
+    // MiniMax plan runs over the ACP driver (`minimaxPermissions` plus the
+    // plan session mode), so it is admitted beside the permission-flag
+    // adapters; every other mode still needs one of those.
+    else if (mode !== 'ask' && !permissionSupported(entry.adapter)
+      && !(entry.adapter === 'minimax' && mode === 'plan')) {
       throw fail(`${entry.name} does not support approval mode "${mode}"; use ask or a Claude Code/Codex worker`);
     }
     const id = `worker-${randomUUID().slice(0, 10)}`;

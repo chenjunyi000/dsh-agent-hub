@@ -532,8 +532,12 @@ export function apply(ctx, _config = {}, overrides = {}) {
     return route.pick ? routedChoice(route) : requested ? { model: undefined } : null;
   }
 
+  // MiniMax plan runs over the ACP driver (see workers.js), so a failed
+  // plan worker may fail over to it; every other mode stays with the
+  // permission-flag adapters.
   function sameModelWorkerTarget(agent, model, approval, supportsApproval = (harness) =>
-    approval === 'ask' || permissionSupported(harness.adapter)) {
+    approval === 'ask' || permissionSupported(harness.adapter)
+    || (harness.adapter === 'minimax' && approval === 'plan')) {
     const pool = routingPool(staffingContext());
     const failed = pool.find((entry) => entry.provider === agent && entry.model === model) ?? { provider: agent, model, name: model };
     return sameModelAlternatives(store.getModelHealth(), failed, pool, { resolveCard }).find((entry) => {

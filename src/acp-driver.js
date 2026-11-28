@@ -1276,6 +1276,13 @@ export function startAcpTurn(options = {}) {
    * allows, and a plan task keeps its read-only rules on this side.
    */
   function modeFallback() {
+    // MiniMax keeps approval in its `permissionMode` setting (set above) and
+    // advertises Plan beside Default: a Plan task on a build without the
+    // advertised Plan mode must fail rather than silently run Default with
+    // only the client-side read-only prefix.
+    if (harness === 'minimax' && protocol.mode === 'plan') {
+      throw new Error('MiniMax Code does not advertise the Plan mode. Update mcode, then retry.');
+    }
     const option = acpOption(protocol.config, 'mode');
     let id;
     let name = '';
@@ -1670,6 +1677,9 @@ export function startAcpTurn(options = {}) {
     }
     const capabilities = isRecord(initialized.agentCapabilities) ? initialized.agentCapabilities : {};
     if (images.length > 0 && capabilities.promptCapabilities?.image !== true) {
+      if (harness === 'minimax') {
+        throw new Error('当前 MiniMax Code 版本不支持通过 ACP 发送图片。请更新 MiniMax Code 后重试，或移除附件继续。');
+      }
       throw new Error(grok
         ? 'Grok Build does not accept images yet. Remove them and describe what they show.'
         : 'This harness does not advertise image input. Remove the images or update the harness.');
