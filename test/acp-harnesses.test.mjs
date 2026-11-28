@@ -101,6 +101,7 @@ test('the table names each executable as executable_name does', () => {
   // `providers.rs` `executable_name` (619-630) and `executable` (602-608).
   assert.deepEqual(Object.keys(ACP_LAUNCH), [
     'opencode', 'antigravity', 'grok', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'devin', 'hermes', 'kimi',
+    'minimax',
   ]);
   assert.equal(executableName('antigravity', 'win32'), 'agy_acp_server');
   assert.equal(executableName('antigravity', 'darwin'), 'agy_acp_server.par');
@@ -113,6 +114,7 @@ test('the table names each executable as executable_name does', () => {
   assert.deepEqual(ACP_LAUNCH.hermes.fallbacks, ['hermes-acp']);
   assert.equal(ACP_LAUNCH.devin.fallbacks[0].platform, 'darwin');
   for (const same of ['opencode', 'grok', 'cline', 'kilo', 'kimi']) assert.equal(executableName(same), same);
+  assert.equal(executableName('minimax'), 'mcode');
   assert.equal(executableName('codex'), undefined);
   assert.ok(Object.isFrozen(ACP_LAUNCH) && Object.isFrozen(ACP_LAUNCH.grok) && Object.isFrozen(ACP_LAUNCH['github-copilot'].args));
 });
@@ -748,6 +750,8 @@ test('the session modes asked of each harness are the candidates of Protocol::ac
   assert.deepEqual(modes('deepseek'), [[], [], [], []]);
   // Kimi's own ids (`providers.rs` `Protocol::kimi`, 2414-2419).
   assert.deepEqual(modes('kimi'), [['default'], ['yolo'], ['plan'], ['auto']]);
+  // `mcode acp` exposes Default and Plan; approval policy stays in its config.
+  assert.deepEqual(modes('minimax'), [['default'], ['default'], ['plan'], ['default']]);
   assert.equal(ACP_LAUNCH['github-copilot'].modeMatch, 'suffix');
   // On these harnesses the ACP mode is the approval policy.
   assert.deepEqual(Object.keys(ACP_LAUNCH).filter((harness) => ACP_LAUNCH[harness].permissionModes).sort(), ['cline', 'commandcode', 'devin', 'kilo', 'opencode']);

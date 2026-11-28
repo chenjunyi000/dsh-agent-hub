@@ -848,6 +848,7 @@ const ACP_AGENTS = Object.freeze({
     command: 'copilot',
     args: ['--no-auto-update', '--acp', '--stdio'],
   },
+  minimax: { label: 'MiniMax', command: 'mcode', args: ['acp'] },
   devin: { label: 'Devin', command: 'devin', args: ['acp'], envRemove: ['ACP_BACKEND'] },
   hermes: { label: 'Hermes Agent', command: 'hermes', args: ['acp'], candidates: ['hermes', 'hermes-acp'] },
   antigravity: {
@@ -2535,7 +2536,13 @@ export function createModelDiscovery(options = {}) {
 
   /** The picker catalog of one ACP agent, from its `session/new` metadata. */
   function acpModelsFor(id, metadata) {
-    const models = acpModelRows(metadata, id, id);
+    let models = acpModelRows(metadata, id, id);
+    if (id === 'minimax') {
+      // `mcode acp` also lists the user's custom providers (`m:custom_provider%3A…`,
+      // for example a Z.AI key). Those models belong to that provider's own row,
+      // not to MiniMax; showing them here would duplicate another harness.
+      models = models.filter((model) => model.id === 'default' || model.id.startsWith('m:minimax:'));
+    }
     if (id === 'cline') {
       // `cline --thinking` accepts its own palette for every model.
       for (const model of models) model.reasoningEfforts = acpEfforts(id, CLINE_EFFORTS);

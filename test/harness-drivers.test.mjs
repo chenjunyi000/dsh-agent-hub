@@ -58,8 +58,8 @@ test('GLM and MiMo are in the driver table; anything else merges in; text-only h
   const { drivers, harnesses } = fixture();
   // The text-only harnesses are served too: the engine reads their whole reply from stdout.
   // Every harness with a driver, then the text-only ones: the plans that run through Claude
-  // Code, Pi and omp, and the eleven ACP harnesses in the launch table's order.
-  const ACP = ['opencode', 'antigravity', 'grok', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'devin', 'hermes', 'kimi'];
+  // Code, Pi and omp, and the twelve ACP harnesses in the launch table's order.
+  const ACP = ['opencode', 'antigravity', 'grok', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'devin', 'hermes', 'kimi', 'minimax'];
   assert.deepEqual(harnesses, ['glm', 'mimo', 'pi', 'omp', 'codex', 'muse', ...ACP, 'zcode']);
   for (const harness of [...harnesses.filter((id) => id !== 'zcode')]) assert.equal(typeof drivers[harness], 'function', harness);
   assert.equal(typeof drivers.zcode, 'function', 'ZCode runs through its app-server');

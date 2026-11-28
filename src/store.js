@@ -300,7 +300,13 @@ export function normalizeProfile(input, now = Date.now(), providers = null) {
 export function normalizeState(input, now = Date.now()) {
   const base = defaultState(now);
   if (!input || typeof input !== 'object') return base;
-  const providers = normalizeProviders(input.providers ?? base.providers);
+  const storedProviders = normalizeProviders(input.providers ?? base.providers);
+  // Keep saved rows as they are and append defaults this build added since the
+  // state was written (MiniMax Code is one); no delete path exists for providers.
+  const providers = normalizeProviders([
+    ...storedProviders,
+    ...DEFAULT_PROVIDERS.filter(row => !storedProviders.some(provider => provider.id === row.id)),
+  ]);
   const defaults = normalizeDefaults(input.defaults ?? base.defaults, providers);
   const profilesInput = Array.isArray(input.profiles) && input.profiles.length > 0 ? input.profiles : base.profiles;
   if (profilesInput.length > MAX_PROFILES) throw fail(`at most ${MAX_PROFILES} team profiles`);

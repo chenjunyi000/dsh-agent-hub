@@ -34,6 +34,7 @@ import { childEnvValue, mergeChildEnv } from './child-env.js';
 import { resolveOpenCodeUsageKey } from './opencode-usage-auth.js';
 import { ANTIGRAVITY_USAGE_SOURCE, readAntigravityUsage } from './antigravity-usage.js';
 import { readKimiUsage } from './kimi-usage.js';
+import { MINIMAX_USAGE_SOURCE, readMinimaxUsage } from './minimax-usage.js';
 
 export const USAGE_TTL_MS = 60_000;
 /** A forced refresh is still coalesced for ten seconds, as PandaCode does. */
@@ -50,7 +51,7 @@ export const USAGE_BUDGET_MS = 20_000;
 export const USAGE_PROVIDERS = Object.freeze([
   'claude', 'codex', 'kimi', 'glm', 'opencode', 'antigravity', 'grok', 'mimo',
   'pi', 'deepseek', 'commandcode', 'cline', 'kilo', 'omp', 'github-copilot',
-  'muse', 'devin', 'zcode', 'hermes', 'harbor',
+  'muse', 'devin', 'zcode', 'hermes', 'harbor', 'minimax',
 ]);
 
 /** Vendors with a fixed, documented, read-only usage endpoint. */
@@ -108,6 +109,7 @@ const DASHBOARD = Object.freeze({
   deepseek: 'https://platform.deepseek.com/usage',
   opencode: 'https://opencode.ai/zen',
   kimi: 'https://www.kimi.com/code/console',
+  minimax: 'https://platform.minimaxi.com/',
   mimo: 'https://platform.xiaomimimo.com/token-plan',
   grok: 'https://grok.com',
   cline: 'https://app.cline.bot',
@@ -218,6 +220,7 @@ const LOCAL_USAGE_SOURCES = Object.freeze({
   codex: 'Codex account service',
   kimi: 'Kimi Code usage API',
   antigravity: ANTIGRAVITY_USAGE_SOURCE,
+  minimax: MINIMAX_USAGE_SOURCE,
 });
 
 const usageSource = provider => HTTP_SOURCES[provider]?.label ?? LOCAL_USAGE_SOURCES[provider];
@@ -528,6 +531,7 @@ export function createUsage({
       add('codex');
       add('kimi');
       add('antigravity');
+      add('minimax');
       try {
         for (const row of store?.get?.()?.providers ?? []) add(row?.id);
       } catch {
@@ -822,6 +826,10 @@ export function createUsage({
           ? await readKimiUsage({ env: shell, now: now(), getJson })
           : await antigravityUsage(shell);
         return entry(provider, { source: usageSource(provider), ...fields, known: true, checkedAt: now() });
+      }
+      if (provider === 'minimax') {
+        const fields = await readMinimaxUsage({ env: configuredEnv(provider), now: now(), getJson });
+        return entry(provider, { ...fields, known: true, checkedAt: now() });
       }
       if (HTTP_SOURCES[provider]) return await httpUsage(provider);
       return uncheckedEntry(provider);

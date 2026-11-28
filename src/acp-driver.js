@@ -1332,6 +1332,23 @@ export function startAcpTurn(options = {}) {
     await configure('session/set_config_option', { sessionId: protocol.sessionId, ...choiceRequest(option, protocol.mode === 'full' ? 'on' : 'off') }, 'request');
   }
 
+  /**
+   * MiniMax Code keeps approval in a `permissionMode` config option, not in its
+   * Default/Plan session modes. Set it from the task mode before the session
+   * mode: its own config often starts at `bypassPermissions`, which must not
+   * silently outrank Standard or Plan.
+   */
+  async function minimaxPermissions() {
+    const option = acpOption(protocol.config, 'permissionMode');
+    if (!option) {
+      throw new Error('MiniMax Code does not advertise its permission mode. Update mcode, then retry.');
+    }
+    const value = protocol.mode === 'full' ? 'bypassPermissions'
+      : protocol.mode === 'auto' ? 'auto' : 'default';
+    status('Applying task mode');
+    await configure('session/set_config_option', { sessionId: protocol.sessionId, ...choiceRequest(option, value) }, 'mode selection');
+  }
+
   /** `acp.rs::acp_mode`: the session mode a task mode asks for, before anything else. */
   async function acpMode() {
     if (grok || harness === 'deepseek') {
@@ -1343,6 +1360,7 @@ export function startAcpTurn(options = {}) {
       await copilotPermissions();
       return acpModel();
     }
+    if (harness === 'minimax') await minimaxPermissions();
     const candidates = modeCandidates();
     // On these harnesses the ACP mode is the approval policy, so a missing
     // one must fail the run rather than silently widen access.

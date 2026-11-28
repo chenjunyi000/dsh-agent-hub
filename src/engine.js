@@ -184,9 +184,9 @@ const MAX_SESSIONS = 200;
 const MAX_USAGE_SESSIONS = 1_000;
 const MAX_USAGE_LINKS = 32;
 const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'github-copilot', 'antigravity', 'grok', 'hermes', 'commandcode']);
+const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'minimax', 'github-copilot', 'antigravity', 'grok', 'hermes', 'commandcode']);
 const RECIPE_SLASH_HARNESSES = new Set([
-  'codex', 'pi', 'omp', 'muse', 'deepseek', 'kimi', 'opencode', 'kilo', 'claude', 'glm', 'mimo',
+  'codex', 'pi', 'omp', 'muse', 'deepseek', 'kimi', 'minimax', 'opencode', 'kilo', 'claude', 'glm', 'mimo',
   'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin',
 ]);
 const CODEX_NATIVE_COMMANDS = [

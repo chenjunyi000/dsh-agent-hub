@@ -247,6 +247,7 @@ const MATRIX = {
   antigravity: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },
   grok: { headless: true, resume: null, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   mimo: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: true, systemInstructions: true },
+  minimax: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: false, mcp: true, fullAccess: null, review: false, systemInstructions: false },
   pi: { headless: true, resume: true, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: true },
   deepseek: { headless: true, resume: null, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   commandcode: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },

@@ -123,6 +123,13 @@ const CAPABILITY_ROWS = Object.freeze({
     // `agentCapabilities.sessionCapabilities.resume`; without it the run fails.
     resume: null,
   }),
+  minimax: Object.freeze({
+    // `mcode acp` advertises ACP Plan beside Default, `sessionCapabilities.resume`,
+    // and `promptCapabilities.image: false` (verified against 0.5.8).
+    resume: true,
+    planModeNative: true,
+    images: false,
+  }),
   opencode: Object.freeze({
     // `providers/acp.rs:119-146` writes the mode policy and `agent.plan` into
     // OPENCODE_CONFIG_CONTENT, so Plan/Full exist without server modes.
@@ -372,6 +379,20 @@ export const CATALOG = Object.freeze([
     docs: 'https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html',
     color: '#7C5CFF',
     letter: 'K',
+  }),
+  agent({
+    id: 'minimax',
+    name: 'MiniMax Code',
+    command: 'mcode',
+    aliases: ['minimax-code', 'mcode'],
+    adapter: 'minimax',
+    team: true,
+    models: ['default'],
+    update: { kind: 'npm', package: '@minimax-ai/code' },
+    install: 'npm i -g @minimax-ai/code',
+    docs: 'https://www.minimaxi.com/',
+    color: '#E5484D',
+    letter: 'M',
   }),
   agent({
     id: 'opencode',

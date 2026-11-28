@@ -959,7 +959,7 @@ test('overview returns the catalog, defaults, profiles and runs', async () => {
   assert.equal(answer.body.host.platform, process.platform);
   assert.equal(answer.body.host.node, process.version);
   assert.equal(answer.body.host.now, 1234);
-  assert.equal(answer.body.agents.length, 20);
+  assert.equal(answer.body.agents.length, 21);
   const claude = answer.body.agents.find((agent) => agent.id === 'claude');
   assert.equal(claude.installed, true);
   assert.equal(claude.version, '2.1.0');
@@ -1164,7 +1164,7 @@ test('runs, cancel, health and unknown routes', async () => {
   const health = await handler(request('GET', '/health'));
   assert.equal(health.body.ok, true);
   // GLM and MiMo have runnable identifiers that share the Claude Code program.
-  assert.equal(health.body.runnable, 19);
+  assert.equal(health.body.runnable, 20);
 
   const missing = await handler(request('GET', '/nope'));
   assert.equal(missing.status, 404);
@@ -1190,7 +1190,7 @@ test('invalid profiles and bodies return 400 instead of 500', async () => {
 test('providers, routing and route preview are exposed over the same handler', async () => {
   const { handler, store } = fixture();
   const overview = await handler(request('GET', '/overview'));
-  assert.equal(overview.body.providers.length, 10);
+  assert.equal(overview.body.providers.length, 11);
   assert.equal(overview.body.routing.mode, 'balanced');
 
   const providers = await handler(request('GET', '/providers'));

@@ -931,6 +931,13 @@ export const ACP_LAUNCH = Object.freeze({
     sessionModes: (mode) => [mode === 'auto' ? 'yolo' : mode === 'full' ? 'auto' : mode === 'plan' ? 'plan' : 'default'],
     configure: kimiConfigure,
   }),
+  minimax: entry({
+    executable: 'mcode',
+    args: ['acp'],
+    // `mcode acp` advertises Default and Plan. Its approval policy lives in the
+    // CLI's own config, not in an ACP session mode.
+    sessionModes: (mode) => [mode === 'plan' ? 'plan' : 'default'],
+  }),
 });
 
 /** The name `executable_name` looks for, for the platform. */

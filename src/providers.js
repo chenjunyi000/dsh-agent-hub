@@ -51,6 +51,10 @@ export const DEFAULT_PROVIDERS = Object.freeze([
     baseUrl: '', keyEnv: 'MIMO_API_KEY', models: ['mimo-v2-flash'], enabled: true,
   },
   {
+    id: 'minimax', agent: 'minimax', name: 'MiniMax Code', protocol: 'anthropic',
+    baseUrl: '', keyEnv: 'MINIMAX_API_KEY', models: [], enabled: true,
+  },
+  {
     id: 'commandcode', agent: 'commandcode', name: 'Command Code', protocol: 'openai',
     baseUrl: '', keyEnv: 'COMMAND_CODE_API_KEY', models: [], enabled: true,
   },

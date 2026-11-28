@@ -925,6 +925,37 @@ test('GitHub Copilot CLI and Hermes select the modes their fixtures record', asy
   });
 });
 
+test('MiniMax Code applies its own permissionMode before Default or Plan', async () => {
+  const session = {
+    sessionId: 'minimax',
+    modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }] },
+    configOptions: [{
+      id: 'permissionMode', category: '_permission', type: 'select', currentValue: 'bypassPermissions',
+      options: [{ value: 'default' }, { value: 'auto' }, { value: 'bypassPermissions' }],
+    }],
+  };
+  for (const [sandbox, permission, sessionMode] of [
+    ['read-only', 'default', 'plan'],
+    ['workspace-write', 'auto', 'default'],
+    ['danger-full-access', 'bypassPermissions', 'default'],
+  ]) {
+    const agent = fakeAgent(cooperative({ session }));
+    const driver = turn(agent, { harness: 'minimax', sandbox });
+    const { end } = await collect(driver);
+    assert.equal(end.result.ok, true, sandbox);
+    const settings = agent.written.filter((frame) => frame.method === 'session/set_config_option').map((frame) => frame.params);
+    assert.deepEqual(pick(settings[0], ['configId', 'value']), { configId: 'permissionMode', value: permission });
+    assert.deepEqual(agentFrame(agent, 'session/set_mode').params, { sessionId: 'minimax', modeId: sessionMode });
+    assert.ok(driver.state.status.includes('Applying task mode'));
+  }
+
+  // Without the advertised option the run fails instead of trusting the CLI's own default.
+  const partial = fakeAgent(cooperative({ session: { sessionId: 'minimax', modes: session.modes } }));
+  const { end } = await collect(turn(partial, { harness: 'minimax', sandbox: 'workspace-write' }));
+  assert.match(end.result.error, /does not advertise its permission mode/);
+  assert.equal(partial.written.some((frame) => frame.method === 'session/prompt'), false, 'no prompt is sent');
+});
+
 /** The one frame an agent was sent for a method, if there is exactly one. */
 function agentFrame(agent, method) {
   const frames = agent.written.filter((frame) => frame.method === method);

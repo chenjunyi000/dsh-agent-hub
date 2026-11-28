@@ -588,7 +588,7 @@ test('agent_hub_agents and agent_hub_profile expose the current setup', async ()
   const fixture = makeFixture();
   const agents = JSON.parse(await tool(fixture, 'agent_hub_agents').execute({}, exec()));
   assert.equal(agents.ok, true);
-  assert.equal(agents.agents.length, 20);
+  assert.equal(agents.agents.length, 21);
   assert.equal(agents.agents.find((agent) => agent.id === 'claude').installed, true);
   assert.equal(agents.defaults.agent, 'claude');
 

@@ -7,7 +7,7 @@
 3. **智能体团队**：经典团队设置、命名团队编辑器、主导指导；架构师与工作智能体在独立弹层。
 4. **模型路由**：最便宜 / 均衡 / 最佳、最低成功率、不可用的模型、模型分级、试一试；`model: "auto"` 使用内置的本地路由器。
 
-另有 **架构师与工作智能体** 弹层、**待审查** 状态卡、composer 里的 **模型位**（显示并切换当前对话的模型与推理强度，与 `/model` 共用同一份状态）和官方 `团队` 按钮，以及全屏 **任务看板**（四列、任务详情、审批 / 工作树 / 工作智能体 / 消息 / 架构师 抽屉）。可搜索的模型 picker 支持任意已配置 CLI、模型和推理强度。**会话引擎**让选中的 CLI（Claude Code、Codex、OpenCode、Pi 等 19 个）直接回答对话，见下文「会话引擎」。
+另有 **架构师与工作智能体** 弹层、**待审查** 状态卡、composer 里的 **模型位**（显示并切换当前对话的模型与推理强度，与 `/model` 共用同一份状态）和官方 `团队` 按钮，以及全屏 **任务看板**（四列、任务详情、审批 / 工作树 / 工作智能体 / 消息 / 架构师 抽屉）。可搜索的模型 picker 支持任意已配置 CLI、模型和推理强度。**会话引擎**让选中的 CLI（Claude Code、Codex、OpenCode、Pi、MiniMax Code 等 20 个）直接回答对话，见下文「会话引擎」。
 
 > 设计原则：**DSH 原生能做的优先用原生**。原生 Agent Teams 继续负责 DSH 队友的 roster、消息、任务板和 UI；本插件补齐 DSH 缺的外部 CLI harness、Provider/账号、团队编排、任务看板和本地路由层。
 >
@@ -23,13 +23,13 @@
 
 ![智能体框架](docs/agents-framework.png)
 
-- 20 个 CLI 条目：Claude Code、Codex、Kimi Code、OpenCode、GLM、Antigravity、Grok Build、MiMo、Pi、DeepSeek、Command Code、Cline、Kilo Code、Oh My Pi、GitHub Copilot CLI、Muse Code、Devin CLI、ZCode、Hermes Agent、Harbor Agent。前 19 个是原版 `providers.rs` 的名单；Harbor Agent 原版没有，这里只做安装检测。
+- 21 个 CLI 条目：Claude Code、Codex、Kimi Code、MiniMax Code、OpenCode、GLM、Antigravity、Grok Build、MiMo、Pi、DeepSeek、Command Code、Cline、Kilo Code、Oh My Pi、GitHub Copilot CLI、Muse Code、Devin CLI、ZCode、Hermes Agent、Harbor Agent。其中 19 个是原版 `providers.rs` 的名单；MiniMax Code 通过 ACP 运行，Harbor Agent 原版没有、这里只做安装检测。
 - 安装检测：按 PATH 和常用安装目录查找，再执行 `--version`（3 秒超时）。结果缓存 6 小时，点「刷新」强制重探。
 - GLM / MiMo 与 Claude Code 共用同一个 `claude` 可执行文件，属于**配置别名**，不计入安装数，显示「需配置」。
-- 更新检查：有 npm 发布源的条目（Claude/Codex/OpenCode/Grok/Pi/DeepSeek/Cline/Copilot）查询 registry；其余显示「手动更新」。
+- 更新检查：有 npm 发布源的条目（Claude/Codex/OpenCode/Grok/Pi/DeepSeek/Cline/Copilot/MiniMax）查询 registry；其余显示「手动更新」。
 - 默认智能体 / 默认模型：`agent_hub_run` 省略参数时使用。
 - 「每轮结束后检查项目」默认关闭。开启后，普通会话完成时按当前权限执行项目声明的 `npm test`，或在 Cargo 项目中执行 `cargo check`。失败时修复消息会进入原生队列，五秒内可以编辑或删除。一次手动发送最多触发一次自动修复。
-- 在会话顶部点击「任务流程」可编辑项目和全局流程，点击「预检」查看每一步，全部就绪后可直接运行。输入 `/recipes` 查看可用任务流程，输入 `/recipes 名称` 预览步骤，输入 `/recipes check 名称` 查看逐步能力检查。输入 `/recipes run 名称` 会重新预检，所有步骤就绪后按顺序加入当前会话的追问队列。确认步骤按原版生成一条要求模型等待用户确认的提示。Codex 支持原生命令，也可运行当前项目中由 Codex 公布的技能。在流程的 slash 步骤中填写 `/技能名 参数`，预检会查询技能，运行时把技能及参数交给 Codex。Claude 系列和 ACP 会话完成回合后使用该 CLI 公布的命令目录；Pi 和 Oh My Pi 按需在当前项目查询 RPC 命令目录，沿用所选连接的程序、参数和环境。Muse Code 则通过当前项目的临时 MSP 会话读取技能命令。DeepSeek Harness 从最近项目及用户的技能目录读取可调用技能名，支持 DSH_HOME 和 DSH_AGENTS_HOME。Claude Code、GLM 和 MiMo 在新会话中通过流式初始化查询命令。GLM 和 MiMo 的预检使用各自的提供方设置，MiMo 需要先选择集群；Kimi、OpenCode、Kilo、Cline、GitHub Copilot、Hermes、Antigravity、Grok、Command Code 和 Devin 则通过 ACP 查询。Devin 在取得临时会话 ID 后会于查询结束时请求删除该会话。两种方式都可在首条消息前使用。未取得已接入的命令目录时显示待发现。ZCode 缺少可预检的斜杠命令目录，普通提示和检查步骤仍可使用。项目配置位于 `.pandacode/recipes/*.json`，全局配置位于插件状态目录的 `recipes/`；同名时优先使用项目版本。
+- 在会话顶部点击「任务流程」可编辑项目和全局流程，点击「预检」查看每一步，全部就绪后可直接运行。输入 `/recipes` 查看可用任务流程，输入 `/recipes 名称` 预览步骤，输入 `/recipes check 名称` 查看逐步能力检查。输入 `/recipes run 名称` 会重新预检，所有步骤就绪后按顺序加入当前会话的追问队列。确认步骤按原版生成一条要求模型等待用户确认的提示。Codex 支持原生命令，也可运行当前项目中由 Codex 公布的技能。在流程的 slash 步骤中填写 `/技能名 参数`，预检会查询技能，运行时把技能及参数交给 Codex。Claude 系列和 ACP 会话完成回合后使用该 CLI 公布的命令目录；Pi 和 Oh My Pi 按需在当前项目查询 RPC 命令目录，沿用所选连接的程序、参数和环境。Muse Code 则通过当前项目的临时 MSP 会话读取技能命令。DeepSeek Harness 从最近项目及用户的技能目录读取可调用技能名，支持 DSH_HOME 和 DSH_AGENTS_HOME。Claude Code、GLM 和 MiMo 在新会话中通过流式初始化查询命令。GLM 和 MiMo 的预检使用各自的提供方设置，MiMo 需要先选择集群；Kimi、MiniMax、OpenCode、Kilo、Cline、GitHub Copilot、Hermes、Antigravity、Grok、Command Code 和 Devin 则通过 ACP 查询。Devin 在取得临时会话 ID 后会于查询结束时请求删除该会话。两种方式都可在首条消息前使用。未取得已接入的命令目录时显示待发现。ZCode 缺少可预检的斜杠命令目录，普通提示和检查步骤仍可使用。项目配置位于 `.pandacode/recipes/*.json`，全局配置位于插件状态目录的 `recipes/`；同名时优先使用项目版本。
 - 在「设置 → 智能体 → 提供方 → 用量活动」按日查看 Codex 和 Claude Code 本机日志记录的输入与输出 Token。可按框架筛选，用方向键移动日期。展开「用量明细」，可按模型或日期查看最近 7、30、365 天的 Token、请求数和标准 API 费用估算。费用趋势按日或周显示估算金额，支持鼠标和方向键选取时段。图中空心标记与金额旁的计数提示报价覆盖范围。没有可读 Token 记录的框架会显示 DSH 已发送提示次数。
 - Codex、Pi、Oh My Pi、Claude Code、GLM、MiMo、OpenCode、Kilo 和 Kimi 会话在输入框键入 `/` 可搜索当前连接公布的可用命令或项目技能。按 Tab 补全草稿，编辑参数后再发送。带前文切换连接时，先发送一条普通消息恢复上下文。OpenCode、Kilo 和 Kimi 的原生斜杠命令需要单独发送，图片和文件可另发。
 - DeepSeek 会话也支持 `/` 技能补全，按项目目录与当前连接的 `DSH_HOME`、`DSH_AGENTS_HOME` 查找。发送后由 DeepSeek 原生展开技能，团队说明和只读前缀可同行送达。
@@ -61,7 +61,7 @@
 - 推理强度：默认 / 低 / 中 / 高 / 极高 / 最高。Claude 真实传 `--effort`，Codex 传 `-c model_reasoning_effort="..."`；具体档位来自该模型自己上报的 `reasoningEfforts`，模型不支持时只留“默认”并提示，不会假装生效。
 - 模型行还带一个 **Provider 维度**（`providerId`）：同一个 `claude` 可执行文件既能跑 Claude Code，也能跑 GLM / MiMo 的 Anthropic 兼容端点，所以 picker 右侧有一组“提供方”行，选中后提交的是 `{agent, providerId, model, effort}`（详见下面「Provider 维度」）。
 - 每个智能体 / 模型行下面有一条能力带：**续聊 / 计划 / 推理强度 / 图片 / MCP / 完全访问**，三态（支持 / 不支持 / 未知）。值来自 `src/catalog.js` 的能力矩阵，界面不自己猜（见「能力矩阵」）。
-- **未安装的 CLI 不出现在 picker 里**（原版 `model-picker.ts` `groups()` 的规则：没有可选项的框架不列），除非它正是当前保存的选择在用的框架——那种行会变暗并写明状态。设置页仍然列出全部 20 个条目并标出“未安装 / 需配置”。GLM / MiMo 通过 Claude Code 的 Provider 配置使用，不属于独立 harness。
+- **未安装的 CLI 不出现在 picker 里**（原版 `model-picker.ts` `groups()` 的规则：没有可选项的框架不列），除非它正是当前保存的选择在用的框架——那种行会变暗并写明状态。设置页仍然列出全部 21 个条目并标出“未安装 / 需配置”。GLM / MiMo 通过 Claude Code 的 Provider 配置使用，不属于独立 harness。
 
 #### Composer 模型位（当前对话）
 
@@ -84,7 +84,7 @@ PandaCode 的 composer 只有一个模型选择器，选中即 `configure_sessio
 - 同一会话的后续消息用 CLI 自己的会话续接（不重发历史）；中途从别的模型切到 CLI 时，第一轮会带上之前的对话作为背景。
 - **导入本机会话**。在对话标题栏点「导入」，从当前默认 CLI 配置中选择 Codex 或 Claude Code 会话。历史文字和工具摘要会显示在原工作目录对应的 DSH 工作区。重复导入可直接打开同一个 DSH 会话，继续发送时沿用原生线程。
 - **权限跟随 DSH 会话的沙箱**，宁严不松：只读会话下 CLI 以只读 / 计划模式运行；workspace-write 下允许改文件；完全访问才放开。Pi / omp 和 ACP 类 CLI 的权限确认会弹 DSH 自己的审批卡片。一个没法被限制成只读的 CLI（例如 ZCode 的纯文本形式）在只读会话里会被拒绝，而不是放开运行。
-- 原版的 19 个 CLI 都能这样跑：Claude Code、GLM / MiMo（经 Claude Code）、Codex（app-server）、OpenCode、Grok Build、Pi、Oh My Pi（RPC）、ZCode、Muse Code，以及十一个走 ACP 的（OpenCode、Antigravity、Grok Build、DeepSeek、Command Code、Cline、Kilo Code、GitHub Copilot CLI、Devin、Hermes、Kimi）。每个 CLI 用和原版一样的协议（`docs/ENGINE.md` §4）。
+- 可运行的 20 个 CLI 都能这样跑：Claude Code、GLM / MiMo（经 Claude Code）、Codex（app-server）、OpenCode、Grok Build、Pi、Oh My Pi（RPC）、ZCode、Muse Code，以及十二个走 ACP 的（OpenCode、Antigravity、Grok Build、DeepSeek、Command Code、Cline、Kilo Code、GitHub Copilot CLI、Devin、Hermes、Kimi、MiniMax Code）。每个 CLI 用和原版一样的协议（`docs/ENGINE.md` §4）。
 - **图片和提问**：收图的 CLI（走 ACP 的那些、Codex、Muse、Pi / Oh My Pi，以及 Claude Code / GLM / MiMo 的对话回合）会收到对话里贴的图片——DSH 附件库里的图片经插件变成该 CLI 协议里的图片块，随提示词一起发；Claude 这一支的图片放在流式输入的开场 user 消息里。Codex 和 Muse 的提问显示在 DSH 自己的问题卡片上，关掉卡片等于“取消”，CLI 不会干等。
 - **对话中途插话**：一轮进行中，用输入框的「插话发送」（Ctrl/Cmd+Enter）发的消息会交给正在跑的 CLI（Claude Code、OpenCode、Codex、Pi、Muse 都支持；其余先存着，本轮结束后作为同一会话的下一轮发出）。CLI 收下的消息，DSH 随后为它开的那个 step 立即结束，不会把同一句话再问一遍。做法见 `docs/ENGINE.md` §3.2。
 - **每家的设置**：设置 → 提供方 → 最下面的「CLI 程序与环境变量」可以给每家 CLI 指定要启动的程序（比如桌面应用自带的那份），以及启动它时的全局 / 每家环境变量；运行、模型发现、检测版本都带上。
@@ -193,6 +193,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - API Key 只写入 `$DSH_HOME/agent-hub/secrets.json`（尽力 0600），只向浏览器返回 `已保存 / 来自环境变量 / 未配置`，永不回传明文。
 - 运行 CLI 时按 Provider 注入 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` / `DEEPSEEK_BASE_URL` / `XAI_BASE_URL` / `ZAI_BASE_URL` 与对应 Key；Base URL 为空则沿用 CLI 自己的登录与端点。
 - GLM / MiMo 走 Claude Code + 自己的 Key；未配置 Key 时路由器不会把它们当作可用 Worker。
+- MiniMax Code 使用自己的 Token Plan 登录。提供方卡片会读取 CLI 本机的登录，显示 5 小时与每周额度的剩余百分比及重置时间；登录过期时提示先打开 `mcode` 刷新，再点「刷新额度」。
 - 同一套环境透传也支持 `HTTP_PROXY` 等外部变量（由 CLI 自身继承）。
 - **每家 CLI 自己的设置**（页面最下面的「CLI 程序与环境变量」，对应原版 `provider_settings.rs`）：可以给一家指定要启动的程序（绝对路径；比如装在非默认位置的桌面应用自带的那份），以及**全局**和**每家自己的环境变量**（每家最多 64 条）。它们加在这一家的所有进程上：运行、worker、架构师、对话回合、模型发现、`--version` 探测；启动自己加的登录 / 端点 / Pi bridge 在它之后并盖过同名变量。程序路径可以是相对路径也会被拒绝；Claude 的位置同时也是 GLM / MiMo 的。
 
@@ -608,7 +609,7 @@ Host plugin                               ▼
 - 没有 OS 级文件锁；写作用域是协调建议。worktree 隔离可用，但不是沙箱。
 - 审批队列是插件级的（full 任务、强制移除 worktree）；CLI 自己的权限提示仍由各 CLI 的原生模式决定。
 - 原生 Agent Teams roster 仍未接入 CLI Worker；需要 DSH 暴露注册 API，当前不猜内部接口。
-- 模型发现覆盖 20 个 harness 探测器（Claude / Codex / OpenCode / Kimi / Pi / omp / Muse / ZCode / Grok / 8 个 ACP / GLM+MiMo 静态阵容）+ Provider `/models`；只有 Harbor Agent 明确回答“没有已验证的模型源”。探测器全部依赖本机真的装了那个 CLI，没装就只得到一句错误，不会回退到写死的旧 id。
+- 模型发现覆盖 21 个 CLI（每家一个探测器；GLM+MiMo 为静态阵容）+ Provider `/models`；只有 Harbor Agent 明确回答“没有已验证的模型源”。探测器全部依赖本机真的装了那个 CLI，没装就只得到一句错误，不会回退到写死的旧 id。
 - 订阅额度与余额有 7 种可读来源。
 - 如果组合里没有 `webServer` 或 `settings.section`，设置页/状态卡会降级；模型工具仍可用。
 
@@ -653,7 +654,7 @@ cd ../../..; node tools/preview/serve.mjs      # 默认 http://127.0.0.1:4173/
 
 覆盖：
 
-- 20 个条目的安装/版本/更新解析、缓存、节流、坏输出；
+- 21 个条目的安装/版本/更新解析、缓存、节流、坏输出；
 - argv 适配器的 argv/stdin、JSONL 解析、失败回退；
 - runner 的超时、取消、进程树、2 MiB 上限、并发与保序；
 - store 的 profiles/providers/routing/accounts/runs/损坏恢复；

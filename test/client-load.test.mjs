@@ -5049,6 +5049,8 @@ test('picker search uses each named connection catalog and shares the bounded Pi
   };
   const models = (...rows) => ({ ok: true, models: rows.map(([id, name]) => ({ id, name })) });
   assert.deepEqual(reads, []);
+  assert.equal(find('data-stop', 'connection:north')[1].hidden, true, 'a saved connection keeps its tab out of the rail');
+  assert.equal(find('data-stop', 'connection:south')[1].hidden, true);
   const currentRow = () => find('data-option-key', 'conversation:agent-hub:pi:shared');
   const showsCheck = row => walkTree(row, runtime.run).nodes.some(node => classesOfNode(node).includes('ah-picker-model-check'));
   search('shared');
@@ -7767,6 +7769,27 @@ test('DeepSeek shows the default API balance without an invented quota window', 
   assert.ok(view.texts.includes('默认 API 余额'));
   assert.ok(view.texts.includes('37.42 CNY'));
   assert.equal(view.nodes.some(([, props]) => props?.role === 'meter'), false);
+});
+
+test('MiniMax shows its Token Plan windows and reset times', async () => {
+  const runtime = hookRuntime();
+  const resetsAt = 1990000000000;
+  const checkedAt = 1980000000000;
+  const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify({ usage: { providers: { minimax: {
+    provider: 'minimax', status: 'ready', source: 'MiniMax Coding Plan usage API', checkedAt,
+    windows: [{ key: 'fiveHour', label: '5 hours', usedPercent: 25, resetsAt }],
+  } } } }) });
+  runtime.mount(probe.ProviderQuota, { provider: { id: 'minimax', name: 'MiniMax Code' } });
+  await flushAsync();
+  const view = walkTree(runtime.tree, runtime.run);
+  assert.ok(view.texts.includes('默认 MiniMax Code 额度'));
+  assert.ok(view.texts.includes('5 hours'));
+  assert.ok(view.texts.includes('剩余 75%'));
+  assert.match(textOfNode(runtime.tree, runtime.run), /重置/);
+  const meter = view.nodes.find(([tag, props]) => tag === 'svg' && props.role === 'meter');
+  assert.equal(meter[1]['aria-valuenow'], 75);
+  assert.deepEqual(view.nodes.filter(([tag]) => tag === 'time').map(([, props]) => props.dateTime),
+    [new Date(resetsAt).toISOString(), new Date(checkedAt).toISOString()]);
 });
 
 test('Claude named quota reads and refreshes only the displayed connection revision', async () => {

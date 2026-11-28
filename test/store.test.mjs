@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createStore, defaultProfile, defaultState, normalizeProfile } from '../src/store.js';
+import { createStore, defaultProfile, defaultState, normalizeProfile, normalizeState } from '../src/store.js';
+import { DEFAULT_PROVIDERS } from '../src/providers.js';
 
 function tempFile() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-store-'));
@@ -285,9 +286,18 @@ test('defaultState and stats expose the expected shape', () => {
   const stats = store.stats();
   assert.equal(stats.profiles, 1);
   assert.equal(stats.workers, 2);
-  assert.equal(stats.catalog, 20);
+  assert.equal(stats.catalog, 21);
   assert.ok(stats.runnable >= 7);
   assert.equal(defaultState(5).runs.length, 0);
+});
+
+test('normalizeState appends a provider added after the state was saved', () => {
+  const saved = defaultState(100).providers.filter((row) => row.id !== 'minimax');
+  const state = normalizeState({ version: 1, providers: saved }, 100);
+  assert.deepEqual(state.providers.slice(0, saved.length).map((row) => row.id), saved.map((row) => row.id));
+  assert.equal(state.providers.length, DEFAULT_PROVIDERS.length);
+  assert.ok(state.providers.some((row) => row.id === 'minimax'));
+  assert.equal(state.providers.at(-1).id, 'minimax');
 });
 
 test('defaults.providerId is null for legacy states, validated and persisted', () => {

@@ -13,7 +13,7 @@
 export const PROTOCOL_HARNESSES = Object.freeze([
   'glm', 'mimo', 'pi', 'omp', 'codex', 'muse',
   'opencode', 'antigravity', 'grok', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'devin', 'hermes', 'kimi',
-  'zcode',
+  'minimax', 'zcode',
 ]);
 
 export function isProtocolHarness(id) {

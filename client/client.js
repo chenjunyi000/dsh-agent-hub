@@ -1603,6 +1603,7 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 /* Rail rows and model rows are one line each, as in model-picker.css: the name
    gives way first, the meta after it stays whole (at most 45% of the row). */
 .ah-picker-harness{display:flex;align-items:center;gap:9px;width:100%;min-height:32px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--ah-text);font-size:13px;text-align:left;cursor:pointer}
+.ah-picker-harness[hidden]{display:none}
 .ah-picker-harness:hover{background:var(--ah-hover)}
 .ah-picker-harness.is-active{background:var(--ah-accent-soft)}
 /* The name and the state are laid out in the row itself, so the in-use dot
@@ -3539,9 +3540,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const railStops = [
         ...(directory ? ['conversation'] : []),
         ...(conversationOnly ? [] : ['recent', ...(allowTeams ? ['teams'] : [])]),
-        ...railHarnesses.flatMap(item => [
-          item.id, ...namedConnections.filter(connection => connection.provider === item.id).map(connection => 'connection:' + connection.id),
-        ]),
+        ...railHarnesses.map(item => item.id),
       ];
       /** `showView`: another stop, the search and the active row cleared. */
       const showStop = (stop, focusSearch = false) => {
@@ -4314,11 +4313,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             (directory ? routeHarnessOf(catalog, directory.current?.provider)?.id === item.id : item.id === seedAgent)
               && !namedConnections.some(row => row.provider === item.id && row.id === conversation?.currentConnectionId)
               ? h(Dot, { tone: 'is-on' }) : null),
+            // Named connections stay selectable through search and "查看连接", but
+            // their own rail rows are hidden: the rail lists harnesses and models,
+            // not every saved account.
             ...namedConnections.filter(row => row.provider === item.id).map(row => {
               const active = q.length === 0 && side === 'connection' && connectionView === row.id;
               return h('button', {
                 key: row.id, 'data-stop': 'connection:' + row.id, type: 'button', role: 'tab',
-                'aria-selected': active, tabIndex: active ? 0 : -1,
+                hidden: true, 'aria-selected': active, tabIndex: -1,
                 className: 'ah-picker-harness is-connection' + (active ? ' is-active' : ''),
                 title: row.name, onClick: () => showStop('connection:' + row.id, true),
               }, icon(h('path', { d: 'M4 4v4a4 4 0 0 0 4 4h3m-2-2 2 2-2 2' })),
@@ -4892,9 +4894,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
     const PROVIDER_QUOTA_LABELS = Object.freeze({
       claude: '默认订阅额度', glm: '默认 Coding Plan 额度', deepseek: '默认 API 余额', opencode: '默认 OpenCode Go 额度',
+      minimax: '默认 MiniMax Code 额度',
     });
     const CLI_QUOTA_LABELS = Object.freeze({
-      kimi: '默认 Kimi Code 额度', antigravity: '独立 CLI 额度',
+      kimi: '默认 Kimi Code 额度', antigravity: '独立 CLI 额度', minimax: '默认 MiniMax Code 额度',
     });
     const PROVIDER_QUOTA_STATUS = Object.freeze({
       unchecked: '尚未读取。', signedOut: '需要登录或配置密钥。', unavailable: '当前账号未返回可读的额度或余额。',

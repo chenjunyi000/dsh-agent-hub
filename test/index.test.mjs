@@ -427,12 +427,12 @@ test('apply wires tools, prompt, routes and disposal', () => {
   assert.deepEqual(fixture.injected.map((names) => [...names]), [['commands'], ['webServer'], ['workspaceRegistry'], ['llm']]);
   assert.equal(fixture.adapters.length, 1, 'the provider routes are registered once');
   // Every harness whose stdout can be read, then every harness with a driver (the plans that run
-  // through Claude Code, Pi and omp, the eleven ACP harnesses), then the text-only ones.
+  // through Claude Code, Pi and omp, the twelve ACP harnesses), then the text-only ones.
   assert.deepEqual(fixture.adapters[0].providers, [
     'agent-hub:claude', 'agent-hub:codex', 'agent-hub:opencode', 'agent-hub:pi', 'agent-hub:grok',
     'agent-hub:glm', 'agent-hub:mimo', 'agent-hub:omp', 'agent-hub:muse', 'agent-hub:antigravity', 'agent-hub:deepseek', 'agent-hub:commandcode',
     'agent-hub:cline', 'agent-hub:kilo', 'agent-hub:github-copilot', 'agent-hub:devin', 'agent-hub:hermes', 'agent-hub:kimi',
-    'agent-hub:zcode',
+    'agent-hub:minimax', 'agent-hub:zcode',
   ]);
   assert.equal(typeof fixture.adapters[0].adapter.stream, 'function');
   assert.equal(typeof fixture.events.get('llm/stream'), 'function', 'the engine listens on llm/stream');

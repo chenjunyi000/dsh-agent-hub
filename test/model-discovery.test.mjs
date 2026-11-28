@@ -1763,6 +1763,45 @@ for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
   });
 }
 
+test('MiniMax discovery keeps its own models and drops custom-provider models', async () => {
+  const calls = [];
+  const script = scriptedSpawn({ mcode: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    calls.push(frame.method);
+    if (frame.method === 'initialize') {
+      emit({ id: 1, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: false } } } });
+      return;
+    }
+    if (frame.method !== 'session/new') return;
+    emit({ id: 2, result: { sessionId: 'minimax', configOptions: [{
+      id: 'model', category: 'model', type: 'select', currentValue: 'm:minimax:MiniMax-M3.1-Flash:v:',
+      options: [
+        { value: 'm:minimax:MiniMax-M3.1-Flash:v:', name: 'M3.1-Flash' },
+        { value: 'm:minimax:MiniMax-M3.1-Flash:v:thinking', name: 'M3.1-Flash · thinking' },
+        { value: 'm:minimax:MiniMax-M3:v:', name: 'M3' },
+        { value: 'm:minimax:MiniMax-M3:v:thinking', name: 'M3 · thinking' },
+        { value: 'm:custom_provider%3Aprovider-dae323:glm-5.3:v:', name: 'glm-5.3' },
+        { value: 'm:custom_provider%3Aprovider-dae323:glm-5.3-flash:v:', name: 'glm-5.3-flash' },
+      ],
+    }] } });
+  } }) });
+  const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+  const entry = await models.discoverAgent('minimax');
+  assert.deepEqual(entry.models.map((model) => model.id), [
+    'default',
+    'm:minimax:MiniMax-M3.1-Flash:v:',
+    'm:minimax:MiniMax-M3.1-Flash:v:thinking',
+    'm:minimax:MiniMax-M3:v:',
+    'm:minimax:MiniMax-M3:v:thinking',
+  ]);
+  assert.deepEqual(entry.models.map((model) => model.name), [
+    'Default', 'M3.1-Flash', 'M3.1-Flash · thinking', 'M3', 'M3 · thinking',
+  ]);
+  assert.equal(entry.models.some((model) => model.id.includes('custom_provider')), false);
+  assert.deepEqual(calls, ['initialize', 'session/new']);
+  assert.deepEqual(script.calls[0].args, ['acp']);
+});
+
 test('Copilot only suggests ACP skills and verified controls, while Antigravity marks maintenance commands', () => {
   const entries = [
     { name: 'project-brief', description: 'Brief the project', input: { hint: 'instructions for the skill' }, aliases: ['allow-all'] },
@@ -2881,6 +2920,16 @@ test('discoverAll fills providers and agents once, in one bounded pass', async (
     cline: acpPlan('cline').cline,
     kilo: acpPlan('kilo').kilo,
     copilot: acpPlan('copilot').copilot,
+    mcode: acpPlan('mcode', {
+      sessionId: 'minimax',
+      configOptions: [{
+        id: 'model', category: 'model', type: 'select', currentValue: 'm:minimax:MiniMax-M3:v:',
+        options: [
+          { value: 'm:minimax:MiniMax-M3:v:', name: 'M3' },
+          { value: 'm:custom_provider%3Aprovider-dae323:glm-5.3:v:', name: 'glm-5.3' },
+        ],
+      }],
+    }).mcode,
     devin: devinPlan({ models: [{ value: 'model-a', name: 'Model A' }, { value: 'model-b', name: 'Model B' }] }).plan.devin,
     hermes: acpPlan('hermes').hermes,
     // Antigravity is reached through its standalone ACP server (`providers.rs` `executable_name`).
@@ -2944,6 +2993,7 @@ test('discoverAll fills providers and agents once, in one bounded pass', async (
   assert.deepEqual(catalog.agents.muse.models.map((model) => model.id), ['default', 'muse-code-1']);
   assert.deepEqual(catalog.agents.zcode.models.map((model) => model.id), ['default', 'zcode-flagship', 'zcode-fast']);
   assert.deepEqual(catalog.agents.grok.models.map((model) => model.id), ['default', 'grok-4.1', 'grok-4.1-mini']);
+  assert.deepEqual(catalog.agents.minimax.models.map((model) => model.id), ['default', 'm:minimax:MiniMax-M3:v:']);
   for (const id of ['deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'devin', 'hermes', 'antigravity']) {
     assert.equal(catalog.agents[id].ok, true, `${id}: ${catalog.agents[id].error ?? 'not filled'}`);
     assert.deepEqual(catalog.agents[id].models.map((model) => model.id), ['default', 'model-a', 'model-b'], id);
