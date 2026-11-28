@@ -1,7 +1,7 @@
 {
   "name": "dsh-agent-hub",
   "version": "0.1.0",
-  "description": "PandaCode-style CLI agent hub for DeepSeek Harness: Harnesses, Providers, Agent teams and Model routing, plus a team status card.",
+  "description": "CLI agent hub for DeepSeek Harness: harnesses, providers, agent teams, model routing and a team status card.",
   "type": "module",
   "license": "MIT",
   "repository": {
