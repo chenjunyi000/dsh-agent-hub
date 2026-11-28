@@ -3851,6 +3851,12 @@ test('p13 parity: the generated brand marks are complete, parseable and bounded'
   assert.equal(logos.codex.kind, 'svg-inline', 'codex is a monochrome mark');
   assert.ok(logos.codex.value.includes('viewBox="0 0 721 721"'), 'codex uses the OpenAI mark');
   assert.ok(decodeURIComponent(logos.claude.value.slice('data:image/svg+xml;utf8,'.length)).includes('fill="#D97757"'), 'claude keeps its colour');
+  // The host asked for `@lobehub/icons`' `DeepSeek.Color`; it is embedded as a
+  // colour data URI because the bundle has no build step.
+  assert.equal(logos.deepseek.kind, 'svg-data');
+  const deepseek = decodeURIComponent(logos.deepseek.value.slice('data:image/svg+xml;utf8,'.length));
+  assert.ok(deepseek.includes('viewBox="0 0 24 24"'), 'deepseek uses the LobeHub viewBox');
+  assert.ok(deepseek.includes('fill="#4D6BFE"'), 'deepseek keeps the LobeHub blue');
   for (const id of ['codex', 'github-copilot', 'cline', 'devin', 'kilo', 'zcode']) {
     assert.equal(logos[id].kind, 'svg-inline', `${id} is a monochrome inline mark`);
   }
@@ -3941,13 +3947,15 @@ test('p13 parity: the logo generator is idempotent and inert without upstream as
     fs.writeFileSync(target, source);
 
     const first = run(['--assets', assets, '--target', target]);
-    assert.match(first, /1\/19 marks/, 'one asset embedded');
+    assert.match(first, /2\/19 marks/, 'the literal DeepSeek mark and one asset');
     assert.match(first, /skipped \(no upstream file\): .*claude\.svg/, 'the missing files are reported');
     const once = fs.readFileSync(target, 'utf8');
     assert.notEqual(once, source, 'the block is rewritten');
     const emitted = once.slice(once.indexOf(LOGO_OPEN) + LOGO_OPEN.length, once.indexOf(LOGO_CLOSE));
     const entry = vm.runInNewContext(`${emitted}\nPROVIDER_LOGOS`, {});
-    assert.deepEqual(Object.keys(entry), ['devin'], 'only the present asset is embedded');
+    assert.deepEqual(Object.keys(entry), ['deepseek', 'devin'], 'the literal mark and the present asset');
+    assert.equal(entry.deepseek.kind, 'svg-data');
+    assert.ok(decodeURIComponent(entry.deepseek.value.slice('data:image/svg+xml;utf8,'.length)).includes('fill="#4D6BFE"'));
     assert.equal(entry.devin.kind, 'svg-inline');
     assert.ok(entry.devin.value.includes('fill="currentColor"'), 'black ink follows the theme');
     assert.equal(once.includes('\r'), false, 'the emitted file stays LF');
