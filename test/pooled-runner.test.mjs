@@ -42,6 +42,16 @@ function trace(home, relative, text) {
   fs.writeFileSync(file, text);
 }
 
+function workspaceLogin(home, workspace) {
+  trace(home, 'auth.json', JSON.stringify({
+    auth_mode: 'chatgpt', tokens: { account_id: workspace, access_token: `synthetic-${workspace}` },
+  }));
+}
+
+function workspaceLimit(inputAcceptance) {
+  return { type: 'account-limit', limitKind: 'workspace-credits', resetsAt: null, window: null, inputAcceptance };
+}
+
 test('a Claude worker continues its native turn on another account with its original permissions', async (t) => {
   const f = fixture(t, 'claude');
   const relative = 'projects/project/native-worker.jsonl';
@@ -212,6 +222,110 @@ test('a limited image request is not sent again on the alternate account', async
   });
   assert.equal(response.ok, false);
   assert.equal(calls.length, 1);
+});
+
+for (const { title, acceptance, before, current, saveHistory = true, nextId, options, flags, unsigned } of [
+  { title: 'replays against the pre-attempt history', acceptance: 'not-accepted', before: 'previous', current: 'new-thread', nextId: 'previous' },
+  { title: 'replays a fresh prompt without carrying the empty thread', acceptance: 'not-accepted', current: 'new-thread', nextId: null },
+  { title: 'continues the accepted turn on its current native history', acceptance: 'accepted', before: 'previous', current: 'new-thread', nextId: 'new-thread' },
+  { title: 'does not switch with uncertain acceptance', acceptance: 'unknown', before: 'previous', current: 'new-thread' },
+  { title: 'requires a native ID for an accepted turn', acceptance: 'accepted' },
+  { title: 'requires a successful carry for an accepted turn', acceptance: 'accepted', current: 'new-thread', saveHistory: false },
+  { title: 'requires a successful carry before replaying a resumed turn', acceptance: 'not-accepted', before: 'previous', saveHistory: false },
+  { title: 'rejects a destination without a verified workspace', acceptance: 'not-accepted', unsigned: true },
+  { title: 'honors a fixed connection', acceptance: 'not-accepted', options: { fixedConnection: true } },
+  { title: 'does not retry with attachments', acceptance: 'not-accepted', options: { images: [{ type: 'localImage' }] } },
+  { title: 'does not retry a cancelled attempt', acceptance: 'not-accepted', flags: { cancelled: true } },
+  { title: 'does not retry a timed-out attempt', acceptance: 'not-accepted', flags: { timedOut: true } },
+]) {
+  test(`Codex workspace credit handling ${title}`, async (t) => {
+    const f = fixture(t, 'codex');
+    workspaceLogin(f.home, 'workspace-a');
+    if (!unsigned) workspaceLogin(f.alternate, 'workspace-b');
+    const historyPath = (id) => `sessions/2026/11/26/rollout-${id}.jsonl`;
+    for (const id of [before, current].filter(Boolean)) {
+      if (saveHistory) trace(f.home, historyPath(id), `history for ${id}`);
+    }
+    const calls = [];
+    const done = [];
+    const prompt = '  Original prompt\nwith its exact spacing.  ';
+    const result = await f.pooled.run({
+      id: 'workspace-run', connectionTaskId: 'workspace-run', entry: { id: 'codex' },
+      prompt, resumeSessionId: before, ...options,
+      onEvent(event) { if (event.type === 'done') done.push(event.result); },
+    }, 'codex', async (input) => {
+      const count = calls.push(input);
+      const attempt = count === 1
+        ? { ok: false, sessionId: current, error: 'workspace credit failure', ...flags }
+        : { ok: true, sessionId: input.resumeSessionId ?? 'replayed', output: 'answer' };
+      if (count === 1) input.onAccountEvent(workspaceLimit(acceptance));
+      input.onEvent({ type: 'done', result: attempt });
+      return attempt;
+    });
+
+    const switched = nextId !== undefined;
+    assert.equal(calls.length, switched ? 2 : 1);
+    assert.deepEqual(done.map(({ ok }) => ok), switched ? [false, true] : [false]);
+    assert.equal(f.pool.status('codex')[0].limitedUntil, null);
+    assert.equal(result.ok, switched);
+    assert.equal(result.limitKind, switched ? undefined : 'workspace-credits');
+    assert.equal(f.connections.find('workspace-run', 'codex')?.id, switched ? f.connection.id : undefined);
+    if (switched) {
+      assert.equal(calls[1].env[f.variable], f.alternate);
+      assert.equal(calls[1].resumeSessionId, nextId);
+      assert.equal(calls[1].prompt, acceptance === 'accepted' ? 'Continue where you left off.' : prompt);
+      assert.equal(result.sessionId, nextId ?? 'replayed');
+    }
+    for (const id of [before, current].filter(Boolean)) {
+      const carried = path.join(f.alternate, historyPath(id));
+      if (id === nextId) assert.equal(fs.readFileSync(carried, 'utf8'), `history for ${id}`);
+      else assert.equal(fs.existsSync(carried), false);
+    }
+  });
+}
+
+test('the Codex driver runner replays the current continuation after a second workspace limit', async (t) => {
+  const f = fixture(t, 'codex');
+  const spare = path.join(f.dir, 'spare');
+  workspaceLogin(f.home, 'workspace-a');
+  workspaceLogin(f.alternate, 'workspace-b');
+  workspaceLogin(spare, 'workspace-c');
+  f.connections.save({ name: 'Spare', provider: 'codex', configDir: spare });
+  const relative = 'sessions/2026/11/26/rollout-current-thread.jsonl';
+  trace(f.home, relative, 'accepted history');
+  const calls = [];
+  const events = [];
+  const runner = withDrivers({ run() { assert.fail('expected the synthetic driver'); } }, {
+    pooled: f.pooled,
+    drivers: {
+      codex(input) {
+        const attempt = calls.push(input);
+        return { events: (async function* () {
+          yield { type: 'session', id: attempt === 2 ? 'empty-thread' : 'current-thread' };
+          if (attempt < 3) {
+            yield workspaceLimit(attempt === 1 ? 'accepted' : 'not-accepted');
+            yield { type: 'error', message: 'workspace credit failure' };
+            return { result: { ok: false } };
+          }
+          yield { type: 'text', text: 'answer' };
+          return { result: { ok: true } };
+        })() };
+      },
+    },
+  });
+  const result = await runner.run({
+    id: 'workspace-driver', connectionTaskId: 'workspace-driver', entry: { id: 'codex' },
+    prompt: 'Original work', onEvent: (event) => events.push(event),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.output, 'answer');
+  assert.deepEqual(calls.map(({ env, prompt, resumeSessionId }) => [env[f.variable], prompt, resumeSessionId]), [
+    [undefined, 'Original work', null],
+    [f.alternate, 'Continue where you left off.', 'current-thread'],
+    [spare, 'Continue where you left off.', 'current-thread'],
+  ]);
+  assert.equal(fs.readFileSync(path.join(spare, relative), 'utf8'), 'accepted history');
+  assert.equal(events.filter(({ type }) => type === 'done').length, 0);
 });
 
 test('removing a worker connection sends prior history to a fresh session until recovery succeeds', async (t) => {

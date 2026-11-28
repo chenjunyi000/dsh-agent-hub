@@ -24,6 +24,7 @@ import {
   MAX_PROFILES,
   MAX_PROMPT_CHARS,
   MAX_RUNS,
+  MAX_TIMEOUT_MS,
   MAX_WORKERS,
   STATE_DIR,
   STATE_FILE,
@@ -486,10 +487,11 @@ function normalizeWorkerMcp(input) {
 
 function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
   if (!input || typeof input !== 'object' || typeof input.id !== 'string') return null;
-  const status = ['running', 'parked', 'idle', 'failed', 'cancelled', 'interrupted'].includes(input.status)
+  const status = ['queued', 'running', 'parked', 'idle', 'failed', 'cancelled', 'interrupted'].includes(input.status)
     ? input.status
     : 'idle';
   const mcp = normalizeWorkerMcp(input.mcp);
+  const launchTimeout = input.queuedStart?.timeoutMs;
   return {
     id: input.id.slice(0, 80),
     name: typeof input.name === 'string' ? input.name.slice(0, 80) : 'Worker',
@@ -508,6 +510,8 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
     // A persisted running worker has no live process after restart.
     status: recover && status === 'running' && input.failoverPending !== true
       ? (Array.isArray(input.childReviewPending) && input.childReviewPending.length ? 'parked' : 'interrupted') : status,
+    ...(status === 'queued' && Number.isSafeInteger(launchTimeout) && launchTimeout > 0 && launchTimeout <= MAX_TIMEOUT_MS
+      ? { queuedStart: { timeoutMs: launchTimeout, needsOriginalArgs: input.queuedStart.needsOriginalArgs === true } } : {}),
     turns: Number.isFinite(input.turns) ? Math.max(0, Math.trunc(input.turns)) : 0,
     ...(Number.isSafeInteger(input.failovers) && input.failovers > 0 ? { failovers: Math.min(input.failovers, WORKER_MAX_ATTEMPTS - 1) } : {}),
     ...(input.failoverPending === true ? { failoverPending: true } : {}),
@@ -845,7 +849,11 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
     const index = state.workers.findIndex((item) => item.id === worker.id);
     if (index >= 0) state.workers[index] = worker;
     else {
-      if (state.workers.length >= 60) state.workers.shift();
+      if (state.workers.length >= 60) {
+        const settled = state.workers.findIndex((item) => !['queued', 'running', 'parked'].includes(item.status));
+        if (settled < 0) throw fail('Too many active or queued workers.');
+        state.workers.splice(settled, 1);
+      }
       state.workers.push(worker);
     }
     persist();

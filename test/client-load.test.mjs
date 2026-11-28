@@ -140,6 +140,62 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
   assert.match(String(styles[0].textContent), /\.ah-modal/);
 });
 
+test('/jobs opens the matching Codex controls and only stops the selected job', async () => {
+  const runtime = hookRuntime();
+  const { api, calls, probe } = probeClient(runtime.hooks, { respond: (_url, init) => JSON.stringify({
+    ok: true, active: true, jobs: init.method === 'DELETE'
+      ? [{ id: 'watcher', title: 'Watcher', canStop: false }]
+      : [{ id: 'check', title: 'Check project', canStop: true }, { id: 'watcher', title: 'Watcher', canStop: false }],
+  }) });
+  const viewed = [];
+  const wrong = { sessionId: 'other', visible: () => true, open: () => viewed.push('other') };
+  const hidden = { sessionId: 'job session', visible: () => false, open: () => viewed.push('hidden') };
+  const mounted = { sessionId: 'job session', visible: () => true, open: () => viewed.push('job session') };
+  for (const view of [wrong, hidden, mounted]) probe.codexJobsActions.add(view);
+  const callbacks = [];
+  api.apply({ on(name, callback) { if (name === 'command/executed') callbacks.push(callback); } });
+  for (const callback of callbacks) {
+    callback('job session', 'jobs', { kind: 'error' });
+    callback('job session', 'stop', { kind: 'success' });
+    callback('job session', 'jobs', { kind: 'success' });
+  }
+  assert.deepEqual(viewed, ['job session']);
+  assert.equal(calls.length, 0);
+  runtime.mount(probe.CodexJobsPanel, { sessionId: 'job session', initialOpen: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(calls[0].url, /\/codex-jobs\?sessionId=job%20session$/);
+  const stop = () => walkTree(runtime.rerender(), runtime.run).nodes.filter(node => node[1]?.['aria-label']?.startsWith('停止 '));
+  assert.deepEqual(stop().map(node => node[1]['aria-label']), ['停止 Check project']);
+  stop()[0][1].onClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls[1].init.method, 'DELETE');
+  assert.deepEqual(JSON.parse(calls[1].init.body), { sessionId: 'job session', id: 'check' });
+  assert.equal(stop().length, 0);
+  assert.match(textOfNode(runtime.rerender(), runtime.run), /Watcher/);
+});
+
+test('the worker queue reads the expanded parent and shows scheduler reasons', async () => {
+  const runtime = hookRuntime();
+  const { probe, calls } = probeClient(runtime.hooks, { respond: () => JSON.stringify({
+    subagents: [
+      { id: 'dep', name: '索引', status: 'idle', queueReason: { kind: 'dependency', name: '准备' } },
+      { id: 'cap', name: '文档', status: 'idle', queueReason: { kind: 'capacity' } },
+      { id: 'file', name: '样式', status: 'idle', queueReason: { kind: 'files', name: '界面' } },
+      { id: 'done', name: '构建', status: 'done' },
+    ],
+  }) });
+  runtime.mount(probe.WorkerChildQueue, { parentId: 'parent / scope', active: true });
+  await flushAsync();
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /\/subagents\?parent_id=parent%20%2F%20scope$/);
+  const text = textOfNode(runtime.tree, runtime.run);
+  for (const label of ['等待依赖 准备', '等待可用的并发名额', '等待 界面 释放共享文件', '已完成']) {
+    assert.ok(text.includes(label), label);
+  }
+  runtime.unmount();
+  assert.equal(calls[0].init.signal.aborted, true);
+});
+
 test('CLI handoff uses completed model replies at the native session turn tail', () => {
   const runtime = hookRuntime();
   const { api, calls } = probeClient(runtime.hooks);
@@ -198,6 +254,315 @@ test('CLI handoff uses completed model replies at the native session turn tail',
   assert.equal(runtime.run(slot.component, { ...slot.options.inject('unrelated'), turn: 4 }), null);
   assert.equal(calls.length, 0);
   assert.match(cssSource(), /prefers-reduced-transparency:reduce\)\{\.ah-cli-handoff\{[^}]*backdrop-filter:none/);
+});
+
+test('a completed side answer appends to the native main draft without sending', async () => {
+  const runtime = hookRuntime();
+  const mainContext = {};
+  const edits = [];
+  const reads = [];
+  const input = {
+    projection: { detectText: 'Draft\uFFFC text  ' },
+    actions: {
+      captureInsertion: () => ({ start: 1, end: 3, draftRev: 7 }),
+      insertText(text, span) { edits.push({ text, span: plain(span) }); return true; },
+      submit() { assert.fail('draft insertion must never submit'); },
+    },
+  };
+  const { api, calls } = probeClient(runtime.hooks, {
+    respond(url, init) {
+      if (!url.includes('/btw?')) return undefined;
+      if (url.includes('replySeq=')) {
+        const response = Promise.withResolvers();
+        reads.push({ url, signal: init.signal, ...response });
+        return { ok: true, status: 200, text: () => response.promise };
+      }
+      return JSON.stringify({
+        available: true, sideId: 'side / 1', running: true, live: 'Still streaming',
+        messages: [
+          { seq: 1, role: 'user', text: 'Side question' },
+          { seq: 2, role: 'assistant', text: 'Incomplete answer', insertable: false },
+          { seq: 3, role: 'assistant', text: 'Completed\nanswer', insertable: true },
+          { seq: 4, role: 'assistant', text: 'Preview', insertable: true, clipped: true },
+        ],
+      });
+    },
+  });
+  let slot;
+  api.apply({
+    inject(dependencies, setup) {
+      if (dependencies.join(',') !== 'sessions,conversation') return;
+      setup({
+        sessions: { binding: id => id === 'main' ? { ctx: mainContext } : undefined },
+        conversation: { input: { for(ctx) { assert.equal(ctx, mainContext); return input; } } },
+      });
+    },
+    slots: {
+      inject(_name, install) { return install(); },
+      register(options, component) {
+        if (options.id === 'agent-hub-btw') slot = { options, component };
+        return () => {};
+      },
+    },
+    effect: install => install(),
+  });
+  runtime.mount(slot.component, slot.options.inject('main'));
+  await flushAsync();
+  const find = label => walkTree(runtime.tree, runtime.run).nodes
+    .filter(([tag, props]) => tag === 'button' && props['aria-label'] === label);
+  find('旁路提问')[0][1].onClick();
+  const insert = find('插入主会话草稿');
+  assert.equal(insert.length, 2);
+  assert.ok(walkTree(insert[0], runtime.run).nodes.some(([tag]) => tag === 'svg'));
+  insert[0][1].onClick();
+  assert.deepEqual(edits, [{ text: '\n\nCompleted\nanswer', span: { start: 11, end: 13, draftRev: 7 } }]);
+  assert.match(textOfNode(runtime.tree, runtime.run), /已插入主会话草稿/);
+  input.projection.detectText = '   ';
+  insert[0][1].onClick();
+  assert.deepEqual(edits[1], { text: 'Completed\nanswer', span: { start: 0, end: 3, draftRev: 7 } });
+  assert.equal(reads.length, 0);
+  const save = input.actions.insertText;
+  input.actions.insertText = () => false;
+  insert[0][1].onClick();
+  assert.match(textOfNode(runtime.tree, runtime.run), /主会话草稿当前无法插入/);
+  assert.doesNotMatch(textOfNode(runtime.tree, runtime.run), /已插入主会话草稿/);
+  input.actions.insertText = save;
+
+  insert[1][1].onClick();
+  assert.match(reads[0].url, /[?]sessionId=main&replySeq=4&sideId=side%20%2F%201$/);
+  assert.equal(find('插入主会话草稿')[1][1].disabled, true);
+  input.projection.detectText = 'Latest draft';
+  reads[0].resolve(JSON.stringify({ ok: true, text: 'Full reply, including its ending' }));
+  await flushAsync();
+  assert.deepEqual(edits[2], { text: '\n\nFull reply, including its ending', span: { start: 12, end: 12, draftRev: 7 } });
+
+  insert[1][1].onClick();
+  find('关闭旁路会话')[0][1].onClick();
+  assert.equal(reads[1].signal.aborted, true);
+  reads[1].resolve(JSON.stringify({ ok: true, text: 'Late reply after close' }));
+  await flushAsync();
+  assert.equal(edits.length, 3);
+  find('旁路提问')[0][1].onClick();
+  find('插入主会话草稿')[1][1].onClick();
+  runtime.unmount();
+  assert.equal(reads[2].signal.aborted, true);
+  reads[2].resolve(JSON.stringify({ ok: true, text: 'Late reply after leaving the main session' }));
+  await flushAsync();
+  assert.equal(edits.length, 3);
+  assert.ok(calls.every(({ init }) => init?.method === undefined || init.method === 'GET'));
+});
+
+test('a live /btw admission opens its own panel before the first status read and does not replay history', async () => {
+  const runtime = hookRuntime();
+  const firstRead = Promise.withResolvers();
+  const run = name => ({ type: 'event', event: { type: 'command/run', data: { name } } });
+  const historicalRun = run('btw');
+  const latestRun = run('btw');
+  const listeners = new Set();
+  let snapshot = { change: { kind: 'replace', entries: [historicalRun] } };
+  const eventSource = {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const publish = (kind, entries) => {
+    snapshot = { change: { kind, entries } };
+    for (const listener of listeners) listener();
+  };
+  const { api } = probeClient(runtime.hooks, {
+    respond(url) {
+      if (url.includes('/btw?')) return url.includes('sessionId=main') ? firstRead.promise
+        : JSON.stringify({ available: true, opening: 'other-history' });
+      return undefined;
+    },
+  });
+  let slot;
+  api.apply({
+    inject(dependencies, install) {
+      if (dependencies.join(',') === 'sessions') install({
+        sessions: { binding: id => id === 'main' ? { eventSource } : undefined },
+        effect: install => install(),
+      });
+    },
+    slots: {
+      inject: (_name, install) => install(),
+      register(options, component) {
+        if (options.id === 'agent-hub-btw') slot = { options, component };
+        return () => {};
+      },
+    },
+    effect: install => install(),
+  });
+  const button = label => walkTree(runtime.tree, runtime.run).nodes.find(([tag, props]) =>
+    tag === 'button' && props['aria-label'] === label)?.[1];
+  assert.equal(slot.options.inject('main').eventSource, eventSource);
+  assert.equal(slot.options.inject('other').eventSource, undefined);
+  runtime.mount(slot.component, slot.options.inject('main'));
+  publish('prepend', [historicalRun]);
+  publish('append', [run('review')]);
+  publish('append', [latestRun]);
+  firstRead.resolve(JSON.stringify({ available: true, sideId: 'side', opening: 'new-notice' }));
+  await flushAsync();
+  assert.equal(button('旁路提问')['aria-expanded'], true);
+  button('关闭旁路会话').onClick();
+  for (const listener of listeners) listener();
+  publish('replace', [historicalRun, latestRun]);
+  assert.equal(button('旁路提问')['aria-expanded'], false);
+  runtime.unmount();
+  assert.equal(listeners.size, 0);
+
+  runtime.mount(slot.component, slot.options.inject('main'));
+  await flushAsync();
+  assert.equal(button('旁路提问')['aria-expanded'], false, 'the last status notice and previous commands are already stale on remount');
+  runtime.unmount();
+  runtime.mount(slot.component, slot.options.inject('other'));
+  publish('append', [run('btw')]);
+  await flushAsync();
+  assert.equal(button('旁路提问')['aria-expanded'], false);
+  runtime.unmount();
+});
+
+test('side options use the shared first-send draft, survive reopening and retry without changing the main session', async () => {
+  const runtime = hookRuntime();
+  const provider = 'agent-hub:codex';
+  const snapshot = {
+    status: 'ready', current: { provider, model: 'main-model' },
+    groups: [{ id: provider, name: 'Codex', models: [
+      { id: 'main-model', name: 'Main model' },
+      { id: 'side-model', name: 'Side model', reasoning: { efforts: [{ id: 'high', name: 'High' }] } },
+    ] }],
+  };
+  let sideId = null;
+  let options = {};
+  let rejectPermission = true;
+  let modelReads = 0;
+  const saves = [];
+  const sent = [];
+  const { api, calls, probe } = probeClient(runtime.hooks, {
+    respond(url, init) {
+      if (url.endsWith('/overview')) return JSON.stringify({
+        agents: [{ id: 'codex', name: 'Codex', installed: true, adapter: 'app-server' }],
+      });
+      if (url.endsWith('/connections')) return JSON.stringify({
+        connections: [{ id: 'side-connection', provider: 'codex', name: 'Side relay' }],
+      });
+      if (url.includes('/btw?')) return JSON.stringify({
+        available: true, sideId, options, permissions: [
+          { id: 'read-only', label: 'read-only' },
+          { id: 'project-review', label: 'Project review' },
+        ],
+      });
+      if (url.endsWith('/btw') && init.method === 'PATCH') {
+        const draft = JSON.parse(init.body);
+        assert.equal(draft.sessionId, 'main');
+        saves.push(draft.options);
+        if (draft.options.permissionPreset && rejectPermission) {
+          rejectPermission = false;
+          return { ok: false, status: 409, text: async () => JSON.stringify({ error: '旁路设置暂未保存' }) };
+        }
+        options = draft.options;
+        return JSON.stringify({ ok: true, options });
+      }
+      if (url.endsWith('/btw') && init.method === 'POST') {
+        sent.push({ ...JSON.parse(init.body), appliedOptions: options });
+        if (sent.length === 1) return {
+          ok: false, status: 409, text: async () => JSON.stringify({ error: '旁路模型暂不可用' }),
+        };
+        sideId = 'side';
+        options = {};
+        return JSON.stringify({ ok: true, sideId });
+      }
+      return undefined;
+    },
+  });
+  probe.hostServices.conversationFor = () => ({
+    directory: { getSnapshot: () => snapshot },
+    load() { modelReads++; },
+    select: () => assert.fail('Side model picking must not edit the main model.'),
+  });
+  let slot;
+  api.apply({
+    slots: {
+      inject: (_name, install) => install(),
+      register(options, component) {
+        if (options.id === 'agent-hub-btw') slot = { options, component };
+        return () => {};
+      },
+    },
+    effect: install => install(),
+  });
+  runtime.mount(slot.component, slot.options.inject('main'));
+  await flushAsync();
+  const find = (tag, attr, value) => walkTree(runtime.tree, runtime.run).nodes
+    .find(([name, props]) => name === tag && props[attr] === value)?.[1];
+  find('button', 'aria-label', '旁路提问').onClick();
+  assert.match(textOfNode(runtime.tree, runtime.run), /仅可查看.*Project review/);
+  const picker = () => find('button', 'aria-label', '选择旁路模型');
+  picker().onClick();
+  find('div', 'aria-label', '选择旁路模型');
+  assert.equal(modelReads, 1);
+  walkTree(runtime.tree, runtime.run).nodes
+    .find(node => node[0] === 'button' && node[1].className === 'ah-link-btn' && node[2] === '刷新')[1].onClick();
+  assert.equal(modelReads, 2);
+  runtime.flushEffects();
+  await flushAsync();
+  find('button', 'data-stop', 'connection:side-connection').onClick();
+  find('button', 'data-option-key', 'side-connection:side-model').onClick();
+  await flushAsync();
+  assert.match(textOfNode(runtime.tree, runtime.run), /Side model.*Side relay/);
+  picker().onClick();
+  find('button', 'data-stop', 'conversation').onClick();
+  find('button', 'data-effort', 'high').onClick();
+  await flushAsync();
+  assert.equal(find('button', 'data-effort', 'high')['aria-checked'], true);
+  find('button', 'aria-label', '关闭').onClick();
+  const permission = () => find('select', 'aria-label', '旁路权限');
+  const pickPermission = () => permission().onChange({ target: { value: 'read-only' } });
+  pickPermission();
+  assert.equal(permission().disabled, true);
+  await flushAsync();
+  assert.equal(permission().value, '');
+  assert.match(textOfNode(runtime.tree, runtime.run), /旁路设置暂未保存/);
+  pickPermission();
+  await flushAsync();
+  assert.equal(permission().value, 'read-only');
+  const expectedOptions = {
+    provider, model: 'side-model', connectionId: 'side-connection', reasoningEffort: 'high', permissionPreset: 'read-only',
+  };
+  assert.deepEqual(saves, [
+    { provider, model: 'side-model', connectionId: 'side-connection', reasoningEffort: null },
+    { provider, model: 'side-model', connectionId: 'side-connection', reasoningEffort: 'high' },
+    expectedOptions, expectedOptions,
+  ]);
+  assert.equal(sent.length, 0);
+  assert.ok(calls.filter(({ init }) => init?.method === 'POST').every(({ url }) => url.endsWith('/models/discover')));
+  runtime.unmount();
+  runtime.mount(slot.component, slot.options.inject('main'));
+  await flushAsync();
+  find('button', 'aria-label', '旁路提问').onClick();
+  assert.equal(permission().value, 'read-only');
+  assert.equal(picker()['aria-expanded'], false);
+  runtime.flushEffects();
+  await flushAsync();
+  assert.match(textOfNode(runtime.tree, runtime.run), /Side model.*Side relay.*高/);
+  find('textarea', 'aria-label', '旁路问题').onChange({ target: { value: 'side question' } });
+  const submit = () => find('form', 'className', 'ah-btw-form').onSubmit({ preventDefault() {} });
+  submit();
+  await flushAsync();
+  assert.match(textOfNode(runtime.tree, runtime.run), /旁路模型暂不可用/);
+  assert.equal(find('textarea', 'aria-label', '旁路问题').value, 'side question');
+  submit();
+  await flushAsync();
+  const expected = {
+    sessionId: 'main', question: 'side question',
+    appliedOptions: expectedOptions,
+  };
+  assert.deepEqual(sent, [expected, expected]);
+  assert.equal(picker(), undefined);
+  assert.deepEqual(snapshot.current, { provider, model: 'main-model' });
+  runtime.unmount();
 });
 
 test('Codex slash suggestions use the exact session and only insert into the draft', async () => {
@@ -939,7 +1304,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   // Every slot injection is guarded so a missing slot cannot break the plugin.
   assert.equal(apply.split('ctx.slots.inject(').length - 1, 18, 'slot registrations through the official slots');
   const slotSetup = apply.slice(apply.indexOf("ctx.inject?.(['shortcuts'"));
-  assert.equal(slotSetup.split('try {').length - 1, 11, 'slot and draft operations have cleanup guards');
+  assert.equal(slotSetup.split('try {').length - 1, 12, 'slot and draft operations have cleanup guards');
 });
 
 /* ---------------------------------------------------- stage 3B: board panels */
@@ -1342,7 +1707,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
+      'window.__probe = { AccountPanel, SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, CodexGlobalPreferences, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, BoardTerminalPane, WorkerChildQueue, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, NativeConsole, NativeConsoleMenu, CodexJobsPanel, codexJobsActions, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -1529,6 +1894,213 @@ async function flushAsync() {
   for (let index = 0; index < 8; index += 1) await Promise.resolve();
 }
 
+test('the Codex model controls offer a native terminal only for a resumable session', async () => {
+  for (const [consoleAvailable, consoleActive] of [[false, false], [true, false], [true, true]]) {
+    const runtime = hookRuntime();
+    const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify({ ok: true, consoleAvailable, consoleActive }) });
+    let opened = 0;
+    runtime.mount(probe.CodexTaskActivity, { sessionId: 'bound', onOpenConsole: () => { opened++; } });
+    await flushAsync();
+    const entry = walkTree(runtime.tree, runtime.run).nodes.find(node =>
+      node[0] === 'button' && node[1]['aria-label'] === 'Codex 原生终端');
+    assert.equal(Boolean(entry), consoleAvailable);
+    if (entry) {
+      assert.equal(entry[1]['aria-haspopup'], 'dialog');
+      assert.equal(textOfNode(entry, runtime.run).includes('运行中'), consoleActive);
+      entry[1].onClick();
+      assert.equal(opened, 1);
+    }
+  }
+});
+
+test('non-Codex native terminal menu follows the current harness binding', async () => {
+  for (const [answer, visible] of [
+    [{ harness: 'claude', available: true, active: false }, true],
+    [{ harness: 'claude', available: true, active: false, fresh: true }, true],
+    [{ harness: 'claude', available: true, active: false, fresh: false }, true],
+    [{ harness: 'claude', available: false, active: true }, true],
+    [{ harness: 'claude', available: false, active: false }, false],
+    [{ harness: 'codex', available: true, active: false }, false],
+  ]) {
+    const runtime = hookRuntime();
+    const { probe } = probeClient(runtime.hooks, { respond(url) {
+      assert.equal(url, '/plugin/dsh-agent-hub/sessions/terminal-state?sessionId=bound%20%2F%201');
+      return JSON.stringify({ ok: true, ...answer });
+    } });
+    const opened = [];
+    runtime.mount(probe.NativeConsoleMenu, { sessionId: 'bound / 1', harness: 'claude', name: 'Claude Code', onOpen: fresh => { opened.push(fresh); } });
+    await flushAsync();
+    const entry = walkTree(runtime.tree, runtime.run).nodes.find(node =>
+      node[0] === 'button' && node[1]['aria-label'] === 'Claude Code 原生终端');
+    assert.equal(Boolean(entry), visible);
+    if (entry) {
+      assert.equal(entry[1]['aria-haspopup'], 'dialog');
+      assert.equal(textOfNode(entry, runtime.run).includes('运行中'), answer.active);
+      entry[1].onClick();
+      assert.deepEqual(opened, [answer.fresh]);
+    }
+    runtime.unmount();
+  }
+});
+
+test('only Windows native terminals suppress duplicate color and focus reports without altering input or other modes', async () => {
+  const history = 'welcome\x1b[?1004';
+  const live = ';1000;2004h\x1b[?1004h\x1b[?1004l\u009b?1006;1004h\x1b[1004h\n';
+  const output = history + live;
+  for (const platform of ['win32', 'linux', undefined]) {
+    const runtime = hookRuntime();
+    const handlers = new Map();
+    const rendered = [];
+    let input;
+    const { probe, document, window, calls } = probeClient(runtime.hooks, { respond(_url, init) {
+      return init.method === 'POST' ? '{"ok":true}' : JSON.stringify({
+        terminal: { id: 'cli', status: 'running' }, cursor: output.length, output,
+      });
+    } });
+    document.head.append = element => queueMicrotask(element.onload);
+    window.getComputedStyle = () => ({ getPropertyValue: () => '' });
+    window.FitAddon = { FitAddon: class {} };
+    window.Terminal = class {
+      constructor(options) {
+        this.parser = { registerOscHandler: (code, handler) => handlers.set(code, handler) };
+        this.options = options;
+      }
+      loadAddon() {}
+      open() {}
+      write(data, done) { rendered.push(data); done(); }
+      onData(send) { input = send; }
+      onResize() {}
+      dispose() {}
+    };
+    const view = runtime.run(probe.BoardTerminalPane, {
+      route: '/sessions/terminals', scope: { sessionId: 'main' },
+      terminal: { id: 'cli', platform, replayUntil: history.length }, active: true,
+      focusOnActivate: false, onUpdate() {},
+    });
+    view[2][1].ref.current = { clientWidth: 0, clientHeight: 0 };
+    runtime.flushEffects();
+    await flushAsync();
+    assert.deepEqual([...handlers.keys()], platform === 'win32' ? [10, 11, 12] : []);
+    for (const handler of handlers.values()) {
+      assert.equal(handler('?'), true);
+      assert.equal(handler('rgb:abba/3223/deed'), false);
+    }
+    assert.deepEqual(rendered, platform === 'win32'
+      ? ['welcome', '\x1b[?1000;2004h\x1b[?1004l\u009b?1006h\x1b[1004h\n']
+      : [history, live]);
+    const literal = ']10;rgb:abba/3223/deed\\\x1b[I';
+    input(literal);
+    await flushAsync();
+    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { sessionId: 'main', terminalId: 'cli', data: literal });
+  }
+});
+
+async function exerciseNativeConsole(harness, name, fresh, notice) {
+  const runtime = hookRuntime();
+  const route = '/plugin/dsh-agent-hub/sessions/terminals';
+  const sessionId = 'desktop / 1';
+  const snapshotNotice = notice && `${notice} 已启动。`;
+  let terminal = null;
+  let closes = 0;
+  const { probe, calls, document, window } = probeClient(runtime.hooks, { respond(url, init) {
+    if (init.method === 'POST') {
+      assert.equal(url, route);
+      assert.deepEqual(JSON.parse(init.body), { sessionId, harness, cols: 80, rows: 24,
+        ...(typeof fresh === 'boolean' ? { fresh } : {}),
+      });
+      terminal = { id: 'native/1', harness, status: 'running', ...(fresh ? { fresh } : {}), notice: snapshotNotice };
+      return JSON.stringify({ ok: true, terminal });
+    }
+    if (init.method === 'DELETE') {
+      assert.equal(url, route);
+      assert.deepEqual(JSON.parse(init.body), { sessionId, terminalId: terminal.id });
+      terminal = null;
+      return JSON.stringify({ ok: true });
+    }
+    assert.equal(url, route + '?sessionId=desktop+%2F+1');
+    const former = { id: 'former', harness: harness === 'claude' ? 'codex' : 'claude', status: 'running' };
+    return JSON.stringify({ ok: true, terminals: [...(terminal ? [{ ...terminal, replayUntil: 32 }] : []), former] });
+  } });
+  document.head.append = element => queueMicrotask(element.onload);
+  window.Terminal = class {};
+  window.FitAddon = { FitAddon: class {} };
+  const mount = () => runtime.mount(probe.NativeConsole, { sessionId, harness, name, fresh, notice, onClose: () => { closes++; } });
+  const snapshot = () => walkTree(runtime.tree, runtime.run);
+  const button = label => snapshot().nodes.find(node => node[0] === 'button'
+    && (node[1]['aria-label'] || textOfNode(node, runtime.run)) === label)?.[1];
+  mount();
+  const startLabel = fresh ? '打开终端' : '续接会话';
+  assert.equal(button(startLabel), undefined, 'wait for the list so opening cannot spawn a second process');
+  await flushAsync();
+  if (notice) assert.ok(snapshot().texts.includes(notice));
+  if (fresh) {
+    assert.ok(snapshot().texts.includes(`终端中的消息保存在独立的 ${name} 会话中。`));
+    assert.equal(button('续接会话'), undefined);
+  }
+  const start = button(startLabel).onClick;
+  start();
+  start();
+  await flushAsync();
+  assert.equal(calls.filter(({ init }) => init.method === 'POST').length, 1);
+  assert.ok(snapshot().nodes.some(([tag, props]) => tag === 'div' && props.role === 'region' && props['aria-label'] === `${name} 终端输出`));
+  if (snapshotNotice) {
+    assert.ok(snapshot().texts.includes(snapshotNotice));
+    assert.equal(snapshot().texts.includes(notice), false);
+  }
+  button('收起终端').onClick();
+  assert.equal(closes, 1);
+  assert.equal(calls.some(({ init }) => init.method === 'DELETE'), false);
+  runtime.unmount();
+
+  mount();
+  await flushAsync();
+  assert.equal(button(startLabel), undefined);
+  if (snapshotNotice) assert.ok(snapshot().texts.includes(snapshotNotice));
+  if (fresh) assert.ok(snapshot().texts.some(text => text.includes(`独立的 ${name} 会话`)));
+  button('结束终端').onClick();
+  assert.ok(button('确认结束'));
+  assert.equal(calls.some(({ init }) => init.method === 'DELETE'), false);
+  button('继续使用').onClick();
+  assert.equal(button('确认结束'), undefined);
+  button('结束终端').onClick();
+  const end = button('确认结束').onClick;
+  end();
+  end();
+  await flushAsync();
+  assert.equal(calls.filter(({ init }) => init.method === 'DELETE').length, 1);
+  assert.equal(closes, 2);
+  runtime.unmount();
+
+  terminal = { id: 'native/exited', harness, status: 'exited', exitCode: 0, notice: snapshotNotice };
+  mount();
+  await flushAsync();
+  assert.ok(snapshot().texts.includes('终端已退出，退出码 0。'));
+  if (snapshotNotice) {
+    assert.ok(snapshot().texts.includes(snapshotNotice));
+    assert.ok(snapshot().texts.includes(`再次启动时，${notice}`));
+  }
+  button(fresh ? '重新打开终端' : '重新续接').onClick();
+  await flushAsync();
+  assert.deepEqual(calls.slice(-2).map(({ init }) => init.method), ['DELETE', 'POST']);
+  assert.ok(button('结束终端'));
+  runtime.unmount();
+}
+
+for (const [harness, name] of [['codex', 'Codex'], ['claude', 'Claude Code']]) {
+  test(`the ${name} native terminal resumes once, reattaches after minimizing, and only closes on confirmation`,
+    () => exerciseNativeConsole(harness, name));
+}
+
+for (const [harness, name] of [['codex', 'Codex'], ['claude', 'Claude Code']]) {
+  test(`a blank ${name} terminal opens independently and asserts its launch identity on restart`,
+    () => exerciseNativeConsole(harness, name, true));
+}
+
+for (const [mode, fresh] of [['Standard', true], ['Plan', true], ['Plan', false]]) {
+  test(`the ${fresh ? 'fresh' : 'resumed'} Copilot native terminal displays its ${mode} approval notice before launch and during replay`,
+    () => exerciseNativeConsole('github-copilot', 'GitHub Copilot CLI', fresh, `${mode} 模式需要手动审批。`));
+}
+
 test('the Codex activity forks an idle native conversation once and opens the new host session', async () => {
   const runtime = hookRuntime();
   const firstFork = Promise.withResolvers();
@@ -1600,6 +2172,20 @@ test('Codex native fork checks current readiness and ignores a response after le
   }
 });
 
+test('the legacy account pool explains ordinary session workspace credit recovery for Codex', () => {
+  const runtime = hookRuntime();
+  const { probe } = probeClient(runtime.hooks);
+  const description = (provider, enabled) => {
+    runtime.mount(probe.AccountPanel, { provider, accounts: { pools: { [provider]: enabled } } });
+    const view = walkTree(runtime.tree, runtime.run);
+    return view.texts.find(text => text.startsWith(enabled ? '在多个账号间轮换' : '始终使用当前账号'));
+  };
+  assert.match(description('codex', true), /普通会话遇到工作区额度耗尽时，可切换到池中其他已登录的独立工作区/);
+  assert.match(description('codex', false), /开启后，普通会话遇到工作区额度耗尽时，可切换到池中其他已登录的独立工作区/);
+  assert.equal(description('claude', true), '在多个账号间轮换');
+  assert.equal(description('claude', false), '始终使用当前账号');
+});
+
 test('the session limit dock reflects reset, team, and session state and submits one recovery action', async () => {
   const base = { id: 'fault-1', harness: 'codex', limitedAt: Date.now(), limitedUntil: Date.now() + 60000,
     alternatives: [{ id: 'alt', name: '工作账号' }], busy: false, held: false, resumeAtReset: false };
@@ -1655,6 +2241,21 @@ test('the session limit dock reflects reset, team, and session state and submits
   const held = await mount({ held: true, busy: true }, true);
   assert.ok(held.view().texts.includes('立即继续'));
   assert.equal(held.view().nodes.some(([tag]) => tag === 'input'), false);
+
+  const workspace = await mount({ limitKind: 'workspace-credits', limitedUntil: Date.now() - 10 });
+  assert.match(workspace.view().texts.join(' '), /工作区额度已耗尽。可尝试切换工作区/);
+  assert.doesNotMatch(workspace.view().texts.join(' '), /重置/);
+  workspace.view().nodes.find(([tag, , label]) => tag === 'button' && label === '使用「工作账号」继续')[1].onClick();
+  await flushAsync();
+  assert.deepEqual(workspace.posts, [{ id: 'fault-1', action: 'switch', connectionId: 'alt' }]);
+
+  const noBackup = await mount({ limitKind: 'workspace-credits', limitedUntil: null, alternatives: [] });
+  assert.match(noBackup.view().texts.join(' '), /当前没有备用工作区，请登录其他独立工作区，或补充额度后手动继续/);
+  assert.doesNotMatch(noBackup.view().texts.join(' '), /重置|使用「/);
+  assert.equal(noBackup.view().nodes.some(([tag]) => tag === 'input'), false);
+  noBackup.view().nodes.find(([tag, , label]) => tag === 'button' && label === '补充额度后继续')[1].onClick();
+  await flushAsync();
+  assert.deepEqual(noBackup.posts, [{ id: 'fault-1', action: 'continue' }]);
 });
 
 test('p7 live: the catalog is the discovered list, never the static one', () => {
@@ -3737,6 +4338,96 @@ function seatClient(runtime, { snapshot, select, answer, face = {} } = {}) {
   };
 }
 
+test('the model seat uses the GLM route identity for its Claude-backed native terminal', async () => {
+  const runtime = hookRuntime();
+  const seat = seatClient(runtime, {
+    snapshot: directorySnapshot({ current: { provider: 'agent-hub:glm', model: 'glm-4.7' } }),
+    face: { sessionId: 'bound' },
+    answer(url) {
+      if (url.endsWith('/connections')) return JSON.stringify({ ok: true, tasks: {}, connections: [] });
+      if (url.endsWith('/sessions/terminal-state?sessionId=bound')) {
+        return JSON.stringify({ ok: true, harness: 'glm', available: true, active: false });
+      }
+    },
+  });
+  await seat.open();
+  runtime.flushEffects();
+  await flushAsync();
+  const entry = seat.snapshotOf().nodes.find(([tag, props]) =>
+    tag === 'button' && props['aria-label'] === 'GLM Coding Plan 原生终端');
+  assert.ok(entry);
+  entry[1].onClick();
+  assert.ok(seat.snapshotOf().nodes.some(([tag, props]) =>
+    tag === 'dialog' && props['aria-label'] === 'GLM Coding Plan 原生终端'));
+  runtime.unmount();
+});
+
+test('the Codex model seat passes the fresh session identity from the menu to the terminal', async () => {
+  const runtime = hookRuntime();
+  const seat = seatClient(runtime, {
+    snapshot: directorySnapshot({ current: { provider: 'agent-hub:codex', model: 'default' } }),
+    face: { sessionId: 'blank' },
+    answer(url) {
+      if (url.endsWith('/connections')) return JSON.stringify({ ok: true, tasks: {}, connections: [] });
+      if (url.endsWith('/codex-task-state?sessionId=blank')) {
+        return JSON.stringify({ ok: true, consoleAvailable: true, consoleFresh: true });
+      }
+    },
+  });
+  await seat.open();
+  runtime.flushEffects();
+  await flushAsync();
+  const entry = seat.snapshotOf().nodes.find(([tag, props]) =>
+    tag === 'button' && props['aria-label'] === 'Codex 原生终端');
+  assert.ok(entry);
+  entry[1].onClick();
+  let consoleProps;
+  const opened = walkTree(runtime.tree, (component, props) => {
+    if (component === seat.probe.NativeConsole) consoleProps = props;
+    return runtime.run(component, props);
+  });
+  assert.ok(opened.nodes.some(([tag, props]) => tag === 'dialog' && props['aria-label'] === 'Codex 原生终端'));
+  assert.equal(consoleProps?.fresh, true);
+  runtime.unmount();
+});
+
+test('the model seat passes the Copilot route identity and approval notice to the native terminal', async () => {
+  const runtime = hookRuntime();
+  const catalog = pickerFixture();
+  const harness = 'github-copilot';
+  const name = 'GitHub Copilot CLI';
+  const notice = 'Plan 模式需要手动审批。';
+  catalog.agents.push({ id: harness, name, installed: true, adapter: harness });
+  const seat = seatClient(runtime, {
+    snapshot: directorySnapshot({ current: { provider: `agent-hub:${harness}`, model: 'probe' } }),
+    face: { sessionId: 'bound' },
+    answer(url) {
+      if (url.endsWith('/overview')) return JSON.stringify(catalog);
+      if (url.endsWith('/connections')) return JSON.stringify({ ok: true, tasks: {}, connections: [] });
+      if (url.endsWith('/sessions/terminal-state?sessionId=bound')) {
+        return JSON.stringify({ ok: true, harness, available: true, active: false, fresh: false, notice });
+      }
+    },
+  });
+  await seat.open();
+  runtime.flushEffects();
+  await flushAsync();
+  const label = `${name} 原生终端`;
+  const entry = seat.snapshotOf().nodes.find(([tag, props]) => tag === 'button' && props['aria-label'] === label);
+  assert.ok(entry);
+  entry[1].onClick();
+  let consoleProps;
+  const opened = walkTree(runtime.tree, (component, props) => {
+    if (component === seat.probe.NativeConsole) consoleProps = props;
+    return runtime.run(component, props);
+  });
+  assert.ok(opened.nodes.some(([tag, props]) => tag === 'dialog' && props['aria-label'] === label));
+  assert.equal(consoleProps?.harness, harness);
+  assert.equal(consoleProps?.fresh, false);
+  assert.ok(opened.texts.includes(notice));
+  runtime.unmount();
+});
+
 test('p15 model seat: the directory snapshot normalizes into the host order, names and saved effort', () => {
   const { probe } = probeClient(fakeReact());
   const view = probe.conversationCatalog(directorySnapshot());
@@ -4647,7 +5338,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
     ['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
     ['sidebarRight', 'sidebarRightTabs'],
     ['sessions'],
-    ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'],
+    ['uiWorkspace'], ['workspaces'], ['uiWorkspace', 'sessions', 'conversation'], ['sessions', 'conversation'],
     ['slots', 'modelDirectories', 'sessions', 'remote.session'],
   ]);
   assert.equal(taken.probe.seatStore.getSnapshot(), true, 'the team control yields');
@@ -6590,18 +7281,9 @@ test('closing progress aborts its media requests and ignores their late results'
   assert.equal(panel().texts.includes('暂存画面'), false);
 });
 
-test('files toolbar searches its own session and opens a highlighted line in native preview', async () => {
+function projectSearchToolbar(respond) {
   const runtime = hookRuntime();
-  const stale = Promise.withResolvers();
-  const path = '中文目录/a #.ts';
-  const { api, calls } = probeClient(runtime.hooks, { respond(_url, init) {
-    const { query } = JSON.parse(init.body);
-    if (query === 'old') return stale.promise;
-    return JSON.stringify({
-      files: [{ path, matches: [{ line: 89, text: '🐈 TOKEN', ranges: [[3, 8]] }] }],
-      truncated: true,
-    });
-  } });
+  const { api, calls } = probeClient(runtime.hooks, { respond });
   let slot;
   let mounted = 'search:one';
   const opened = [];
@@ -6623,12 +7305,27 @@ test('files toolbar searches its own session and opens a highlighted line in nat
   });
   assert.ok(slot, 'the search action uses the native Files toolbar');
   runtime.mount(slot.component, slot.definition.inject(mounted));
-  const panel = () => walkTree(runtime.tree, runtime.run);
+  const panel = (tree = runtime.tree) => walkTree(tree, runtime.run);
   const node = (tag, label) => panel().nodes.find(([name, props]) => name === tag && (!label || props['aria-label'] === label))?.[1];
   node('button', '项目内搜索').onClick();
-  const form = () => node('form');
-  const input = () => node('input', '搜索文件内容');
-  const submit = () => form().onSubmit({ preventDefault() {} });
+  const input = () => node('input', '搜索文件名和内容');
+  const submit = () => node('form').onSubmit({ preventDefault() {} });
+  return { runtime, calls, opened, panel, node, input, submit, switchSession: id => { mounted = id; } };
+}
+
+test('files toolbar searches names and content in its own session and opens a highlighted line', async () => {
+  const stale = Promise.withResolvers();
+  const path = '中文目录/a #.ts';
+  const namePath = '文档/🐈 #?%.ts';
+  const { runtime, calls, opened, panel, node, input, submit, switchSession } = projectSearchToolbar((_url, init) => {
+    const { query } = JSON.parse(init.body);
+    if (query === 'old') return stale.promise;
+    return JSON.stringify({
+      nameMatches: [namePath],
+      files: [{ path, matches: [{ line: 89, text: '🐈 TOKEN', ranges: [[3, 8]] }] }],
+      truncated: true,
+    });
+  });
   input().onChange({ target: { value: 'old' } });
   submit();
   input().onChange({ target: { value: 'TOKEN' } });
@@ -6639,34 +7336,99 @@ test('files toolbar searches its own session and opens a highlighted line in nat
   assert.match(calls.at(-1).url, /\/project-content-search$/);
   assert.equal(calls.at(-1).init.method, 'POST');
   assert.deepEqual(JSON.parse(calls.at(-1).init.body), {
-    sessionId: 'search:one', query: 'TOKEN', matchCase: true, wholeWord: true, regex: true,
+    sessionId: 'search:one', query: 'TOKEN', matchCase: true, wholeWord: true, regex: true, includeNames: true,
   });
-  stale.resolve(JSON.stringify({ files: [{ path: 'stale.ts', matches: [] }] }));
+  stale.resolve(JSON.stringify({ nameMatches: ['old.ts'], files: [{ path: 'stale.ts', matches: [] }] }));
   await flushAsync();
-  assert.equal(panel().texts.includes('stale.ts'), false);
+  assert.equal(node('button', 'old.ts'), undefined);
+  assert.equal(panel().nodes.some(([tag, props]) => tag === 'summary' && props.title === 'stale.ts'), false);
+  assert.ok(node('section', '文件名匹配'));
+  assert.ok(node('section', '文件内容匹配'));
+  assert.ok(node('button', namePath));
   assert.ok(panel().texts.includes('1 个文件，1 处匹配，搜索已达到上限。'));
   assert.ok(panel().nodes.some(row => row[0] === 'mark' && textOfNode(row, runtime.run) === 'TOKEN'));
   const focusOrder = [];
   input().ref.current = { focus: () => focusOrder.push('input') };
-  const row = { focus: () => focusOrder.push('match') };
-  const keyEvent = (key, target) => ({ key, target, currentTarget: { querySelectorAll: () => [row] },
+  const nameRow = { focus: () => focusOrder.push('name') };
+  const matchRow = { focus: () => focusOrder.push('match') };
+  const keyEvent = (key, target) => ({ key, target, currentTarget: { querySelectorAll(selector) {
+    assert.equal(selector, '.ah-project-search-name, .ah-project-search-group[open] .ah-project-search-line');
+    return [nameRow, matchRow];
+  } },
     preventDefault() {}, stopPropagation() {} });
   const dialog = node('section', '项目内搜索');
   dialog.onKeyDown(keyEvent('ArrowDown', input().ref.current));
-  dialog.onKeyDown(keyEvent('ArrowUp', row));
-  assert.deepEqual(focusOrder, ['match', 'input']);
+  dialog.onKeyDown(keyEvent('ArrowDown', nameRow));
+  dialog.onKeyDown(keyEvent('ArrowUp', matchRow));
+  dialog.onKeyDown(keyEvent('ArrowUp', nameRow));
+  assert.deepEqual(focusOrder, ['name', 'match', 'name', 'input']);
   const match = () => node('button', `${path} 第 89 行`);
-  mounted = 'other-session';
+  switchSession('other-session');
   match().onClick();
   assert.equal(opened.length, 0);
   assert.ok(panel().texts.includes('会话已切换，请重新打开项目搜索。'));
-  mounted = 'search:one';
+  switchSession('search:one');
   match().onClick();
   assert.deepEqual(plain(opened), [[
     'dsh-resource://file/session/search%3Aone/%E4%B8%AD%E6%96%87%E7%9B%AE%E5%BD%95/a%20%23.ts',
     { params: { line: 89 } },
   ]]);
   assert.equal(node('button', '项目内搜索')['aria-expanded'], false);
+});
+
+test('files toolbar opens a name-only match without line parameters and restores focus on Escape', async () => {
+  const path = '文档/🐈 #?%.ts';
+  const { opened, panel, node, input, submit } = projectSearchToolbar(() =>
+    JSON.stringify({ nameMatches: [path], files: [], truncated: false }));
+  input().onChange({ target: { value: '🐈' } });
+  submit();
+  await flushAsync();
+  assert.ok(panel().texts.includes('未找到内容匹配。'));
+  const trigger = () => node('button', '项目内搜索');
+  let restored = false;
+  trigger().ref.current = { focus() { restored = true; } };
+  node('section', '项目内搜索').onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+  assert.equal(trigger()['aria-expanded'], false);
+  assert.equal(restored, true);
+  trigger().onClick();
+  await flushAsync();
+  const name = node('button', path);
+  // A native button handles Enter by dispatching click.
+  assert.equal(name.type, 'button');
+  name.onClick();
+  assert.deepEqual(plain(opened), [['dsh-resource://file/session/search%3Aone/%E6%96%87%E6%A1%A3/%F0%9F%90%88%20%23%3F%25.ts']]);
+  assert.equal(trigger()['aria-expanded'], false);
+  assert.match(cssSource(), /prefers-reduced-transparency:reduce\)\{\.ah-project-search\.ah-pop\{[^}]*backdrop-filter:none/);
+});
+
+test('files toolbar scopes partial search errors and keeps matches from the other section', async () => {
+  const path = 'notes.md';
+  const { runtime, panel, input, submit } = projectSearchToolbar((_url, init) => {
+    const { query } = JSON.parse(init.body);
+    if (query === 'bad regex') return JSON.stringify({ nameMatches: [path], files: [], contentSearchError: '无效的正则表达式' });
+    const files = [{ path, matches: [{ line: 3, text: 'word', ranges: [[0, 4]] }] }];
+    return JSON.stringify(query === 'word' ? { nameMatches: [], files, nameSearchError: '文件名搜索失败' } : { files });
+  });
+  const section = label => panel().nodes.find(([tag, props]) => tag === 'section' && props['aria-label'] === label);
+  const alerts = label => panel(section(label)).nodes.filter(([, props]) => props?.role === 'alert')
+    .map(row => textOfNode(row, runtime.run));
+  input().onChange({ target: { value: 'bad regex' } });
+  submit();
+  await flushAsync();
+  assert.deepEqual(alerts('文件内容匹配'), ['无效的正则表达式']);
+  assert.deepEqual(alerts('文件名匹配'), []);
+  assert.ok(panel(section('文件名匹配')).nodes.some(([tag, props]) => tag === 'button' && props['aria-label'] === path));
+  input().onChange({ target: { value: 'word' } });
+  submit();
+  await flushAsync();
+  assert.deepEqual(alerts('文件名匹配'), ['文件名搜索失败']);
+  assert.deepEqual(alerts('文件内容匹配'), []);
+  assert.ok(panel(section('文件内容匹配')).nodes.some(([tag, props]) => tag === 'button' && props['aria-label'] === `${path} 第 3 行`));
+  input().onChange({ target: { value: 'legacy' } });
+  submit();
+  await flushAsync();
+  assert.equal(section('文件名匹配'), undefined);
+  assert.ok(panel(section('文件内容匹配')).texts.includes('1 个文件，1 处匹配。'));
 });
 
 test('conversation search scopes requests, ignores stale results and appends more matches', async () => {
@@ -6862,6 +7624,72 @@ test('change review selects up to eight text patches in a saved turn and preview
   assert.deepEqual(checkboxes().map(([, props]) => props.checked), files.map((_, index) => index === 5));
 });
 
+test('Codex global preferences load on demand and bind edits to a named configuration revision', async () => {
+  const runtime = hookRuntime();
+  let reads = 0;
+  let writes = 0;
+  const { probe, calls } = probeClient(runtime.hooks, {
+    respond(url, init) {
+      if (init.method === 'PUT') {
+        writes++;
+        if (writes > 1) return {
+          ok: false, status: 409, text: async () => JSON.stringify({ error: { message: '偏好已变化，请刷新。' } }),
+        };
+        return JSON.stringify({ ok: true, status: 'okOverridden' });
+      }
+      reads++;
+      return JSON.stringify({ ok: true, revision: `revision-${reads}`, notes: ['Codex 原生说明'], fields: [
+        { id: 'personality', label: 'Personality', description: 'Style', type: 'select', value: 'none',
+          options: [{ value: 'none', label: 'Default' }, { value: 'friendly', label: 'Friendly' }] },
+        { id: 'feature:example', label: '示例功能', description: '功能说明', type: 'toggle', value: false },
+      ] });
+    },
+  });
+  runtime.mount(probe.CodexGlobalPreferences, { connection: { id: 'named/a', name: '实验室' } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const control = (tag, label) => view().nodes.find(([kind, props]) => kind === tag && props['aria-label'] === label)?.[1];
+  assert.equal(calls.length, 0);
+  const opener = () => control('button', 'Codex 全局偏好：实验室');
+  opener().onClick();
+  assert.equal(opener()['aria-expanded'], true);
+  assert.ok(view().texts.includes('正在读取 Codex 偏好…'));
+  await flushAsync();
+  assert.match(calls[0].url, /\/codex\/preferences\?connectionId=named%2Fa$/);
+  assert.ok(view().texts.includes('命名连接 · 实验室'));
+  assert.ok(view().texts.includes('友好'));
+  assert.ok(view().texts.includes('Codex 原生说明'));
+  control('input', '筛选 Codex 功能').onChange({ target: { value: 'missing' } });
+  assert.equal(control('input', '示例功能'), undefined);
+  assert.ok(view().texts.includes('没有匹配的功能。'));
+  assert.equal(control('select', '回复风格').value, 'none');
+  control('input', '筛选 Codex 功能').onChange({ target: { value: 'EXAMPLE' } });
+  assert.equal(control('input', '示例功能').checked, false);
+  assert.equal(calls.length, 1);
+  assert.equal(control('button', '保存回复风格').disabled, true);
+  control('select', '回复风格').onChange({ target: { value: 'friendly' } });
+  assert.equal(control('button', '保存回复风格').disabled, false);
+  control('button', '保存回复风格').onClick();
+  await flushAsync();
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    id: 'personality', value: 'friendly', revision: 'revision-1', connectionId: 'named/a',
+  });
+  assert.equal(calls[2].url, calls[0].url);
+  assert.equal(control('select', '回复风格').value, 'none');
+  assert.ok(view().texts.includes('已保存为用户默认值。当前配置层覆盖了此值。'));
+  control('input', '示例功能').onChange({ target: { checked: true } });
+  control('button', '保存示例功能').onClick();
+  await flushAsync();
+  assert.deepEqual(JSON.parse(calls[3].init.body), {
+    id: 'feature:example', value: true, revision: 'revision-2', connectionId: 'named/a',
+  });
+  assert.ok(view().texts.includes('偏好已变化，请刷新。'));
+  assert.equal(control('input', '示例功能').disabled, true);
+  view().nodes.find(([tag, , ...children]) => tag === 'button' && children.includes('刷新偏好'))[1].onClick();
+  await flushAsync();
+  assert.equal(control('input', '示例功能').disabled, false);
+  assert.equal(control('input', '示例功能').checked, false);
+});
+
 test('provider settings attach default quota only to supported expanded rows', () => {
   const runtime = hookRuntime();
   const { probe, calls } = probeClient(runtime.hooks);
@@ -6869,16 +7697,20 @@ test('provider settings attach default quota only to supported expanded rows', (
   runtime.mount(probe.ProvidersTab, { overview: { data: { providers, agents: [] } } });
   function expandedQuota() {
     const slots = [];
+    let preferences = 0;
     const run = (component, props) => {
       if (component === probe.ProviderQuota) slots.push(props.provider.id);
+      if (component === probe.CodexGlobalPreferences) preferences++;
       return null;
     };
-    return { slots, buttons: walkTree(runtime.tree, run).nodes.filter(node => classesOfNode(node).includes('ah-provider-head')) };
+    const buttons = walkTree(runtime.tree, run).nodes.filter(node => classesOfNode(node).includes('ah-provider-head'));
+    return { slots, buttons, preferences };
   }
   assert.deepEqual(expandedQuota().slots, []);
   for (const [index, row] of providers.entries()) {
     expandedQuota().buttons[index][1].onClick();
     assert.deepEqual(expandedQuota().slots, index < 4 ? [row.id] : []);
+    assert.equal(expandedQuota().preferences, row.id === 'codex' ? 1 : 0);
   }
   assert.deepEqual(calls, []);
 });
@@ -7399,6 +8231,458 @@ test('CLI skill inventory groups sources, filters locally and follows the Files 
   assert.equal(filterFocused, true);
   assert.equal(retryAttempts, 2);
   assert.ok(view().texts.includes('review'));
+});
+
+test('CLI skill comparison reads all sources on demand and cancels stale comparisons', async () => {
+  const runtime = hookRuntime();
+  const sources = [
+    { harness: 'codex', scope: 'project', location: '.agents/skills/review/SKILL.md' },
+    { harness: 'codex', scope: 'user', location: 'CODEX_HOME/skills/review/SKILL.md', connection: 'Codex 备用' },
+    { harness: 'pi', scope: 'user', location: '~/.pi/agent/skills/review/SKILL.md' },
+  ];
+  const harnesses = [{ id: 'codex', name: 'Codex' }, { id: 'pi', name: 'Pi' }];
+  const pending = Promise.withResolvers();
+  let comparisons = 0;
+  const { api, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (!url.includes('/skill-inventory/compare?')) return JSON.stringify({
+      harnesses, integrations: { harnesses: [], entries: [] }, skills: [{ name: 'review', sources }],
+    });
+    switch (++comparisons) {
+      case 1:
+        return JSON.stringify({ name: 'review', sources: sources.map((source, index) => ({ ...source, group: index + 1 })) });
+      case 2:
+        return JSON.stringify({ name: 'review', truncated: true, sources: [
+          { ...sources[0], group: 1 }, { ...sources[1], group: null }, { ...sources[2], group: 1 },
+        ] });
+      case 3:
+        return JSON.stringify({ name: 'review', sources: sources.map(source => ({ ...source, group: 1 })) });
+      case 4:
+        return JSON.stringify({ ok: false, error: { message: '比对失败，请重试。' } });
+      default:
+        return pending.promise;
+    }
+  } });
+  let slot;
+  api.apply({ slots: {
+    inject(_name, register) { return register(); },
+    register(definition, component) {
+      if (definition.id === 'agent-hub-skill-inventory') slot = { definition, component };
+      return () => {};
+    },
+  } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const node = (tag, label) => view().nodes.find(([name, props]) => name === tag && props['aria-label'] === label)?.[1];
+  const compare = () => node('button', '比对 review 内容');
+  runtime.mount(slot.component, slot.definition.inject('project:current'));
+  node('button', 'CLI 技能总览').onClick();
+  await flushAsync();
+  assert.equal(comparisons, 0);
+  node('select', '按 CLI 筛选').onChange({ target: { value: 'pi' } });
+  let combinationHandled = false;
+  compare().onKeyDown({ key: 'Enter', preventDefault() { combinationHandled = true; }, stopPropagation() {} });
+  assert.equal(combinationHandled, true);
+  assert.equal(compare()['aria-disabled'], true);
+  assert.ok(view().texts.includes('正在读取技能文件…'));
+  assert.match(calls[1].url, /\/skill-inventory\/compare\?sessionId=project%3Acurrent&name=review$/);
+  await flushAsync();
+  assert.ok(view().texts.includes('内容不同'));
+  assert.ok(view().texts.includes('内容组 3'));
+  assert.equal(view().texts.includes('内容组 1'), false);
+  node('select', '按 CLI 筛选').onChange({ target: { value: '' } });
+  compare().onClick();
+  await flushAsync();
+  assert.ok(view().texts.includes('比对结果不完整'));
+  assert.ok(view().texts.includes('无法比对'));
+  assert.equal(view().texts.includes('内容组 1'), false);
+  compare().onClick();
+  await flushAsync();
+  assert.ok(view().texts.includes('内容一致'));
+  assert.equal(view().texts.includes('内容组 1'), false);
+  compare().onClick();
+  await flushAsync();
+  assert.ok(view().texts.includes('比对失败，请重试。'));
+  compare().onClick();
+  compare().onClick();
+  assert.equal(comparisons, 5);
+  const pendingCall = calls.at(-1);
+  node('select', '查看内容').onChange({ target: { value: 'integrations' } });
+  assert.equal(pendingCall.init.signal.aborted, true);
+  node('select', '查看内容').onChange({ target: { value: 'skills' } });
+  pending.resolve(JSON.stringify({ name: 'review', sources: [] }));
+  await flushAsync();
+  assert.equal(view().texts.includes('当前未找到技能来源'), false);
+  assert.equal(compare()['aria-disabled'], false);
+  runtime.unmount();
+});
+
+test('CLI rules preview the exact draft and require separate confirmation for writes and deactivation', async () => {
+  const runtime = hookRuntime();
+  const target = { id: 'codex-project', harness: 'codex', scope: 'project', location: 'AGENTS.md' };
+  const blocked = Promise.withResolvers();
+  const writes = [];
+  const { api, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (!url.endsWith('/skills/rules')) return JSON.stringify({ harnesses: [], skills: [] });
+    const input = JSON.parse(init.body);
+    if (!input.name) return JSON.stringify({ rules: ['existing'], targets: [] });
+    if (input.markdown === 'delayed') return blocked.promise;
+    if (input.action) writes.push(input);
+    const existing = input.name === 'existing' || writes.some(row => row.action === 'deploy');
+    const active = existing && !writes.some(row => row.action === 'deactivate');
+    const action = input.markdown && !active ? { action: 'deploy', token: 'deploy-plan' } : {};
+    const removal = active ? { deactivation: { token: 'remove-plan' } } : {};
+    return JSON.stringify({ name: input.name, rules: active ? ['existing', 'review'] : ['existing'],
+      findings: input.markdown ? [{ rule: 'approvals', file: 'RULE.md', line: 1 }] : [],
+      targets: [{ ...target, status: active ? 'active' : 'off', ...action, ...removal }],
+    });
+  } });
+  let slot;
+  api.apply({ slots: {
+    inject(_name, register) { return register(); },
+    register(definition, component) {
+      if (definition.id === 'agent-hub-skill-inventory') slot = { definition, component };
+      return () => {};
+    },
+  } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const node = (tag, label) => view().nodes.find(([name, props]) => name === tag && props['aria-label'] === label)?.[1];
+  const button = text => view().nodes.find(item => item[0] === 'button' && textOfNode(item, runtime.run) === text)?.[1];
+  const press = (handler, key, currentTarget) => handler({ key, currentTarget, preventDefault() {}, stopPropagation() {} });
+  const set = (tag, label, value) => node(tag, label).onChange({ target: { value } });
+  const preview = () => view().nodes.find(([tag]) => tag === 'form')[1].onSubmit({ preventDefault() {} });
+  const write = () => node('button', '预览部署规则到 Codex / 项目');
+  const deactivate = () => node('button', '预览停用规则到 Codex / 项目');
+
+  runtime.mount(slot.component, slot.definition.inject('project:rules'));
+  node('button', 'CLI 技能总览').onClick();
+  await flushAsync();
+  assert.equal(calls.filter(call => call.url.endsWith('/skills/rules')).length, 0);
+  set('select', '查看内容', 'rules');
+  await flushAsync();
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), { sessionId: 'project:rules' });
+  assert.ok(view().texts.includes('existing'));
+  set('input', '规则名称', 'review');
+  set('textarea', '规则 Markdown', 'delayed');
+  preview();
+  const previous = calls.at(-1);
+  const markdown = 'Keep exactly `<script>not markup</script>`.\n';
+  set('textarea', '规则 Markdown', markdown);
+  assert.equal(previous.init.signal.aborted, true);
+  blocked.resolve(JSON.stringify({ rules: [], targets: [{ ...target, status: 'off', action: 'deploy', token: 'stale' }] }));
+  await flushAsync();
+  assert.equal(write(), undefined);
+  preview();
+  await flushAsync();
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), { sessionId: 'project:rules', name: 'review', markdown });
+  let focusRestored = false;
+  const opener = { focus() { focusRestored = true; } };
+  press(write().onKeyDown, 'Enter', opener);
+  assert.equal(writes.length, 0);
+  assert.ok(node('section', '确认部署规则'));
+  assert.ok(view().texts.includes(markdown));
+  assert.ok(view().texts.includes('RULE.md:1'));
+  assert.equal(button('确认部署规则').disabled, true);
+  const panel = view().nodes.find(item => classesOfNode(item).includes('ah-skill-deployment') && item[1].onKeyDown);
+  press(panel[1].onKeyDown, 'Escape');
+  assert.equal(focusRestored, true);
+  assert.equal(node('section', '确认部署规则'), undefined);
+  press(write().onKeyDown, ' ', opener);
+  view().nodes.find(([tag, props]) => tag === 'input' && props.type === 'checkbox')[1]
+    .onChange({ target: { checked: true } });
+  button('确认部署规则').onClick();
+  await flushAsync();
+  assert.deepEqual(writes, [{ sessionId: 'project:rules', name: 'review', markdown, target: target.id,
+    action: 'deploy', token: 'deploy-plan', acknowledge: true }]);
+  assert.ok(view().texts.includes('已部署 review'));
+
+  set('select', '已有规则', 'review');
+  assert.equal(node('textarea', '规则 Markdown').value, '');
+  preview();
+  await flushAsync();
+  press(deactivate().onKeyDown, 'Enter', opener);
+  assert.equal(writes.length, 1);
+  button('确认停用规则').onClick();
+  await flushAsync();
+  assert.deepEqual(writes.at(-1), { sessionId: 'project:rules', name: 'review', target: target.id,
+    action: 'deactivate', token: 'remove-plan' });
+  assert.ok(view().texts.includes('已停用 review'));
+  runtime.unmount();
+});
+
+test('CLI skill deployment previews one selected source and refreshes after a changed target', async () => {
+  const runtime = hookRuntime();
+  const source = { id: 'src', harness: 'pi', scope: 'user', location: '~/.pi/agent/skills/review', connection: '团队 Pi' };
+  const target = { id: 'target', harness: 'codex', scope: 'project', location: '.agents/skills/review', status: 'off', action: 'deploy' };
+  const delayed = Promise.withResolvers();
+  let writes = 0;
+  const { api, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (!url.includes('/skill-inventory/deployment')) return JSON.stringify({
+      harnesses: [{ id: 'pi', name: 'Pi' }, { id: 'codex', name: 'Codex' }],
+      integrations: { harnesses: [], entries: [] },
+      skills: [{ name: 'review', sources: [source] }, { name: 'slow', sources: [source] }],
+    });
+    const query = new URL(url, 'http://fixture').searchParams;
+    const plan = {
+      name: 'review', sources: [source], source: source.id, fileCount: 2,
+      findings: [{ rule: 'secret', file: 'resources/notes.md', line: 4 }],
+      targets: [{ ...target, token: writes ? 'fresh' : 'old' }],
+    };
+    if (init.method === 'POST') {
+      writes += 1;
+      if (writes === 1) return JSON.stringify({ ok: false, error: { message: '部署状态已变更，请重新预览。' } });
+      return JSON.stringify({ ...plan, targets: [{ ...target, status: 'active', action: null, token: null }] });
+    }
+    if (query.get('name') === 'slow') return delayed.promise;
+    if (query.get('name') === 'missing-skill') return JSON.stringify({
+      name: 'missing-skill', sources: [], source: null, fileCount: null,
+      targets: [{ ...target, location: '.agents/skills/missing-skill', status: 'missing', action: null }],
+    });
+    return JSON.stringify(plan);
+  } });
+  let slot;
+  api.apply({ slots: {
+    inject(_name, register) { return register(); },
+    register(definition, component) {
+      if (definition.id === 'agent-hub-skill-inventory') slot = { definition, component };
+      return () => {};
+    },
+  } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const node = (tag, label) => view().nodes.find(([name, props]) => name === tag && props['aria-label'] === label)?.[1];
+  const button = text => view().nodes.find(item => item[0] === 'button' && textOfNode(item, runtime.run) === text)?.[1];
+  const press = (handler, key, currentTarget) => handler({ key, currentTarget, preventDefault() {}, stopPropagation() {} });
+  const choose = (label, value) => node('select', label).onChange({ target: { value } });
+  const preview = () => node('button', '预览部署到 Codex / 项目');
+  const acknowledge = () => view().nodes.find(([name, props]) => name === 'input' && props.type === 'checkbox')?.[1];
+  runtime.mount(slot.component, slot.definition.inject('project:current'));
+  node('button', 'CLI 技能总览').onClick();
+  await flushAsync();
+  choose('查看内容', 'deployment');
+  assert.equal(calls.length, 1);
+  choose('部署技能', 'review');
+  await flushAsync();
+  assert.equal(node('select', '部署来源').value, '');
+  assert.equal(preview(), undefined);
+  choose('部署来源', source.id);
+  await flushAsync();
+  assert.match(calls.at(-1).url, /\/skill-inventory\/deployment\?sessionId=project%3Acurrent&name=review&source=src$/);
+  let previewFocused = false;
+  const previewTarget = { focus() { previewFocused = true; } };
+  press(preview().onKeyDown, 'Enter', previewTarget);
+  assert.equal(writes, 0);
+  assert.ok(view().texts.includes('Pi / 团队 Pi'));
+  assert.ok(view().texts.includes('.agents/skills/review'));
+  assert.ok(view().texts.includes('，2 个文件'));
+  assert.ok(view().texts.includes('resources/notes.md:4'));
+  assert.equal(button('确认部署').disabled, true);
+  acknowledge().onChange({ target: { checked: true } });
+  press(node('section', 'CLI 技能总览').onKeyDown, 'Escape');
+  assert.equal(previewFocused, true);
+  assert.equal(node('section', '确认部署'), undefined);
+  press(preview().onKeyDown, ' ', previewTarget);
+  assert.equal(acknowledge().checked, false);
+  acknowledge().onChange({ target: { checked: true } });
+  button('确认部署').onClick();
+  button('正在写入…').onClick();
+  await flushAsync();
+  assert.equal(writes, 1);
+  assert.equal(node('section', '确认部署'), undefined);
+  assert.ok(view().texts.includes('部署状态已变更，请重新预览。'));
+  press(preview().onKeyDown, 'Enter', previewTarget);
+  assert.equal(acknowledge().checked, false);
+  acknowledge().onChange({ target: { checked: true } });
+  press(button('确认部署').onKeyDown, 'Enter');
+  await flushAsync();
+  const posts = calls.filter(call => call.init.method === 'POST').map(call => JSON.parse(call.init.body));
+  assert.deepEqual(posts, ['old', 'fresh'].map(token => ({
+    sessionId: 'project:current', name: 'review', source: source.id, target: target.id, token, acknowledge: true,
+  })));
+  assert.ok(view().texts.includes('已部署 review'));
+  assert.ok(view().nodes.some(([, props]) => props?.['data-state'] === 'active'));
+  assert.equal(preview(), undefined);
+
+  choose('部署技能', 'slow');
+  const staleRead = calls.at(-1);
+  const search = () => node('input', '筛选技能');
+  search().onChange({ target: { value: 'missing-skill' } });
+  press(search().onKeyDown, 'Enter');
+  await flushAsync();
+  assert.equal(staleRead.init.signal.aborted, true);
+  assert.equal(node('select', '部署技能').value, 'missing-skill');
+  assert.ok(view().texts.includes('文件缺失'));
+  assert.ok(view().texts.includes('当前没有可部署的来源。'));
+  delayed.resolve(JSON.stringify({ name: 'slow', sources: [source], targets: [] }));
+  await flushAsync();
+  assert.equal(node('select', '部署技能').value, 'missing-skill');
+  choose('查看内容', 'skills');
+  assert.match(calls.at(-1).url, /\/skill-inventory\?sessionId=project%3Acurrent$/);
+  runtime.unmount();
+});
+
+test('CLI skill deactivation confirms without a source and reports preserved files', async () => {
+  const runtime = hookRuntime();
+  const pending = Promise.withResolvers();
+  const target = { id: 'managed-target', harness: 'claude', scope: 'project', location: '.claude/skills/review', status: 'drifted' };
+  const { api, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (init.method === 'POST') return pending.promise;
+    if (url.includes('/skill-inventory/deployment?')) return JSON.stringify({
+      name: 'review', sources: [], source: null, fileCount: null,
+      targets: [{ ...target, deactivation: { token: 'plan-token', removeCount: 1, keepCount: 1 } }],
+    });
+    return JSON.stringify({ harnesses: [{ id: 'claude', name: 'Claude Code' }], skills: [{ name: 'review', sources: [] }] });
+  } });
+  let slot;
+  api.apply({ slots: {
+    inject(_name, register) { return register(); },
+    register(definition, component) {
+      if (definition.id === 'agent-hub-skill-inventory') slot = { definition, component };
+      return () => {};
+    },
+  } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const node = (tag, label) => view().nodes.find(([name, props]) => name === tag && props['aria-label'] === label)?.[1];
+  const button = label => view().nodes.find(item => item[0] === 'button' && textOfNode(item, runtime.run) === label)?.[1];
+  const press = (handler, key, currentTarget) => handler({ key, currentTarget, preventDefault() {}, stopPropagation() {} });
+  const preview = () => node('button', '预览停用到 Claude Code / 项目');
+  const posts = () => calls.filter(call => call.init.method === 'POST');
+  runtime.mount(slot.component, slot.definition.inject('project:current'));
+  node('button', 'CLI 技能总览').onClick();
+  await flushAsync();
+  node('select', '查看内容').onChange({ target: { value: 'deployment' } });
+  node('select', '部署技能').onChange({ target: { value: 'review' } });
+  await flushAsync();
+  assert.equal(node('select', '部署来源').disabled, true);
+  assert.ok(button('刷新部署状态'));
+  let focused = false;
+  const previewTarget = { focus() { focused = true; } };
+  press(preview().onKeyDown, 'Enter', previewTarget);
+  assert.equal(preview()['aria-expanded'], true);
+  assert.ok(node('section', '确认停用'));
+  assert.ok(view().texts.includes('移除 1 个文件，保留 1 个文件。'));
+  assert.equal(posts().length, 0);
+  press(node('section', 'CLI 技能总览').onKeyDown, 'Escape');
+  assert.equal(focused, true);
+  assert.equal(preview()['aria-expanded'], false);
+  assert.equal(node('section', '确认停用'), undefined);
+  press(preview().onKeyDown, ' ', previewTarget);
+  press(button('确认停用').onKeyDown, 'Enter');
+  assert.equal(button('正在停用…').disabled, true);
+  button('正在停用…').onClick();
+  assert.deepEqual(posts().map(call => JSON.parse(call.init.body)), [{
+    sessionId: 'project:current', name: 'review', target: target.id, token: 'plan-token', action: 'deactivate',
+  }]);
+  pending.resolve(JSON.stringify({ name: 'review', sources: [], source: null, fileCount: null, gitExclude: 'unavailable',
+    targets: [{ ...target, status: 'unmanaged' }], deactivated: { removed: 1, kept: ['notes.md'] } }));
+  await flushAsync();
+  const message = '已停用 review，已移除 1 个文件，保留 1 个文件。Git 排除规则未能更新';
+  const status = view().nodes.find(item => item[0] === 'p' && item[1].role === 'status' && textOfNode(item, runtime.run) === message);
+  const focusedStatus = { didFocus: false, focus() { this.didFocus = true; } };
+  status[1].ref(focusedStatus);
+  assert.equal(focusedStatus.didFocus, true);
+  assert.ok(node('ul', '保留的文件'));
+  assert.ok(view().texts.includes('notes.md'));
+  assert.equal(preview(), undefined);
+  runtime.unmount();
+});
+
+test('CLI skill library confirms save and removal and keeps saved skills selectable without their source', async () => {
+  const runtime = hookRuntime();
+  const source={ id: 'source', harness: 'codex', scope: 'project', location: '.agents/skills/review/SKILL.md' };
+  const saved={ id: 'saved', name: 'review', fileCount: 2, savedAt: 1 };
+  const savedSource={ id: saved.id, harness: 'library', scope: 'user', location: '本机技能库' };
+  const target={ id: 'target', harness: 'claude', scope: 'project', status: 'outdated', location: '.claude/skills/review',
+    action: 'update', token: 'deploy-token' };
+  let library = null;
+  let originalExists = true;
+  let removalBlocked = true;
+  const { api, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (init.method === 'POST') {
+      if (JSON.parse(init.body).action === 'remove-library') {
+        library = null;
+        return JSON.stringify({ name: 'review', library, sources: [], source: null, fileCount: null, targets: [] });
+      }
+      library = saved;
+      return JSON.stringify({ name: 'review', library, sources: [source, savedSource], source: saved.id,
+        fileCount: 2, libraryImport: null, targets: [target] });
+    }
+    if (url.includes('/skill-inventory/deployment?')) {
+      const selected = new URL(url, 'https://local.test').searchParams.get('source');
+      return JSON.stringify({ name: 'review', library, sources: [...(originalExists ? [source] : []), ...(library ? [savedSource] : [])],
+        source: selected, fileCount: selected ? 2 : null, libraryImport: selected === source.id ? { token: 'save-token', fileCount: 2 } : null,
+        libraryRemoval: library ? { token: 'remove-token', blocked: removalBlocked } : null, targets: [target] });
+    }
+    return JSON.stringify({ harnesses: [{ id: 'codex', name: 'Codex' }, { id: 'claude', name: 'Claude Code' }],
+      skills: originalExists ? [{ name: 'review', sources: [source] }] : [], library: library ? [library] : [] });
+  } });
+  let slot;
+  api.apply({ slots: {
+    inject(_name, register) { return register(); },
+    register(definition, component) {
+      if (definition.id === 'agent-hub-skill-inventory') slot = { definition, component };
+      return () => {};
+    },
+  } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const node = (tag, label) => view().nodes.find(([name, props]) => name === tag && props['aria-label'] === label)?.[1];
+  const button = label => view().nodes.find(item => item[0] === 'button' && textOfNode(item, runtime.run) === label)?.[1];
+  const select = (label, value) => node('select', label).onChange({ target: { value } });
+  const posts = () => calls.filter(call => call.init.method === 'POST').map(call => JSON.parse(call.init.body));
+  runtime.mount(slot.component, slot.definition.inject('project:current'));
+  node('button', 'CLI 技能总览').onClick();
+  await flushAsync();
+  select('查看内容', 'deployment');
+  select('部署技能', 'review');
+  await flushAsync();
+  select('部署来源', source.id);
+  await flushAsync();
+  let focused = false;
+  node('button', '保存到技能库').onClick({ currentTarget: { focus() { focused = true; } } });
+  assert.ok(node('section', '确认保存到技能库'));
+  assert.ok(view().texts.includes('保存 2 个文件。已部署的副本需要单独更新。'));
+  assert.ok(view().texts.includes(source.location));
+  assert.equal(posts().length, 0);
+  button('取消').onClick();
+  assert.equal(focused, true);
+  node('button', '保存到技能库').onClick({ currentTarget: {} });
+  button('确认保存到技能库').onClick();
+  await flushAsync();
+  assert.deepEqual(posts(), [{ sessionId: 'project:current', name: 'review', source: source.id, token: 'save-token', action: 'save-library' }]);
+  assert.equal(node('select', '部署来源').value, saved.id);
+  assert.ok(view().texts.includes('已将 review 保存到技能库'));
+  assert.ok(node('button', '预览更新到 Claude Code / 项目'));
+  assert.equal(node('button', '保存到技能库'), undefined);
+  select('部署来源', source.id);
+  await flushAsync();
+  assert.ok(node('button', '更新技能库'));
+  originalExists = false;
+  node('button', 'CLI 技能总览').onClick();
+  node('button', 'CLI 技能总览').onClick();
+  await flushAsync();
+  select('查看内容', 'deployment');
+  assert.ok(view().nodes.some(([type, props]) => type === 'option' && props.value === 'review'));
+  select('部署技能', 'review');
+  await flushAsync();
+  assert.ok(view().texts.includes('本机技能库'));
+  const removal = () => node('button', '预览移出技能库');
+  assert.equal(removal().disabled, true);
+  assert.ok(view().texts.includes('请先停用此技能的所有托管部署。'));
+  removalBlocked = false;
+  button('刷新部署状态').onClick();
+  await flushAsync();
+  assert.equal(removal().disabled, false);
+  focused = false;
+  removal().onClick({ currentTarget: { focus() { focused = true; } } });
+  assert.ok(node('section', '确认移出技能库'));
+  assert.equal(posts().length, 1);
+  button('取消').onClick();
+  assert.equal(focused, true);
+  removal().onClick({ currentTarget: {} });
+  button('确认移出技能库').onClick();
+  await flushAsync();
+  assert.deepEqual(posts().at(-1), { sessionId: 'project:current', name: 'review', token: 'remove-token', action: 'remove-library' });
+  assert.ok(view().texts.includes('已将 review 移出技能库'));
+  assert.equal(node('select', '部署技能').value, '');
+  assert.ok(!view().nodes.some(([type, props]) => type === 'option' && props.value === 'review'));
+  runtime.unmount();
 });
 
 test('design review reuses the native resource preview and appends comment text without submitting', async () => {

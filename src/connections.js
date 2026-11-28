@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { mergeChildEnv } from './child-env.js';
+import { childEnvValue, mergeChildEnv } from './child-env.js';
 import { CATALOG } from './catalog.js';
 import { POOLED_PROVIDERS } from './accounts.js';
 import { MAX_ENV, MAX_ENV_VALUE, validEnvName, validatedExecutablePath, validVars } from './harness-settings.js';
@@ -18,6 +18,14 @@ const secretKey = (id, name) => `connection/${id}/${name}`;
 const validArgs = (args) => Array.isArray(args) && args.length <= 32
   && args.every((arg) => typeof arg === 'string' && arg.length > 0 && arg.length <= 1024 && !arg.includes('\0'));
 const invalid = (message) => Object.assign(new Error(message), { code: 'AGENT_HUB_INVALID' });
+const legacyCodexPrefix = 'legacy-codex/';
+const maxConnections = 50;
+
+function configDirKey(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value)) return null;
+  const resolved = path.resolve(value);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
 
 function configDirOf(provider, value) {
   if (typeof value !== 'string' || value.trim() === '') return null;
@@ -68,7 +76,7 @@ export function createConnections({ store, secrets }) {
     const source = store.getSection('connections') ?? {};
     const rows = Array.isArray(source.connections) ? source.connections : [];
     const connections = [];
-    for (const row of rows.slice(0, 50)) {
+    for (const row of rows.slice(0, maxConnections)) {
       if (!connectionId(row?.id) || !providers.has(row.provider) || typeof row.name !== 'string') continue;
       let configDir;
       try {
@@ -111,6 +119,70 @@ export function createConnections({ store, secrets }) {
     return connections.find((row) => row.id === tasks[id] && row.provider === provider) ?? null;
   }
 
+  function legacyWorkspaceMembers(state, accounts) {
+    const at = Date.now();
+    const namedByDir = new Map();
+    const excludedDirs = new Set();
+    for (const row of state.connections) {
+      if (row.provider !== 'codex') continue;
+      const dir = configDirKey(row.configDir ?? childEnvValue(row.env, CONNECTION_CONFIG_DIR.codex));
+      if (!dir) continue;
+      if (!namedByDir.has(dir)) namedByDir.set(dir, row);
+      if (state.poolExcluded?.includes(`codex/${row.id}`)) excludedDirs.add(dir);
+    }
+    const seen = new Set();
+    const members = [];
+    for (const account of accounts) {
+      if (account.provider !== 'codex') continue;
+      let configDir;
+      try {
+        configDir = configDirOf('codex', account.home);
+      } catch {
+        continue;
+      }
+      const dir = configDirKey(configDir);
+      if (!dir || seen.has(dir)) continue;
+      seen.add(dir);
+      if (!account.signedIn || account.disabled || account.loginState === 'waiting'
+        || account.limitedUntil > at || excludedDirs.has(dir)) continue;
+
+      const id = legacyCodexPrefix + account.id;
+      const named = namedByDir.get(dir);
+      if (named && state.poolHolds?.[`codex/${named.id}`] > at) continue;
+      const label = account.label.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
+      const name = [...label].slice(0, 60).join('').trimEnd() || 'Codex account';
+      members.push({
+        id, dir,
+        candidate: named ?? { id, provider: 'codex', name, configDir, args: [], env: {}, secretEnv: [], executable: null },
+      });
+    }
+    return members;
+  }
+
+  function legacyWorkspaceCredits() {
+    const { pools, accounts } = store.getAccounts();
+    if (pools.codex !== true) return { enabled: false, candidates: [] };
+    return { enabled: true, candidates: legacyWorkspaceMembers(list(), accounts).map(({ candidate }) => candidate) };
+  }
+
+  function materializeWorkspaceCredit(candidate) {
+    if (candidate?.provider !== 'codex' || typeof candidate.id !== 'string') return null;
+    const state = list();
+    if (connectionId(candidate.id)) {
+      return state.connections.find((row) => row.id === candidate.id && row.provider === 'codex') ?? null;
+    }
+    if (!candidate.id.startsWith(legacyCodexPrefix)) return null;
+    const { pools, accounts } = store.getAccounts();
+    if (pools.codex !== true) return null;
+    const dir = configDirKey(candidate.configDir);
+    const member = legacyWorkspaceMembers(state, accounts).find((row) => row.id === candidate.id && row.dir === dir);
+    if (!member) return null;
+    const row = member.candidate;
+    if (row.id !== member.id) return row;
+    if (state.connections.length >= maxConnections) return null;
+    return save({ provider: row.provider, name: row.name, configDir: row.configDir }).connections.at(-1);
+  }
+
   function launch(row) {
     if (!row) return null;
     const values = [];
@@ -130,7 +202,7 @@ export function createConnections({ store, secrets }) {
     const state = list();
     const old = input.id ? state.connections.find(({ id }) => id === input.id) : null;
     if (input.id && !old) throw invalid('This connection no longer exists.');
-    if (!old && state.connections.length >= 50) throw invalid('Use up to 50 connections.');
+    if (!old && state.connections.length >= maxConnections) throw invalid('Use up to 50 connections.');
     const provider = input.provider;
     if (!providers.has(provider)) throw invalid('Choose an available harness.');
     if (old && old.provider !== provider) throw invalid("A connection's harness cannot change. Add a new connection instead.");
@@ -281,6 +353,7 @@ export function createConnections({ store, secrets }) {
 
   return {
     list, find, launch, save, assign, remove, addAccount, contextEpoch, invalidateContext, setPool, setPoolMember, setPoolHold,
+    legacyWorkspaceCredits, materializeWorkspaceCredit,
     transfer: (id, connection) => assign(id, connection, null, true),
   };
 }

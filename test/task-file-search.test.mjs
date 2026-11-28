@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { searchTaskFiles } from '../src/task-file-search.js';
@@ -74,6 +75,47 @@ test('board file search respects nested local ignores and standard Git ignores w
   await checkout.add('secrets/linked-private.txt');
   await checkout.add('linked-visible.txt');
   assert.deepEqual((await checkout.find('')).map(entry => entry.path), ['linked-visible.txt']);
+});
+
+test('board file search retries Git ignore timeouts and hides results when checks keep timing out', async t => {
+  const recovering = await fixture(t);
+  const stalled = await fixture(t);
+  for (const f of [recovering, stalled]) {
+    execFileSync('git', ['init', '-q'], { cwd: f.root, windowsHide: true });
+    await f.add('.git/info/exclude', 'secrets/\n');
+    await f.add('secrets/private.txt');
+    await f.add('visible.txt');
+  }
+
+  const execFile = childProcess.execFile;
+  let calls = 0;
+  const mocked = t.mock.method(childProcess, 'execFile', (file, args, options, callback) => {
+    if (++calls === 2) return execFile(file, args, options, callback);
+    const error = Object.assign(new Error('Git timed out'), { killed: true, signal: 'SIGTERM', code: null });
+    queueMicrotask(() => callback(error, ''));
+    return {};
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  assert.deepEqual((await recovering.find('')).map(entry => entry.path), ['visible.txt']);
+  assert.deepEqual(await stalled.find(''), []);
+  assert.equal(calls, 4);
+});
+
+test('board file search completes a small checkout even when the scan is delayed', async t => {
+  const f = await fixture(t);
+  await f.add('.gitignore', '*.log\n!keep.log\n');
+  await f.add('error.log');
+  await f.add('keep.log');
+  await f.add('src/main.rs');
+  const started = Date.now();
+  const clock = t.mock.method(Date, 'now', () => started + 1000);
+  clock.mock.mockImplementationOnce(() => started);
+  assert.deepEqual((await f.find('')).map(entry => entry.path), ['.gitignore', 'keep.log', 'src/main.rs']);
 });
 
 test('board file search skips links and rejects deleted or replaced cached paths', async t => {

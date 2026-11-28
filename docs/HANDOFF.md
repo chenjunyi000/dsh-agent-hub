@@ -4,11 +4,41 @@
 
 > **2026-11-26 凌晨换 agent 的交接在 §0。** 这一轮做完了：对话中途插话（所有驱动 + 引擎半边）、Claude Code 的流式输入驱动、npm shim 的直接启动与程序查找（`launch.js`）、Devin 的模型发现、Claude 的逐工具审批与计划模式放行、每家 CLI 的程序/环境变量设置（后端 + 设置页）。**`ENGINE.md` 是这一块的权威文档**：宿主接口核实过的事实（§2）、模块（§3）、驱动接口与插话做法（§3.2）、权限映射（§3.3）、协议归属与程序启动（§4）、没做的（§7）、真实桌面端要看的清单（§8）、验证状态（§8.1）、当前状态（§9）。
 
-## 0. 换 agent 交接（2026-11-26 凌晨）
+## 0. 换 agent 交接
+
+### 0.0 规则部署验收与接手顺序（2026-11-28）
+
+在 `<仓库路径>` 接手当前长期目标。先读本节、§0.5 和 [ENGINE.md](ENGINE.md)，用 `git status --short` 和 `git log -1` 核对工作区。本轮接手时在 `main`，`HEAD` 为 `ec3b814`，前几轮的未提交改动和未跟踪源文件都在工作区。以 `<PandaCode 源码>` 的 Rust 和 TypeScript 源码核对功能与交互。
+
+**「CLI 技能总览 → 规则」已完成本地验收。** 规则存储在 [`src/skill-rules.js`](../src/skill-rules.js)，目标解析在 [`src/skill-inventory.js`](../src/skill-inventory.js)，`POST /skills/rules` 经 [`src/routes.js`](../src/routes.js) 调用 [`src/index.js`](../src/index.js) 的会话范围校验和写入流程。Git 本地排除由 [`src/skill-git-exclude.js`](../src/skill-git-exclude.js) 处理，界面在 [`client/client.js`](../client/client.js) 的 `SkillRulesPanel`。
+
+**接手前四项定向验证**
+
+- 客户端使用当前 Markdown 草稿做预览，写入及停用都需要单独确认。
+- HTTP 入口允许本机 JSON 预览，写入要求有效的目标 ID 和确认令牌，并拦截不符合要求的请求。
+- 目标解析覆盖 Codex 的 `AGENTS.md`、Claude Code 的 `CLAUDE.md`，以及项目、用户和当前命名连接的路径映射。
+- Git 排除测试验证新建项目规则文件使用本地排除，文件仍存在时保留条目，文件移除后清理自有条目并保留手工规则。
+
+**本轮最终验收**
+
+- 规则存储 26/26、HTTP 53/53 通过。回归覆盖预览零写入、草稿／目标／动作／文件版本绑定、CRLF 与 BOM 字节保留、手改／重复标记／未托管区块保护、并发确认、写入中断与启动恢复。项目规则文件的 Git 本地排除也覆盖启动重试和手工条目保留。
+- Windows 的 `npm test` 共 **2,032 项，2,029 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 242 个文件语法检查和客户端 Hook 检查均通过，`git diff --check` 退出码为 0。日志位于 `%TEMP%/dsh-agent-hub-integration-fd3929d7aac545098b845220003d855e/`。
+- 隔离安装版 DSH Desktop 0.2.1-rc.5（Electron 44.7.0）实测了 Codex 项目规则的界面预览、取消和确认。两家 CLI 各自的项目和用户目标、重启持久化、写入保护与 Git 排除由同一桌面渲染进程调用真实插件路由验证。隔离报告 `%TEMP%/dsh-skill-rule-desktop-811y8X/report.json` 的阶段为 `verified`，记录了 0 个本地模型请求和 0 次原生回合启动。分项和边界见 [ENGINE.md](ENGINE.md#11-规则部署验收2026-11-28)。
+- Copilot 桌面验收轮的历史基线为 191 个归档文件、1,998 项测试（1,995 通过、3 跳过、0 失败）和 240 个检查文件。本轮桌面运行快照归档含 192 个文件，报告记录 133 个运行文件逐字节匹配及 13 个关键文件的 SHA-256。固定发行件路径为仓库根目录 `dsh-agent-hub-0.1.0.tgz`。
+
+从仓库根目录用 `npm pack --ignore-scripts --json --pack-destination <临时目录>` 生成归档，可用 `tar -tzf <归档路径>` 核对清单。将实际归档路径赋给 PowerShell 变量 `$archive` 后，以下命令把归档中每个文件与同路径的工作区文件逐字节比较。
+
+```powershell
+python -c "import sys, tarfile; from pathlib import Path; t = tarfile.open(sys.argv[1], 'r:gz'); members = [m for m in t.getmembers() if m.isfile()]; diffs = [m.name for m in members if not m.name.startswith('package/') or not Path(m.name[8:]).is_file() or t.extractfile(m).read() != Path(m.name[8:]).read_bytes()]; print(f'{len(members)} files, {len(diffs)} mismatches'); print(*diffs, sep=chr(10)); sys.exit(not members or bool(diffs))" $archive
+```
+
+按 §0.5 继续实际缺项，再根据 [ENGINE.md §10](ENGINE.md#10-后续功能候选) 和 PandaCode 源码评估可补齐的功能。真实上游登录、推理及商业额度触发仍以各自的实际证据验收。
+
+可并行分派互不冲突的任务，新开的子智能体继承当前模型。用中文在主对话同步阶段结果和卡点。界面沿用独立的 SVG 和磨砂玻璃风格，保留键盘操作与减少透明度回退。文件预览、浏览器和终端直接复用宿主已有能力。用户点名时才使用 Superpowers。提交、推送、删除或外发前先确认。
 
 ### 0.1 目标与验收标准
 
-- 以 `D:/aaa作业文件/yu/pandacode-src/pandacode-0.3.100` 的 Rust 和 TypeScript 源码核对功能。交互复用 DSH 已有入口，插件界面采用独立的 SVG 和磨砂玻璃设计。功能对齐后继续评估源码中的增量能力。
+- 以 `<PandaCode 源码>` 的 Rust 和 TypeScript 源码核对功能。交互复用 DSH 已有入口，插件界面采用独立的 SVG 和磨砂玻璃设计。功能对齐后继续评估源码中的增量能力。
 - 这个 goal **还没有完成**。剩下的工作见 §0.5，按那里的顺序做；每做完一项：读两边源码 → 改 → 补测试 → 更新 `ENGINE.md` → 跑全量。
 - 用户会说中文，回复也用中文；提交/删除/外发这类动作先确认。
 
@@ -90,6 +120,8 @@
 
 开工前先核对已安装的 DSH 和本插件的现有入口。宿主已提供的功能直接使用，独立文件预览属于这一范围。源码对齐只补实际缺口。
 
+规则部署的本地验收已通过，见 §0.0 和 [ENGINE.md](ENGINE.md#11-规则部署验收2026-11-28)。命名连接由自动化测试覆盖，桌面端对其逐项操作以及 CLI 在模型回合中读取已部署规则均未在本轮实测。外部账号和真实商业额度触发仍按本节各项记录为待验。
+
 团队改动已接入宿主与 worker。正式桌面已验证文件切换、作者和补丁显示。Windows 安装版用真实 Codex 0.169.1 和隔离的非提权沙箱复验「工作区内修改」，成功写入工作区并显示补丁。「允许一次」「拒绝」和「仅可查看」也已分别验收。配置前提及未配置时的对照见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证) 和[桌面截图](codex-workspace-write.png)。
 
 本轮已在正式桌面核对 Pi 侧栏所列的两项本机模型。Codex 项目技能已走通流程预检及实际执行，原生输入包含技能文件和调用参数。详见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证) 和 [Pi 桌面截图](picker-pi-dark.png)。
@@ -97,6 +129,22 @@
 命名连接可直接通过模型名称或 ID 搜索。同一模型 ID 在不同连接分别显示，只有选中结果才应用连接与模型。隔离安装版已用真实 Codex 和 Pi 核对两次命名搜索切换、上下文续接与重开后的勾选。见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 切换到另一家 CLI 并成功收到回复后，回合末尾可展开「续聊」查看前后使用的模型。Windows 安装版搭配真实 Codex、Pi 和本地模型端点验证了仅选模、成功跨 CLI 续聊、同 CLI 换模型与连接、Enter 展开和减少透明度。[桌面截图](cli-handoff.png)
+
+`/btw` 已支持把完成的旁路回复追加到主草稿。Windows 安装版验证了短回复、长回复全文、保留原草稿，以及主动发送后回到同一 Codex 主线程。旁路面板按消息来源隐藏宿主注入的技能清单和时间信息。[桌面截图](btw-insert-main-draft.png)
+
+Codex 的 `/jobs` 或模型选择器内「后台任务」可以刷新、停止当前回合的后台命令。Windows 安装版用真实 Codex 和两个隔离线程验证任务隔离、只停止所选命令、结束清空和零额外模型请求。[桌面截图](codex-jobs.png)
+
+「任务看板 → 工作智能体」展开父级即可读取子任务的排队原因。Windows 安装版验证了等待依赖、等待并发名额、等待释放共享文件，以及开始运行后清除原因。[桌面截图](worker-queue-reasons.png)
+
+同团队、同工作树的父级停驻时保留写入范围。同一工作树里新派的直属工作智能体也会等待其他团队释放重叠范围。Windows 安装版验证了持有者名称、等待中取消和释放后自动启动。[桌面截图](direct-worker-queued.png)
+
+Windows 安装版另验证运行中的工作智能体被取消后，文件和并发名额仍保留到执行器结束。写入、派发和审查分别使用大小写不同、带 `\.` 和经过目录联接的路径指向同一工作目录。两项排队任务在收尾期间没有发送请求，释放后各启动一次。[ENGINE.md §10](ENGINE.md#10-后续功能候选)
+
+旁路面板在首次发送前可选择模型、命名连接、推理强度和权限。Windows 安装版验证了关闭再打开面板后仍显示所选设置，经面板或主输入框的 `/btw 问题` 都能使用该配置。旁路追问沿用自己的原生线程，主会话以自己的配置续接。[桌面截图](btw-first-send-settings.png)
+
+从宿主菜单归档旁路会隐藏关联，恢复后 `/btw` 继续同一 Codex 原生线程。Windows 安装版核对归档、恢复和续接协议记录，归档与恢复期间没有新增模型请求。[ENGINE.md §10](ENGINE.md#10-后续功能候选)
+
+Windows 安装版复验 `/btw` 的实时打开。首个状态请求延迟时，当前会话仍从宿主的命令事件打开旁路面板。关闭面板或重新进入会话后，原命令保持已处理。[ENGINE.md §10](ENGINE.md#10-后续功能候选)
 
 Codex 当前会话可通过宿主 `/` 菜单补全项目及连接的技能。安装版已验收宿主技能去重、两个隔离项目及 `CODEX_HOME` 私有技能。Tab 补全只编辑草稿，发送时使用原生技能文件。[ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)
 
@@ -128,17 +176,33 @@ Windows 的命名连接已回归混合大小写的环境覆盖。隔离桌面用
 
 Codex 控件支持派生原生会话，复用宿主的项目归属和会话分支。隔离安装版验证了零模型请求、暂停目标及预算的继承、父会话和子会话的独立续接，以及重启后仍以派生线程 ID 继续。[ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)
 
+Codex 会话的输入框 `/compact` 和模型控件均已在 Windows 安装版验证原生压缩。切回内置模型后，输入框命令由宿主执行。模型控件的空白说明及多行自定义审查也已通过真实 CLI 和本地端点的安装版验收。[ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)
+
 会话标题栏的「编辑已发送的提示」复用宿主分支和输入框。Windows 安装版搭配真实 Codex CLI 和本地测试端点，验证了创建分支时零模型请求、草稿预填，以及首轮问答和改稿各一次送达新线程。[桌面截图](rewind-edited-reply.png)
 
 DSH 的改名、归档和恢复菜单已同步绑定 Codex 线程。隔离安装版验证了三次原生操作各执行一次且零模型请求，归档状态跨重启保存，恢复后沿用原生线程 ID。同步队列按绑定和配置目录校验目标。[ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)
 
 标题栏「进度快照」可回看应用截图和 SVG 草图。隔离 Windows 安装版用真实 Codex 与本地测试端点，经原生审批在同一线程发布两版，验证了源图删除后仍能读取、时间线播放、对比、放大、重启恢复、会话隔离和清空。已通过桌面媒体模拟器验证减少透明度时切换为不透明材质。[桌面截图](progress-comparison.png)
 
-右侧文件栏新增「项目内搜索」。Windows 安装版验证含中文目录、`#`、emoji 和 CRLF 的内容，点击命中后由宿主文件预览显示第 207 行，两个工作区中的同名文件分别返回各自的文本。左下角「智能体活动」从宿主实时读取运行与待处理状态。安装版用真实 Codex 验证并发运行、待审批和待回答，用宿主原生 DeepSeek 路由与本地模型端点验证待审阅计划。键盘跳转复用宿主交互，完成后活动条目自动移除。见 [ENGINE §10](ENGINE.md#10-后续功能候选)。
+右侧文件栏的「项目内搜索」同时查找文件名和正文，复用宿主原生预览。Windows 安装版在两个 Git 工作区核对了各自独占文件、同名文件的不同正文、Git 忽略、文件名打开时无需行号、正文定位第 207 行、无效正则保留字面文件名结果、方向键、Esc 焦点恢复和减少透明度，期间零模型请求、零原生回合。历史正文验收保留中文目录、`#`、emoji 和 CRLF 覆盖。参考 PandaCode 的 `src/search-panel.ts`、`workspace/file_search.rs` 和 `workspace/text_search.rs`，最终报告为 `%TEMP%/dsh-project-filename-desktop-ITYNtp/report.json`。详见 [ENGINE §10](ENGINE.md#10-后续功能候选)。
+
+左下角「智能体活动」从宿主实时读取运行与待处理状态。安装版用真实 Codex 验证并发运行、待审批和待回答，用宿主原生 DeepSeek 路由与本地模型端点验证待审阅计划。键盘跳转复用宿主交互，完成后活动条目自动移除。见 [ENGINE §10](ENGINE.md#10-后续功能候选)。
 
 提供方设置已显示默认 Claude Code、GLM、OpenCode Go 的剩余额度与重置时间，以及 DeepSeek API 余额。Windows 安装版配合模拟供应商数据验证逐项刷新、失败时保留上次结果和减少透明度。Claude 命名连接也可逐个查看额度。安装版已核对两套独立登录配置、自定义端点及默认配置隔离。[桌面截图](named-claude-quota.png)
 
+Codex 提供方及命名连接各有「Codex 全局偏好」入口，使用相应 app-server 读取和逐项保存。回读显示生效值，程序或连接变化时需刷新后再保存。
+
+Codex、Claude Code、GLM、MiMo、Kimi、OpenCode、Pi、Oh My Pi、Muse Code、Grok、Cline 和 Hermes 会话可从模型菜单续接原生终端，也可从空白会话打开独立终端。收起面板保留终端，退出后宿主继续处理待发消息。Pi、Oh My Pi 和 Hermes 需要完全访问模式，Hermes 续接时还要求当前配置符合原本机网关会话策略。GitHub Copilot CLI 支持空白 Standard、空白 Plan 和 ACP 会话的 Plan 续接。使用额外启动参数的命名连接及其余 CLI 仍待支持。
+
+正式 Windows DSH 0.2.1-rc.5 用真实 Pi 1.5.2、Oh My Pi 19.2.0 和 Kimi 2.7.3 分别完成主对话 → 原生终端 → 主对话。终端持有期间待发消息发送 0 次，终端正常退出后发送 1 次，续接同一原生 ID 并带上主对话和终端问答。Pi 和 Oh My Pi 使用完全访问，Kimi 保持「仅可查看」。模型请求均走本地端点，报告与 Kimi 早期失败见 [ENGINE.md §10](ENGINE.md#10-后续功能候选)。
+
 右侧文件栏的「CLI 技能总览」汇总 Codex、Claude Code、Pi、DeepSeek、OpenCode、Kimi Code 和 Cline 的本地技能来源。Windows 安装版已验收同名归组、命名连接与默认目录、两个工作区隔离、筛选、Esc 焦点恢复及减少透明度。新加入的三个 CLI 已验证项目与用户来源、同名归组和筛选。浏览总览期间没有模型请求。[桌面截图](skill-inventory-extra-cli.png)
+
+同名技能可在同一面板按需比对 `SKILL.md` 及资源文件。Windows 安装版用隔离配置验收一致、仅资源文件不同、键盘启动、磨砂面板和减少透明度。比对期间零模型请求。详见 [ENGINE.md §10](ENGINE.md#10-后续功能候选)。
+
+「CLI 技能总览 → 部署」支持把选定的技能副本部署到 Codex 或 Claude Code。预览列出来源、目标和文件数，确认后写入。可更新、恢复或停用。停用时保留手工修改和新增文件，项目目录无剩余内容时清理插件持有的 Git 排除条目。按技能名查询可找到来源和副本均已缺失时的部署记录。详见 [ENGINE.md §10](ENGINE.md#10-后续功能候选)。
+
+现有项目、用户和命名连接中的技能可保存到本机技能库。库中版本可独立更新，已部署副本仍用现有确认流程更新。源目录移走后，部署列表仍可选择保存的技能。移出库中副本前检查所有工作区和命名连接的同名托管部署。
 
 右侧「CLI 技能总览」可切换查看 MCP、Claude Hook 和插件来源。Windows 安装版验证了两个工作区和命名连接的隔离，打开与筛选均无额外模型请求。[桌面截图](cli-configuration-inventory.png)
 
@@ -156,15 +220,15 @@ DSH 的改名、归档和恢复菜单已同步绑定 Codex 线程。隔离安装
 
 「文件 → 本地服务」枚举本机回环可达的 TCP 监听项，点击后使用宿主浏览器。Windows 安装版已验证 IPv4、IPv6、刷新移除已关闭服务、Esc 焦点恢复及减少透明度。见 [ENGINE §10](ENGINE.md#10-后续功能候选) 和[桌面截图](local-services-browser.png)。
 
-当前工作区实测 1850 项测试，1847 通过、0 失败、3 跳过，语法与 Hook 检查覆盖 213 个文件。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
+2026-11-28 项目内搜索最终 Windows 集成为 2,048 项测试，2,045 通过、0 失败、3 项 ONNX 跳过，242 个文件语法检查及客户端 Hook 检查通过，`git diff --check` 日志为空。原始日志见 `%TEMP%/dsh-search-final-PI273l/`。Copilot 桌面验收轮的历史基线为 1,998 项测试，1,995 通过、0 失败、3 跳过，检查覆盖 240 个文件。规则部署轮结果见 §0.0。看板 `@` 文件补全修复了高负载下小目录尚未读完就耗尽扫描预算的问题，回归测试模拟了目录读取期间超过预算。工具运行期间的插话顺序已用安装版 DSH Session 回归，覆盖最后一个工具正常结束、回复提前到达和原生流成功结束时补齐工具结果。独立浏览器的全局变量表单已复验。OpenCode 的环境更新、宿主选模和真实本地回合，以及 Claude 图文插话的完整 PNG 投递均已复验。Claude Code、ZCode、Muse、OpenCode、Cline、Command Code 和 Kimi 已在隔离配置下通过正式安装版 Electron 的插话和排队验收，证据见 [ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)。
 
 > 2026-11-26 后续进展见 [ENGINE.md §7–§9](ENGINE.md#9-2026-11-26-本轮验证)。本节保留换 agent 时的基线。宿主工具、Pi 工具桥、命名连接、Codex 控制、遥测退出、回合后的项目检查、`/btw` 旁路会话和编辑已发提示已落地。§7 记录仍待对齐的差异，§8.1 与 §9 记录真机覆盖，包括以本地模型服务验证的 Antigravity、Grok、Muse、Hermes、Copilot、Kimi、Cline、Kilo 和 Oh My Pi，[§10](ENGINE.md#10-后续功能候选) 记录源自原版的后续功能。
 
-Windows **DeepSeek Harness Recovery** 快捷方式已用隔离 DSH 数据目录复核启动。Claude Haiku 4.5 和 Muse Code Default 已通过宿主 `/model` 选择及真实 CLI 回合。Codex、Pi 与 Oh My Pi 的插话和排队顺序已在正式桌面通过，Oh My Pi 也已从当前对话选中发现的模型。OpenCode、Devin 的即时 ACP 插话按提交时间分步。[ENGINE.md §8.2](ENGINE.md#82-桌面验收记录)
+Windows **DeepSeek Harness Recovery** 已按复制快捷方式的目标与隔离参数复核。正式 0.2.1-rc.5 由 CreateProcess 启动，真实 Claude Code 2.1.325 经回环 Anthropic SSE，用 CDP 键盘复验开场、Ctrl+Enter 插话及 Enter 排队各一次。此场景的 Explorer 双击路径未覆盖。Claude Haiku 4.5 和 Muse Code Default 已通过宿主 `/model` 选择及真实 CLI 回合。Codex、Pi 与 Oh My Pi 的插话和排队顺序已在正式桌面通过，Oh My Pi 也已从当前对话选中发现的模型。OpenCode、Devin 的即时 ACP 插话按提交时间分步。[ENGINE.md §8.2](ENGINE.md#82-桌面验收记录)
 
 独立架构师在隔离安装版 0.2.1-rc.5 上已通过可视按钮验收。重启后从空白会话点「团队 → 任务看板 → 架构师 → 继续上次运行」，按运行 ID 回到原项目与原生 Claude 会话。紧急消息只确认一次，后台结果只审查一次。[ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证)
 
-Kilo、Kimi、GitHub Copilot、Grok、Cline、Antigravity、Command Code、GLM、MiMo 和 Hermes 已通过正式桌面宿主选模、真实 CLI 本地回合及模型和原生会话绑定持久化核对。Hermes 在网关自动启动的冷配置下通过，早期 ACP `session/new` 偶发超时原因待确认。Devin 已验证 Default 选择，完整目录、思考档位和推理需要已登录环境。Harbor 仅检测，本机无程序。任务级限额提示、手动恢复及重启后按重置时间先恢复再发送原队列，已通过真实 Codex 与本地 429 的正式桌面验收。另已复验账号池在同一回合自动切换连接，沿用原生线程并保留历史。上游仍需 GLM 和 MiMo 各自有效的专用凭据及可触发真实限额的账号池，MiMo 另需有效集群。候选功能按 §10 的评估顺序继续。[ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证) · [§10](ENGINE.md#10-后续功能候选)
+Kilo、Kimi、GitHub Copilot、Grok、Cline、Antigravity、Command Code、GLM、MiMo 和 Hermes 已通过正式桌面宿主选模、真实 CLI 本地回合及模型和原生会话绑定持久化核对。Hermes 在网关自动启动的冷配置下通过，早期 ACP `session/new` 偶发超时原因待确认。Devin 已验证 Default 选择，完整目录、思考档位和推理需要已登录环境。Harbor 仅检测，本机无程序。任务级限额提示、手动恢复及重启后按重置时间先恢复再发送原队列，已通过真实 Codex 与本地 429 的正式桌面验收。另已复验账号池在同一回合自动切换连接，沿用原生线程并保留历史。真实商业场景仍待验收。Command Code 需商业登录及上游推理，GLM 和 MiMo 需各自有效的专用凭据，MiMo 还需有效集群。Claude Code 和 Codex 的实际额度触发、换号及续接需要可触发限额的真实账号池。候选功能按 §10 的评估顺序继续。[ENGINE.md §9](ENGINE.md#9-2026-11-26-本轮验证) · [§10](ENGINE.md#10-后续功能候选)
 
 界面沿用独立交互入口，按用户更新的目标逐步采用类似苹果液态玻璃的视觉。桌面验收同时检查文字可读性、键盘焦点和减少透明度时的回退。
 
@@ -207,7 +271,7 @@ Kilo、Kimi、GitHub Copilot、Grok、Cline、Antigravity、Command Code、GLM�
 ### 0.7 常用命令
 
 ```bash
-cd D:/aaa作业文件/yu/dsh-agent-hub
+cd dsh-agent-hub
 npm test                      # 1358 项；test/*.test.mjs 自动发现
 npm run check                 # 语法 + 客户端 Hook 顺序
 npm pack                      # 重打 dsh-agent-hub-0.1.0.tgz（本轮已重打：89 个文件）
@@ -257,11 +321,11 @@ composer 的模型位（当前对话的模型）与团队默认 CLI、Architect 
 ## 2. 路径与命令
 
 ```
-仓库            D:/aaa作业文件/yu/dsh-agent-hub
-PandaCode 源码   D:/aaa作业文件/yu/pandacode-src/pandacode-0.3.100
-本轮之前的快照   D:/aaa作业文件/yu/dsh-agent-hub-baseline-20261124.tgz（2026-11-24 12:18，改动前的全部文件，可用来 diff/回滚）
+仓库            <仓库路径>
+PandaCode 源码   <PandaCode 源码>
+本轮之前的快照   <快照归档>（2026-11-24 12:18，改动前的全部文件，可用来 diff/回滚）
 安装包           dsh-agent-hub-0.1.0.tgz（npm pack）
-桌面安装方式     dsh.cmd plugin --profile desktop add link:D:/aaa作业文件/yu/dsh-agent-hub
+桌面安装方式     dsh.cmd plugin --profile desktop add link:<仓库路径>
 ```
 
 ```bash
@@ -540,4 +604,6 @@ Actions 已可在 GitHub 缺少 PR 关联时匹配 fork 的开放 PR。只补齐
 
 任务详情的工作区更改面板支持分层补丁、暂存、取消暂存及本地提交。看板项目和任务终端使用宿主 subprocess 服务的 `spawnTerminal` 和 xterm。看板项目终端在已登记项目根目录运行，任务终端可绑定受管工作树，收起面板保留进程，关闭标签页、撤销绑定或卸载插件时清理。项目根目录、受管工作树和任务各自隔离。尝试关闭活动或无法确认状态的终端时，界面提供收起保留和确认关闭两种操作。项目和任务都可直接运行当前检出的 `pandacode-run.sh`，复用运行标签，并按脚本声明打开预览。已安装的实验性 Agent Teams 能读取原生名单并创建由 DSH 管理的子会话，尚无接口可把现有外部 CLI worker 注册为同一个原生成员。
 
-最近一次全量结果为 `npm test` **1883 项，1880 通过，0 失败，3 跳过**，`npm run check` **224 个文件**通过。
+任务启动后绑定原工作树。隔离安装版使用两个真实工作树和 Codex，验证旧状态错绑后暂停队列，恢复正确绑定后才向原线程发送一次。
+
+Copilot 桌面验收轮的全量基线为 `npm test` **1,998 项，1,995 通过、0 失败、3 跳过**，`npm run check` **240 个文件**通过。规则部署轮的全量结果见 §0.0。

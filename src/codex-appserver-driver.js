@@ -29,6 +29,7 @@
  */
 import { moodboardImage } from './moodboard-tools.js';
 import { spawn as nodeSpawn } from 'node:child_process';
+import { createHmac, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
@@ -71,6 +72,8 @@ const GOAL_STOP_TIMEOUT_MS = 5_000;
 const GOAL_RPC_FIRST_ID = 10_000;
 const MAX_PENDING_GOALS = 16;
 const MODEL_PAGE_LIMIT = 10;
+const BACKGROUND_JOB_LIMIT = 100;
+const BACKGROUND_JOB_ID = /^[a-f0-9]{64}$/;
 /** `steering.rs` `CODEX_STEER_IDS`: request ids of `turn/steer`, clear of startup ids, cancel (900) and goals (`GOAL_RPC_FIRST_ID` up). */
 const CODEX_STEER_IDS = 2 ** 40;
 /** `steering.rs` `MAX_STEERS`: the steers one run may have waiting. */
@@ -761,6 +764,7 @@ export function createCodexProtocol(config = {}, out = {}) {
   const model = field(config, 'model');
   let prompt = typeof config.prompt === 'string' ? config.prompt : '';
   let skill = config.skill ?? null;
+  const nativeCommand = skill === null && codexSlashCommand(prompt);
   // The stored images of the prompt, ahead of its text (`prompt_content`).
   const images = Array.isArray(config.images) ? config.images.filter(isRecord) : [];
   const settings = isRecord(config.codexSettings) ? config.codexSettings : {};
@@ -769,6 +773,7 @@ export function createCodexProtocol(config = {}, out = {}) {
   const clock = typeof config.now === 'function' ? config.now : () => performance.now();
   const pending = new Map(); // approval request id -> the frame that asked
   const inputs = new Map(); // input request id -> { id, method, data }
+  const backgroundJobKey = randomBytes(32);
   const goals = {
     state: null,
     turnRunning: false,
@@ -783,6 +788,9 @@ export function createCodexProtocol(config = {}, out = {}) {
   };
   let sequence = 0;
   let target = null;
+  let openingInput = 'unsent';
+  let observedTurnActivity = false;
+  const hostTools = new Set();
   const permissions = (turn) => codexPermissions(mode, { turn, cwd });
   const emit = (event) => {
     target.events.push(event);
@@ -1131,6 +1139,8 @@ export function createCodexProtocol(config = {}, out = {}) {
     };
     // A purpose is named by a string, or is a `Boundary`/`Stop` that carries what to report.
     const purpose = waiting.purpose;
+    if (['Preflight', 'PauseBeforeResume', 'Settings'].includes(purpose)
+      && reportWorkspaceCredits(frame.error, into)) return true;
     switch (typeof purpose === 'string' ? purpose : purpose.kind) {
       case 'Preflight': {
         // A saved goal would start running as soon as the thread loads: pause it first.
@@ -1179,6 +1189,10 @@ export function createCodexProtocol(config = {}, out = {}) {
         }
         break;
       }
+      case 'BackgroundJobsList':
+      case 'BackgroundJobsStop':
+        backgroundJobsResponse(frame.error, result, purpose, into);
+        break;
       case 'Control': {
         let state;
         try {
@@ -1243,18 +1257,22 @@ export function createCodexProtocol(config = {}, out = {}) {
   /** `goals.rs` `goal_turn_completed`: the turn's own status ends the run, unless a goal asks to be read first. */
   function goalTurnCompleted(params, into) {
     const turn = isRecord(params.turn) ? params.turn : {};
-    const limited = codexLimited(turn);
+    const failed = field(turn, 'status') === 'failed';
+    const credits = failed && workspaceCreditsMessage(turn.error);
+    if (credits) reportWorkspaceCredits(turn.error, into);
+    const limited = !credits && codexLimited(turn);
     if (limited) reportAccountLimit();
     // The reference reads `turn.error.message`; Codex 0.169 also sends the error as a bare string.
-    const failure = field(turn, 'status') === 'failed'
-      ? (typeof turn.error === 'string' ? turn.error : field(turn.error, 'message'))
+    const failure = failed
+      ? (credits || (typeof turn.error === 'string' ? turn.error : field(turn.error, 'message')))
       : null;
     goals.turnRunning = false;
     p.turnId = '';
     goals.stopDeadline = null;
     if (goals.state !== null) {
+      into.failure = null;
       goalRequest('thread/goal/get', { threadId: p.remoteId }, { kind: 'Boundary', failure }, into);
-    } else if (limited && failure !== null) {
+    } else if ((credits || limited) && failure !== null) {
       // Return the step so the runner sees the account-limit event before the failure.
       into.failure = failure || 'Codex usage limit exceeded';
     } else if (failure !== null) {
@@ -1356,6 +1374,7 @@ export function createCodexProtocol(config = {}, out = {}) {
 
   /** `host_tools.rs` `reply`: a client-side tool answers with text content and a success flag, never a JSON-RPC error. */
   function hostReply(rpcId, value, error) {
+    hostTools.delete(rpcId);
     if (error === null && value?._pandacodeImage) {
       const photo = moodboardImage(value);
       return { id: rpcId, result: { success: true, contentItems: [
@@ -1388,6 +1407,7 @@ export function createCodexProtocol(config = {}, out = {}) {
       into.write.push(hostReply(frame.id, null, 'Host tools are unavailable in this client'));
       return;
     }
+    hostTools.add(frame.id);
     out.tool({ rpcId: frame.id, method: 'item/tool/call', params });
   }
 
@@ -1550,6 +1570,68 @@ export function createCodexProtocol(config = {}, out = {}) {
     return into;
   }
 
+  function backgroundJobs(jobId, reply, isCurrent = () => true) {
+    if (p.phase !== 1 || !p.threadLoaded || goals.stopping || !isCurrent()) {
+      throw new ProtocolError('Codex 后台命令当前不可用，请刷新。');
+    }
+    if (jobId !== undefined && (typeof jobId !== 'string' || !BACKGROUND_JOB_ID.test(jobId))) {
+      throw new ProtocolError('后台命令标识无效，请刷新列表。');
+    }
+    if (jobId !== undefined && [...goals.pending.values()].some(({ purpose }) => purpose?.jobId === jobId)) {
+      throw new ProtocolError('正在停止这条后台命令。');
+    }
+    const into = step();
+    const threadId = p.remoteId;
+    goalRequest('thread/backgroundTerminals/list', { threadId, limit: BACKGROUND_JOB_LIMIT },
+      { kind: 'BackgroundJobsList', threadId, jobId, reply, isCurrent }, into);
+    return into;
+  }
+
+  function backgroundJobsResponse(error, result, purpose, into) {
+    const { kind, threadId, jobId, reply, isCurrent } = purpose;
+    if (threadId !== p.remoteId || goals.stopping || !isCurrent()) {
+      reply({ ok: false, error: 'Codex 线程已变更，请刷新后台命令。' });
+      return;
+    }
+    if (error) {
+      const supported = error.code !== -32601;
+      reply({ ok: false, supported, error: supported ? 'Codex 无法处理后台命令请求。' : '此 Codex 版本不支持管理后台命令。' });
+      return;
+    }
+    if (kind === 'BackgroundJobsStop') {
+      if (result?.terminated === true) reply({ ok: true, jobs: purpose.jobs });
+      else reply({ ok: false, error: '该后台命令已结束，或 Codex 未确认停止。请刷新列表。' });
+      return;
+    }
+    if (!Array.isArray(result?.data) || result.data.length > BACKGROUND_JOB_LIMIT) {
+      reply({ ok: false, error: 'Codex 返回的后台命令列表无效。' });
+      return;
+    }
+    const rows = new Map();
+    for (const entry of result.data) {
+      const processId = field(entry, 'processId');
+      const itemId = field(entry, 'itemId');
+      if (!processId || processId.length > 256 || CONTROL.test(processId)
+        || !itemId || itemId.length > 256 || CONTROL.test(itemId)) continue;
+      const id = createHmac('sha256', backgroundJobKey).update(JSON.stringify([threadId, processId, itemId])).digest('hex');
+      const command = field(entry, 'command').slice(0, 4000);
+      const title = Array.from(cleanDiagnostic(command).replace(/\s+/gu, ' ').trim()).slice(0, 500).join('');
+      rows.set(id, { processId, job: { id, title: title || '后台命令', canStop: true } });
+    }
+    if (jobId === undefined) {
+      reply({ ok: true, jobs: [...rows.values()].map(({ job }) => job) });
+      return;
+    }
+    const selected = rows.get(jobId);
+    if (!selected) {
+      reply({ ok: false, error: '该后台命令已结束，请刷新列表。' });
+      return;
+    }
+    rows.delete(jobId);
+    goalRequest('thread/backgroundTerminals/terminate', { threadId, processId: selected.processId },
+      { ...purpose, kind: 'BackgroundJobsStop', jobs: [...rows.values()].map(({ job }) => job) }, into);
+  }
+
   /**
    * `Protocol::codex_prompt`: `turn/start`, with the policy applied again so
    * an earlier full-access setting is revoked. Native commands use the
@@ -1577,6 +1659,8 @@ export function createCodexProtocol(config = {}, out = {}) {
       params.input = promptContent(body, withImages);
       if (goals.collaborationMode) params.collaborationMode = goals.collaborationMode;
       if (effort !== null) params.effort = effort;
+      // Multiple native turns can belong to one host turn (for example held steers).
+      openingInput = openingInput === 'unsent' ? 'pending' : 'unknown';
       into.write.push({ id: 3, method: 'turn/start', params });
     }
     p.phase = 1;
@@ -1657,7 +1741,7 @@ export function createCodexProtocol(config = {}, out = {}) {
     applyTaskSettings(into, nativeModel);
   }
 
-  /** `limits.rs` `codex_limited`: only structured usage-limit errors can change accounts. */
+  /** `limits.rs` `codex_limited`: the structured, window-based usage limit. */
   function codexLimited(params) {
     const info = isRecord(params.error) ? params.error.codexErrorInfo : undefined;
     return info === 'usageLimitExceeded' || (isRecord(info) && Object.hasOwn(info, 'usageLimitExceeded'));
@@ -1668,6 +1752,31 @@ export function createCodexProtocol(config = {}, out = {}) {
       .filter((window) => window?.usedPercent >= 100 && Number.isSafeInteger(window.resetsAt) && window.resetsAt > 0)
       .map(({ resetsAt }) => resetsAt * 1000);
     emit({ type: 'account-limit', resetsAt: resets.length ? Math.max(...resets) : null, window: null });
+  }
+
+  function workspaceCreditsMessage(error) {
+    const message = typeof error === 'string' ? error : field(error, 'message');
+    return message.trim() === 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.'
+      ? message : '';
+  }
+
+  function reportWorkspaceCredits(error, into, rejectedStart = false) {
+    const message = workspaceCreditsMessage(error);
+    if (!message) return false;
+    const workPending = pending.size > 0 || inputs.size > 0 || hostTools.size > 0
+      || steers.live.length > 0 || steerRequests.size > 0
+      || [...p.tools.values()].some((tool) => tool.status === 'running')
+      || [...p.children.values()].some((child) => ['running', 'waiting'].includes(child.status));
+    let inputAcceptance = 'unknown';
+    if (!nativeCommand && goals.state === null && !workPending) {
+      if (openingInput === 'accepted') inputAcceptance = 'accepted';
+      else if (!observedTurnActivity && (openingInput === 'unsent' || (openingInput === 'pending' && rejectedStart))) {
+        inputAcceptance = 'not-accepted';
+      }
+    }
+    emit({ type: 'account-limit', limitKind: 'workspace-credits', resetsAt: null, window: null, inputAcceptance });
+    into.failure = message;
+    return true;
   }
 
   /** `Protocol::codex`: one frame in, one step out. It throws where the reference returns `Err`. */
@@ -1696,7 +1805,11 @@ export function createCodexProtocol(config = {}, out = {}) {
     }
     if (goalResponse(frame, into)) return;
     if (goalNotification(method, params, into)) return;
+    if (method.startsWith('item/') || method === 'turn/started' || method === 'turn/completed') {
+      observedTurnActivity = true;
+    }
     if (isRecord(frame.error)) {
+      if ([1, 2, 3, 6].includes(frame.id) && reportWorkspaceCredits(frame.error, into, frame.id === 3)) return;
       throw new ProtocolError(typeof frame.error.message === 'string' ? frame.error.message : 'Codex request failed');
     }
     if (typeof frame.id === 'number' && Object.hasOwn(frame, 'result')) {
@@ -1709,6 +1822,7 @@ export function createCodexProtocol(config = {}, out = {}) {
         case 2:
           p.remoteId = field(result?.thread, 'id');
           if (!p.remoteId) throw new ProtocolError('Codex did not return a thread ID');
+          p.threadLoaded = true;
           emit({ type: 'session', id: p.remoteId });
           if (typeof result?.model === 'string') p.activeModel = result.model;
           goals.resolvedEffort = typeof result?.reasoningEffort === 'string' ? result.reasoningEffort : null;
@@ -1719,6 +1833,7 @@ export function createCodexProtocol(config = {}, out = {}) {
         case 3:
           // Compaction acknowledges with {}, and notifications can precede the answer: never erase a started turn.
           if (typeof result?.turn?.id === 'string') {
+            if (openingInput === 'pending' && result.turn.id) openingInput = 'accepted';
             p.turnId = result.turn.id;
             goals.turnRunning = true;
           }
@@ -1742,6 +1857,9 @@ export function createCodexProtocol(config = {}, out = {}) {
         if (field(params, 'threadId') === p.remoteId) reportUsage(params.tokenUsage);
         break;
       case 'turn/started':
+        if (openingInput === 'pending' && p.threadLoaded && field(params, 'threadId') === p.remoteId && field(params.turn, 'id')) {
+          openingInput = 'accepted';
+        }
         goalTurnStarted(field(params.turn, 'id'));
         break;
       case 'item/agentMessage/delta':
@@ -1805,10 +1923,14 @@ export function createCodexProtocol(config = {}, out = {}) {
       case 'error':
         if (params.willRetry !== true) {
           // "Provider is retrying" is a status row in PandaCode; the engine has none.
-          const message = field(params.error, 'message');
-          const limited = codexLimited(params);
+          const credits = reportWorkspaceCredits(params.error, into);
+          const message = typeof params.error === 'string' ? params.error : field(params.error, 'message');
+          const limited = !credits && codexLimited(params);
           if (limited) reportAccountLimit();
-          if (goals.state !== null) goalFailure(message, into);
+          if (goals.state !== null) {
+            into.failure = null;
+            goalFailure(message, into);
+          } else if (credits) return;
           else if (limited) into.failure = message;
           else throw new ProtocolError(message);
           return;
@@ -1963,6 +2085,7 @@ export function createCodexProtocol(config = {}, out = {}) {
   // `Protocol::new`: a resumed thread is known from the start, so its frames are never read as foreign.
   const p = {
     remoteId: field(config, 'resumeSessionId'),
+    threadLoaded: false,
     turnId: '',
     phase: 0,
     activeModel: model,
@@ -1975,6 +2098,7 @@ export function createCodexProtocol(config = {}, out = {}) {
     receive,
     controlGoal,
     controlSettings,
+    backgroundJobs,
     /** `Protocol::initial` for codex: the handshake, with the experimental API the turn needs. */
     initial: () => ({
       id: 1,
@@ -2143,6 +2267,7 @@ export function startCodexAppServerTurn(options = {}) {
     state, events, stdout: () => stdout, cancel: stop, steer: steerInput, waitsForExitOnCancel: true,
     controlGoal: (action, options) => requestLive((reply) => protocol.controlGoal(action, reply, options)),
     controlSettings: (action, enabled) => requestLive((reply) => protocol.controlSettings(action, enabled, reply)),
+    backgroundJobs: (jobId, isCurrent) => requestLive((reply) => protocol.backgroundJobs(jobId, reply, isCurrent)),
   };
 
   const sink = (event) => {

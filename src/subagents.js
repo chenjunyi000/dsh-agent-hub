@@ -37,10 +37,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getAgent } from './catalog.js';
 import { normalizeConfiguredEffort } from './adapters.js';
+import { APPROVAL_MODES, permissionSupported } from './approvals.js';
 import { DEFAULT_PROVIDERS, resolveProviderId } from './providers.js';
 import { namedTeamOf, ownModelOf, staffNamedTeam } from './store.js';
 import { DEFAULT_AGENT, DEFAULT_MODEL, MAX_PROMPT_CHARS, WORKER_MAX_ATTEMPTS as MAX_ASSIGNMENT_ATTEMPTS } from './constants.js';
-import { filesOf, scopesOverlap, validateChildScope } from './file-scopes.js';
+import { coordinationOwner } from './coordination.js';
+import { filesOf, scopesOverlap, validateChildScope, workerCheckoutKey } from './file-scopes.js';
 
 const SECTION = 'subagents';
 
@@ -66,6 +68,16 @@ function fail(message) {
   const error = new Error(message);
   error.code = 'AGENT_HUB_INVALID';
   return error;
+}
+
+/** Resolve the stored assignment against the owner's current permission ceiling. */
+export function subagentApproval(worker, parent) {
+  const mode = APPROVAL_MODES.includes(worker.approval) ? worker.approval : 'ask';
+  if (worker.readOnly || parent?.readOnly || parent?.approval === 'plan') return 'plan';
+  if (mode === 'plan' || parent?.approval === 'full' || (!parent && worker.parentId === 'architect')) return mode;
+  const ceiling = APPROVAL_MODES.includes(parent?.approval) ? parent.approval : 'ask';
+  if (mode === 'full') return ceiling;
+  return mode === ceiling ? mode : 'ask';
 }
 
 function isObject(value) {
@@ -167,6 +179,7 @@ function normalizeRow(raw) {
     dependsOn: normalizeDeps(raw.dependsOn, id),
     ...(Array.isArray(raw.files) ? { files: raw.files.filter((file) => typeof file === 'string') } : {}),
     ...(raw.readOnly === true ? { readOnly: true } : {}),
+    ...(APPROVAL_MODES.includes(raw.approval) ? { approval: raw.approval } : {}),
     ...(typeof raw.key === 'string' && typeof raw.request === 'string' ? { key: raw.key, request: raw.request } : {}),
     ...(raw.automatic ? { automatic: true, reported: raw.reported === true } : {}),
     ...(raw.stopped === true ? { stopped: true } : {}),
@@ -196,6 +209,7 @@ function viewOf(row) {
     dependsOn: [...row.dependsOn],
     ...(row.files ? { files: [...row.files] } : {}),
     ...(row.readOnly ? { readOnly: true } : {}),
+    ...(row.approval ? { approval: row.approval } : {}),
     ...(row.key ? { key: row.key } : {}),
     ...(row.automatic ? { automatic: true, reported: row.reported } : {}),
     ...(row.stopped ? { stopped: true } : {}),
@@ -260,7 +274,14 @@ function cyclePath(cycle) {
  * throws on an unknown section behaves exactly like a store without one).
  * `now` must return ms; `runTurn` is stored and never called here.
  */
-export function createSubagents({ store, now = () => Date.now(), runTurn, routeAssignment } = {}) {
+export function createSubagents({
+  store,
+  now = () => Date.now(),
+  runTurn,
+  routeAssignment,
+  supportsApproval = (agent) => permissionSupported(getAgent(agent)?.adapter),
+  hasRunningTurn = (worker) => worker.status === 'running',
+} = {}) {
   /** Last list read or written; the source of truth when the store has no slot. */
   let memory = [];
   const turnRunner = typeof runTurn === 'function' ? runTurn : null;
@@ -449,9 +470,11 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
   /**
    * spawn(parentId, spec) → the new sub-worker.
    *
-   * `spec`: { name, agent?, model?, effort?, providerId?, dependsOn?, id? }.
-   * `agent` defaults to the saved default agent, `dependsOn` to none and `id` to
-   * a generated `sub-…`. Validation: name ≤ 80, a known runnable harness, deps
+   * `spec`: { name, agent?, model?, effort?, providerId?, dependsOn?, id?,
+   * approval?, readOnly? }. `agent` defaults to the saved default agent,
+   * `dependsOn` to none, `id` to a generated `sub-…` and `approval` to `full` on
+   * a harness that honours it (the parent ceiling and `plan` still win).
+   * Validation: name ≤ 80, a known runnable harness, deps
    * that exist among this parent's sub-workers and keep the graph acyclic, at
    * most 8 sub-workers per parent and 200 rows overall. A sub-worker cannot make
    * sub-workers (one level deep). The row is persisted before it is returned and
@@ -507,14 +530,32 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
     const dependsOn = depsOf(spec.dependsOn, list, parent, id);
     const owner = store?.getWorker?.(parent);
     if (spec.readOnly !== undefined && typeof spec.readOnly !== 'boolean') throw fail('read_only must be a boolean');
-    const readOnly = spec.readOnly ?? (owner?.readOnly === true || owner?.approval === 'plan');
+    if (spec.approval !== undefined && !APPROVAL_MODES.includes(spec.approval)) throw fail('unknown approval mode');
+    const readOnly = Boolean(spec.approval === 'plan' || replaced?.readOnly || replaced?.approval === 'plan'
+      || (spec.readOnly ?? (owner?.readOnly === true || owner?.approval === 'plan')));
+    const provider = pick ? pick.provider : harness.id;
+    // Every row carries a permission mode, keyless `spawn` included: the parent's
+    // own ceiling when it caps anything, otherwise `full` on a harness that
+    // honours it. Read-only and read-only/plan parents become `plan` in
+    // `subagentApproval` below, and a ceiling that is not `full` still clamps.
+    let defaultApproval = 'ask';
+    if (APPROVAL_MODES.includes(owner?.approval) && owner.approval !== 'full') defaultApproval = owner.approval;
+    else if (supportsApproval(provider, 'full')) defaultApproval = 'full';
+    // A replaced row keeps its recorded mode; a legacy row without one falls back
+    // to the parent default instead of a hard-coded `ask`.
+    const requestedApproval = spec.approval ?? replaced?.approval ?? defaultApproval;
     const files = spec.files === undefined ? owner?.files : filesOf(spec.files);
     validateChildScope(owner, files ?? [], readOnly);
+    const clamped = subagentApproval({ parentId: parent, readOnly, approval: requestedApproval }, owner);
+    // The manager would reject every turn of a harness that cannot take an
+    // `auto`/`review` flag (Pi, Oh My Pi under an `auto` ceiling), so store the
+    // mode it does accept. `plan` stays: a plan refusal is deliberate.
+    const approval = clamped === 'plan' || supportsApproval(provider, clamped) ? clamped : 'ask';
     const created = {
       id,
       parentId: parent,
       name,
-      provider: pick ? pick.provider : harness.id,
+      provider,
       providerId: pick ? pick.providerId : providerId,
       model: pick ? pick.model : model,
       effort: normalizeConfiguredEffort(pick ? pick.provider : harness.id, pick ? pick.effort : spec.effort),
@@ -524,6 +565,7 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
       dependsOn,
       ...(files ? { files: [...files] } : {}),
       ...(readOnly ? { readOnly: true } : {}),
+      approval,
       checkpoint: null,
       createdAt: stamp(),
       updatedAt: 0,
@@ -559,6 +601,7 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
       const request = createHash('sha256').update(JSON.stringify([
         spec.name, task, files, spec.agent, spec.model, spec.effort, spec.providerId, spec.readOnly ?? false, dependsOn,
         ...(replaces ? [replaces, replaceReason] : []),
+        ...(spec.approval !== undefined ? [spec.approval] : []),
       ])).digest('hex');
       const existing = list.find((row) => row.parentId === parent && row.key === spec.key);
       if (existing) {
@@ -679,7 +722,9 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
     }
     row.task = text;
     const reason = dependencyReason(list, row);
-    if (!reason && fileConflict(row, list)) throw fail('Another running sub-worker holds this file scope.');
+    const blocker = reason ? null : fileBlocker(row, list);
+    if (blocker) throw fail(blocker.status === 'parked'
+      ? 'A parked worker holds this file scope.' : 'Another running sub-worker holds this file scope.');
     row.status = reason ? 'blocked' : 'running';
     row.reason = reason;
     row.updatedAt = stamp();
@@ -805,8 +850,8 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
   /**
    * nextReady(parentId) → the deterministic next sub-worker to run, or null.
    *
-   * The oldest `idle` row whose dependencies are all `done`. Creation order is
-   * the persisted array order, so the same state always picks the same row.
+   * The oldest `idle` row with settled dependencies and available write scope.
+   * Creation order is the persisted array order.
    */
   function nextReady(parentId, { requireTask = false, automatic = null } = {}) {
     const list = readAll();
@@ -814,8 +859,7 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
     const byId = new Map(list.map((row) => [row.id, row]));
     for (const row of rows) {
       if (row.status !== 'idle' || (requireTask && !row.task) || (automatic !== null && Boolean(row.automatic) !== automatic)) continue;
-      const ready = row.dependsOn.every((id) => byId.get(id)?.status === 'done');
-      if (ready && !fileConflict(row, list)) return viewOf(row);
+      if (!queueReason(row, list, byId)) return viewOf(row);
     }
     return null;
   }
@@ -828,42 +872,88 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
     if (rows.length) writeAll(list);
   }
 
-  function fileConflict(row, list) {
-    if (row.readOnly) return false;
-    const cwd = store?.getWorker?.(row.parentId)?.cwd;
-    const heldByChild = list.some((other) => other.id !== row.id && other.status === 'running' && !other.readOnly
+  function fileBlocker(row, list, workers, byId) {
+    if (row.readOnly) return null;
+    const parent = store?.getWorker?.(row.parentId);
+    const cwd = parent?.cwd;
+    const checkout = workerCheckoutKey(cwd);
+    const sameCheckout = (directory) => workerCheckoutKey(directory) === checkout;
+    const heldByChild = list.find((other) => other.id !== row.id && other.status === 'running' && !other.readOnly
       && (other.files || row.files)
-      && (other.parentId === row.parentId || (cwd && store?.getWorker?.(other.parentId)?.cwd === cwd))
+      && (other.parentId === row.parentId || (cwd && sameCheckout(store?.getWorker?.(other.parentId)?.cwd)))
       && scopesOverlap(row.files ?? [], other.files ?? []));
-    if (heldByChild || !cwd) return heldByChild;
-    return (store?.listWorkers?.(200) ?? []).some((other) => other.id !== row.parentId && other.taskId !== row.id
-      && other.status === 'running' && other.cwd === cwd && other.files && !other.readOnly && other.approval !== 'plan'
+    if (heldByChild || !cwd) return heldByChild ?? null;
+    const records = workers ?? store?.listWorkers?.(200) ?? [];
+    const running = records.find((other) => other.id !== row.parentId && other.taskId !== row.id
+      && hasRunningTurn(other) && sameCheckout(other.cwd) && other.files && !other.readOnly && other.approval !== 'plan'
       && scopesOverlap(row.files ?? [], other.files));
+    if (running) return running;
+
+    const team = coordinationOwner({ worker: { ...parent, cwd: checkout } }).scope;
+    return records.find((other) => {
+      if (other.id === row.parentId || other.taskId === row.id || other.status !== 'parked'
+        || other.readOnly || other.approval === 'plan' || !scopesOverlap(row.files ?? [], other.files ?? [])) return false;
+      if (!sameCheckout(other.cwd)
+        || coordinationOwner({ worker: { ...other, cwd: checkout } }).scope !== team) return false;
+      // Existing overlapping parked parents may each be waiting on a writer.
+      // Let a dependency-ready writer proceed. Use age only when both can run.
+      if (parent.status !== 'parked' || !row.automatic || !row.task || row.status !== 'idle'
+        || !scopesOverlap(parent.files ?? [], other.files ?? [])) return true;
+      const waiting = list.filter((child) => child.parentId === other.id && child.automatic
+        && child.task && !child.readOnly && (child.status === 'idle' || child.status === 'blocked'));
+      if (!waiting.length) return true;
+      const index = byId ?? new Map(list.map((child) => [child.id, child]));
+      const otherReady = waiting.some((child) => child.status === 'idle'
+        && child.dependsOn.every((id) => index.get(id)?.status === 'done'));
+      const first = (parent.createdAt ?? 0) - (other.createdAt ?? 0) || row.parentId.localeCompare(other.id);
+      return otherReady && first >= 0;
+    }) ?? null;
+  }
+
+  function queueReason(row, list, byId, workers) {
+    const dependencyId = row.dependsOn.find((id) => byId.get(id)?.status !== 'done');
+    if (dependencyId) {
+      const name = byId.get(dependencyId)?.name;
+      return name ? { kind: 'dependency', name } : { kind: 'dependency' };
+    }
+    const blocker = fileBlocker(row, list, workers, byId);
+    if (!blocker) return null;
+    return blocker.name ? { kind: 'files', name: blocker.name } : { kind: 'files' };
   }
 
   /**
-   * digest(parentId) → { total, running, ready, blocked, done, failed }.
-   *
-   * `ready` is an `idle` row whose dependencies are all done (what nextReady
-   * returns first); `blocked` is a `blocked` row or a legacy `idle` row still
-   * waiting on a dependency. The five counts therefore always add up to `total`.
+   * The existing digest counts assignment readiness. A queue snapshot also
+   * reports the automatic scheduler's current capacity for each waiting row.
    */
-  function digest(parentId) {
+  function rosterState(parentId, queue) {
     const list = readAll();
     const rows = childOf(list, textOf(parentId, 'parentId', MAX_ID, { required: true }));
     const byId = new Map(list.map((row) => [row.id, row]));
     const counts = { total: rows.length, running: 0, ready: 0, blocked: 0, done: 0, failed: 0 };
+    const subagents = [];
     for (const row of rows) {
+      let reason = null;
       if (row.status === 'running') counts.running += 1;
       else if (row.status === 'done' || row.replacedBy) counts.done += 1;
       else if (row.status === 'failed') counts.failed += 1;
+      else if (row.status === 'blocked') counts.blocked += 1;
       else {
-        const ready = row.dependsOn.every((id) => byId.get(id)?.status === 'done');
-        if (row.status === 'blocked' || !ready || fileConflict(row, list)) counts.blocked += 1;
+        reason = queueReason(row, list, byId, queue?.workers);
+        if (reason) counts.blocked += 1;
         else counts.ready += 1;
       }
+      if (!queue) continue;
+      const view = viewOf(row);
+      if (row.status === 'idle' && (!row.automatic || (row.task && queue.parentActive))) {
+        if (row.automatic && queue.atCapacity && reason?.kind !== 'dependency') {
+          view.queueReason = { kind: 'capacity' };
+        } else if (reason) {
+          view.queueReason = reason;
+        }
+      }
+      subagents.push(view);
     }
-    return counts;
+    return { digest: counts, subagents };
   }
 
   /**
@@ -894,7 +984,8 @@ export function createSubagents({ store, now = () => Date.now(), runTurn, routeA
     complete,
     cancel,
     nextReady,
-    digest,
+    digest: (parentId) => rosterState(parentId).digest,
+    queueSnapshot: rosterState,
     turnInput,
     /** The injected runner, kept for the wiring wave; this module never calls it. */
     runTurn: turnRunner,

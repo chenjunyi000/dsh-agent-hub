@@ -1163,6 +1163,90 @@ test('Kimi opens or resumes its session, is put in the mode its engine means, an
   assert.equal(windows.written[1].params.cwd, '\\\\?\\C:\\project');
 });
 
+const KIMI_RESUME_CAPABILITIES = {
+  ...KIMI_CAPABILITIES, agentCapabilities: { ...KIMI_CAPABILITIES.agentCapabilities, sessionCapabilities: { resume: {} } },
+};
+const KIMI_ALREADY_IN_PLAN = { code: -32603, message: 'Internal error', data: { details: 'Already in plan mode' } };
+
+test('Kimi resumes the same Plan session when the mode request confirms it is already in Plan', async () => {
+  const image = { type: 'image', mimeType: 'image/png', data: 'FIXTURE_IMAGE' };
+  const agent = fakeAgent(cooperative({
+    capabilities: KIMI_RESUME_CAPABILITIES,
+    // Kimi 2.7.3 reports default on resume and omits the session ID.
+    session: { modes: { ...KIMI_MODES, currentModeId: 'default' } },
+    script: (frame, me) => {
+      if (frame.method === 'session/set_mode') {
+        me.say({ jsonrpc: '2.0', id: frame.id, error: KIMI_ALREADY_IN_PLAN });
+        return true;
+      }
+      if (frame.method !== 'session/set_model') return false;
+      me.say({ jsonrpc: '2.0', id: frame.id, result: { configOptions: [{ id: 'thinking', options: [{ value: 'on' }] }] } });
+      return true;
+    },
+  }));
+  const { end } = await collect(kimiTurn(agent, {
+    sandbox: 'read-only', resumeSessionId: 'saved-plan', model: 'custom', effort: 'on', images: [image],
+  }));
+  assert.deepEqual(agent.written.slice(1), [
+    { jsonrpc: '2.0', id: 2, method: 'session/resume', params: { cwd: 'D:/w', mcpServers: [], sessionId: 'saved-plan' } },
+    { jsonrpc: '2.0', id: 3, method: 'session/set_mode', params: { sessionId: 'saved-plan', modeId: 'plan' } },
+    { jsonrpc: '2.0', id: 4, method: 'session/set_model', params: { sessionId: 'saved-plan', modelId: 'custom' } },
+    { jsonrpc: '2.0', id: 5, method: 'session/set_config_option', params: { sessionId: 'saved-plan', configId: 'thinking', value: 'on' } },
+    { jsonrpc: '2.0', id: 6, method: 'session/prompt', params: { sessionId: 'saved-plan', prompt: [image, { type: 'text', text: 'Explain this project' }] } },
+  ]);
+  assert.deepEqual(pick(end.result, RESULT), { ok: true, error: null, cancelled: false, timedOut: false, sessionId: 'saved-plan' });
+});
+
+test('Kimi still requests a different mode on resume before prompting', async () => {
+  const agent = fakeAgent(cooperative({
+    capabilities: KIMI_RESUME_CAPABILITIES,
+    session: { modes: { ...KIMI_MODES, currentModeId: 'plan' } },
+  }));
+  const { end } = await collect(kimiTurn(agent, { sandbox: 'workspace-write', resumeSessionId: 'saved-plan' }));
+  assert.equal(end.result.ok, true);
+  assert.deepEqual(agent.written.slice(2).map((frame) => frame.method), ['session/set_mode', 'session/prompt']);
+  assert.deepEqual(agent.written[2].params, { sessionId: 'saved-plan', modeId: 'yolo' });
+});
+
+test('Kimi refuses to prompt without confirmation of the requested mode', async (t) => {
+  const resumedPlan = { sandbox: 'read-only', resumeSessionId: 'saved' };
+  const missingDetails = { code: -32603, message: 'Internal error', data: { message: 'Already in plan mode' } };
+  const session = { modes: { ...KIMI_MODES, currentModeId: 'default' } };
+  const cases = [
+    { name: 'missing details', error: missingDetails },
+    { name: 'unrelated request ID', error: missingDetails, unrelated: true },
+    { name: 'unrelated failure', error: { ...KIMI_ALREADY_IN_PLAN, data: { details: 'Cannot enter plan mode' } } },
+    { name: 'different error code', error: { ...KIMI_ALREADY_IN_PLAN, code: -32602 } },
+    { name: 'different requested mode', options: { sandbox: 'workspace-write' } },
+    { name: 'different returned session ID', result: { ...session, sessionId: 'different' } },
+    { name: 'new session', options: { resumeSessionId: null }, result: { ...session, sessionId: 'new' }, method: 'session/new' },
+    { name: 'loaded session', capabilities: KIMI_CAPABILITIES, method: 'session/load' },
+    { name: 'missing mode catalog', result: { modes: { currentModeId: 'plan' } }, unavailable: true },
+  ];
+  for (const entry of cases) {
+    await t.test(entry.name, async () => {
+      const agent = fakeAgent(cooperative({
+        capabilities: entry.capabilities ?? KIMI_RESUME_CAPABILITIES,
+        session: entry.result ?? session,
+        script: (frame, me) => {
+          if (frame.method !== 'session/set_mode') return false;
+          if (entry.unrelated) me.say({ jsonrpc: '2.0', id: 99, error: KIMI_ALREADY_IN_PLAN });
+          me.say({ jsonrpc: '2.0', id: frame.id, error: entry.error ?? KIMI_ALREADY_IN_PLAN });
+          return true;
+        },
+      }));
+      const { end } = await collect(kimiTurn(agent, { ...resumedPlan, ...entry.options }));
+      const methods = ['initialize', entry.method ?? 'session/resume'];
+      if (!entry.unavailable) methods.push('session/set_mode');
+      assert.deepEqual(agent.written.map((frame) => frame.method), methods);
+      assert.equal(end.result.ok, false);
+      assert.equal(end.result.error, entry.unavailable
+        ? 'This Kimi version does not advertise the required plan permission mode'
+        : 'Internal error');
+    });
+  }
+});
+
 test('a Kimi version without the wanted permission mode is refused before any prompt', async () => {
   // providers.rs `unsupported_kimi_mode_or_failed_selection_never_sends_prompt` (providers.rs:4694)
   for (const [sandbox, wanted] of [['workspace-write', 'yolo'], ['read-only', 'plan'], ['danger-full-access', 'auto']]) {

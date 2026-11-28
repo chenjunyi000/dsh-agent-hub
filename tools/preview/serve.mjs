@@ -10,9 +10,12 @@
  *   http://127.0.0.1:4173/                        conversation with the composer
  *   …/?scene=settings&tab=providers               one settings tab
  *   …/?scene=team | board | card | architect      the other surfaces
+ *   …/?scene=project-search                        isolated project search
  *   …/&theme=light                                 the host's light palette
  *
- * Safety: the backend runs on a COPY of the hub state in a private temp
+ * Project search uses the plugin route with one synthetic session and a
+ * temporary fixture. It does not start the general preview backend.
+ * The general preview backend runs on a COPY of the hub state in a private temp
  * directory, with every worker / run / subagent record removed, and secrets.json
  * is never copied. Nothing here writes the real state or reaches a real CLI
  * session. Do not click anything that starts a worker or an architect in the
@@ -28,6 +31,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { searchProjectContent } from '../../src/project-content-search.js';
+import { createRouteHandler, ROUTE_PREFIX, serveHttp } from '../../src/routes.js';
 import { hostThemeCss } from './theme.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -39,6 +44,7 @@ const PROBE_NAMES = [
   'SettingsPage', 'FrameworkTab', 'ProvidersTab', 'TeamsTab', 'RoutingTab', 'AccountPanel', 'ArchitectPanel',
   'TeamModal', 'ProjectBoard', 'TaskBoard', 'WorkersPanel', 'ComposerControls', 'ComposerModelSeat',
   'TeamAction', 'ModelPicker', 'TeamMessagesSection', 'ApprovalsSection', 'WorktreeSection', 'useOverview', 'seatStore', 'hostServices',
+  'ProjectContentSearchAction',
 ];
 const FACTORY_RETURN = 'return { name: PLUGIN_ID, inject, apply };';
 
@@ -65,6 +71,28 @@ function clientSource() {
   const names = PROBE_NAMES.filter((name) => new RegExp(`(?:function ${name}\\(|const ${name} =)`).test(source));
   const probe = `window.__probe = { ${names.join(', ')} }; `;
   return source.replace(FACTORY_RETURN, probe + FACTORY_RETURN);
+}
+
+function startProjectSearch() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-project-search-preview-'));
+  const fixtures = {
+    'release-checklist.md': '# Checklist\n\n- [ ] Verify the build\n',
+    'notes.txt': 'Project notes\nThe release is ready for review.\n',
+  };
+  process.once('exit', () => {
+    for (const name of Object.keys(fixtures)) {
+      try { fs.unlinkSync(path.join(root, name)); } catch { /* best effort */ }
+    }
+    try { fs.rmdirSync(root); } catch { /* best effort */ }
+  });
+  for (const [name, text] of Object.entries(fixtures)) fs.writeFileSync(path.join(root, name), text);
+  const handler = createRouteHandler({
+    // The route factory requires these services, but project search uses only its root and scanner.
+    store: {}, detector: {}, runner: {},
+    contentSearchRoot: (id) => id === 'sess-preview-project-search' ? root : null,
+    searchProjectContent,
+  });
+  return (req, res) => serveHttp(req, res, handler);
 }
 
 /**
@@ -155,7 +183,6 @@ async function startBackend(log) {
   if (!handler) throw new Error('the plugin did not register its HTTP routes');
   if (engineRoutes.length > 0) log(`engine: ${engineRoutes.length} provider routes registered on the stand-in llm service`);
   return {
-    prefix: plugin.name === 'dsh-agent-hub' ? '/plugin/dsh-agent-hub' : `/plugin/${plugin.name}`,
     handle: (req, res) => handler(req, res),
     dispose: () => { for (const dispose of disposers) { try { dispose(); } catch { /* best effort */ } } },
   };
@@ -173,8 +200,17 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://127.0.0.1');
     const pathname = decodeURIComponent(url.pathname);
+    if (pathname.startsWith(ROUTE_PREFIX)) {
+      const route = pathname.slice(ROUTE_PREFIX.length).replace(/^\/+|\/+$/g, '');
+      if (route === 'project-content-search') return await projectSearch(req, res);
+      // The existing scenes load their state on demand. Search never needs it.
+      const backend = await (backendPromise ??= startBackend(log).catch(error => {
+        log(`backend unavailable (${error?.message ?? error}); the UI will show its empty states`);
+        return null;
+      }));
+      if (backend) return await backend.handle(req, res);
+    }
     if (req.method !== 'GET') {
-      if (backend && pathname.startsWith(backend.prefix)) return backend.handle(req, res);
       return send(res, 405, 'read-only in the preview');
     }
     if (pathname === '/' || pathname === '/index.html') return send(res, 200, read(path.join(here, 'index.html')), MIME['.html']);
@@ -185,7 +221,6 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/vendor/react-dom-client.js') return send(res, 200, vendorFile(path.join('react-dom', 'cjs', 'react-dom-client.production.js')), MIME['.js']);
     if (pathname === '/vendor/scheduler.js') return send(res, 200, vendorFile(path.join('scheduler', 'cjs', 'scheduler.production.js')), MIME['.js']);
     if (pathname === '/client/client.js') return send(res, 200, clientSource(), MIME['.js']);
-    if (backend && pathname.startsWith(backend.prefix)) return backend.handle(req, res);
     return send(res, 404, `not found: ${pathname}`);
   } catch (error) {
     send(res, 500, `preview error: ${error?.stack ?? error}`);
@@ -195,29 +230,25 @@ const server = http.createServer(async (req, res) => {
 const log = (message) => console.log(`[preview] ${message}`);
 const themeCss = hostThemeCss();
 log(themeCss ? `theme: ${themeCss.length} characters of the host stylesheet` : 'theme: no DSH theme bundle found; the plugin falls back to its literal colours');
-let backend = null;
-try {
-  backend = await startBackend(log);
-  log(`routes: ${backend.prefix}/* answered by the plugin's own backend`);
-} catch (error) {
-  log(`backend unavailable (${error?.message ?? error}); the UI will show its empty states`);
-}
+const projectSearch = startProjectSearch();
+let backendPromise;
 
 server.listen(port, '127.0.0.1', () => {
   const base = `http://127.0.0.1:${server.address().port}/`;
   log(`open ${base}`);
-  for (const scene of ['settings&tab=framework', 'settings&tab=providers', 'settings&tab=teams', 'settings&tab=routing', 'team', 'architect', 'board', 'card']) {
+  for (const scene of ['settings&tab=framework', 'settings&tab=providers', 'settings&tab=teams', 'settings&tab=routing', 'team', 'architect', 'board', 'card', 'project-search']) {
     log(`     ${base}?scene=${scene}`);
   }
 });
 
 let closing = false;
-function shutdown() {
+async function shutdown() {
   if (closing) return;
   closing = true;
-  try { backend?.dispose(); } catch { /* best effort */ }
-  server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1500).unref();
+  const backend = await backendPromise;
+  backend?.dispose();
+  server.close(() => process.exit(0));
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

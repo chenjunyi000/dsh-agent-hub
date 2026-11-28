@@ -6,6 +6,8 @@
  * in client/client.js and only consumes these routes.
  */
 import fs from 'node:fs';
+import { createHmac, randomBytes } from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PLUGIN_ID, ROUTE_PREFIX, WORKER_MAX_ATTEMPTS } from './constants.js';
@@ -19,9 +21,12 @@ import { createAccounts } from './accounts.js';
 import { createWorkers } from './workers.js';
 import { createPooledRunner } from './pooled-runner.js';
 import { createTasks } from './tasks.js';
+import { validateChildScope, workerCheckoutKey } from './file-scopes.js';
 import { createBoardGithub } from './board-github.js';
 import { createBoardChanges } from './board-changes.js';
 import { createBoardTerminal } from './board-terminal.js';
+import { createNativeConsole } from './native-console.js';
+import { resolveNativeConsoleLaunch } from './native-console-launch.js';
 import { createBoardRunPreview } from './board-run-preview.js';
 import { serveBoardTerminalAssets } from './board-terminal-assets.js';
 import { createWorktrees } from './worktrees.js';
@@ -41,12 +46,16 @@ import { createConnections } from './connections.js';
 import { createConnectionPool } from './connection-pool.js';
 import { createArchitectDrafts } from './architect-drafts.js';
 import { createArchitect } from './architect.js';
-import { createSubagents } from './subagents.js';
+import { createSubagents, subagentApproval } from './subagents.js';
 import { createSubagentScheduler } from './subagent-scheduler.js';
 import { createMoodboards } from './moodboards.js';
 import { createVisualProgress } from './visual-progress.js';
 import { searchProjectContent } from './project-content-search.js';
-import { scanSkillInventory } from './skill-inventory.js';
+import { compareSkillInventory, scanSkillInventory, skillDeploymentContext, skillRuleTargets } from './skill-inventory.js';
+import { createSkillDeployment } from './skill-deployment.js';
+import { createSkillLibrary } from './skill-library.js';
+import { createSkillRules } from './skill-rules.js';
+import { skillSafetyFindings } from './skill-safety.js';
 import { createDesignReview } from './design-review.js';
 import { listLocalServices } from './local-services.js';
 import { readResourceUsage } from './resource-usage.js';
@@ -55,7 +64,7 @@ import { moodboardToolNames } from './moodboard-tools.js';
 import { createChangeReview } from './change-review.js';
 import { createTurnChanges } from './turn-changes.js';
 import { createEngine } from './engine.js';
-import { createHarnessDrivers } from './harness-drivers.js';
+import { configuredClaudeFamily, createHarnessDrivers } from './harness-drivers.js';
 import { sandboxOfApproval, withDrivers } from './runner-drivers.js';
 import { registerTools, routedChoice } from './tools.js';
 import { createPrompt } from './prompt.js';
@@ -133,6 +142,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     environmentFor: (entry) => harnessEnvironment(entry.id), argumentsFor,
   }), {
     drivers: harnessDrivers.drivers, pooled,
+    trustedPiRpc: ['pi', 'omp'].filter((id) => !overrides.harnessDrivers && typeof overrides.drivers?.[id] !== 'function'),
   });
   const accounts = overrides.accounts ?? createAccounts({ store, environmentFor: harnessEnvironment, argumentsFor });
   const prices = createUsagePrices({ file: path.join(path.dirname(stateFile), 'usage-prices.json') });
@@ -162,6 +172,126 @@ export function apply(ctx, _config = {}, overrides = {}) {
       if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return null;
       throw error;
     }
+  }
+  const skillDeployment = createSkillDeployment({ directory: path.join(stateDir, 'skill-deployment') });
+  const skillLibrary = createSkillLibrary({ directory: path.join(stateDir, 'skill-library') });
+  const skillRules = createSkillRules({ directory: path.join(stateDir, 'skill-rules') });
+  async function skillFileScope(id, signal) {
+    const session = await readLocalSession(id, signal);
+    if (!session?.cwd || !path.isAbsolute(session.cwd)) return null;
+    const epoch = connections.contextEpoch(id);
+    const configurations = new Map();
+    const configFor = harness => ({
+      env: harnessEnvironment(harness),
+      connection: connections.find(id, harness),
+    });
+    function configuration(harness) {
+      if (!configurations.has(harness)) configurations.set(harness, configFor(harness));
+      return configurations.get(harness);
+    }
+    return {
+      cwd: session.cwd,
+      options: {
+        environmentFor: harness => configuration(harness).env,
+        connectionFor: harness => configuration(harness).connection,
+        signal,
+      },
+      async current() {
+        const latest = await readLocalSession(id, signal);
+        if (latest?.cwd !== session.cwd || connections.contextEpoch(id) !== epoch) return false;
+        return [...configurations].every(([harness, previous]) =>
+          JSON.stringify(configFor(harness)) === JSON.stringify(previous));
+      },
+    };
+  }
+  async function deploySkill(id, name, selection, signal) {
+    const scope = await skillFileScope(id, signal);
+    if (!scope) return null;
+    const { target, token, acknowledge, action } = selection;
+    let { source } = selection;
+    let plan = await skillDeploymentContext(scope.cwd, name, source, scope.options);
+    if (!plan) return null;
+    let saved = await skillLibrary.get(name);
+    const stale = () => Object.assign(new Error('技能来源或部署位置已变化，请重新预览。'), { code: 'AGENT_HUB_CONFLICT' });
+    async function assertCurrent() {
+      if (!await scope.current()) throw stale();
+      if (saved?.id && source === saved.id && (await skillLibrary.get(name))?.snapshot.digest !== saved.snapshot.digest) throw stale();
+    }
+    let deactivated = null;
+    let gitExclude;
+    if (action === 'remove-library') {
+      await assertCurrent();
+      signal?.throwIfAborted();
+      if (skillDeployment.hasManagedSkill(name)) {
+        throw Object.assign(new Error('请先停用所有工作区和连接中的同名托管部署。'), { code: 'AGENT_HUB_CONFLICT' });
+      }
+      skillLibrary.remove({ name, token });
+      saved = null;
+    } else if (action === 'save-library') {
+      if (!plan.snapshot || !plan.sources.some(row => row.id === source)) throw stale();
+      await assertCurrent();
+      signal?.throwIfAborted();
+      saved = await skillLibrary.save({ name, source, snapshot: plan.snapshot, token });
+      source = saved.id;
+    } else if (target) {
+      const destination = plan.targets.find(row => row.id === target);
+      const snapshot = saved && source === saved.id ? saved.snapshot : plan.snapshot;
+      if (!destination || (!snapshot && action !== 'deactivate')) throw stale();
+      if (action !== 'deactivate' && !acknowledge && skillSafetyFindings(snapshot.files).length) {
+        throw Object.assign(new Error('请确认已核对技能中的发现项。'), { code: 'AGENT_HUB_INVALID' });
+      }
+      await assertCurrent();
+      const result = await skillDeployment.apply({ target: destination, snapshot, token, action, signal, assertCurrent });
+      gitExclude = result.gitExclude;
+      if (action === 'deactivate') {
+        deactivated = { removed: result.removed, kept: result.kept, keptCount: result.keptCount };
+        plan = await skillDeploymentContext(scope.cwd, name, source, scope.options);
+        if (!plan) throw stale();
+      }
+    }
+    const { sources, targets, truncated } = plan;
+    const snapshot = saved && source === saved.id ? saved.snapshot : plan.snapshot;
+    const libraryImport = plan.snapshot && source !== saved?.id
+      ? await skillLibrary.preview({ name, source, snapshot: plan.snapshot }) : null;
+    const library = saved ? { name: saved.name, id: saved.id, fileCount: saved.fileCount, savedAt: saved.savedAt } : null;
+    const removal = library ? skillLibrary.previewRemoval({ name }) : null;
+    const libraryRemoval = removal ? { ...removal, blocked: skillDeployment.hasManagedSkill(name) } : null;
+    if (library) sources.push({ id: library.id, harness: 'library', scope: 'user', location: '本机技能库' });
+    const findings = snapshot ? skillSafetyFindings(snapshot.files) : [];
+    const state = await skillDeployment.inspect({ targets, snapshot, signal });
+    await assertCurrent();
+    return {
+      name, sources, source: sources.some(row => row.id === source) ? source : null,
+      fileCount: snapshot?.files.length ?? null, findings, truncated, targets: state.targets, library, libraryImport, libraryRemoval,
+      ...(deactivated ? { deactivated } : {}),
+      ...(gitExclude ? { gitExclude } : {}),
+    };
+  }
+  async function manageSkillRule(id, { name, markdown, target, token, action, acknowledge }, signal) {
+    const scope = await skillFileScope(id, signal);
+    if (!scope) return null;
+    const targets = await skillRuleTargets(scope.cwd, scope.options);
+    if (!targets) return null;
+    const findings = markdown ? skillSafetyFindings([{ relative: 'RULE.md', bytes: Buffer.from(markdown) }]) : [];
+    async function assertCurrent() {
+      signal?.throwIfAborted();
+      if (!await scope.current()) {
+        throw Object.assign(new Error('会话工作区或连接已变更，请重新预览规则。'), { code: 'AGENT_HUB_CONFLICT' });
+      }
+    }
+    let gitExclude;
+    if (action) {
+      const destination = targets.find(row => row.id === target);
+      if (!destination) {
+        throw Object.assign(new Error('规则部署位置已变化，请重新预览。'), { code: 'AGENT_HUB_CONFLICT' });
+      }
+      if (action !== 'deactivate' && !acknowledge && findings.length) {
+        throw Object.assign(new Error('请确认已核对规则中的发现项。'), { code: 'AGENT_HUB_INVALID' });
+      }
+      ({ gitExclude } = await skillRules.apply({ name, markdown, target: destination, token, action, signal, assertCurrent }));
+    }
+    const view = await skillRules.inspect({ name, markdown, targets, signal, assertCurrent });
+    return { ...view, ...(name ? { name } : {}), findings, ...(gitExclude ? { gitExclude } : {}) };
   }
   const turnChanges = overrides.turnChanges ?? createTurnChanges({ directory: stateDir });
   const changeReview = createChangeReview({ turnChanges });
@@ -292,6 +422,40 @@ export function apply(ctx, _config = {}, overrides = {}) {
     store, detector, secrets, environmentFor: harnessEnvironment, argumentsFor,
     executableFor: (harness) => harnessSettings.executableOverride(harness) ?? detector.get(harness)?.path ?? null,
   });
+  const codexPreferenceKey = randomBytes(32);
+  function codexPreferenceTarget(connectionId) {
+    const row = connectionId ? connections.list().connections.find(item => item.id === connectionId && item.provider === 'codex') : null;
+    if (connectionId && !row) return null;
+    const launch = connections.launch(row);
+    const connection = {
+      executable: launch?.executable ?? executableOverride('codex') ?? detector.get('codex')?.path,
+      args: launch?.args ?? [],
+      env: mergeChildEnv(process.platform, harnessEnvironment('codex'), launch?.env),
+    };
+    const cwd = os.homedir();
+    const revision = createHmac('sha256', codexPreferenceKey)
+      .update(JSON.stringify([cwd, connectionId, row?.revision, connection])).digest('hex');
+    return { cwd, connection, revision };
+  }
+  async function codexGlobalPreferences({ connectionId, id, value, revision, signal }) {
+    const target = codexPreferenceTarget(connectionId);
+    if (!target) return null;
+    function assertCurrent() {
+      signal?.throwIfAborted();
+      if (codexPreferenceTarget(connectionId)?.revision !== target.revision) {
+        throw Object.assign(new Error('Codex 程序或连接已变化，请刷新偏好后重试。'), { code: 'AGENT_HUB_CONFLICT' });
+      }
+    }
+    if (id) {
+      if (revision !== target.revision) {
+        throw Object.assign(new Error('Codex 程序或连接已变化，请刷新偏好后重试。'), { code: 'AGENT_HUB_CONFLICT' });
+      }
+      return models.writeCodexGlobalPreference(id, value, { ...target, signal, assertCurrent });
+    }
+    const result = await models.readCodexGlobalPreferences({ ...target, signal });
+    assertCurrent();
+    return { ...result, revision: target.revision };
+  }
   const accountQuota = createAccountQuotaPanel({ accounts, connections, connectionPool, quota: overrides.codexQuota ?? createCodexQuota({
     command: account => account.launch?.executable || executableOverride('codex') || detector.get('codex')?.path,
     env: account => mergeChildEnv(process.platform, harnessEnvironment('codex'), account.launch?.env),
@@ -339,13 +503,21 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const roster = { current: null };
   const rosterTurns = new Set();
 
+  function supportsSubagentApproval(agent, mode) {
+    if (typeof workers.supportsSubagentApproval === 'function') {
+      return workers.supportsSubagentApproval(agent, mode) === true;
+    }
+    return mode === 'ask' || permissionSupported(getAgent(agent)?.adapter);
+  }
+
   /** The CLI worker record that already ran a sub-worker turn, if any. */
-  function subagentWorker(worker, parent) {
+  function subagentWorker(worker, parent, approval) {
     let rows = [];
     try { rows = store.listWorkers(60); } catch { rows = []; }
-    return rows.find((row) => row?.taskId === worker.id && row.agent === worker.provider && row.model === worker.model
-      && (!parent || (row.cwd === parent.cwd
-      && (parent.approval !== 'plan' || row.approval === 'plan')))) ?? null;
+    const checkout = workerCheckoutKey(parent?.cwd);
+    return rows.find((row) => row?.taskId === worker.id && row.sessionId && row.agent === worker.provider
+      && row.model === worker.model && row.approval === approval
+      && (!parent || workerCheckoutKey(row.cwd) === checkout)) ?? null;
   }
 
   function staffingContext() { return { state: store.get(), detection: detectionOf(detector), secrets }; }
@@ -360,15 +532,15 @@ export function apply(ctx, _config = {}, overrides = {}) {
     return route.pick ? routedChoice(route) : requested ? { model: undefined } : null;
   }
 
-  function sameModelWorkerTarget(agent, model, approval) {
+  function sameModelWorkerTarget(agent, model, approval, supportsApproval = (harness) =>
+    approval === 'ask' || permissionSupported(harness.adapter)) {
     const pool = routingPool(staffingContext());
     const failed = pool.find((entry) => entry.provider === agent && entry.model === model) ?? { provider: agent, model, name: model };
     return sameModelAlternatives(store.getModelHealth(), failed, pool, { resolveCard }).find((entry) => {
       const harness = getAgent(entry.provider);
       if (!harness || !supportsResume(harness)) return false;
       const executable = harness.aliasOf ?? harness.id;
-      return Boolean(executableOverride(executable) || detector.get(executable)?.installed)
-        && (approval === 'ask' || permissionSupported(harness.adapter));
+      return Boolean(executableOverride(executable) || detector.get(executable)?.installed) && supportsApproval(harness);
     });
   }
 
@@ -386,8 +558,9 @@ export function apply(ctx, _config = {}, overrides = {}) {
     return { agent: next.provider, model: next.model, providerId: pick?.providerId ?? null, effort: pick?.effort ?? worker.effort };
   }
 
-  function subagentFailover(worker, result, parent) {
-    const next = sameModelWorkerTarget(result.agent, result.model, worker.readOnly || parent?.approval === 'plan' ? 'plan' : 'ask');
+  function subagentFailover(worker, result, approval) {
+    const next = sameModelWorkerTarget(result.agent, result.model, approval,
+      (harness) => supportsSubagentApproval(harness.id, approval));
     return next ? roster.current.restaff(worker.id, next, result.error ?? 'the run failed') : null;
   }
 
@@ -436,11 +609,19 @@ export function apply(ctx, _config = {}, overrides = {}) {
     const prompt = subagentPrompt(worker, args);
     let settled;
     try {
-      const parent = store.getWorker?.(args.parentId);
-      let previous = subagentWorker(worker, parent);
+      let firstAttempt = true;
       for (;;) {
-        settled = previous && previous.sessionId
-          ? await workers.followup({ id: previous.id, prompt, wait: true })
+        const parent = store.getWorker?.(args.parentId);
+        const approval = subagentApproval(worker, parent);
+        const readOnly = approval === 'plan';
+        validateChildScope(parent, worker.files ?? [], readOnly);
+        if (!supportsSubagentApproval(worker.provider, approval)) {
+          const name = getAgent(worker.provider)?.name ?? worker.provider;
+          throw new Error(`${name} does not support approval mode "${approval}" for sub-workers`);
+        }
+        const previous = firstAttempt ? subagentWorker(worker, parent, approval) : null;
+        settled = previous
+          ? await workers.followup({ id: previous.id, prompt, requireSubagentApproval: true, wait: true })
           : await workers.start({
             agent: worker.provider,
             prompt,
@@ -452,8 +633,10 @@ export function apply(ctx, _config = {}, overrides = {}) {
             leadSessionId: parent?.leadSessionId,
             architectScope: parent?.architectScope,
             files: worker.files,
-            readOnly: worker.readOnly,
-            ...(parent ? { cwd: parent.cwd, approval: parent.approval === 'plan' ? 'plan' : 'ask' } : {}),
+            readOnly,
+            approval,
+            requireSubagentApproval: true,
+            ...(parent ? { cwd: parent.cwd } : {}),
             ...(!overrides.workers ? { mcp: { configPath: workerConfigFile } } : {}),
             wait: true,
           });
@@ -463,10 +646,10 @@ export function apply(ctx, _config = {}, overrides = {}) {
           : recordSuccess(store.getModelHealth(), settled.agent, settled.model);
         if (health.ok && health.json) store.saveModelHealth(health.registry);
         if (!failed) break;
-        const next = subagentFailover(worker, settled, parent);
+        const next = subagentFailover(worker, settled, approval);
         if (!next) break;
         worker = next;
-        previous = null;
+        firstAttempt = false;
       }
     } catch (error) {
       settle(false, String(error?.message ?? error));
@@ -495,7 +678,9 @@ export function apply(ctx, _config = {}, overrides = {}) {
 
   const subagents = overrides.subagents ?? createSubagents({
     store,
+    hasRunningTurn: workers.hasRunningTurn,
     routeAssignment: chooseSubagentModel,
+    supportsApproval: supportsSubagentApproval,
     runTurn: (worker, args = {}) => dispatchSubagentTurn(worker, {
       task: args.task,
       dependsOn: args.dependsOn,
@@ -532,17 +717,19 @@ export function apply(ctx, _config = {}, overrides = {}) {
     const routeKey = JSON.stringify([route?.provider ?? null, route?.model ?? null, connections.contextEpoch(id)]);
     return tokenSaver.context(id, { routeKey, messageId: message.id, rtkAvailable: rtk.cached().available });
   };
-  const taskLimits = createTaskLimits({ ctx, store, connections, isActive: (id) => engine.isActive?.(id),
+  const taskLimits = createTaskLimits({ ctx, store, connections, connectionPool,
+    isActive: (id) => engine.isActive?.(id) || nativeConsole.isActive(id),
     isSelectingModel: (id) => engine.isSelectingConnection?.(id),
     onError: (error) => warn(ctx, `task limit recovery: ${error?.message ?? error}`) });
   const codexMetadata = createCodexMetadata({ ctx, store, models,
     target: id => engine.codexMetadataTarget?.(id),
-    busy: (id, resuming) => engine.isActive?.(id) || engine.isSelectingConnection?.(id)
+    busy: (id, resuming) => engine.isActive?.(id) || engine.isSelectingConnection?.(id) || (!resuming && nativeConsole.isActive(id))
       || (!resuming && ctx.get?.('agents')?.get?.(id)?.status === 'running'),
     onError: error => warn(ctx, `Codex 会话元数据同步: ${error?.message ?? error}`),
   });
   const engine = overrides.engine ?? createEngine({
     taskLimits, turnChanges, tokenSaverContext, beforeCodexResume: codexMetadata.beforeResume,
+    nativeConsoleActive: id => nativeConsole.isActive(id),
     onWarn: message => warn(ctx, message),
     store,
     detector,
@@ -554,7 +741,13 @@ export function apply(ctx, _config = {}, overrides = {}) {
     harnesses: harnessDrivers.harnesses,
     drivers: harnessDrivers.drivers,
     environmentFor: harnessEnvironment,
+    executableOverride,
+    claudeFamilyLaunch: harness => configuredClaudeFamily(harness, { store, secrets }),
   });
+  const nativeConsole = createNativeConsole({ engine, terminal: boardTerminal,
+    beforeResume: codexMetadata.beforeResume,
+    prepareHarness: (source, launch, signal, assertCurrent) => engine.prepareNativeHarness?.(source, launch, signal, assertCurrent),
+    resolveLaunch: options => resolveNativeConsoleLaunch({ ...options, telemetryOff: telemetryOff() }) });
   const usageActivity = createUsageActivity({
     ctx, store, connections, prices, engine, environmentFor: harnessEnvironment,
     tokenSaverSince: sessionId => tokenSaver.measurementSince(sessionId, { rtkAvailable: rtk.cached().available }),
@@ -613,7 +806,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   });
   workerMcpHolder.current = workerBridge;
   prompt.register(ctx);
-  const btw = createBtw({ store, ctx });
+  const btw = createBtw({ store, ctx, connections, engine, onWarn: message => warn(ctx, message) });
   const rewind = createPromptRewind({ ctx, connections, store });
   const threadFind = createThreadFind({ ctx });
   const sessionExport = createSessionExport({ ctx });
@@ -623,6 +816,18 @@ export function apply(ctx, _config = {}, overrides = {}) {
       commandCtx.effect(() => commandCtx.commands.register(btw.command), 'agent-hub: /btw');
       commandCtx.effect(() => commandCtx.commands.register(sessionExport.command), 'agent-hub: /export-md');
       commandCtx.effect(() => commandCtx.commands.register(recipeCommand(stateDir, ctx, engine)), 'agent-hub: /recipes');
+      commandCtx.effect(() => commandCtx.commands.register({
+        name: 'jobs', description: '查看当前 Codex 会话的后台任务', recordInput: false,
+        async handler({ agent, rawInput, signal }) {
+          if (rawInput?.trim()) return { kind: 'error', text: '请直接发送 /jobs，然后在列表里选择要停止的任务。' };
+          if (!agent?.id || !await readLocalSession(agent.id, signal)) return { kind: 'error', text: '找不到此会话。' };
+          const selection = ctx.get('sessionProjections')?.stateOf?.(agent.session, 'modelSelection');
+          const choice = selection?.pending ?? agent.session?.requestHeader?.()?.config
+            ?? (agent.options?.provider ? agent.options : null) ?? ctx.get('agentDefaultModel')?.currentSelection?.();
+          if (choice?.provider !== 'agent-hub:codex') return { kind: 'error', text: '请先将此会话切换到 Codex。' };
+          return { kind: 'success', text: '已打开 Codex 后台任务。' };
+        },
+      }), 'agent-hub: /jobs');
     }
   });
 
@@ -634,10 +839,14 @@ export function apply(ctx, _config = {}, overrides = {}) {
   detector.snapshot()
     .then(() => (overrides.warm === false ? undefined : engine.warm()))
     .catch((error) => warn(ctx, `initial probe failed: ${error?.message ?? error}`));
+  skillRules.recoverGitExcludes()
+    .catch((error) => warn(ctx, `rule Git exclude recovery failed: ${error?.message ?? error}`));
 
   ctx.inject(['webServer'], (webCtx) => {
     const handler = createRouteHandler({
       store, accountQuota, moodboards, boardSession, boardAttachments, visualProgress, progressSession: readLocalSession,
+      codexJobsSession: readLocalSession,
+      codexGlobalPreferences,
       resourceUsage: () => readResourceUsage({
         stateFile: store.file || stateFile, stateDir, agents: ctx.get('agents'), workers, boardTerminal,
       }),
@@ -653,12 +862,21 @@ export function apply(ctx, _config = {}, overrides = {}) {
       async skillInventory(id, signal) {
         const session = await readLocalSession(id, signal);
         if (!session?.cwd || !path.isAbsolute(session.cwd)) return null;
-        return scanSkillInventory(session.cwd, {
+        const inventory = await scanSkillInventory(session.cwd, {
           environmentFor: harnessEnvironment,
           connectionFor: harness => connections.find(id, harness),
           signal,
         });
+        return { ...inventory, library: await skillLibrary.list() };
       },
+      async skillComparison(id, name, signal) {
+        const scope = await skillFileScope(id, signal);
+        if (!scope) return null;
+        const result = await compareSkillInventory(scope.cwd, name, scope.options);
+        return await scope.current() ? result : null;
+      },
+      deploySkill,
+      manageSkillRule,
       async commandInventory(id, onlyHarness, signal) {
         const session = await readLocalSession(id, signal);
         if (!session?.cwd || !path.isAbsolute(session.cwd)) return null;
@@ -682,7 +900,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       worktrees,
       workspaceRoots, boardGithub, githubPullWrites,
       boardChanges: overrides.boardChanges ?? createBoardChanges(),
-      boardTerminal, boardRunPreview,
+      boardTerminal, boardRunPreview, nativeConsole,
       approvals,
       models,
       coordination,
@@ -717,7 +935,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
         const pressure = projections?.snapshot?.(session, ['contextPressure'])?.values?.contextPressure;
         return { usedTokens: pressure?.projectedTokens ?? pressure?.pressureTokens, contextWindow: context.contextWindow };
       },
-      isConnectionActive: (id) => engine.isActive?.(id) || pooled.isActive(id) || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
+      isConnectionActive: (id) => engine.isActive?.(id) || nativeConsole.isActive(id) || pooled.isActive(id)
+        || ['running', 'parked'].includes(store.getWorker?.(id)?.status),
     });
     const wrapped = async (request) => {
       const answer = await handler(request);

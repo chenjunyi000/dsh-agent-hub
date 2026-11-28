@@ -1,7 +1,9 @@
 import { teamOf } from './team.js';
-import { scopesOverlap } from './file-scopes.js';
+import { scopesOverlap, workerCheckoutKey } from './file-scopes.js';
 
 const settled = (row) => row.status === 'done' || row.status === 'failed';
+const activeParent = (records, id) => records.some((worker) => worker.id === id
+  && (worker.status === 'running' || worker.status === 'parked'));
 
 /** Schedules child assignments and wakes a parked parent with one bounded report. */
 export function createSubagentScheduler({ store, roster, workers, onError }) {
@@ -12,8 +14,9 @@ export function createSubagentScheduler({ store, roster, workers, onError }) {
   let disposed = false;
   const pending = (parent) => roster.roster(parent).filter((row) => row.automatic && !row.reported);
   const parallelLimit = () => teamOf(store.get())?.maxParallel || Infinity;
+  const hasRunningTurn = (worker) => workers.hasRunningTurn?.(worker) ?? worker.status === 'running';
   const runningCount = (records) => jobs.size + resuming.size
-    + records.filter((row) => row.status === 'running' && !jobs.has(row.taskId) && !resuming.has(row.id)).length;
+    + records.filter((row) => hasRunningTurn(row) && !jobs.has(row.taskId) && !resuming.has(row.id)).length;
 
   function notify() {
     if (scheduled || disposed) return;
@@ -23,6 +26,7 @@ export function createSubagentScheduler({ store, roster, workers, onError }) {
       if (disposed) return;
       try { pump(); } catch (error) { onError(error); }
       for (const wake of waiters) wake();
+      workers.notifyQueuedStarts?.();
     });
   }
 
@@ -32,7 +36,7 @@ export function createSubagentScheduler({ store, roster, workers, onError }) {
     let occupied = runningCount(all);
     const parents = new Set(roster.roster().filter((row) => row.automatic && !settled(row)).map(({ parentId }) => parentId));
     for (const parent of parents) {
-      if (!all.some((worker) => worker.id === parent && ['running', 'parked'].includes(worker.status))) continue;
+      if (!activeParent(all, parent)) continue;
       failDependents(parent);
       while (occupied < limit) {
         const row = roster.nextReady(parent, { automatic: true, requireTask: true });
@@ -86,8 +90,10 @@ export function createSubagentScheduler({ store, roster, workers, onError }) {
         const worker = records.find(({ id }) => id === parent);
         if (!worker || worker.status !== 'parked') { done(null); return; }
         if (runningCount(records) >= parallelLimit()) return;
+        const checkout = workerCheckoutKey(worker.cwd);
         const conflicts = !worker.readOnly && worker.approval !== 'plan' && records.some((other) => other.id !== parent
-          && other.status === 'running' && !other.readOnly && other.approval !== 'plan' && other.cwd === worker.cwd
+          && (hasRunningTurn(other) || resuming.has(other.id)) && !other.readOnly
+          && other.approval !== 'plan' && workerCheckoutKey(other.cwd) === checkout
           && scopesOverlap(worker.files ?? [], other.files ?? []));
         if (conflicts) return;
         const subWorkers = rows.map((row) => {
@@ -145,6 +151,10 @@ export function createSubagentScheduler({ store, roster, workers, onError }) {
   }
 
   return { notify, review, stop, restore, cancelChild,
+    queueState(parent) {
+      const records = store.listWorkers(200);
+      return { parentActive: activeParent(records, parent), atCapacity: runningCount(records) >= parallelLimit(), workers: records };
+    },
     starting: (id) => { if (resuming.delete(id)) notify(); },
     existingBrief(parent) {
       const rows = roster.roster(parent).filter((row) => !row.abandoned).map(({ id, name, status }) => ({ id, name, status }));

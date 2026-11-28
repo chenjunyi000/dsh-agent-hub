@@ -1747,6 +1747,7 @@ test('sub-agent next starts the oldest ready row through runTurn', async () => {
       dependsOn: [],
       task: 'Do the first job',
       reason: null,
+      approval: 'ask',
       checkpoint: null,
       updatedAt: 5000,
     },

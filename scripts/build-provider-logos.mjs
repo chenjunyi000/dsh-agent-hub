@@ -27,8 +27,12 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '..');
 
-/** Pandacode 0.3.100, `src/assets/providers` (see docs/brand-assets.md upstream). */
-const DEFAULT_ASSETS = 'D:/aaa作业文件/yu/pandacode-src/pandacode-0.3.100/src/assets/providers';
+/**
+ * Pandacode 0.3.100, `src/assets/providers` (see docs/brand-assets.md upstream).
+ * Defaults to a sibling `pandacode-src/pandacode-0.3.100` checkout; override with
+ * `PANDACODE_ASSETS` or `--assets`.
+ */
+const DEFAULT_ASSETS = process.env.PANDACODE_ASSETS ?? path.resolve(REPO, '..', 'pandacode-src', 'pandacode-0.3.100', 'src', 'assets', 'providers');
 
 export const OPEN_MARKER = '/* >>> provider logos (generated) */';
 export const CLOSE_MARKER = '/* <<< provider logos */';

@@ -5,16 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { createStore } from '../src/store.js';
 import { registerTools } from '../src/tools.js';
+import { createSubagents } from '../src/subagents.js';
 import { createHarnessDrivers } from '../src/harness-drivers.js';
 import { withDrivers } from '../src/runner-drivers.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeFixture({ useDrivers = false, executableOverride } = {}) {
+function makeFixture({ useDrivers = false, executableOverride, drivers, get, health, runSubagentTurn } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-tools-'));
   const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
   const tools = [];
-  const ctx = { tools: { register(tool) { tools.push(tool); } } };
+  const ctx = { get, tools: { register(tool) { tools.push(tool); } } };
   const calls = [];
   let active = 0;
   let peak = 0;
@@ -64,9 +65,11 @@ function makeFixture({ useDrivers = false, executableOverride } = {}) {
     set(name, value) { secretValues.set(name, value); },
     remove(name) { return secretValues.delete(name); },
   };
-  const routedRunner = useDrivers ? withDrivers(runner, createHarnessDrivers({ store, secrets })) : runner;
-  registerTools(ctx, { store, detector, runner: routedRunner, executableOverride, secrets, now: () => 5000 });
-  return { store, tools, calls, runner, secrets, get peak() { return peak; } };
+  const routedRunner = drivers ? withDrivers(runner, { drivers })
+    : useDrivers ? withDrivers(runner, createHarnessDrivers({ store, secrets })) : runner;
+  const subagents = runSubagentTurn && createSubagents({ store, now: () => 5000, runTurn: runSubagentTurn });
+  registerTools(ctx, { store, detector, runner: routedRunner, executableOverride, secrets, health, subagents, now: () => 5000 });
+  return { store, tools, calls, runner, detector, secrets, get peak() { return peak; } };
 }
 
 function tool(fixture, name) {
@@ -134,9 +137,206 @@ test('agent_hub_run resolves the default agent/model, cwd and installed path', a
   assert.equal(fixture.calls[0].model, 'default');
   assert.equal(fixture.calls[0].cwd, 'C:\\work');
   assert.equal(fixture.calls[0].timeoutMs, 600_000);
+  assert.equal(fixture.calls[0].approval, 'full');
   const runs = fixture.store.listRuns(5);
   assert.equal(runs[0].status, 'done');
   assert.equal(runs[0].promptPreview, 'do work');
+});
+
+test('single dispatch forwards explicit permissions and honors the live parent sandbox', async () => {
+  const session = { id: 'parent', header: { cwd: 'C:\\work' } };
+  const fixture = makeFixture({ get: (name) => name === 'sandboxPolicy' ? {
+    resolve: (options) => {
+      assert.equal(options.session, session);
+      return { mode: 'read-only' };
+    },
+  } : undefined });
+  const run = tool(fixture, 'agent_hub_run');
+  assert.deepEqual(run.parameters.properties.approval.enum, ['ask', 'auto', 'review', 'plan', 'full']);
+  for (const [args, context] of [
+    [{ approval: 'review' }, exec()],
+    [{ readOnly: true, approval: 'full' }, exec()],
+    [{ approval: 'full' }, { ...exec(), reviewAgent: { session } }],
+    [{}, { ...exec(), agent: { session } }],
+  ]) {
+    assert.equal(JSON.parse(await run.execute({ agent: 'claude', prompt: 'inspect', ...args }, context)).ok, true);
+  }
+  const invalid = JSON.parse(await run.execute({ prompt: 'inspect', approval: 'unknown' }, exec()));
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /approval must be one of/);
+  assert.deepEqual(fixture.calls.map(({ approval }) => approval), ['review', 'plan', 'plan', 'plan']);
+
+  const parentBatch = JSON.parse(await tool(fixture, 'agent_hub_run_parallel').execute({ tasks: [
+    { prompt: 'first', approval: 'full', files: ['src'] },
+    { prompt: 'second', files: ['src'] },
+  ] }, { ...exec(), reviewAgent: { session } }));
+  assert.equal(parentBatch.ok, true);
+  assert.deepEqual(parentBatch.results.map(({ readOnly }) => readOnly), [true, true]);
+  assert.deepEqual(fixture.calls.slice(-2).map(({ approval }) => approval), ['plan', 'plan']);
+});
+
+test('read-only host sessions can inspect subagents but cannot change or run their roster', async () => {
+  const session = { id: 'parent', header: { cwd: 'C:\\work' } };
+  let mode = 'workspace-write';
+  const launches = [];
+  const fixture = makeFixture({
+    get: (name) => name === 'sandboxPolicy' ? {
+      resolve: (options) => {
+        assert.equal(options.session, session);
+        return { mode };
+      },
+    } : undefined,
+    runSubagentTurn: async (worker) => { launches.push(worker); },
+  });
+  const native = { ...exec(), agent: { session } };
+  const mcp = { ...exec(), reviewAgent: { session } };
+  const subagents = tool(fixture, 'agent_hub_subagents');
+  const call = async (context, args) => JSON.parse(await subagents.execute(args, context));
+  const dispatch = {
+    action: 'dispatch',
+    assignments: [{ key: 'queued', name: 'Queued', prompt: 'Inspect', agent: 'claude', files: [] }],
+  };
+  assert.equal((await call(native, dispatch)).ok, true);
+  const initial = await call(native, { action: 'roster' });
+  const [queued] = initial.subagents;
+  assert.equal(queued.approval, 'full');
+  assert.equal(queued.status, 'idle');
+
+  mode = 'read-only';
+  for (const context of [native, mcp]) {
+    assert.deepEqual(await call(context, { action: 'roster' }), initial);
+    const digest = await call(context, { action: 'digest' });
+    assert.equal(digest.ok, true);
+    assert.equal(digest.digest.ready, 1);
+    for (const args of [
+      { ...dispatch, assignments: [{ ...dispatch.assignments[0], key: 'new' }] },
+      { action: 'spawn', name: 'Another worker' },
+      { action: 'next' },
+      { action: 'assign', id: queued.id, task: 'New task' },
+      { action: 'complete', id: queued.id },
+      { action: 'checkpoint', id: queued.id, summary: 'Reached checkpoint', next_steps: 'Continue' },
+      { action: 'cancel', id: queued.id },
+    ]) {
+      const result = await call(context, args);
+      assert.equal(result.ok, false, args.action);
+      assert.match(result.error, /read-only/, args.action);
+    }
+    assert.deepEqual(await call(context, { action: 'roster' }), initial);
+  }
+  assert.deepEqual(launches, []);
+
+  mode = 'workspace-write';
+  assert.equal((await call(native, { action: 'next' })).ok, true);
+  assert.deepEqual(launches.map(({ id, approval }) => [id, approval]), [[queued.id, 'full']]);
+});
+
+test('agent_hub_subagents forwards an explicit approval mode on spawn and dispatch', async () => {
+  const fixture = makeFixture({ runSubagentTurn: async () => null });
+  const subagents = tool(fixture, 'agent_hub_subagents');
+  const call = async (args) => JSON.parse(await subagents.execute(args, exec()));
+  const modes = ['ask', 'auto', 'review', 'plan', 'full'];
+  assert.deepEqual(subagents.parameters.properties.approval.enum, modes);
+  assert.deepEqual(subagents.parameters.properties.assignments.items.properties.approval.enum, modes);
+  assert.equal(subagents.parameters.additionalProperties, false);
+  assert.equal(subagents.parameters.properties.assignments.items.additionalProperties, false);
+
+  const spawned = await call({ action: 'spawn', name: 'Reviewer', approval: 'review' });
+  assert.equal(spawned.ok, true);
+  assert.equal(spawned.subagent.approval, 'review', 'spawn forwards the mode instead of the default');
+  assert.equal((await call({ action: 'spawn', name: 'Plain' })).subagent.approval, 'full',
+    'a keyless spawn under the architect defaults to full');
+  assert.equal((await call({ action: 'spawn', name: 'Reader', read_only: true })).subagent.approval, 'plan');
+
+  const dispatched = await call({ action: 'dispatch', assignments: [
+    { key: 'review', name: 'Reviewer', prompt: 'Inspect', files: [], approval: 'review' },
+    { key: 'plain', name: 'Plain', prompt: 'Write', files: [] },
+    { key: 'reader', name: 'Reader', prompt: 'Inspect', files: [], read_only: true, approval: 'full' },
+  ] });
+  assert.equal(dispatched.ok, true, dispatched.error);
+  assert.deepEqual(dispatched.workers.map(({ approval }) => approval), ['review', 'full', 'plan']);
+  assert.equal((await call({ action: 'roster' })).subagents.length, 6);
+
+  const invalid = await call({ action: 'spawn', name: 'Bad mode', approval: 'yolo' });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /unknown approval mode/);
+});
+
+test('parallel dispatch applies permissions before checking overlaps and keeps them on retries', async () => {
+  const fixture = makeFixture();
+  const parallel = tool(fixture, 'agent_hub_run_parallel');
+  const run = async (tasks) => JSON.parse(await parallel.execute({ tasks }, exec()));
+  const batch = await run([
+    { key: 'writer', prompt: 'write', files: ['src'] },
+    { key: 'reader', prompt: 'please throw', readOnly: true, approval: 'full', files: ['src/a'] },
+    { key: 'plan', prompt: 'inspect', approval: 'plan', files: ['src/b'] },
+    { key: 'ask', prompt: 'please throw', approval: 'ask', files: ['test'] },
+  ]);
+  assert.deepEqual(batch.results.map(({ ok, readOnly }) => [ok, readOnly]), [
+    [true, false], [false, true], [true, true], [false, false],
+  ]);
+  assert.deepEqual(fixture.calls.map(({ approval }) => approval), ['full', 'plan', 'plan', 'ask']);
+
+  const reused = await run([{ key: 'reader', prompt: 'again', approval: 'full' }]);
+  assert.equal(reused.results[0].reused, true);
+  assert.equal(reused.results[0].readOnly, true);
+  const overlapping = await run([
+    { prompt: 'first writer', files: ['src'] },
+    { prompt: 'second writer', approval: 'auto', files: ['src/a'] },
+  ]);
+  assert.equal(overlapping.ok, false);
+  assert.match(overlapping.error, /write scopes .* overlap/);
+  assert.equal(fixture.calls.length, 4);
+
+  const retried = await run([
+    { key: 'reader-next', replaces: 'reader', prompt: 'retry reader', approval: 'full', files: ['src'] },
+    { key: 'ask-next', replaces: 'ask', prompt: 'retry writer', files: ['src'] },
+  ]);
+  assert.equal(retried.ok, true);
+  assert.deepEqual(fixture.calls.slice(4).map(({ approval }) => approval), ['plan', 'ask']);
+});
+
+test('same-model parallel failover preserves approval and the driver sandbox', async () => {
+  const launches = [];
+  const start = (options) => {
+    launches.push(options);
+    const ok = options.harness === 'commandcode';
+    return {
+      events: (async function* () {
+        if (ok) yield { type: 'text', text: 'answer' };
+        return { result: { ok, error: ok ? null : 'harness failed' } };
+      })(),
+    };
+  };
+  const fixture = makeFixture({
+    drivers: { claude: start, commandcode: start },
+    health: { recordFailure() {}, recordSuccess() {} },
+  });
+  const model = 'claude-sonnet-5-5';
+  const installed = ['claude', 'commandcode'];
+  fixture.detector.get = (id) => installed.includes(id) ? { installed: true, path: id } : undefined;
+  fixture.store.setSection('modelCatalog', {
+    updatedAt: 1,
+    providers: {},
+    agents: Object.fromEntries(installed.map((id) => [
+      id, { ok: true, models: [{ id: model, name: 'Sonnet' }] },
+    ])),
+  });
+  const parallel = tool(fixture, 'agent_hub_run_parallel');
+  for (const [permissions, approval, sandbox] of [
+    [{}, 'full', 'danger-full-access'],
+    [{ readOnly: true }, 'plan', 'read-only'],
+    [{ approval: 'ask' }, 'ask', 'workspace-write'],
+  ]) {
+    const result = JSON.parse(await parallel.execute({
+      tasks: [{ prompt: 'work', agent: 'claude', model, ...permissions }],
+    }, exec()));
+    assert.equal(result.ok, true);
+    assert.match(result.results[0].failover, /retried on commandcode/);
+    assert.deepEqual(launches.splice(0).map((input) => [input.harness, input.approval, input.sandbox]), [
+      ['claude', approval, sandbox],
+      ['commandcode', approval, sandbox],
+    ]);
+  }
 });
 
 /** A discovered catalog with names: what `resolve_card` rates (as `test/router.test.mjs` has). */
@@ -415,5 +615,6 @@ test('agent_hub_plan uses the configured CLI architect', async () => {
   assert.equal(fixture.calls[0].entry.id, 'codex');
   assert.match(fixture.calls[0].prompt, /ship a feature/);
   assert.match(fixture.calls[0].prompt, /JSON task list/);
+  assert.equal(fixture.calls[0].approval, undefined);
 });
 

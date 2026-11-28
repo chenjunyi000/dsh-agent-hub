@@ -22,6 +22,7 @@ import {
 
 const THREAD = 'main';
 const TURN = 'turn-main';
+const WORKSPACE_CREDITS = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.';
 
 /** codex_stream_tests.rs `item`: an `agentMessage` item of the main turn. */
 const message = (method, id, phase, text) => ({
@@ -610,6 +611,64 @@ test('saved Codex settings go to the thread and collaboration uses the active mo
   assert.deepEqual(answers, [{ ok: true }]);
 });
 
+test('Codex background jobs only stop a re-listed process on the driver’s own thread', () => {
+  const protocol = createCodexProtocol({ prompt: 'hello', resumeSessionId: 'thread' });
+  const answers = [];
+  const reply = answer => answers.push(answer);
+  assert.throws(() => protocol.backgroundJobs(undefined, reply), /当前不可用/);
+  protocol.receive({ id: 2, result: { thread: { id: 'thread' } } });
+  const data = [
+    { itemId: 'item-a', processId: 'native-a', command: 'harmless command', osPid: 1000, cwd: '/private' },
+    { itemId: 'item-b', processId: 'native-b', command: 'export API_KEY=fixture-private', osPid: 1001 },
+  ];
+  const list = protocol.backgroundJobs(undefined, reply).write[0];
+  assert.equal(list.method, 'thread/backgroundTerminals/list');
+  assert.deepEqual(list.params, { threadId: 'thread', limit: 100 });
+  assert.equal(protocol.receive({ id: list.id, result: { data } }).done, false);
+  const [first, second] = answers.at(-1).jobs;
+  assert.deepEqual(first, { id: first.id, title: 'harmless command', canStop: true });
+  assert.match(first.id, /^[a-f0-9]{64}$/);
+  assert.equal(second.title, '[Credential detail omitted]');
+  assert.throws(() => protocol.backgroundJobs('native-a', reply), /标识无效/);
+
+  const replaced = protocol.backgroundJobs(first.id, reply).write[0];
+  assert.deepEqual(protocol.receive({
+    id: replaced.id, result: { data: [{ ...data[0], itemId: 'reused-process-id' }] },
+  }).write, []);
+  assert.match(answers.at(-1).error, /已结束/);
+
+  const anotherDriver = createCodexProtocol({ prompt: 'next turn' });
+  anotherDriver.receive({ id: 2, result: { thread: { id: 'thread' } } });
+  const stale = anotherDriver.backgroundJobs(first.id, reply).write[0];
+  assert.deepEqual(anotherDriver.receive({ id: stale.id, result: { data } }).write, []);
+  assert.match(answers.at(-1).error, /已结束/);
+
+  let current = true;
+  const revoked = protocol.backgroundJobs(first.id, reply, () => current).write[0];
+  current = false;
+  assert.deepEqual(protocol.receive({ id: revoked.id, result: { data } }).write, []);
+  assert.match(answers.at(-1).error, /线程已变更/);
+
+  const validated = protocol.backgroundJobs(first.id, reply).write[0];
+  assert.throws(() => protocol.backgroundJobs(first.id, reply), /正在停止/);
+  const stop = protocol.receive({ id: validated.id, result: { data } }).write[0];
+  assert.equal(stop.method, 'thread/backgroundTerminals/terminate');
+  assert.deepEqual(stop.params, { threadId: 'thread', processId: 'native-a' });
+  assert.equal(protocol.receive({ id: stop.id, result: { terminated: true } }).done, false);
+  assert.deepEqual(answers.at(-1), { ok: true, jobs: [second] });
+});
+
+test('an unsupported Codex background job API replies without failing the turn', () => {
+  const protocol = createCodexProtocol({ prompt: 'hello' });
+  protocol.receive({ id: 2, result: { thread: { id: 'thread' } } });
+  let answer;
+  const [list] = protocol.backgroundJobs(undefined, value => { answer = value; }).write;
+  const outcome = protocol.receive({ id: list.id, error: { code: -32601, message: 'Unknown method' } });
+  assert.equal(outcome.failure, null);
+  assert.equal(outcome.done, false);
+  assert.deepEqual(answer, { ok: false, supported: false, error: '此 Codex 版本不支持管理后台命令。' });
+});
+
 test('Codex manages goal state without manufacturing a regular prompt', () => {
   const p = createCodexProtocol({ prompt: '/goal set --tokens=50 Ship it' });
   const request = p.receive({ id: 2, result: { thread: { id: 'thread' } } }).write[0];
@@ -831,6 +890,82 @@ const drain = async (driver) => {
 };
 
 const tick = (ms = 10) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+test('Codex classifies terminal workspace credit refusals and reports how far the opening input got', async (t) => {
+  const refusal = { message: WORKSPACE_CREDITS, codexErrorInfo: 'usageLimitExceeded' };
+  const reject = (child, request) => child.say({ id: request.id, error: { code: -32000, ...refusal } });
+  const notify = (child, params = {}) => child.say({
+    method: 'error', params: { threadId: THREAD, turnId: TURN, error: refusal, willRetry: false, ...params },
+  });
+  const cases = [
+    ['thread creation RPC', 'not-accepted', { on(child, frame) {
+      if (frame.method !== 'thread/start') return false;
+      reject(child, frame);
+      return true;
+    } }],
+    ['matching turn/start RPC rejection', 'not-accepted', { turn: reject }],
+    ['terminal error before input acknowledgement', 'unknown', { turn: (child) => notify(child) }],
+    ['terminal error after matching turn started', 'accepted', { turn(child) {
+      child.say(turnStarted());
+      notify(child);
+    } }],
+    ['failed completion with bare error after acknowledgement', 'accepted', { turn(child, _frame, ack) {
+      ack();
+      queueMicrotask(() => child.say({ method: 'turn/completed', params: { threadId: THREAD, turn: {
+        id: TURN, status: 'failed', error: WORKSPACE_CREDITS,
+      } } }));
+    } }],
+    ['rejection following unacknowledged tool activity', 'unknown', { turn(child, frame) {
+      child.say({ method: 'item/completed', params: { threadId: THREAD, turnId: TURN, item: {
+        type: 'commandExecution', id: 'ran-command', command: 'fixture', exitCode: 0,
+      } } });
+      reject(child, frame);
+    } }],
+    ['terminal error with an unsettled tool', 'unknown', { turn(child) {
+      child.say(turnStarted());
+      child.say({ method: 'item/started', params: { threadId: THREAD, turnId: TURN, item: {
+        type: 'commandExecution', id: 'active-command', command: 'fixture',
+      } } });
+      notify(child);
+    } }],
+  ];
+  for (const [name, inputAcceptance, scenario] of cases) {
+    await t.test(name, async () => {
+      const spawnImpl = fakeCodex({
+        ...scenario,
+        turn(child, frame, ack) {
+          child.say({ method: 'account/rateLimits/updated', params: { rateLimits: {
+            primary: { usedPercent: 100, resetsAt: 200 },
+          } } });
+          scenario.turn(child, frame, ack);
+        },
+      });
+      const { events, final } = await drain(start(spawnImpl));
+      assert.deepEqual(events.filter(({ type }) => type === 'account-limit'), [
+        { type: 'account-limit', limitKind: 'workspace-credits', resetsAt: null, window: null, inputAcceptance },
+      ]);
+      assert.equal(final.result.ok, false);
+      assert.equal(final.result.error, WORKSPACE_CREDITS);
+    });
+  }
+});
+
+test('Codex ignores credit phrases from tool output, foreign turns, or notifications the server will retry', async () => {
+  const spawnImpl = fakeCodex({ turn(child) {
+    child.say(turnStarted());
+    for (const [turnId, willRetry] of [['foreign', false], [TURN, true]]) {
+      child.say({ method: 'error', params: { threadId: THREAD, turnId, willRetry, error: { message: WORKSPACE_CREDITS } } });
+    }
+    child.say(delta('text', WORKSPACE_CREDITS));
+    child.say({ method: 'item/completed', params: { threadId: THREAD, turnId: TURN, item: {
+      type: 'commandExecution', id: 'prints-error', command: 'fixture', exitCode: 0, aggregatedOutput: WORKSPACE_CREDITS,
+    } } });
+    child.say(turnCompleted());
+  } });
+  const { events, final } = await drain(start(spawnImpl));
+  assert.equal(events.some(({ type }) => type === 'account-limit'), false);
+  assert.equal(final.result.ok, true);
+});
 
 /** What the client answered a request of Codex's, by id, whatever order the answers came in. */
 const answersFor = (child) => child.frames()
@@ -1424,6 +1559,42 @@ async function until(predicate, message) {
 }
 /** An open turn: `turn/start` answered, and not completed until the test says so. */
 const OPEN = { turn: (child, frame, done) => done() };
+
+test('background job management uses the live app-server without interrupting or starting a turn', async () => {
+  let pending = [{ itemId: 'item', processId: 'native-job', command: 'short test command', osPid: 1000 }];
+  const spawnImpl = fakeCodex({
+    ...OPEN,
+    on(child, frame, reply) {
+      if (frame.method === 'thread/backgroundTerminals/list') {
+        reply({ data: pending, nextCursor: null });
+        return true;
+      }
+      if (frame.method === 'thread/backgroundTerminals/terminate') {
+        const terminated = pending.some(job => job.processId === frame.params.processId);
+        pending = pending.filter(job => job.processId !== frame.params.processId);
+        reply({ terminated });
+        return true;
+      }
+      return false;
+    },
+  });
+  const driver = start(spawnImpl);
+  const run = drain(driver);
+  const child = spawnImpl.children[0];
+  await until(() => turnsSent(child).length === 1, 'the turn did not open');
+  const list = await driver.backgroundJobs();
+  assert.equal(list.ok, true);
+  assert.equal(list.jobs.length, 1);
+  const stop = await driver.backgroundJobs(list.jobs[0].id);
+  assert.deepEqual(stop, { ok: true, jobs: [] });
+  child.say(turnCompleted('completed'));
+  assert.equal((await run).final.result.ok, true);
+  assert.equal((await driver.backgroundJobs()).ok, false);
+  assert.deepEqual(child.frames().filter(frame => frame.method).map(frame => frame.method), [
+    'initialize', 'initialized', 'thread/start', 'turn/start',
+    'thread/backgroundTerminals/list', 'thread/backgroundTerminals/list', 'thread/backgroundTerminals/terminate',
+  ]);
+});
 
 test('Codex steers the active turn live, and the echo of the steer says it was taken', async () => {
   // steering.rs `codex_steers_the_active_turn_live` (steering.rs:781).

@@ -93,7 +93,35 @@ import { ownModelOf, teamOf } from './team.js';
 import { detectionOf, routingNote } from './router.js';
 import { CLAUDE_FAMILIES } from './claude-family.js';
 import { configureFork } from './session-fork.js';
+import { copilotNativeConsoleScopeAllowed } from './native-console-copilot.js';
+import { FRESH_NATIVE_CONSOLE_HARNESSES, NATIVE_CONSOLE_HARNESSES } from './native-console-launch.js';
+import { hermesEditorBridgeFingerprint, resolveHermesConsoleHome, verifyHermesConsolePolicy } from './native-console-hermes.js';
 
+const CONSOLE_LOCATION_ENV = ['HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'LOCALAPPDATA',
+  'CLAUDE_CONFIG_DIR', 'KIMI_CODE_HOME', 'KIMI_SHARE_DIR', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR',
+  'OPENCODE_CONFIG_CONTENT', 'PI_CODING_AGENT_DIR', 'OMP_CODING_AGENT_DIR', 'MUSE_AUTH_PATH', 'GROK_HOME',
+  'GROK_CONFIG_PATH', 'GROK_AUTH_PATH', 'GROK_WORKSPACE_HOME', 'GROK_WORKSPACE_ROOT',
+  'CLINE_DIR', 'CLINE_DATA_DIR', 'CLINE_PROVIDER_SETTINGS_PATH', 'HERMES_HOME', 'ANTHROPIC_BASE_URL'];
+const COPILOT_CONSOLE_ENV = ['COPILOT_HOME', 'COPILOT_PROVIDERS_CONFIG', 'COPILOT_MODEL', 'COPILOT_PROVIDER_BASE_URL',
+  'COPILOT_PROVIDER_TYPE', 'COPILOT_PROVIDER_WIRE_API', 'COPILOT_PROVIDER_TRANSPORT', 'COPILOT_PROVIDER_AZURE_API_VERSION',
+  'COPILOT_PROVIDER_MODEL_ID', 'COPILOT_PROVIDER_WIRE_MODEL'];
+
+function consoleProfile(harness, cwd, command, env, family) {
+  if (!cwd || !command) return null;
+  const effective = mergeChildEnv(process.platform, process.env, env, family?.env);
+  let hermesHome;
+  if (harness === 'hermes') {
+    try { hermesHome = resolveHermesConsoleHome({ env: effective, platform: process.platform }); }
+    catch { return null; }
+    if (!hermesHome) return null;
+  }
+  return createHash('sha256').update(JSON.stringify([cwd, command,
+    CONSOLE_LOCATION_ENV.map(name => childEnvValue(effective, name)),
+    Object.entries(env).sort(([a], [b]) => a.localeCompare(b)),
+    ...(hermesHome ? [hermesHome] : []),
+    ...(harness === 'github-copilot' ? [COPILOT_CONSOLE_ENV.map(name => childEnvValue(effective, name))] : []),
+  ])).digest('hex');
+}
 
 function codexChildren(saved, live) {
   const rows = (Array.isArray(saved) ? saved : []).filter((row) => typeof row?.id === 'string');
@@ -373,8 +401,11 @@ function noToolArgs(harness) {
 
 const STEP_BOUNDARY = Symbol('native turn step boundary');
 const STEP_ID_PREFIX = 'agent-hub-tool-step-';
+const CODEX_QUEUED_COMMAND_ID = /^agent-hub-(compact|review|goal)-/;
 const isStepNotice = (message) => message?.source?.kind === 'model-selection'
   && typeof message.id === 'string' && message.id.startsWith(STEP_ID_PREFIX);
+const queuedCodexCommand = message => isHuman(message) && typeof message.id === 'string'
+  ? CODEX_QUEUED_COMMAND_ID.exec(message.id)?.[1] : undefined;
 
 /**
  * The events of the DSH session log that name the step a CLI tool belongs to:
@@ -396,6 +427,20 @@ export function activeStep(session) {
     const key = `${data.turn}:${data.step}`;
     if (event.type === 'step/end') closed.add(key);
     if (event.type === 'step/start' && !closed.has(key)) return { turn: data.turn, step: data.step };
+  }
+  return null;
+}
+
+/** User messages appended to the open DSH step before dispatch or retry. */
+function stepUserIds(session) {
+  const events = session?.snapshotEvents?.();
+  if (!Array.isArray(events)) return null;
+  const ids = new Set();
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event.type === 'step/start') return ids;
+    if (event.type === 'step/end' || event.type === 'turn/end') break;
+    if (event.type === 'user/message' && isHuman(event.data)) ids.add(event.data.id);
   }
   return null;
 }
@@ -565,6 +610,19 @@ function failureOf(message, code = 'PROVIDER_ERROR') {
 
 function isHuman(message) {
   return message?.role === 'user' && message?.source?.kind === 'user';
+}
+
+/** PandaCode's recovery gate leaves only an empty transcript eligible for a fresh console. */
+function blankConsoleSession(session) {
+  if (session?.header?.isSeeded || typeof session?.deriveMessages !== 'function') return false;
+  const messages = session.deriveMessages();
+  return Array.isArray(messages) && !messages.some(message => {
+    const source = message?.source?.kind;
+    if (!isHuman(message) && message?.role !== 'assistant' && message?.role !== 'coordination'
+      && source !== 'coordination' && source !== 'compact-checkpoint') return false;
+    const notes = { images: 0, files: 0 };
+    return Boolean(messageText(message, notes).trim() || notes.images || notes.files);
+  });
 }
 
 /** The model-visible text of one message, with optional attachment counts. */
@@ -802,12 +860,15 @@ export function createEngine({
   connections = null,
   connectionPool = null,
   taskLimits = null,
+  nativeConsoleActive = null,
   turnChanges = null,
   now = () => Date.now(),
   sessionFile = null,
   harnesses = null,
   drivers = null,
   environmentFor = null,
+  executableOverride = null,
+  claudeFamilyLaunch = null,
   onWarn = null,
 } = {}) {
   if (!store || !detector || !runner || !models) {
@@ -855,6 +916,8 @@ export function createEngine({
   const recipeProbes = new Map();
   const inventoryProbes = new Set();
   const slashCompletionCatalogs = new Map();
+  const compactCommands = new Map();
+  const compactListeners = [];
   const selectingConnections = new Set();
   const connectionModelSelection = new AsyncLocalStorage();
   const pausingCodexTurns = new WeakSet();
@@ -1002,7 +1065,92 @@ export function createEngine({
     }
     const key = createHash('sha256').update(JSON.stringify([binding.cliSessionId, binding.connectionKey ?? null,
       binding.connectionEpoch ?? null, home])).digest('hex');
-    return { key, threadId: binding.cliSessionId, connection };
+    return { key, threadId: binding.cliSessionId, connection, home };
+  }
+
+  function nativeConsoleSource(sessionId) {
+    checkConnectionSession(sessionId);
+    const agent = hostAgent(sessionId);
+    if (!agent?.session || scope?.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)
+      || taskLimits?.isRecovering?.(sessionId) || selectingConnections.has(sessionId)) return null;
+    const choice = selectedModel(agent);
+    const harness = engineHarnessOf(choice?.provider);
+    const cwd = sessionCwd(sessionId);
+    const sandbox = sessionSandbox(sessionId) ?? 'read-only';
+    if (!NATIVE_CONSOLE_HARNESSES.includes(harness) || !choice.model || !cwd
+      || (['pi', 'omp', 'hermes'].includes(harness) && sandbox !== 'danger-full-access')) return null;
+    const effort = choice.reasoningEffort;
+    if (harness !== 'codex') {
+      const assigned = connections?.find(sessionId, harness);
+      const binding = bindings.get(sessionId);
+      const connectionKey = assigned ? `${assigned.id}#${assigned.revision}` : null;
+      const epoch = connections?.contextEpoch?.(sessionId) ?? null;
+      const threadId = binding?.cliSessionId;
+      const fresh = !binding && FRESH_NATIVE_CONSOLE_HARNESSES.includes(harness) && blankConsoleSession(agent.session);
+      let notice;
+      if (harness === 'github-copilot') {
+        if (!copilotNativeConsoleScopeAllowed({ fresh, sandbox, threadId, effort })) return null;
+        notice = sandbox === 'read-only' ? 'Copilot 终端使用原生 Plan 模式，工具审批遵循 Copilot 设置。'
+          : 'Copilot 空白终端使用原生 Standard 模式，工具审批遵循 Copilot 设置。';
+      }
+      if (!fresh && (binding?.adapter !== harness || (binding.connectionKey ?? null) !== connectionKey
+        || (binding.connectionEpoch ?? null) !== epoch || !binding.consoleProfile
+        || typeof threadId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/.test(threadId))) return null;
+      const connection = connections?.launch(assigned);
+      const env = mergeChildEnv(process.platform, harnessEnvironment(harness).env, connection?.env);
+      const base = baseOf(harness);
+      const attempt = detector?.get?.(base);
+      const command = connection?.executable ?? executableOverride?.(base) ?? attempt?.path ?? getAgent(base)?.command;
+      const familyLaunch = CLAUDE_FAMILIES.includes(harness) ? claudeFamilyLaunch?.(harness) : undefined;
+      if (CLAUDE_FAMILIES.includes(harness) && !familyLaunch) return null;
+      const profile = consoleProfile(harness, cwd, command, env, familyLaunch);
+      if (!profile || (!fresh && profile !== binding.consoleProfile)) return null;
+      const nativeKey = createHash('sha256').update(JSON.stringify([profile, connectionKey, epoch, fresh ? sessionId : threadId, fresh,
+        choice.model, effort, sandbox])).digest('hex');
+      const intent = fresh ? { fresh: true } : {};
+      return { harness, ...intent, scope: { sessionId, cwd, harness, nativeKey, ...intent, ...(notice ? { notice } : {}) }, agent,
+        threadKey: JSON.stringify(fresh ? ['fresh', base, sessionId] : [base, threadId]),
+        launch: { harness, ...(fresh ? intent : { threadId }), model: choice.model, effort, sandbox, command, env, familyLaunch, cwd,
+          ...(harness === 'hermes' && !fresh ? { editorMcpFingerprint: binding.hermesEditorMcpFingerprint } : {}) },
+        hasExtraArgs: Boolean(connection?.args?.length) };
+    }
+    const target = codexMetadataTarget(sessionId);
+    const fresh = !target && !bindings.has(sessionId) && blankConsoleSession(agent.session);
+    if (!target && !fresh) return null;
+    const assigned = fresh ? connections?.find(sessionId, 'codex') : null;
+    const connection = fresh ? connections?.launch(assigned) : target.connection;
+    const home = fresh ? codexHomeKey(codexLaunchHome(connection)) : target.home;
+    if (!home) return null;
+    const command = connection?.executable ?? executableOverride?.('codex') ?? detector?.get?.('codex')?.path ?? 'codex';
+    const env = mergeChildEnv(process.platform, harnessEnvironment('codex').env, connection?.env);
+    const contextKey = target?.key ?? JSON.stringify(['fresh', sessionId, home, assigned?.id, assigned?.revision, connections?.contextEpoch?.(sessionId)]);
+    const nativeKey = createHash('sha256').update(JSON.stringify([contextKey, cwd, choice.model, effort, sandbox, command, env])).digest('hex');
+    const hasExtraArgs = Boolean(connection?.args?.length);
+    if (fresh) {
+      return { harness, fresh, scope: { sessionId, cwd, harness, nativeKey, fresh }, agent,
+        threadKey: JSON.stringify(['fresh-codex', sessionId]),
+        launch: { harness, fresh, model: choice.model, effort, sandbox, command, env, cwd }, hasExtraArgs };
+    }
+    const { threadId } = target;
+    return { harness, scope: { sessionId, cwd, harness, nativeKey }, agent, threadKey: JSON.stringify([home, threadId]),
+      launch: { harness, threadId, model: choice.model, effort, sandbox, command, env, cwd },
+      hasExtraArgs,
+      async readGoal() {
+        if (typeof models.readSavedCodexGoal !== 'function') return { ok: false, error: '无法读取 Codex 目标状态。' };
+        const binding = savedCodexBinding(sessionId);
+        const answer = await models.readSavedCodexGoal(threadId, { cwd, connection: { executable: command, env } });
+        if (answer.ok && binding?.cliSessionId === threadId && savedCodexBinding(sessionId) === binding
+          && attemptNativeConsoleSource(sessionId)?.scope.nativeKey === nativeKey) {
+          setBinding(sessionId, { ...binding, goal: answer.goal });
+        }
+        return answer;
+      },
+    };
+  }
+
+  function attemptNativeConsoleSource(sessionId) {
+    try { return nativeConsoleSource(sessionId); }
+    catch { return null; }
   }
 
   function activeCodexDriver(sessionId) {
@@ -1010,9 +1158,31 @@ export function createEngine({
     return turn && turn.epoch === (connections?.contextEpoch?.(sessionId) ?? null) ? turn.driver : null;
   }
 
+  async function codexJobs(sessionId, stopId) {
+    checkConnectionSession(sessionId);
+    const driver = activeCodexDriver(sessionId);
+    const inactive = { active: false, supported: true, jobs: [] };
+    const jobId = stopId ?? undefined;
+    if (!driver || active.get(sessionId)?.harness !== 'codex') {
+      return jobId === undefined ? { ok: true, ...inactive }
+        : { ok: false, ...inactive, error: '此会话没有正在运行的 Codex 后台命令。' };
+    }
+    if (typeof driver.backgroundJobs !== 'function') {
+      return { ok: false, active: true, supported: false, jobs: [], error: '此驱动不支持管理后台命令。' };
+    }
+    const isCurrent = () => activeCodexDriver(sessionId) === driver && active.get(sessionId)?.harness === 'codex'
+      && scope?.get?.('remoteAccess')?.allows?.({ kind: 'session', id: sessionId }) !== false;
+    const answer = await driver.backgroundJobs(jobId, isCurrent);
+    checkConnectionSession(sessionId);
+    if (!isCurrent()) {
+      return { ok: false, ...inactive, error: 'Codex 回合已变更，请刷新后台命令。' };
+    }
+    return { active: true, supported: true, jobs: [], ...answer };
+  }
+
   function codexForkSource(sessionId, agent = hostAgent(sessionId)) {
     if (!agent?.session || typeof agent.runMaintenance !== 'function' || active.has(sessionId) || selectingConnections.has(sessionId)
-      || taskLimits?.isRecovering?.(sessionId) || typeof models.forkSavedCodexThread !== 'function'
+      || nativeConsoleActive?.(sessionId) || taskLimits?.isRecovering?.(sessionId) || typeof models.forkSavedCodexThread !== 'function'
       || scope?.get?.('workspaceRegistry')?.archivedSessionIds?.includes(sessionId)) return null;
     const choice = selectedModel(agent);
     const cwd = sessionCwd(sessionId);
@@ -1125,8 +1295,12 @@ export function createEngine({
       return childThreads.find(({ id }) => id === childId) ?? null;
     }
     const agent = hostAgent(sessionId);
+    const consoleSource = attemptNativeConsoleSource(sessionId);
     return {
       running: active.has(sessionId),
+      consoleAvailable: Boolean(consoleSource),
+      consoleFresh: consoleSource?.fresh === true,
+      consoleActive: nativeConsoleActive?.(sessionId) === true,
       forkAvailable: agent?.status === 'idle' && Boolean(codexForkSource(sessionId, agent)),
       pauseSettling: pausingCodexTurns.has(driver),
       goal: live && Object.hasOwn(live, 'goal') ? live.goal : saved?.goal ?? null,
@@ -1143,6 +1317,7 @@ export function createEngine({
     if (currentProvider() !== engineProviderId('codex')) {
       return { ok: false, error: 'Select a Codex conversation before refreshing its goal.' };
     }
+    if (nativeConsoleActive?.(sessionId)) return { ok: true, goal: savedCodexBinding(sessionId)?.goal ?? null };
     const assigned = connections?.find(sessionId, 'codex');
     const binding = savedCodexBinding(sessionId, assigned);
     if (!binding?.cliSessionId) return { ok: true, goal: null };
@@ -1208,6 +1383,7 @@ export function createEngine({
 
   function queueCodexCommand(sessionId, command) {
     if (active.has(sessionId)) return { ok: false, error: 'Wait for the active turn to finish first.' };
+    if (selectingConnections.has(sessionId)) return { ok: false, error: 'Wait for the connection selection to finish first.' };
     const binding = bindings.get(sessionId);
     if (binding && (binding.connectionEpoch ?? null) !== (connections?.contextEpoch?.(sessionId) ?? null)) {
       return { ok: false, error: 'Send a normal message to restore the conversation before running this command.' };
@@ -1217,10 +1393,57 @@ export function createEngine({
     if (provider !== engineProviderId('codex') || typeof agent?.followup !== 'function') {
       return { ok: false, error: 'Start a conversation using a Codex model before running native commands.' };
     }
+    const compact = command === '/compact';
+    if (compact && (agent.status === 'running' || agent.inbox?.nextStep?.length > 0)) {
+      return { ok: false, error: 'Wait for the conversation to finish processing its messages before compacting.' };
+    }
+    const native = codexSlashCommand(command);
+    if (!native) return { ok: false, error: 'Unknown Codex command.' };
     agent.followup({
-      id: randomUUID(), role: 'user', content: [{ type: 'text', text: command }], source: { kind: 'user' },
+      id: `agent-hub-${native.command.slice(1)}-${randomUUID()}`,
+      role: 'user', content: [{ type: 'text', text: command }], source: { kind: 'user' },
     });
     return { ok: true, queued: true };
+  }
+
+  function removeCodexCompact(agent) {
+    const dispose = compactCommands.get(agent);
+    compactCommands.delete(agent);
+    dispose?.();
+  }
+
+  function syncCodexCompact(agent, provider = selectedModel(agent)?.provider) {
+    if (provider !== engineProviderId('codex')) {
+      removeCodexCompact(agent);
+      return;
+    }
+    if (typeof agent?.ctx?.inject !== 'function' || compactCommands.has(agent)) return;
+    let unregister;
+    const fiber = agent.ctx.inject(['commands'], ctx => {
+      unregister = ctx.commands.register({
+        name: 'compact',
+        description: 'Compact the current Codex conversation',
+        handler({ agent: receiver, rawInput, signal }) {
+          signal.throwIfAborted();
+          if (receiver !== agent || hostAgent(agent.id) !== agent) {
+            return { kind: 'error', text: 'This conversation is no longer available.' };
+          }
+          const error = codexCommandError({ command: '/compact', args: rawInput.trim() }, false);
+          if (error) return { kind: 'error', text: error };
+          const answer = queueCodexCommand(agent.id, '/compact');
+          return answer.ok ? { kind: 'success' } : { kind: 'error', text: answer.error };
+        },
+      });
+    });
+    compactCommands.set(agent, () => {
+      unregister?.();
+      void Promise.resolve(fiber.dispose()).catch(error => onWarn?.(`Codex /compact: ${error?.message ?? error}`));
+    });
+  }
+
+  function clearCodexCompact() {
+    for (const dispose of compactListeners.splice(0)) dispose();
+    for (const agent of compactCommands.keys()) removeCodexCompact(agent);
   }
 
   /* -------------------------------------------------------------- catalog */
@@ -1376,6 +1599,7 @@ export function createEngine({
       });
     } finally {
       selectingConnections.delete(sessionId);
+      syncCodexCompact(hostAgent(sessionId));
     }
   }
 
@@ -1535,7 +1759,10 @@ export function createEngine({
 
   /** Announce each newly available model directory as soon as it is ready. */
   async function warm() {
-    for (const harness of routes) {
+    // Explicitly configured programs should not wait behind PATH discoveries.
+    const configured = new Set(routes.filter(harness => executableOverride?.(baseOf(harness))));
+    const order = [...configured, ...routes.filter(harness => !configured.has(harness))];
+    for (const harness of order) {
       if (modelRows(harness).length > 0) continue;
       let installed = detector?.get?.(baseOf(harness))?.installed === true;
       if (!installed) {
@@ -1856,17 +2083,29 @@ export function createEngine({
     return connection;
   }
 
-  async function* converse(turn, options, signal, retry = null) {
+  function restoreCreditConnection(sessionId, origin) {
+    if (origin.assigned) {
+      const registered = connections.list().connections.find(({ id }) => id === origin.assigned.id);
+      if (registered?.revision !== origin.assigned.revision) return false;
+    }
+    connections.transfer(sessionId, origin.assigned?.id ?? null);
+    if (origin.binding) bindings.set(sessionId, origin.binding);
+    else bindings.delete(sessionId);
+    persistBindings();
+    return true;
+  }
+
+  async function* converse(turn, options, signal, retry = null, stepUsers = null) {
     const claim = {};
     try {
-      yield* converseAttempt(turn, options, signal, claim, retry);
+      yield* converseAttempt(turn, options, signal, claim, retry, stepUsers);
     } finally {
       claim.release?.();
       if (claim.owner && active.get(claim.sessionId)?.id === claim.owner) active.delete(claim.sessionId);
     }
   }
 
-  async function* converseAttempt(turn, options, signal, claim, retry) {
+  async function* converseAttempt(turn, options, signal, claim, retry, stepUsers) {
     const harness = turn.harness;
     const name = harnessName(harness);
     const sessionId = cleanId(options.sessionId) || null;
@@ -1877,6 +2116,13 @@ export function createEngine({
     let assigned = sessionId ? connections?.find(sessionId, harness) : null;
     let connectionKey = assigned ? `${assigned.id}#${assigned.revision}` : null;
     const connectionEpoch = sessionId ? connections?.contextEpoch?.(sessionId) ?? null : null;
+    if (retry?.creditRecovery) {
+      const expected = retry.choice.next.connection;
+      if (assigned?.id !== expected?.id || assigned?.revision !== expected?.revision || connectionEpoch !== retry.connectionEpoch) {
+        yield* turn.finish({ kind: 'error', failure: failureOf('The connection changed while opening the turn. Send the message again.', 'AGENT_HUB_ENGINE_CONNECTION') });
+        return;
+      }
+    }
     const binding = sessionId ? bindings.get(sessionId) : null;
     const scopedClaude = baseOf(harness) === 'claude';
     const sandbox = sessionId ? sessionSandbox(sessionId) : null;
@@ -1897,6 +2143,7 @@ export function createEngine({
       || (binding.connectionKey ?? null) !== connectionKey || (binding.connectionEpoch ?? null) !== connectionEpoch
       || legacyClaudeBriefing || restoreDeepseek));
     const known = retry ? retry.known : recovering ? null : binding;
+    const continuing = Boolean(retry?.resumeId && !retry.replayInput);
     if (harness === 'codex' && sessionId && known?.cliSessionId && beforeCodexResume) {
       const error = await beforeCodexResume(sessionId, signal);
       if (error) {
@@ -1905,8 +2152,11 @@ export function createEngine({
       }
     }
     const delivery = known ?? (legacyClaudeBriefing || restoreDeepseek ? binding : null);
-    const restoreHistory = recovering && !retry?.resumeId;
+    const restoreHistory = recovering && !continuing;
     const input = turnInput(options.messages, delivery, restoreHistory, restoreHistory ? forkSession ?? hostSession(sessionId) : null);
+    if (stepUsers) {
+      input.fresh = input.fresh.filter(message => !queuedCodexCommand(message) || stepUsers.has(message.id));
+    }
     if (input.fresh.length === 0 && !delivery) {
       yield* turn.finish({ kind: 'error', failure: failureOf('the request carries no user message to answer', 'AGENT_HUB_ENGINE_NO_INPUT') });
       return;
@@ -1921,7 +2171,7 @@ export function createEngine({
     // nothing left to ask. What was taken stays remembered for a while, so an
     // inbox that still lists it has it said once.
     const taken = new Set(keepSteered(delivery?.steered ?? []));
-    if (taken.size > 0 && input.fresh.some((message) => taken.has(cleanId(message?.id)))) {
+    if (!continuing && taken.size > 0 && input.fresh.some((message) => taken.has(cleanId(message?.id)))) {
       input.fresh = input.fresh.filter((message) => !taken.has(cleanId(message?.id)));
       if (input.fresh.length === 0) {
         setBinding(sessionId, { ...delivery, lastMessageId: input.lastMessageId });
@@ -1934,6 +2184,14 @@ export function createEngine({
     const museHarness = harness === 'muse';
     const acpSlash = ACP_SLASH_HARNESSES.has(harness);
     const nativePromptHarness = piHarness || scopedClaude || acpSlash || museHarness;
+    // Ordinary follow-ups get their own turns, but an inbox steer can join
+    // the first step. Keep an admitted command out of a mixed model prompt.
+    const mixedCommand = harness === 'codex' && input.fresh.length > 1 && input.fresh.map(queuedCodexCommand).find(Boolean);
+    if (mixedCommand) {
+      yield* turn.finish({ kind: 'error', failure: failureOf(
+        `Send /${mixedCommand} separately after the other messages are processed.`, 'AGENT_HUB_ENGINE_COMMAND') });
+      return;
+    }
     const commandText = (harness === 'codex' || nativePromptHarness) && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
     const nativeCommand = harness === 'codex' ? codexSlashCommand(commandText) : null;
     const commandError = nativeCommand && codexCommandError(nativeCommand, commandNotes.images > 0);
@@ -1950,7 +2208,7 @@ export function createEngine({
       yield* turn.finish({ kind: 'error', failure: failureOf('流程技能需要在原 Codex 会话中单独执行，请重新预检流程。', 'AGENT_HUB_ENGINE_COMMAND') });
       return;
     }
-    const storedImages = retry?.resumeId ? [] : input.fresh.flatMap(({ content }) =>
+    const storedImages = continuing ? [] : input.fresh.flatMap(({ content }) =>
       Array.isArray(content) ? content.filter((block) => block?.type === 'image') : []);
     try {
       validateImageRequest(harness, storedImages.length);
@@ -1960,15 +2218,17 @@ export function createEngine({
     }
     const pooled = sessionId && nativeCommand?.command !== '/goal' && connectionPool?.enabled(harness);
     const attempted = retry?.attempted ?? new Set();
+    let creditOrigin = retry?.creditOrigin ?? null;
     const runId = retry?.owner ?? `engine-${harness}-${now().toString(36)}-${(sequence += 1)}`;
     const choice = pooled && !retry && !signal?.aborted
       ? connectionPool.choose(harness, assigned, known?.cliSessionId ?? null) : null;
     if (choice) {
+      if (harness === 'codex') creditOrigin = { assigned, binding };
       assigned = transferConnection(sessionId, choice, known, known?.cliSessionId);
       connectionKey = assigned ? `${assigned.id}#${assigned.revision}` : null;
     }
     const connection = connections?.launch(assigned);
-    const memberId = pooled ? connectionPool.memberId(harness, assigned) : null;
+    const memberId = pooled || retry?.creditRecovery ? connectionPool.memberId(harness, assigned) : null;
     if (memberId !== null) {
       // Count the attempt before startup yields so parallel sessions spread across the pool.
       attempted.add(memberId);
@@ -1984,7 +2244,7 @@ export function createEngine({
     const invocation = harness === 'codex' && !nativeCommand && /^\s*(\/[A-Za-z0-9][A-Za-z0-9_.:-]*)(?=\s|$)([\s\S]*)$/.exec(commandText);
     const skillCwd = invocation && sessionId ? sessionCwd(sessionId) : null;
     let skill = null;
-    if (invocation && !retry?.resumeId) {
+    if (invocation && !continuing) {
       let entries;
       try { entries = await models.readCodexSkills?.({ cwd: skillCwd, connection }); }
       catch { /* Ordinary unknown commands can still be sent as text. */ }
@@ -1995,7 +2255,7 @@ export function createEngine({
     let slashName;
     let mcpPrompt = false;
     let museSkill;
-    const slashInvocation = nativePromptHarness && !retry?.resumeId && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
+    const slashInvocation = nativePromptHarness && !continuing && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
     const slashCwd = slashInvocation ? sessionCwd(sessionId) : null;
     if (slashInvocation) {
       if (isAcpPermissionCommand(harness, commandText)) {
@@ -2041,7 +2301,7 @@ export function createEngine({
         }
       }
     }
-    if (queuedSkill && !retry?.resumeId && (!skill || !queuedSkill.id.endsWith('~skill-' + skillHash(skill.name, skill.path)))) {
+    if (queuedSkill && !continuing && (!skill || !queuedSkill.id.endsWith('~skill-' + skillHash(skill.name, skill.path)))) {
       yield* turn.finish({ kind: 'error', failure: failureOf('已预检的 Codex 技能已更改或不可用，请重新预检流程。', 'AGENT_HUB_ENGINE_COMMAND') });
       return;
     }
@@ -2103,6 +2363,7 @@ export function createEngine({
     let claudeTurnBriefing = known?.claudeTurnBriefing === true;
     let cliHome;
     let metadataHome;
+    let openedConsoleProfile;
     try {
       if (signal?.aborted) {
         if (sessionId) active.delete(sessionId);
@@ -2149,16 +2410,21 @@ export function createEngine({
         const instructions = scopedClaude ? `${CLAUDE_BRIEFING_POLICY}\n\n${turnBriefing}` : turnBriefing;
         await fs.promises.writeFile(slashInstructions, instructions, { encoding: 'utf8', mode: 0o600 });
       }
-      if (scopedClaude && !retry?.resumeId) claudeTurnBriefing = Boolean(briefing);
+      if (scopedClaude && !continuing) claudeTurnBriefing = Boolean(briefing);
       const savedSettings = harness === 'codex' && sessionId ? store.getSection?.('codexSettings') : null;
       const settings = savedSettings && Object.hasOwn(savedSettings, sessionId) ? savedSettings[sessionId] : null;
       const codexSettings = (settings?.connectionEpoch ?? null) === connectionEpoch ? settings : null;
+      if (harness !== 'codex' && NATIVE_CONSOLE_HARNESSES.includes(harness)) {
+        const family = CLAUDE_FAMILIES.includes(harness) ? claudeFamilyLaunch?.(harness) : undefined;
+        openedConsoleProfile = consoleProfile(harness, cwd, ready.entry.command,
+          mergeChildEnv(process.platform, savedEnvironment.env, connection?.env), family);
+      }
       driver = startTurn(harness, {
         runner,
         harness,
         entry: ready.entry,
         id: runId,
-        prompt: retry?.resumeId ? 'Continue where you left off.' : nativeCommand ? commandText : museSkill ? '' : slashPrompt || enginePrompt({
+        prompt: continuing ? 'Continue where you left off.' : nativeCommand ? commandText : museSkill ? '' : slashPrompt || enginePrompt({
           fresh: skill ? [{ content: '$' + skill.name + invocation[2] }] : input.fresh,
           transcript: input.transcript,
           needsTranscript: input.needsTranscript,
@@ -2240,6 +2506,8 @@ export function createEngine({
     let toolCount = 0;
     let failedToolCount = 0;
     let limit = null;
+    let observedTurnActivity = false;
+    const openCodexTools = new Set();
     let reportedUsage = false;
     const usageBefore = retry ? turn.usage : null;
     const recordUsage = (usage) => {
@@ -2274,11 +2542,14 @@ export function createEngine({
         }
         const event = next.value;
         if (event.type === TEXT || event.type === REASONING) {
+          observedTurnActivity = true;
           // The CLI may emit the steer reply while the previous step's tools
           // are still open. Keep those deltas for the step that logs the input.
           if (steersAfterTools.size > 0) replyAfterTools.push(event);
           else yield* turn.delta(event.type, event.text, event.type === TEXT && event.boundary === true);
         } else if (event.type === 'tool-start') {
+          observedTurnActivity = true;
+          if (harness === 'codex') openCodexTools.add(event.callId);
           await tracking?.observe(event).catch(() => {});
           // A card is about to enter the log: the text around it stays in order.
           if (tools.start(event)) {
@@ -2286,6 +2557,8 @@ export function createEngine({
             toolCount += 1;
           }
         } else if (event.type === 'tool-end') {
+          observedTurnActivity = true;
+          openCodexTools.delete(event.callId);
           await tracking?.observe(event).catch(() => {});
           if (tools.end(event.callId, event)) {
             if (event.isError) failedToolCount += 1;
@@ -2303,6 +2576,7 @@ export function createEngine({
         } else if (event.type === 'error') {
           failure = event.message;
         } else if (event.type === 'steer') {
+          if (event.status === 'delivered') observedTurnActivity = true;
           steer?.note(event);
           // Log the steer in the next host step. An open tool belongs to this
           // step, so keep the boundary until all outstanding tools settle.
@@ -2314,8 +2588,8 @@ export function createEngine({
             else yield { type: STEP_BOUNDARY, handOver: steer.handOver, steerIds: [event.id] };
           }
         } else if (event.type === 'account-limit') {
-          limit = event;
-          if (memberId !== null) connectionPool.noteLimit(harness, memberId, event);
+          if (limit?.limitKind !== 'workspace-credits') limit = event;
+          if (memberId !== null && harness !== 'codex') connectionPool.noteLimit(harness, memberId, event);
         } else if (memberId !== null && event.type === 'account-usage') {
           connectionPool.noteUsage(harness, memberId, event);
         }
@@ -2338,6 +2612,8 @@ export function createEngine({
       if (signal?.aborted || outcome === null) driver.cancel();
     }
 
+    // A later credit refusal can supersede a window signal from this same attempt.
+    if (pooled && harness === 'codex' && limit) connectionPool.noteLimit(harness, memberId, limit);
     const result = isRecord(outcome.result) ? outcome.result : null;
     const thrown = outcome.error ? (text(outcome.error?.message) || String(outcome.error)) : '';
     const state = driver.state;
@@ -2356,17 +2632,28 @@ export function createEngine({
     tools.settleAll(aborted ? 'the turn was cancelled before the tool reported a result' : (failure || result?.error || thrown || null));
 
     const ok = result?.ok === true && !failure && !aborted;
-    // What the CLI took by steering in this turn. A turn that did not end well
-    // delivered nothing: its steers are sent by their own steps as ordinary turns.
-    const delivered = ok ? steer?.delivered() ?? [] : [];
-    if (sessionId) {
-      const cliSessionId = state.sessionId ?? known?.cliSessionId ?? null;
-      if ((!recovering || ok) && (cliSessionId || known || delivered.length > 0)) {
+    const workspaceCreditsExhausted = harness === 'codex' && limit?.limitKind === 'workspace-credits';
+    const creditRecovery = workspaceCreditsExhausted || retry?.creditRecovery === true;
+    const selection = sessionId ? connections?.find(sessionId, harness) : null;
+    const contextChanged = sessionId && ((connections?.contextEpoch?.(sessionId) ?? null) !== connectionEpoch
+      || (creditRecovery && (selection?.id !== assigned?.id || selection?.revision !== assigned?.revision)));
+    const inputRejected = workspaceCreditsExhausted && limit.inputAcceptance === 'not-accepted' && !observedTurnActivity;
+    const acceptedThread = workspaceCreditsExhausted && limit.inputAcceptance === 'accepted'
+      ? cleanId(state.sessionId) : '';
+    // Preserve confirmed steers from an accepted Codex turn as well as from a successful turn.
+    const delivered = ok || acceptedThread ? steer?.delivered() ?? [] : [];
+    if (sessionId && !(creditRecovery && contextChanged)) {
+      const cliSessionId = inputRejected ? resume : state.sessionId ?? known?.cliSessionId ?? null;
+      if ((!recovering || ok || (acceptedThread && !aborted)) && (cliSessionId || known || delivered.length > 0)) {
         setBinding(sessionId, {
           ...known,
           adapter: harness,
           connectionKey,
           connectionEpoch,
+          ...(ok && openedConsoleProfile ? { consoleProfile: openedConsoleProfile } : {}),
+          ...(ok && harness === 'hermes' ? {
+            hermesEditorMcpFingerprint: hermesEditorBridgeFingerprint(mcpServer) ?? known?.hermesEditorMcpFingerprint ?? null,
+          } : {}),
           ...(Array.isArray(state.slashCommands) ? { slashCommands: state.slashCommands, slashCwd: cwd } : {}),
           ...(harness === 'deepseek' && state.sessionId ? { deepseekSandboxVerified: true } : {}),
           ...(scopedClaude ? { claudeTurnBriefing: claudeTurnBriefing || (!ok && delivery?.claudeTurnBriefing === true) } : {}),
@@ -2385,7 +2672,7 @@ export function createEngine({
             contextPressure: ok && state.contextUsage ? { ...state.contextUsage, seq: hostSession(sessionId)?.seq ?? 0 } : null,
           } : {}),
           // A failed turn leaves the message undelivered, so a retry sends it again.
-          lastMessageId: ok ? input.lastMessageId : (known?.lastMessageId ?? null),
+          lastMessageId: ok || acceptedThread ? input.lastMessageId : (known?.lastMessageId ?? null),
           // The steered messages it has taken stay in it a while: an inbox that still lists one has it said once.
           steered: keepSteered([...(delivery?.steered ?? []), ...delivered]),
         });
@@ -2396,22 +2683,31 @@ export function createEngine({
       yield* turn.finish({ kind: 'aborted', failure: failureOf('the turn was cancelled', 'ABORTED') });
       return;
     }
-    const contextChanged = sessionId && (connections?.contextEpoch?.(sessionId) ?? null) !== connectionEpoch;
-    if (!ok && limit && pooled && !contextChanged && !signal?.aborted) {
-      const resumeId = cleanId(state.sessionId ?? resume) || null;
-      const move = connectionPool.choose(harness, assigned, resumeId, { failed: true, attempted });
+    const safeCreditSwitch = !nativeCommand && !result?.timedOut && openCodexTools.size === 0 && (inputRejected || acceptedThread);
+    // The strict credit selector also knows about the legacy Codex pool.
+    const canSwitch = creditRecovery ? sessionId && connectionPool && safeCreditSwitch : pooled;
+    if (!ok && limit && canSwitch && !contextChanged && !signal?.aborted) {
+      if (memberId === null) attempted.add(connectionPool.memberId(harness, assigned));
+      // An unused new thread can be discarded. A rejected prompt on an existing thread still needs its history.
+      const resumeId = inputRejected ? resume : acceptedThread || cleanId(state.sessionId ?? resume) || null;
+      const replayInput = inputRejected && !continuing;
+      const move = connectionPool.choose(harness, assigned, resumeId, { failed: true, attempted, workspaceCreditsExhausted });
       if (move) {
-        const snapshot = recovering ? null : bindings.get(sessionId);
+        const snapshot = recovering && !acceptedThread ? null : bindings.get(sessionId);
+        if (workspaceCreditsExhausted && !creditOrigin) creditOrigin = { assigned, binding: bindings.get(sessionId) };
         // A new native thread started during connection recovery can be migrated too.
         const retryKnown = resumeId ? {
           ...(snapshot ?? known),
           ...(scopedClaude ? { claudeTurnBriefing } : {}),
+          ...(acceptedThread ? { lastMessageId: input.lastMessageId } : {}),
           steered: keepSteered([...(delivery?.steered ?? []), ...(steer?.delivered() ?? [])]),
         } : known;
         transferConnection(sessionId, move, snapshot ? retryKnown : null, resumeId);
         active.set(sessionId, { id: runId, harness });
         try {
-          yield* converse(turn, options, signal, { owner: runId, known: retryKnown, resumeId, attempted, choice: move });
+          yield* converse(turn, options, signal, {
+            owner: runId, known: retryKnown, resumeId, replayInput, creditRecovery, creditOrigin, connectionEpoch, attempted, choice: move,
+          }, stepUsers);
         } finally {
           if (active.get(sessionId)?.id === runId) active.delete(sessionId);
         }
@@ -2419,17 +2715,24 @@ export function createEngine({
       }
     }
     if (!ok) {
+      if (workspaceCreditsExhausted && creditOrigin && !contextChanged && restoreCreditConnection(sessionId, creditOrigin)) {
+        assigned = creditOrigin.assigned;
+      }
       if (limit && sessionId && taskLimits && !contextChanged) {
         taskLimits.record(sessionId, harness, options.model, assigned?.id ?? null,
-          connectionEpoch, limit.resetsAt, hostSession(sessionId)?.seq, assigned?.revision ?? null);
+          connectionEpoch, workspaceCreditsExhausted ? null : limit.resetsAt, hostSession(sessionId)?.seq, assigned?.revision ?? null,
+          limit.limitKind);
         // The rejected turn was submitted to this native session. A later
         // continuation should send only new user input on a native resume.
         const saved = bindings.get(sessionId);
-        if (state.sessionId && saved?.cliSessionId === state.sessionId && saved.connectionKey === connectionKey) {
+        if (!workspaceCreditsExhausted && state.sessionId && saved?.cliSessionId === state.sessionId && saved.connectionKey === connectionKey) {
           setBinding(sessionId, { ...saved, lastMessageId: input.lastMessageId });
         }
       }
-      yield* turn.finish({ kind: 'error', failure: failureOf(redact(failure || result?.error || thrown || `${name} ended without a result`)) });
+      yield* turn.finish({ kind: 'error', failure: failureOf(
+        redact(failure || result?.error || thrown || `${name} ended without a result`),
+        workspaceCreditsExhausted ? 'CODEX_WORKSPACE_CREDITS_EXHAUSTED' : undefined,
+      ) });
       return;
     }
     if (!turn.hasText() && nativeCommand?.command === '/goal') {
@@ -2553,14 +2856,26 @@ export function createEngine({
   /** The `llm/stream` listener. Any other provider reaches the host's own adapter. */
   async function* stream(options, next) {
     const harness = engineHarnessOf(options?.provider);
+    const isAuxiliary = options?.purpose === 'compaction' || options?.purpose === 'session-title';
+    const sessionId = !isAuxiliary && cleanId(options?.sessionId);
+    const humanMessages = Array.isArray(options?.messages) ? options.messages.filter(isHuman) : [];
+    const queuedCommands = sessionId ? humanMessages.filter(queuedCodexCommand) : [];
+    const stepUsers = queuedCommands.length > 0 ? stepUserIds(hostSession(sessionId)) : null;
+    const command = queuedCodexCommand(stepUsers && queuedCommands.find(message => stepUsers.has(message.id)));
+    if (command) {
+      const error = harness !== 'codex'
+        ? `The model changed while /${command} was queued. Select a Codex model and run /${command} again.`
+        : stepUsers.size > 1 ? `Send /${command} separately after the other messages are processed.` : null;
+      if (error) {
+        yield* createTurn(options).finish({ kind: 'error', failure: failureOf(error, 'AGENT_HUB_ENGINE_COMMAND') });
+        return;
+      }
+    }
     if (!harness || !routes.includes(harness)) {
       yield* next();
       return;
     }
     const signal = isAbortSignal(options?.signal) ? options.signal : null;
-    const isAuxiliary = options.purpose === 'compaction' || options.purpose === 'session-title';
-    const sessionId = !isAuxiliary && cleanId(options.sessionId);
-    const humanMessages = Array.isArray(options.messages) ? options.messages.filter(isHuman) : [];
     let current = sessionId ? suspended.get(sessionId) : null;
     if (current) {
       const position = activeStep(hostSession(sessionId));
@@ -2588,7 +2903,7 @@ export function createEngine({
         yield* auxiliary(turn, options, signal);
       } else {
         current ??= {
-          iterator: converse(turn, options, signal), turn, provider: options.provider, model: options.model, signal,
+          iterator: converse(turn, options, signal, null, stepUsers), turn, provider: options.provider, model: options.model, signal,
           seen: new Set(humanMessages.map(({ id }) => id)), claimed: new Set(),
         };
         for (;;) {
@@ -2645,6 +2960,7 @@ export function createEngine({
   }
 
   function dispose() {
+    clearCodexCompact();
     privateQuestions.clear();
     for (const sessionId of suspended.keys()) closeSuspended(sessionId);
     for (const { driver } of activeCodex.values()) driver.cancel?.();
@@ -2822,6 +3138,49 @@ export function createEngine({
     codexTaskState,
     codexGoalAction,
     codexMetadataTarget,
+    nativeConsoleSource,
+    async prepareNativeHarness(source, launch, signal, assertCurrent) {
+      if (!launch.hermesEditor) return;
+      const refusal = () => connectionSelectionError('无法重新连接 Hermes 原生会话的工作区工具。请继续使用主对话。', 'AGENT_HUB_CONFLICT');
+      if (typeof models.rebindHermesConsoleMcp !== 'function') throw refusal();
+      signal?.throwIfAborted();
+      const bridge = await openTurnMcp({ mcp, cwd: source.scope.cwd, sandbox: 'read-only', turnAgent: source.agent,
+        allowedTools: [...moodboardToolNames, ...designReviewToolNames] });
+      if (!bridge) throw refusal();
+      try {
+        assertCurrent();
+        const fingerprint = hermesEditorBridgeFingerprint(bridge);
+        if (!fingerprint) throw refusal();
+        const answer = await models.rebindHermesConsoleMcp({ threadId: source.launch.threadId,
+          cwd: source.scope.cwd, command: launch.hermesEditor.command, env: launch.env, mcpServer: bridge, signal, assertCurrent });
+        signal?.throwIfAborted();
+        if (!answer?.ok) throw refusal();
+        const saved = await verifyHermesConsolePolicy({ ...source.launch, editorMcpFingerprint: fingerprint,
+          env: mergeChildEnv(process.platform, process.env, launch.env) });
+        if (!saved.hasEditorMcp) throw refusal();
+        assertCurrent();
+        const sessionId = source.scope.sessionId;
+        requireBinding(sessionId, { ...bindings.get(sessionId), hermesEditorMcpFingerprint: fingerprint },
+          '无法保存 Hermes 原生终端工具连接。请在主对话中继续。');
+        return bridge.close;
+      } catch (error) {
+        bridge.close();
+        throw error;
+      }
+    },
+    nativeConsoleState(sessionId) {
+      const source = attemptNativeConsoleSource(sessionId);
+      const harness = source?.harness ?? null;
+      return { available: Boolean(source), active: nativeConsoleActive?.(sessionId) === true, harness,
+        ...(FRESH_NATIVE_CONSOLE_HARNESSES.includes(harness) ? { fresh: source.fresh === true } : {}),
+        ...(source?.scope.notice ? { notice: source.scope.notice } : {}) };
+    },
+    checkNativeConsoleAccess(sessionId) {
+      checkConnectionSession(sessionId);
+      if (!hostAgent(sessionId)?.session && !hostSession(sessionId)) {
+        throw connectionSelectionError('会话不存在。', 'AGENT_HUB_NOT_FOUND');
+      }
+    },
     scopedModels,
     selectConnectionModel,
     isSelectingConnection: sessionId => selectingConnections.has(sessionId),
@@ -2829,6 +3188,7 @@ export function createEngine({
       if (event?.type !== 'model/selection' || !session?.id) return false;
       if (connectionModelSelection.getStore() === session.id) return true;
       acceptModelSelection(session.id, event.data?.provider);
+      syncCodexCompact(hostAgent(session.id), event.data?.provider);
       return false;
     },
     trackModelRequest(event, next) {
@@ -2872,6 +3232,7 @@ export function createEngine({
       const review = instructions?.trim();
       return queueCodexCommand(sessionId, review ? `/review ${review}` : `/${action}`);
     },
+    codexJobs,
     codexChangeSettings(sessionId, action, enabled) {
       const driver = activeCodexDriver(sessionId);
       if (typeof driver?.controlSettings === 'function') return driver.controlSettings(action, enabled);
@@ -2892,7 +3253,14 @@ export function createEngine({
     },
     dispose,
     attach(scopeValue) {
+      if (scope === (scopeValue ?? null)) return;
+      clearCodexCompact();
       scope = scopeValue ?? null;
+      if (typeof scope?.on === 'function') {
+        compactListeners.push(scope.on('agent/created', ({ agent }) => syncCodexCompact(agent)));
+        compactListeners.push(scope.on('agent/disposed', ({ agent }) => removeCodexCompact(agent)));
+      }
+      for (const agent of scope?.get?.('agents')?.list?.() ?? []) syncCodexCompact(agent);
     },
     slashCompletions,
     async codexCompletions(sessionId) { return (await slashCompletions(sessionId, 'codex')).commands; },

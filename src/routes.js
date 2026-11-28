@@ -7,12 +7,16 @@
  * socket.
  */
 import { architectDraftDestination } from './architect.js';
+import { APPROVAL_MODES } from './approvals.js';
 import { PULL_MERGE_METHODS } from './board-github.js';
 import { CATALOG, getAgent, publicAgent } from './catalog.js';
 import { MAX_PROMPT_CHARS, PLUGIN_ID, ROUTE_PREFIX } from './constants.js';
 import { openCodePickerModels, savedOpenCodeModelIds } from './harness-settings.js';
 import { providerRows } from './providers.js';
 import { modelHealthClear } from './model-health.js';
+import { FRESH_NATIVE_CONSOLE_HARNESSES, NATIVE_CONSOLE_HARNESSES } from './native-console-launch.js';
+import { validateSkillDeploymentSegment } from './skill-deployment.js';
+import { validateSkillRuleMarkdown, validateSkillRuleName } from './skill-rules.js';
 import { searchTaskFiles } from './task-file-search.js';
 import { canRefreshGithubIssue, GITHUB_PULL_TASK_ACTIONS, taskProjectPathKey } from './tasks.js';
 import { ROUTING_MODES, availablePool, modelRoutingTierModels, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
@@ -20,16 +24,25 @@ import { ROUTING_MODES, availablePool, modelRoutingTierModels, routeTask, routin
 export { ROUTE_PREFIX };
 
 const JSON_LIMIT = 64 * 1024;
+// The 16 KiB Markdown limit can expand sixfold in JSON, plus room for the rule fields.
+const SKILL_RULE_JSON_LIMIT = 6 * 16 * 1024 + 4 * 1024;
 const VERSION = '0.1.0';
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
 const TERMINAL_ROUTES = new Set(['tasks', 'projects'].flatMap(owner =>
   ['', '/output', '/activity', '/run-script', '/run-preview', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
+const SESSION_TERMINAL_ROUTES = new Set(['', '/output', '/input', '/resize'].map(action => '/sessions/terminals' + action));
+const SESSION_TERMINAL_STATE = '/sessions/terminal-state';
 const LOCAL_SURFACES = new Map([
   ['/conversation-import', '会话导入'],
   ['/progress', '进度快照'],
   ['/project-content-search', '项目内搜索'],
   ['/skill-inventory', 'CLI 技能总览'],
+  ['/skill-inventory/compare', 'CLI 技能比对'],
+  ['/skill-inventory/deployment', 'CLI 技能部署'],
+  ['/skills/rules', 'CLI 规则部署'],
   ['/skill-inventory/commands', 'CLI 命令总览'],
+  ['/codex-jobs', 'Codex 后台命令'],
+  ['/codex/preferences', 'Codex 全局偏好'],
   ['/design-review', '设计批注'],
   ['/design-review/comment', '设计批注'],
   ['/local-services', '本地服务'],
@@ -195,13 +208,19 @@ export function createRouteHandler({
   boardGithub,
   boardChanges,
   boardTerminal,
+  nativeConsole,
   boardRunPreview,
   visualProgress,
   progressSession,
   searchProjectContent,
   contentSearchRoot,
   skillInventory,
+  skillComparison,
+  deploySkill,
+  manageSkillRule,
+  codexGlobalPreferences,
   commandInventory,
+  codexJobsSession,
   designReview,
   designReviewRoot,
   localServices,
@@ -227,8 +246,11 @@ export function createRouteHandler({
   };
 
   async function terminalRoute(method, pathname, query, body) {
+    const session = SESSION_TERMINAL_ROUTES.has(pathname);
     const project = pathname.startsWith('/projects/');
-    if (!boardTerminal || (!project && !tasks)) return missing(project ? 'Project terminal' : 'Task terminal', false);
+    if (!boardTerminal || (session ? !nativeConsole : !project && !tasks)) {
+      return missing(session ? 'Native terminal' : project ? 'Project terminal' : 'Task terminal', false);
+    }
     const list = pathname.endsWith('/terminals');
     const output = pathname.endsWith('/output');
     const activity = pathname.endsWith('/activity');
@@ -240,7 +262,14 @@ export function createRouteHandler({
     const field = key => method === 'GET' ? query.get(key) : body[key];
     let owner;
     let resolveScope;
-    if (project) {
+    if (session) {
+      const sessionId = field('sessionId');
+      if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 200 || sessionId.includes('\0')) {
+        return fail(400, 'INVALID_BODY', '请选择有效的会话。');
+      }
+      engine.checkNativeConsoleAccess(sessionId);
+      owner = { sessionId };
+    } else if (project) {
       const projectPath = field('projectPath');
       if (typeof projectPath !== 'string' || projectPath.length > 32767 || !taskProjectPathKey(projectPath)) {
         return fail(400, 'INVALID_BODY', '请选择有效的项目目录。');
@@ -262,8 +291,8 @@ export function createRouteHandler({
       return fail(400, 'INVALID_BODY', '请选择有效的终端。');
     }
     if (method === 'DELETE' && !project) return result(200, { ok: true, closed: await boardTerminal.close(owner, terminalId) });
-    const scope = resolveScope();
-    if (!scope) {
+    const scope = resolveScope?.();
+    if (!session && !scope) {
       boardTerminal.reconcile(owner);
       return fail(404, 'NOT_FOUND', project ? '项目目录或工作树不可用。' : '任务的项目目录或工作树不可用。');
     }
@@ -271,8 +300,17 @@ export function createRouteHandler({
     if (list) {
       if (method === 'GET') return result(200, { ok: true, terminals: boardTerminal.list(owner) });
       if (body.kind !== undefined && body.kind !== 'run') return fail(400, 'INVALID_BODY', '终端类型无效。');
+      if (session && body.harness !== undefined && !NATIVE_CONSOLE_HARNESSES.includes(body.harness)) {
+        return fail(400, 'INVALID_BODY', '请选择有效的 CLI。');
+      }
+      if (session && body.fresh !== undefined
+        && (typeof body.fresh !== 'boolean' || !FRESH_NATIVE_CONSOLE_HARNESSES.includes(body.harness))) {
+        return fail(400, 'INVALID_BODY', '终端会话状态无效。');
+      }
       const size = { cols: body.cols, rows: body.rows };
-      const terminal = body.kind === 'run'
+      const target = body.fresh !== undefined ? [body.harness, body.fresh] : body.harness === undefined ? [] : [body.harness];
+      const terminal = session ? await nativeConsole.start(owner.sessionId, size, ...target)
+        : body.kind === 'run'
         ? await boardTerminal.startRun(scope, size, resolveScope)
         : await boardTerminal.start(scope, size, resolveScope);
       return result(200, { ok: true, terminal });
@@ -557,7 +595,15 @@ export function createRouteHandler({
     const query = request.query ?? new URLSearchParams();
 
     try {
-      if (TERMINAL_ROUTES.has(pathname)) return await terminalRoute(method, pathname, query, body);
+      if (pathname === SESSION_TERMINAL_STATE) {
+        if (method !== 'GET') return methodNotAllowed(method);
+        if (!engine?.nativeConsoleState) return missing('Native terminal', false);
+        const sessionId = query.get('sessionId');
+        if (!sessionId || sessionId.length > 200 || sessionId.includes('\0')) return fail(400, 'INVALID_BODY', '请选择有效的会话。');
+        engine.checkNativeConsoleAccess(sessionId);
+        return result(200, { ok: true, ...engine.nativeConsoleState(sessionId) });
+      }
+      if (TERMINAL_ROUTES.has(pathname) || SESSION_TERMINAL_ROUTES.has(pathname)) return await terminalRoute(method, pathname, query, body);
       if (pathname === '/harness-settings/opencode-models') {
         if (method === 'GET') {
           if (!models?.discoverAgent) return missing('model discovery', false);
@@ -663,14 +709,75 @@ export function createRouteHandler({
           return fail(503, 'LOCAL_SERVICES_UNAVAILABLE', '无法读取本机监听端口，请刷新重试。');
         }
       }
-      if (pathname === '/skill-inventory' || pathname === '/skill-inventory/commands') {
+      if (pathname === '/codex/preferences') {
+        if (method !== 'GET' && method !== 'PUT') return methodNotAllowed(method);
+        if (!codexGlobalPreferences) return missing('Codex global preferences', false);
+        const writing = method === 'PUT';
+        const { connectionId, id, value, revision } = writing ? body : { connectionId: query.get('connectionId') };
+        const validId = connectionId == null || (typeof connectionId === 'string' && /^[a-f0-9-]{36}$/i.test(connectionId));
+        const validField = id === 'personality' ? ['none', 'friendly', 'pragmatic'].includes(value)
+          : typeof id === 'string' && /^feature:[a-zA-Z0-9_]{1,128}$/.test(id) && typeof value === 'boolean';
+        if (!validId || (writing && (!validField || typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision)))) {
+          return fail(400, 'INVALID_BODY', '请选择有效的 Codex 偏好。');
+        }
+        const view = await codexGlobalPreferences({ connectionId: connectionId ?? null, id, value, revision, signal: request.signal });
+        if (!view) return fail(404, 'NOT_FOUND', '找不到此 Codex 连接。');
+        return view.ok ? result(200, view) : fail(502, 'CODEX_PREFERENCES', view.error);
+      }
+      if (pathname === '/skills/rules') {
+        if (method !== 'POST') return methodNotAllowed(method);
+        if (!manageSkillRule) return missing('CLI rule deployment', false);
+        const { sessionId, name, markdown, target, token, acknowledge, action } = body;
+        const opaqueId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+        const applying = action !== undefined || token !== undefined || target !== undefined || acknowledge !== undefined;
+        if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)
+          || (name !== undefined && !validateSkillRuleName(name))
+          || (markdown !== undefined && (!name || !validateSkillRuleMarkdown(markdown)))
+          || (applying && (!name || !opaqueId(target) || !opaqueId(token)
+            || !['deploy', 'update', 'restore', 'deactivate'].includes(action)
+            || (action !== 'deactivate' && markdown === undefined)
+            || (acknowledge !== undefined && typeof acknowledge !== 'boolean')))) {
+          return fail(400, 'INVALID_BODY', '请选择有效的规则名称、Markdown 和部署位置。');
+        }
+        const view = await manageSkillRule(sessionId, { name, markdown, target, token, acknowledge, action }, request.signal);
+        return view ? result(200, { ok: true, ...view }) : fail(404, 'NOT_FOUND', '找不到此会话的项目目录。');
+      }
+      if (pathname === '/skill-inventory/deployment') {
+        if (method !== 'GET' && method !== 'POST') return methodNotAllowed(method);
+        if (!deploySkill) return missing('CLI skill deployment', false);
+        const applying = method === 'POST';
+        const { sessionId, name, source, target, token, acknowledge, action } = applying
+          ? body : { sessionId: query.get('sessionId'), name: query.get('name'), source: query.get('source') };
+        const opaqueId = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+        const safeFolderName = validateSkillDeploymentSegment(name) && Buffer.byteLength(name) <= 160;
+        const libraryAction = action === 'save-library' || action === 'remove-library';
+        if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId) || !safeFolderName
+          || (source != null && !opaqueId(source))
+          || (applying && ((action !== undefined && action !== 'deactivate' && !libraryAction)
+            || (action === 'remove-library' ? source !== undefined : action !== 'deactivate' && !opaqueId(source))
+            || (libraryAction ? target !== undefined : !opaqueId(target)) || !opaqueId(token)
+            || (acknowledge !== undefined && typeof acknowledge !== 'boolean')))) {
+          return fail(400, 'INVALID_BODY', '请选择有效的技能、来源和部署位置。');
+        }
+        const view = await deploySkill(sessionId, name, { source, target, token, acknowledge, ...(action ? { action } : {}) }, request.signal);
+        return view ? result(200, { ok: true, ...view }) : fail(404, 'NOT_FOUND', '找不到此会话的项目目录。');
+      }
+      if (pathname === '/skill-inventory' || pathname === '/skill-inventory/commands' || pathname === '/skill-inventory/compare') {
         if (method !== 'GET') return methodNotAllowed(method);
         const sessionId = query.get('sessionId');
         if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)) {
           return fail(400, 'INVALID_BODY', '请选择一个会话。');
         }
         let inventory;
-        if (pathname === '/skill-inventory/commands') {
+        if (pathname === '/skill-inventory/compare') {
+          if (!skillComparison) return missing('CLI skill comparison', false);
+          const name = query.get('name');
+          if (!name?.trim() || Buffer.byteLength(name) > 160 || /\p{Cc}/u.test(name)) {
+            return fail(400, 'INVALID_BODY', '请选择要比对的技能。');
+          }
+          inventory = await skillComparison(sessionId, name, request.signal);
+          if (!inventory) return fail(404, 'NOT_FOUND', '找不到此技能或会话配置已变化。');
+        } else if (pathname === '/skill-inventory/commands') {
           if (!commandInventory) return missing('CLI command inventory', false);
           const harness = query.get('harness');
           if (harness !== null && getAgent(harness)?.id !== harness) {
@@ -687,16 +794,40 @@ export function createRouteHandler({
       if (pathname === '/project-content-search') {
         if (method !== 'POST') return methodNotAllowed(method);
         if (!searchProjectContent || !contentSearchRoot) return missing('project content search', false);
-        const { sessionId, query: text, matchCase = false, wholeWord = false, regex = false } = body;
+        const { sessionId, query: text, matchCase = false, wholeWord = false, regex = false, includeNames = false } = body;
         if (!isPlainObject(body) || !/^[A-Za-z0-9_:-]{1,160}$/.test(typeof sessionId === 'string' ? sessionId : '')
           || typeof text !== 'string' || !text || Buffer.byteLength(text) > 512 || text.includes('\0')
-          || [matchCase, wholeWord, regex].some(value => typeof value !== 'boolean')) {
+          || [matchCase, wholeWord, regex, includeNames].some(value => typeof value !== 'boolean')) {
           return fail(400, 'INVALID_BODY', '请选择项目会话，并输入 1 至 512 字节的搜索内容。');
         }
         const signal = request.signal;
         const root = await contentSearchRoot(sessionId, signal);
         if (!root) return fail(404, 'NOT_FOUND', '找不到此会话的项目目录。');
-        return result(200, { ok: true, ...await searchProjectContent(root, text, { matchCase, wholeWord, regex, signal }) });
+        const options = { matchCase, wholeWord, regex, signal };
+        if (!includeNames) return result(200, { ok: true, ...await searchProjectContent(root, text, options) });
+
+        signal?.throwIfAborted();
+        const [names, content] = await Promise.allSettled([
+          text.trim() ? searchTaskFiles(root, text, { limit: 40 }) : [],
+          Promise.resolve().then(() => searchProjectContent(root, text, options)),
+        ]);
+        signal?.throwIfAborted();
+
+        const response = { ok: true, files: [], truncated: false, nameMatches: [] };
+        if (names.status === 'fulfilled') {
+          response.nameMatches = names.value.filter(file => !file.isDir).slice(0, 20).map(file => file.path);
+        } else {
+          response.nameSearchError = '无法搜索项目文件名。';
+        }
+        if (content.status === 'fulfilled') {
+          ({ files: response.files, truncated: response.truncated } = content.value);
+        } else {
+          if (content.reason?.name === 'AbortError') throw content.reason;
+          if (content.reason?.code === 'AGENT_HUB_NOT_FOUND') return fail(404, 'NOT_FOUND', '找不到此会话的项目目录。');
+          const invalidRegex = '正则表达式无效或超出支持范围。';
+          response.contentSearchError = content.reason?.message === invalidRegex ? invalidRegex : '无法搜索项目正文。';
+        }
+        return result(200, response);
       }
       if (pathname === '/progress') {
         if (method !== 'GET' && method !== 'DELETE') return methodNotAllowed(method);
@@ -830,8 +961,20 @@ export function createRouteHandler({
       }
       if (pathname === '/btw') {
         if (!btw) throw missing('side conversation', false);
-        if (method === 'GET') return result(200, { ok: true, ...await btw.read(query.get('sessionId'), query.get('messages') === '1') });
-        if (method === 'POST') return result(200, { ok: true, ...await btw.send(body.sessionId, body.question) });
+        if (method === 'GET') {
+          const sessionId = query.get('sessionId');
+          if (query.has('replySeq')) {
+            const reply = await btw.reply(sessionId, query.get('sideId'), query.get('replySeq'), request.signal);
+            return result(200, { ok: true, ...reply });
+          }
+          return result(200, { ok: true, ...await btw.read(sessionId, query.get('messages') === '1') });
+        }
+        if (method === 'POST') {
+          return result(200, { ok: true, ...await btw.send(body.sessionId, body.question, { options: body.options, signal: request.signal }) });
+        }
+        if (method === 'PATCH') {
+          return result(200, { ok: true, ...await btw.saveOptions(body.sessionId, body.options, request.signal) });
+        }
         if (method === 'PUT') {
           await btw.stop(body.sessionId);
           return result(200, { ok: true });
@@ -927,6 +1070,22 @@ export function createRouteHandler({
           return methodNotAllowed(method);
         }
         return result(200, { ok: true, enabled: connectionPool.enabled(provider), members: connectionPool.status(provider) });
+      }
+      if (pathname === '/codex-jobs') {
+        if (method !== 'GET' && method !== 'DELETE') return methodNotAllowed(method);
+        if (!codexJobsSession || !engine?.codexJobs) return missing('Codex background jobs', false);
+        const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
+        if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_:-]{1,160}$/.test(sessionId)) {
+          return fail(400, 'INVALID_BODY', '请选择一个会话。');
+        }
+        const stopId = method === 'DELETE' ? body.id : undefined;
+        if (method === 'DELETE' && (typeof stopId !== 'string' || !stopId || stopId.length > 200
+          || /[\u0000-\u001f\u007f]/.test(stopId) || Object.keys(body).some(key => key !== 'sessionId' && key !== 'id'))) {
+          return fail(400, 'INVALID_BODY', '请选择要停止的后台命令。');
+        }
+        if (!await codexJobsSession(sessionId, request.signal)) return fail(404, 'NOT_FOUND', '找不到此会话。');
+        const answer = await engine.codexJobs(sessionId, stopId);
+        return result(answer.ok ? 200 : answer.supported ? 409 : 501, answer);
       }
       if (['/codex-task-state', '/codex-goal', '/codex-command', '/codex-fork'].includes(pathname)) {
         const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
@@ -1334,6 +1493,8 @@ export function createRouteHandler({
         if (pathname === '/subagents') {
           if (!subagents) return missing('sub-agents');
           const parentId = subagentParent(query.get('parent_id'));
+          const queue = subagentScheduler?.queueState?.(parentId);
+          if (queue && subagents.queueSnapshot) return result(200, { ok: true, parentId, ...subagents.queueSnapshot(parentId, queue) });
           return result(200, {
             ok: true,
             parentId,
@@ -2175,6 +2336,12 @@ export function createRouteHandler({
       if (pathname === '/subagents') {
         if (!subagents) return missing('sub-agents');
         if (method !== 'POST') return methodNotAllowed(method);
+        // An explicit mode is validated here; absent/null keeps the roster's own
+        // default (full on a harness that honours it, capped by the parent).
+        const approval = body.approval ?? undefined;
+        if (approval !== undefined && !APPROVAL_MODES.includes(approval)) {
+          return fail(400, 'INVALID_BODY', `approval must be one of ${APPROVAL_MODES.join(', ')}`);
+        }
         const parentId = subagentParent(body.parent_id ?? body.parentId);
         const subagent = subagents.spawn(parentId, {
           id: body.id,
@@ -2184,6 +2351,7 @@ export function createRouteHandler({
           effort: body.effort,
           providerId: body.provider_id ?? body.providerId,
           dependsOn: body.depends_on ?? body.dependsOn,
+          approval,
         });
         return result(200, { ok: true, subagent, digest: subagents.digest(parentId) });
       }
@@ -2444,14 +2612,15 @@ export async function serveHttp(req, res, handler) {
   const method = String(req.method ?? 'GET').toUpperCase();
   const subpath = url.pathname.slice(ROUTE_PREFIX.length) || '/';
   const localSurface = routePath(subpath);
-  const label = LOCAL_SURFACES.get(localSurface);
+  const nativeTerminalRequest = localSurface === SESSION_TERMINAL_STATE || SESSION_TERMINAL_ROUTES.has(localSurface);
+  const label = nativeTerminalRequest ? 'CLI 原生终端' : LOCAL_SURFACES.get(localSurface);
   if (label) {
     const { origin, host } = req.headers;
     const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
     const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host ?? '');
     const forwarded = req.headers.forwarded !== undefined || req.headers['x-forwarded-for'] !== undefined
       || req.headers['x-forwarded-host'] !== undefined;
-    const remoteServiceRequest = ['/local-services', '/resource-usage', '/skill-inventory/commands'].includes(localSurface)
+    const remoteServiceRequest = (nativeTerminalRequest || ['/local-services', '/resource-usage', '/skill-inventory/commands', '/skill-inventory/compare', '/skill-inventory/deployment', '/skills/rules', '/codex-jobs', '/codex/preferences'].includes(localSurface))
       && (forwarded || (origin !== undefined && origin !== `http://${host}` && origin !== `https://${host}`));
     if (!loopback || !localHost || origin === 'null' || origin?.startsWith('file:') || isCrossSite({ origin, host })
       || ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']) || remoteServiceRequest) {
@@ -2489,7 +2658,8 @@ export async function serveHttp(req, res, handler) {
       // The PR adapter caps the decoded Markdown at 64 KiB. JSON escapes may
       // expand individual bytes sixfold before they reach that validation.
       const uploadLimit = uploading ? 128 * 1024 * 1024 : architectUpload ? 16 * 1024 * 1024 : pullCreate ? 6 * JSON_LIMIT : 0;
-      body = await readJsonBody(req, uploadLimit + JSON_LIMIT);
+      const bodyLimit = method === 'POST' && localSurface === '/skills/rules' ? SKILL_RULE_JSON_LIMIT : uploadLimit + JSON_LIMIT;
+      body = await readJsonBody(req, bodyLimit);
     } catch (error) {
       sendJson(res, error?.status === 413 ? 413 : 400, {
         ok: false,
@@ -2500,7 +2670,8 @@ export async function serveHttp(req, res, handler) {
   }
 
   let answer;
-  const scanLifetime = ['/project-content-search', '/skill-inventory', '/skill-inventory/commands', '/local-services'].includes(localSurface)
+  const scanLifetime = ['/project-content-search', '/skill-inventory', '/skill-inventory/commands', '/skill-inventory/compare', '/skill-inventory/deployment', '/local-services', '/codex/preferences'].includes(localSurface)
+    || (localSurface === '/btw' && (method === 'POST' || method === 'PATCH' || url.searchParams.has('replySeq')))
     ? new AbortController()
     : null;
   const abortScan = () => scanLifetime?.abort();

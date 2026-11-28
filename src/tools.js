@@ -116,6 +116,27 @@ const EFFORT_PROPERTY = {
   description: 'Reasoning effort ID advertised by the selected CLI. Omit to use the configured or CLI default.',
 };
 
+const RUN_APPROVAL_PROPERTY = {
+  type: 'string',
+  enum: [...TASK_APPROVALS],
+  description: 'CLI permission mode. Writable assignments default to full; readOnly and read-only parent sessions use plan.',
+};
+
+const RUN_READ_ONLY_PROPERTY = {
+  type: 'boolean',
+  description: 'Run in read-only plan mode. In a batch, read-only assignments may overlap other file scopes.',
+};
+
+function requestedRunApproval(task, parentReadOnly) {
+  if (task.readOnly !== undefined && typeof task.readOnly !== 'boolean') {
+    throw new Error('readOnly must be a boolean');
+  }
+  if (task.approval !== undefined && !TASK_APPROVALS.includes(task.approval)) {
+    throw new Error(`approval must be one of ${TASK_APPROVALS.join(', ')}`);
+  }
+  return parentReadOnly || task.readOnly ? 'plan' : task.approval;
+}
+
 /** Copy only the named fields that the caller actually sent. */
 function pickFields(source, keys) {
   const picked = {};
@@ -283,7 +304,7 @@ export function routedChoice(route) {
  * already failed this assignment, oldest first (`routing.rs::failed_chain`); an
  * `auto` run steps past them.
  */
-async function executeTask(task, deps, { staff = true, failed = [] } = {}) {
+async function executeTask(task, deps, { staff = true, failed = [], approval } = {}) {
   const { store, detector, runner, executableOverride, secrets, accounts, pooled, now, exec } = deps;
   const state = store.get();
   const prompt = promptOf(task.prompt);
@@ -389,6 +410,7 @@ async function executeTask(task, deps, { staff = true, failed = [] } = {}) {
         model,
         cwd,
         effort,
+        ...(approval === undefined ? {} : { approval }),
         timeoutMs,
         env: runEnv,
         signal: exec?.signal,
@@ -588,7 +610,13 @@ function checkReplacement(task, records) {
   if (attempts >= DISPATCH_MAX_ATTEMPTS) {
     throw new Error(`this assignment already failed ${attempts} times (the first try and 2 retries); report the failure instead`);
   }
-  return { target: requested, root: target.root ?? requested, attempts: attempts + 1, failed: failedChain(records, requested) };
+  return {
+    target: requested,
+    root: target.root ?? requested,
+    attempts: attempts + 1,
+    failed: failedChain(records, requested),
+    approval: target.readOnly ? 'plan' : target.approval,
+  };
 }
 
 /**
@@ -614,7 +642,7 @@ function failedChain(records, id) {
  * slot per input item, so duplicates can answer with the earlier result.
  * Nothing runs here; every refusal is a thrown short error.
  */
-function planDispatch(tasks, ledger) {
+function planDispatch(tasks, ledger, parentReadOnly) {
   const records = new Map();
   for (const record of ledger) {
     if (record && typeof record.key === 'string' && !records.has(record.key)) records.set(record.key, record);
@@ -635,9 +663,7 @@ function planDispatch(tasks, ledger) {
     if (task.dependsOn !== undefined && task.dependsOn !== null && !Array.isArray(task.dependsOn)) {
       throw new Error('dependsOn must be an array of keys');
     }
-    if (task.readOnly !== undefined && typeof task.readOnly !== 'boolean') {
-      throw new Error('readOnly must be a boolean');
-    }
+    const requestedApproval = requestedRunApproval(task, parentReadOnly);
     const earlier = byKey.get(key) ?? null;
     if (earlier) {
       slots.push({ index, unit: earlier });
@@ -645,7 +671,6 @@ function planDispatch(tasks, ledger) {
       return;
     }
     const name = dispatchNameOf(task.name, prompt);
-    const readOnly = task.readOnly === true;
     const dependsOn = (task.dependsOn ?? []).map((dep) => {
       if (typeof dep !== 'string' || dep.trim().length === 0) throw new Error('dependsOn must be an array of keys');
       return dep.trim();
@@ -655,6 +680,7 @@ function planDispatch(tasks, ledger) {
     const known = autoKey ? undefined : records.get(key);
     if (known) {
       // A key from an earlier call returns that worker: nothing new runs for it.
+      const readOnly = known.readOnly === true;
       const unit = {
         key,
         order: units.length,
@@ -687,11 +713,15 @@ function planDispatch(tasks, ledger) {
       return;
     }
     const replacement = checkReplacement(task, records);
+    // A replacement of a reader stays a reader. Other modes carry forward by default.
+    const previousApproval = replacement?.approval;
+    const approval = previousApproval === 'plan' ? 'plan' : requestedApproval ?? previousApproval ?? 'full';
     const unit = {
       key,
       order: units.length,
       name,
-      readOnly,
+      readOnly: approval === 'plan',
+      approval,
       dependsOn,
       scope: writeScopeOf(task.files),
       runTask: pickFields(task, RUN_FIELDS),
@@ -820,6 +850,12 @@ export function registerTools(ctx, {
   }
   /** What a run reads of its host: `health` records model health (`lib.rs:2417`), `repoLanguages` a checkout's languages. */
   const runDeps = (exec) => ({ store, detector, runner, executableOverride, secrets, accounts, pooled, now, exec, health, repoLanguages });
+  const parentIsReadOnly = (exec) => {
+    // The turn MCP bridge puts the live agent on reviewAgent and uses a
+    // cwd-only object for agent. Native tool calls already carry the live agent.
+    const session = (exec?.reviewAgent ?? exec?.agent)?.session;
+    return Boolean(session?.id && ctx.get?.('sandboxPolicy')?.resolve?.({ session })?.mode === 'read-only');
+  };
 
   async function runWorkerTool(run, args, exec) {
     const settled = args.wait === false && typeof workers?.whenSettled === 'function'
@@ -887,6 +923,7 @@ export function registerTools(ctx, {
         id: unit.result?.id ?? null,
         name: unit.name,
         readOnly: unit.readOnly,
+        approval: unit.approval,
         dependsOn: [...unit.dependsOn],
         status: unit.result ? (unit.result.ok ? 'done' : 'failed') : 'failed',
         ok: unit.result ? Boolean(unit.result.ok) : false,
@@ -964,6 +1001,8 @@ export function registerTools(ctx, {
         prompt: { type: 'string', description: 'Complete task for the worker, including files and checks.' },
         model: { type: 'string', description: 'Model id, "auto" to route the task, or "default" to use the chosen CLI model.' },
         effort: EFFORT_PROPERTY,
+        approval: RUN_APPROVAL_PROPERTY,
+        readOnly: RUN_READ_ONLY_PROPERTY,
         provider_id: { type: 'string', description: 'Provider row from Settings → Providers (e.g. glm or mimo for Claude Code); it must belong to the chosen agent, otherwise it is ignored.' },
         route_mode: { type: 'string', enum: ['balanced', 'cheapest', 'quality'], description: 'Routing mode for this assignment when routed. Omit to use Settings.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Optional write scope, used to estimate difficulty.' },
@@ -974,7 +1013,8 @@ export function registerTools(ctx, {
     output: textOutput,
     async execute(args = {}, exec) {
       try {
-        return JSON.stringify(await executeTask(args, runDeps(exec)));
+        const approval = requestedRunApproval(args, parentIsReadOnly(exec)) ?? 'full';
+        return JSON.stringify(await executeTask(args, runDeps(exec), { approval }));
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
       }
@@ -1007,7 +1047,8 @@ export function registerTools(ctx, {
               provider_id: { type: 'string', description: 'Provider row from Settings → Providers (e.g. glm or mimo for Claude Code); it must belong to the chosen agent, otherwise it is ignored.' },
               route_mode: { type: 'string', enum: ['balanced', 'cheapest', 'quality'] },
               files: { type: 'array', items: { type: 'string' }, description: 'Write scope. Two writable items may not overlap; [] reserves the whole checkout; readOnly items may overlap.' },
-              readOnly: { type: 'boolean', description: 'Inspect anywhere and write nothing: its scope never conflicts and it is never given one.' },
+              approval: RUN_APPROVAL_PROPERTY,
+              readOnly: RUN_READ_ONLY_PROPERTY,
               dependsOn: { type: 'array', items: { type: 'string' }, description: 'Keys of earlier items in this batch (a key from an earlier call also works); this item starts once they finished.' },
               replaces: { type: 'string', description: 'Key of an earlier assignment whose turn failed, to re-run as a replacement; at most 2 retries per assignment, then it is reported failed.' },
               replaceReason: { type: 'string', description: 'The check the replaced worker failed.' },
@@ -1028,7 +1069,7 @@ export function registerTools(ctx, {
         const state = store.get();
         const limit = concurrentLimit(args, state);
         const ledger = readDispatches();
-        const plan = planDispatch(args.tasks, ledger);
+        const plan = planDispatch(args.tasks, ledger, parentIsReadOnly(exec));
         const { units, slots } = plan;
         const conflict = scopeConflict(units);
         if (conflict) {
@@ -1062,7 +1103,7 @@ export function registerTools(ctx, {
           return next ? { failed, next } : null;
         };
         await runDispatchWaves(units, records, limit, async (unit) => {
-          let result = await executeTask(unit.runTask, runDeps(exec), { failed: unit.failed });
+          let result = await executeTask(unit.runTask, runDeps(exec), { failed: unit.failed, approval: unit.approval });
           // `architect.rs::fail_over` (`:2665-2705`): a run that failed on its harness is restaffed
           // on another healthy harness of the pool that offers the same model, while attempts remain.
           const restaff = failOverTarget(unit, result);
@@ -1071,7 +1112,7 @@ export function registerTools(ctx, {
             const again = await executeTask(
               { ...unit.runTask, agent: restaff.next.provider, model: restaff.next.model },
               runDeps(exec),
-              {},
+              { approval: unit.approval },
             );
             // The reference's note (`:2690`): what failed where and why, and where it was retried.
             const first = String(result.error ?? 'the run failed').slice(0, 200);
@@ -1815,12 +1856,14 @@ export function registerTools(ctx, {
         provider_id: { type: 'string', description: 'spawn: Settings → Providers row (glm, mimo …) belonging to the same harness.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Relative paths owned by this assignment. Empty means the whole checkout.' },
         read_only: { type: 'boolean' },
+        approval: RUN_APPROVAL_PROPERTY,
         assignments: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false,
           required: ['key', 'name', 'prompt', 'files'], properties: {
             key: { type: 'string', description: 'Stable assignment key. Repeating the same request returns its existing worker.' },
             name: { type: 'string' }, prompt: { type: 'string' }, files: { type: 'array', items: { type: 'string' } },
             read_only: { type: 'boolean' }, agent: { type: 'string' }, model: { type: 'string' }, effort: EFFORT_PROPERTY,
             provider_id: { type: 'string' }, depends_on: { type: 'array', items: { type: 'string' } },
+            approval: RUN_APPROVAL_PROPERTY,
             replaces: { type: 'string', description: 'ID of an earlier failed worker or a completed worker whose result failed your check.' },
             replace_reason: { type: 'string', description: 'Which check the replaced assignment failed.' },
           } } },
@@ -1852,6 +1895,7 @@ export function registerTools(ctx, {
           return JSON.stringify({ ok: true, subagents: owner || requestedParent ? roster.roster(parent) : roster.roster() });
         }
         if (action === 'digest') return JSON.stringify({ ok: true, parentId: parent, digest: roster.digest(parent) });
+        if (parentIsReadOnly(exec)) throw new Error('A read-only session can only view the sub-worker roster and digest.');
         if (action === 'dispatch') {
           if (!Array.isArray(args.assignments)) throw new Error('assignments must be an array.');
           const automatic = Boolean(owner && subagentScheduler);
@@ -1864,6 +1908,7 @@ export function registerTools(ctx, {
             key: assignment?.key, name: assignment?.name, task: assignment?.prompt, files: assignment?.files,
             readOnly: assignment?.read_only, agent: assignment?.agent, model: assignment?.model,
             effort: assignment?.effort, providerId: assignment?.provider_id, dependsOn: assignment?.depends_on,
+            approval: assignment?.approval,
             replaces: assignment?.replaces, replaceReason: assignment?.replace_reason,
           })), { automatic, languages });
           if (automatic) subagentScheduler.notify();
@@ -1879,6 +1924,7 @@ export function registerTools(ctx, {
             dependsOn: args.depends_on,
             files: args.files,
             readOnly: args.read_only,
+            approval: args.approval,
           });
           return JSON.stringify({ ok: true, subagent, digest: roster.digest(parent) });
         }

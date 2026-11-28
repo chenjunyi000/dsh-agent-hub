@@ -42,7 +42,9 @@ PandaCode 风格的 **CLI 智能体中枢**，把 PandaCode 的设置页、Team 
 - 在「设置 → 智能体 → 提供方 → CLI 程序与环境变量 → Antigravity」点「检查连接」，可区分程序缺失、启动失败、需要登录、会话建立失败和就绪。
 - 从会话标题栏点「导出会话」，或输入 `/export-md [文件名]`，预览后复制或保存 Markdown。文件名是可选的保存建议。文件保留标题和已保存的用户、智能体正文，附件只保留占位提示，单份上限 8 MiB。
 - 在主会话按 Ctrl+F（macOS 为 ⌘F），或点会话标题栏的「在当前会话中查找」，可查找已保存的用户消息及智能体回复。结果显示原文片段和回合号，可按回合号使用宿主目录定位。
-- 在项目会话中输入 `/btw 问题` 或点「旁路提问」，可用同一工作目录、模型和权限在独立会话中提问。第一次带入最近的主会话文字，追问只发送新增的文字。正在生成的主会话也能提供实时文字。
+- 在项目会话中输入 `/btw 问题` 或点「旁路提问」，可在同一工作目录的独立会话中提问。面板在首次发送前可单独选择模型、命名连接、推理强度和权限。第一次带入最近的主会话文字，追问只带入新增的文字。主会话正在生成时，旁路也能读取实时文字。回复完成后，点「插入主会话草稿」可把全文追加到现有草稿，编辑后自行发送。[桌面截图](docs/btw-first-send-settings.png)
+- 在 Codex 会话中输入 `/jobs`，或在模型选择器展开「后台任务」，可刷新本回合的后台命令并停止选中的一条。查看和停止均直接调用 Codex，本地回合结束后列表清空。
+- 在「任务看板 → 工作智能体」展开父智能体，可查看子任务在等待哪项依赖、并发名额或哪个智能体释放共享文件。同团队的父智能体等待子任务时仍保留在当前工作树中的写入范围。
 - 会话头部「编辑提示」可以从某条已发送提示之前创建分支，并把原输入预填为文字草稿。修改后发送会启动新的 CLI 会话，由分支保留的前文提供上下文。
 
 ### 可搜索模型 Picker
@@ -93,11 +95,14 @@ PandaCode 的 composer 只有一个模型选择器，选中即 `configure_sessio
 - **Codex**：用模型弹层运行原生上下文压缩和审查，管理计划协作、快速模式和目标，打开子线程查看回复与工具轨迹。完成一个回合后，可从同一面板派生独立 Codex 会话，继承原历史、连接和目标。派生时不会启动模型回合。
 - **Codex 会话管理**。在 DSH 会话菜单改名、归档或恢复时，已绑定的 Codex 线程会在原配置目录同步更新。重开桌面后，待同步的归档状态可继续处理，恢复后的消息沿用原线程。
 - **进度快照**。在对话标题栏打开「进度快照」，可回看带标注的设计草图与应用截图，播放时间线、拖动滑块对比相邻版本或放大查看。支持宿主工具的可写项目回合可用 `pandacode_progress_snapshot` 发布。截图发布成功后已保存到当前会话，可以删除项目里的临时截图。
-- **项目内搜索**。从右侧「文件」工具栏查找当前会话目录中的文本，支持区分大小写、全字和正则。文件分组保留命中行与高亮片段，选中后用宿主文件预览定位到该行。
+- **项目内搜索**。从右侧「文件」工具栏同时查找当前会话目录中的文件名和正文。正文支持区分大小写、全字和正则，并按文件显示命中行与高亮。文件名结果直接打开宿主原生预览，正文结果定位到命中行。
 - **CLI 集成配置**。技能总览可切换查看 MCP 服务器、Claude Hook 事件和已启用插件，并显示项目、用户及当前命名连接的来源。[桌面截图](docs/cli-configuration-inventory.png)
 - **CLI 斜杠命令对照**。在技能总览切到「斜杠命令」，按名称或 CLI 比较当前项目公布的命令。表格标明原生命令、已发现项和待发现的目录，滚动时保留命令名和 CLI 表头。[桌面截图](docs/cli-command-matrix.png)
 - **跨 CLI 续聊记录**。切换到另一家 CLI 并成功收到回复后，回合末尾的「续聊」可展开查看前后使用的 CLI 和模型。[桌面截图](docs/cli-handoff.png)
-- **CLI 技能总览**。从右侧「文件」工具栏查看 Codex、Claude Code、Pi、DeepSeek、OpenCode、Kimi Code 和 Cline 的项目与用户技能。按名称或 CLI 筛选，查看同名技能的多个来源。支持当前会话中已配置技能目录的命名连接，技能调用和管理走各 CLI 与宿主的入口。
+- **CLI 技能总览**。从右侧「文件」工具栏查看 Codex、Claude Code、Pi、DeepSeek、OpenCode、Kimi Code 和 Cline 的项目与用户技能。按名称或 CLI 筛选，查看同名技能的多个来源。点击「比对内容」可核对同名技能的 `SKILL.md` 和资源文件，并标出内容不同或无法读取的来源。支持当前会话中已配置技能目录的命名连接，技能调用和管理走各 CLI 与宿主的入口。
+- **CLI 技能部署**。在同一面板切换到「部署」，选择现有技能及来源，预览后可部署到 Codex 或 Claude Code 的项目、用户或当前命名连接目录。部署状态在重启后保留，可更新、恢复或停用。停用前显示将移除和保留的文件数量，手工修改、额外文件及未托管副本会保留。项目部署更新 Git 的本地排除规则。
+- **CLI 规则部署**。在「CLI 技能总览 → 规则」填写规则名称和 Markdown，检查目标后逐项预览确认。可向 Codex 的 `AGENTS.md` 或 Claude Code 的 `CLAUDE.md` 部署、更新、恢复或停用托管区块，支持项目、用户和当前命名连接。文件其他内容、手工修改的区块及未托管区块都会保留。Windows 隔离安装版实测了 Codex 项目规则的键盘预览、取消和确认，四个目标（两家 CLI 各含项目和用户范围）的本地接口覆盖见 [ENGINE.md](docs/ENGINE.md#11-规则部署验收2026-11-28)。
+- **本机技能库**。从同一部署面板预览并保存现有技能的 `SKILL.md` 和资源。保存后可将技能库选为来源，原目录移走后仍可部署。更新库中版本后，已有部署可单独确认更新。停用所有同名托管部署后，可预览并移出库中副本。
 - **资源用量**。在「设置 → 智能体 → 资源用量」刷新查看 DSH 后端内存、运行中会话、活动工作智能体、看板终端和插件本地存储。
 - **提示缓存**。在「提供方 → 用量活动」比较各 CLI 的固定指引方式，按最近 7、30 或 365 天查看本机日志已报告的缓存读取和写入量。
 - **任务流程预览**。在会话标题栏的「任务流程」点选流程，查看说明、原始步骤、依赖及当前 CLI 的预检结果。通过预检后可运行，编辑入口在流程名称右侧。
@@ -205,6 +210,8 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 - **Codex**：读取 `CODEX_HOME`（默认 `~/.codex`）下的 `auth.json`，从 id_token 只提取 email / plan / account id，**不复制 token**；当前登录显示为 `trails...@... · plus plan`。
 - **Codex 额度与重置卡**：在「提供方 → Codex」查看每个登录账号的重置卡数、各额度窗口剩余百分比和重置时间。点「使用重置卡」并确认目标账号后，桌面通过该账号的 Codex CLI 提交一次请求并重新读取余额。独立登录目录的命名连接也能单独查看。 [查看桌面截图](docs/account-quota-light.png)
+- **Codex 全局偏好**：展开 Codex 提供方或命名连接，点击「Codex 全局偏好」可查看回复风格及本机 Codex 公布的可编辑开关。逐项保存后回读实际生效值。
+- **CLI 原生终端**。Codex、Claude Code、GLM、MiMo、Kimi、OpenCode、Pi、Oh My Pi、Muse Code、Grok、Cline 和 Hermes 可从模型菜单续接原生会话，也可从空白会话打开独立终端。终端可收起再打开。Pi、Oh My Pi 和 Hermes 需要完全访问模式，Hermes 续接时还会核对原本机网关会话的策略。GitHub Copilot CLI 可在空白会话打开 Standard 或 Plan，已有 ACP 会话通过 Plan 续接，工具审批遵循 Copilot 原生设置。
 - **Claude**：读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`），文件不可见时调用 `claude auth status` 判断登录态。
 - **导入当前账号**：把 CLI 现有登录注册为 Agent Hub 账号，`agent_hub_run` 通过 `CODEX_HOME` / `CLAUDE_CONFIG_DIR` 使用它。
 - **添加账号**：创建私有目录（`~/.codex-agent-hub-*` / `~/.claude-agent-hub-*`），运行 `codex login` / `claude auth login --claudeai`；面板显示等待浏览器、登录链接和代码输入框（Claude 需要时），完成后自动变为已登录。
@@ -272,8 +279,9 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 #### 子智能体（roster / dependsOn）
 
 - `src/subagents.js` 是 PandaCode “sub-workers” 的本地点子：一个 direct worker（或架构师）下面**一层**子智能体，带依赖图、状态机和“下一个该跑的”。
-- 行形状：`{ id: 'sub-…', parentId, name, provider, providerId, model, effort, status: idle|running|done|failed|blocked, task, reason, dependsOn[], checkpoint, createdAt, updatedAt }`；保存在 `state.json` 的 `subagents`（一个数组，最旧在前，上限 200）。
+- 行形状：`{ id: 'sub-…', parentId, name, provider, providerId, model, effort, status: idle|running|done|failed|blocked, task, reason, dependsOn[], readOnly?, approval: ask|auto|review|plan|full, checkpoint, createdAt, updatedAt }`；保存在 `state.json` 的 `subagents`（一个数组，最旧在前，上限 200）。
 - 规则（全部由离线测试锁定）：每个 parent 最多 8 个；只一层（已存在的子智能体不能再当 parent）；依赖只能是同一个 parent 的兄弟，成环会被拒绝；`assign()` 碰上未满足的依赖 → `blocked` + `waiting for dependency <id>`；`complete({ok:true})` → `done`，并把因此满足的依赖行从 `blocked` 改成 `idle`；`cancel()` / `complete({ok:false})` 统一落到 `failed` 并写 `reason`（`cancelled: …` / `failed`），依赖它的行变 `blocked`。
+- 权限：新行默认 `full`（harness 认识该模式时），再受父 worker 当前审批上限压制；`read_only` / `readOnly`、只读父会话或父的 `plan` 都落到 `plan`。显式 `approval` 在 `spawn` 顶层和每条 `assignments[]` 上都生效，`POST /subagents` 同样校验它（未知模式 → 400 `INVALID_BODY`）；`replaces` 重试沿用被替换行记录的模式，旧行没有存模式时回落到父默认。除 Claude Code、Codex 外的 harness 认不出被夹逼后的模式，就存成 `ask`；`plan` 原样保留，跑不了时由启动路径明确拒绝。Pi / Oh My Pi 的 `plan` / `full` 只有随包的 RPC 权限桥能约束时才允许启动。只读父会话能读 roster 和 digest，不能 dispatch、spawn 或跑排队行。
 - `digest(parent)` = `{total, running, ready, blocked, done, failed}`：`ready` 是“idle 且依赖都已 done”，`blocked` 包含 legacy idle 但依赖未满足的行，所以五个计数相加等于 total。
 - 真正跑一轮走 `runTurn(worker, { task, dependsOn, parentId })`：`index.js` 把它接到 `workers.start` / `workers.followup`（复用 providerId/model/effort 与 native session id），跑完再 `complete(id, { ok })`；失败时先写 checkpoint 再落 `failed`。
 - 接口：`GET /subagents?parent_id=`（roster + digest）、`POST /subagents`（spawn）、`POST /subagents/next`（跑 `nextReady()` 挑出的那一行，`wait:false` 时后台跑、浏览器轮询）、`POST /subagents/:id/{assign,checkpoint,complete,cancel}`；`/overview.subagents` 带同一个 digest；模型工具是 `agent_hub_subagents`（roster/spawn/assign/checkpoint/complete/cancel/next/digest）。
@@ -426,9 +434,26 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 ## 安装
 
+本仓库的 `package.json` 声明了 `dsh.bundle`（指向仓库根的 `cordis.patch.yml`），因此可以直接从源码安装。需要 Node.js ≥ 22.19.0 和 pnpm。
+
+### 从 GitHub 安装（Web / CLI profile）
+
+```powershell
+dsh plugin --profile web add github:chenjunyi000/dsh-agent-hub
+```
+
+也可以使用完整仓库地址：
+
+```powershell
+dsh plugin --profile web add https://github.com/chenjunyi000/dsh-agent-hub.git
+```
+
+首次安装会拉取依赖（`@xterm/xterm`、`sharp` 等）。安装完成后重启该 profile 的 `dsh web`，浏览器刷新。
+
 ### 桌面端（DSH Desktop）
 
 ```powershell
+git clone https://github.com/chenjunyi000/dsh-agent-hub.git
 cd dsh-agent-hub
 npm pack
 ```
@@ -437,12 +462,13 @@ npm pack
 
 > `desktop` profile 由 Electron 专用管理，不要用 `dsh plugin --profile desktop add` 修改。
 
-### Web / CLI profile
+### 本地开发
 
 ```powershell
-dsh plugin --profile web add link:D:\aaa作业文件\yu\dsh-agent-hub
-# 或使用打包产物
-dsh plugin --profile web add D:\aaa作业文件\yu\dsh-agent-hub\dsh-agent-hub-0.1.0.tgz
+# 直接链接工作副本
+dsh plugin --profile web add link:<仓库路径>
+# 或安装打包产物
+dsh plugin --profile web add <仓库路径>\dsh-agent-hub-0.1.0.tgz
 ```
 
 重启该 profile 的 `dsh web`，浏览器刷新。
@@ -592,8 +618,8 @@ Host plugin                               ▼
 
 ```powershell
 cd dsh-agent-hub
-npm test          # 2026-11-27 本机实测：1883 项，1880 通过，0 失败，3 跳过（101 个测试文件）
-npm run check     # ① 全部 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
+npm test          # 本机实测 2125 项，2122 通过，0 失败，3 项 ONNX 跳过（test/keyword-router.test.mjs）
+npm run check     # ① 243 个 JS 逐个 node --check（按目录发现）② 客户端不得在提前 return 之后调用 Hook
 npm pack          # 重新打安装包
 node tools/preview/serve.mjs   # 本地预览，见下
 ```
@@ -643,7 +669,7 @@ cd ../../..; node tools/preview/serve.mjs      # 默认 http://127.0.0.1:4173/
 - 模型发现 Provider `/models`、每个 harness 探测器、缓存/强刷、密钥不泄漏、Windows `.cmd` shim；
 - 能力矩阵三态与它门控的 argv（不支持的 effort/approval/images 写进 `refusals`，而不是静默丢弃）；
 - 订阅额度：`known:false` 不造数字、401/403/429 映射、失败保留上次 `stale` 数字；
-- 子智能体：一层限制、8 个/父、依赖必须同父、环拒绝、blocked→idle 回流、cancel→failed、digest 五数相加等于 total（`test/subagents.test.mjs`，15 条）；
+- 子智能体：一层限制、8 个/父、依赖必须同父、环拒绝、blocked→idle 回流、cancel→failed、digest 五数相加等于 total、默认 `full` 受父上限与只读父会话夹逼、`replaces` 沿用原模式、旧行回落父默认、无权限参数的 harness 存 `ask`（`test/subagents.test.mjs`，31 条）；
 - 每个 harness 的模型探测器各自的 argv/handshake/登错路径（`test/model-discovery.test.mjs`，46 条）；
 - 团队笔记/消息游标/未读/广播、Worker checkpoint；
 - index 的工具/路由/section/dispose 装配；
@@ -724,7 +750,8 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 ### 测试与产物
 
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
-- `npm test` **1883 项，1880 通过，0 失败，3 跳过**（101 个测试文件，2026-11-27 本机实测）。`npm run check` 检查了 224 个文件。
+- 2026-11-28 Windows 规则部署快照的 `npm test` 共 **2,032 项，2,029 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 242 个文件语法检查与客户端 Hook 检查均通过，`git diff --check` 退出码为 0。
+- 2026-11-28 Windows 项目内搜索最终集成的 `npm test` 共 **2,048 项，2,045 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 242 个文件语法检查及客户端 Hook 检查均通过，`git diff --check` 日志为空。日志位于 `%TEMP%/dsh-search-final-PI273l/`。
 - `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

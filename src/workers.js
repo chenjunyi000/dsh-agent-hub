@@ -48,7 +48,8 @@ import { DEFAULT_TIMEOUT_MS, MAX_PROMPT_CHARS, MAX_TIMEOUT_MS } from './constant
 import { contextRecoveryPrompt } from './context-recovery.js';
 import { attachClaudeTurnMcp } from './hub-mcp.js';
 import { removeAgentTemp } from './acp-harnesses.js';
-import { filesOf, scopeInstruction } from './file-scopes.js';
+import { filesOf, scopeInstruction, scopesOverlap, workerCheckoutKey } from './file-scopes.js';
+import { PI_RPC_HARNESSES } from './harness-drivers.js';
 
 function messageOf(error) {
   if (!error) return 'unknown error';
@@ -343,6 +344,8 @@ export function createWorkers({
   if (!store || !detector || !runner) throw new Error('createWorkers requires store, detector and runner');
   const active = new Map();
   const cancellations = new Map();
+  const stoppingTurns = new Set();
+  const queuedStarts = new Map();
   /**
    * worker id -> normalized MCP record. A bridge for stores whose
    * `normalizeWorkerRecord` does not keep `mcp` yet: `read()`/`list()` decorate
@@ -360,12 +363,62 @@ export function createWorkers({
     }
   }
 
-  /** Expose a known MCP record on a store clone without mutating it. */
+  /** Add the current blocker and known MCP config to a worker snapshot. */
   function withMcp(record) {
     if (!record || !record.id) return record;
+    const blocker = record.status === 'queued' ? startBlocker(record) : null;
+    if (blocker) record = { ...record, queueReason: { kind: 'files', ...(blocker.name ? { name: blocker.name } : {}) } };
     if (record.mcp) return record;
     const known = mcpById.get(record.id);
     return known ? { ...record, mcp: cloneJson(known) } : record;
+  }
+
+  function startBlocker(worker) {
+    if (worker.readOnly || worker.approval === 'plan') return null;
+    const root = workerCheckoutKey(worker.cwd);
+    if (!root) return null;
+    const siblings = store.listWorkers(60);
+    const holder = siblings.find((other) => {
+      if (other.id === worker.id || other.readOnly || other.approval === 'plan'
+        || workerCheckoutKey(other.cwd) !== root) return false;
+      if (other.status === 'parked') return scopesOverlap(worker.files ?? [], other.files ?? []);
+      return hasRunningTurn(other) && (worker.files || other.files) && scopesOverlap(worker.files ?? [], other.files ?? []);
+    });
+    if (holder) return holder;
+    const rows = store.getSection?.('subagents');
+    if (!Array.isArray(rows)) return null;
+    for (const child of rows) {
+      if (child?.status !== 'running' || child.readOnly || workerCheckoutKey(store.getWorker(child.parentId)?.cwd) !== root) continue;
+      const files = Array.isArray(child.files) ? child.files.filter(file => typeof file === 'string') : undefined;
+      if ((worker.files || files) && scopesOverlap(worker.files ?? [], files ?? [])) return child;
+    }
+    return null;
+  }
+
+  function hasRunningTurn(worker) {
+    return worker.status === 'running' || stoppingTurns.has(worker.id);
+  }
+
+  function drainQueuedStarts() {
+    if (disposed) return;
+    for (const [id, start] of queuedStarts) {
+      const worker = store.getWorker(id);
+      if (worker?.status === 'queued' && !startBlocker(worker)) start();
+    }
+  }
+
+  function awaitStart(worker, signal) {
+    return new Promise((resolve) => {
+      const done = (ready) => {
+        queuedStarts.delete(worker.id);
+        signal.removeEventListener('abort', cancelled);
+        resolve(ready);
+      };
+      const cancelled = () => done(false);
+      if (signal.aborted) { cancelled(); return; }
+      queuedStarts.set(worker.id, () => done(true));
+      signal.addEventListener('abort', cancelled, { once: true });
+    });
   }
 
   function rememberMcp(id, record) {
@@ -419,13 +472,38 @@ export function createWorkers({
     return list.find((account) => account.id === id) ?? null;
   }
 
-  async function runTurn(worker, prompt, { timeoutMs, signal, mcp = null, extraArgs = [], reviewed = null } = {}) {
+  function supportsSubagentApproval(agent, mode) {
+    const entry = getAgent(agent);
+    if (!entry || !APPROVAL_MODES.includes(mode)) return false;
+    if (mode === 'ask' || permissionSupported(entry.adapter)) return true;
+    return PI_RPC_HARNESSES.includes(entry.id) && runner.supportsSubagentApproval?.(entry, mode) === true;
+  }
+
+  function isRosterTask(taskId) {
+    if (!taskId) return false;
+    const rows = store.getSection?.('subagents');
+    return Array.isArray(rows) && rows.some((row) => row?.id === taskId);
+  }
+
+  function checkSubagentApproval(entry, mode) {
+    if (!supportsSubagentApproval(entry.id, mode)) {
+      throw fail(`${entry.name} does not support approval mode "${mode}" on the subagent runner`);
+    }
+  }
+
+  async function runTurn(worker, prompt, {
+    timeoutMs, signal, mcp = null, extraArgs = [], reviewed = null, requireSubagentApproval = false,
+  } = {}) {
     if (signal?.aborted) {
       children?.stop(worker.id);
       return store.updateWorker(worker.id, { status: 'cancelled', runId: null, failoverPending: false });
     }
     const state = store.get();
     const entry = entryFor(state, worker.agent);
+    const mode = approvalOf(worker.approval);
+    // Roster linkage also survives a restart when an interrupted turn is retried.
+    const rosterTurn = requireSubagentApproval || isRosterTask(worker.taskId);
+    if (rosterTurn) checkSubagentApproval(entry, mode);
     const executableAgent = entry.aliasOf ?? entry.id;
     const detection = detector.get(executableAgent);
     const command = executableOverride?.(executableAgent) ?? (detection?.installed ? detection.path : null);
@@ -449,6 +527,7 @@ export function createWorkers({
     store.updateWorker(worker.id, {
       status: 'running',
       runId,
+      queuedStart: null,
       failoverPending: false,
       error: null,
       liveOutput: '',
@@ -522,7 +601,8 @@ export function createWorkers({
         ...(managed && accountEnv ? { legacyAccountEnv: accountEnv } : {}),
         // The worker's stored mode is the only source: a follow-up turn must not
         // silently escalate access.
-        approval: approvalOf(worker.approval),
+        approval: mode,
+        ...(rosterTurn && PI_RPC_HARNESSES.includes(entry.id) ? { requireSubagentApproval: true } : {}),
         ...(claude ? { liveInput: true, permissionPrompt: Boolean(approve), ...(approve ? { approve } : {}),
           hookEvents: detection?.path === command && detection.hookEvents === true, allowEmptyOutput: true } : {}),
         ...(mcpServer ? { mcpServer } : {}),
@@ -614,6 +694,7 @@ export function createWorkers({
     if (acknowledged.length) children.report(worker.id, acknowledged);
     if (!retry && status !== 'parked' && status !== 'idle') children?.stop(worker.id);
     children?.notify();
+    drainQueuedStarts();
     return next ?? store.getWorker(worker.id);
   }
 
@@ -626,6 +707,19 @@ export function createWorkers({
   }
 
   async function runWithReviews(worker, prompt, options) {
+    if (worker.status === 'queued') {
+      while (startBlocker(worker)) {
+        if (!await awaitStart(worker, options.signal)) {
+          if (disposed) return null;
+          return store.updateWorker(worker.id, { status: 'cancelled', queuedStart: null });
+        }
+      }
+      if (disposed) return null;
+      if (options.signal.aborted) return store.updateWorker(worker.id, { status: 'cancelled', queuedStart: null });
+      if ((worker.connectionEpoch ?? null) !== (connections?.contextEpoch(worker.id) ?? null)) {
+        return store.updateWorker(worker.id, { status: 'interrupted', queuedStart: null, error: 'The worker connection changed before launch.' });
+      }
+    }
     let current = worker.status === 'parked' ? worker : await runAttempts(worker, prompt, options);
     while (current?.status === 'parked') {
       const review = await children.review(current.id, options.signal);
@@ -660,6 +754,7 @@ export function createWorkers({
       store.updateWorker(worker.id, {
         status: 'failed',
         runId: null,
+        queuedStart: null,
         failoverPending: false,
         error: messageOf(error),
         updatedAt: now(),
@@ -667,7 +762,13 @@ export function createWorkers({
       return store.getWorker(worker.id);
     });
     active.set(worker.id, promise);
-    const clear = () => { active.delete(worker.id); cancellations.delete(worker.id); children?.notify(); };
+    const clear = () => {
+      active.delete(worker.id);
+      cancellations.delete(worker.id);
+      stoppingTurns.delete(worker.id);
+      children?.notify();
+      drainQueuedStarts();
+    };
     void promise.then(clear, clear);
     return promise;
   }
@@ -681,6 +782,7 @@ export function createWorkers({
     name,
     providerId,
     approval,
+    requireSubagentApproval = false,
     taskId,
     timeoutSeconds,
     wait = true,
@@ -715,7 +817,10 @@ export function createWorkers({
     if (typeof readOnly !== 'boolean') throw fail('read_only must be a boolean');
     const fileScope = files === undefined ? undefined : filesOf(files);
     const mode = readOnly ? 'plan' : approvalOf(approval);
-    if (mode !== 'ask' && !permissionSupported(entry.adapter)) {
+    const assignmentId = taskIdOf(taskId);
+    const isChild = isRosterTask(assignmentId);
+    if (requireSubagentApproval) checkSubagentApproval(entry, mode);
+    else if (mode !== 'ask' && !permissionSupported(entry.adapter)) {
       throw fail(`${entry.name} does not support approval mode "${mode}"; use ask or a Claude Code/Codex worker`);
     }
     const id = `worker-${randomUUID().slice(0, 10)}`;
@@ -724,9 +829,12 @@ export function createWorkers({
     // Validate argv before anything is persisted, so a bad array never creates
     // a half-configured worker.
     const passthrough = normalizeExtraArgs(extraArgs);
+    const timeoutMs = timeoutOf(timeoutSeconds);
     const preparedMcp = prepareMcp(id, normalizeMcp(mcp));
     const lead = leadSessionId ?? exec?.reviewAgent?.session?.id ?? exec?.agent?.session?.id;
     const architectMailbox = architectScope ?? exec?.architectScope;
+    const workRoot = cwdOf(cwd, exec);
+    const queue = !isChild && startBlocker({ id, cwd: workRoot, files: fileScope, approval: mode, readOnly });
     const worker = store.upsertWorker({
       id,
       name: typeof name === 'string' && name.trim().length > 0 ? name.trim() : (pick ? pick.name : `${entry.name} worker`),
@@ -737,14 +845,16 @@ export function createWorkers({
       // row and an unknown/mismatched id is nulled, never an error.
       providerId: chosenProviderId,
       accountId: account?.id ?? null,
-      cwd: cwdOf(cwd, exec),
-      status: 'idle',
+      cwd: workRoot,
+      status: queue ? 'queued' : 'idle',
+      ...(queue ? { queuedStart: { timeoutMs, needsOriginalArgs: Boolean(passthrough.length && acceptsExtraArgs(entry)) },
+        connectionEpoch: connections?.contextEpoch(id) ?? null } : {}),
       approval: mode,
       ...(lead ? { leadSessionId: lead } : {}),
       ...(architectMailbox ? { architectScope: architectMailbox } : {}),
       ...(fileScope ? { files: fileScope } : {}),
       ...(mode === 'plan' && (readOnly || fileScope) ? { readOnly: true } : {}),
-      taskId: taskIdOf(taskId),
+      taskId: assignmentId,
       // A path, or the sanitized server definition — never `env`. Stores that
       // keep the field persist it; `rememberMcp` bridges the ones that do not.
       mcp: preparedMcp,
@@ -755,13 +865,14 @@ export function createWorkers({
     });
     const mcpRecord = rememberMcp(id, worker.mcp ?? preparedMcp);
     const promise = queueTurn(
-      { ...worker, approval: mode, taskId: taskIdOf(taskId), mcp: mcpRecord ?? worker.mcp ?? null },
+      { ...worker, approval: mode, taskId: assignmentId, mcp: mcpRecord ?? worker.mcp ?? null },
       value,
       {
-        timeoutMs: timeoutOf(timeoutSeconds),
+        timeoutMs,
         signal,
         mcp: mcpRecord,
         extraArgs: passthrough,
+        requireSubagentApproval,
       },
     );
     if (wait) return withMcp(await promise);
@@ -775,13 +886,18 @@ export function createWorkers({
     wait = true,
     signal,
     extraArgs,
+    requireSubagentApproval = false,
   } = {}) {
     if (disposed) throw fail('workers are disposed');
     if (typeof id !== 'string') throw fail('worker id is required');
     const worker = store.getWorker(id);
     if (!worker) throw fail('unknown worker');
-    if (['running', 'parked'].includes(worker.status) || active.has(id)) throw fail('worker is still running');
+    if (['queued', 'running', 'parked'].includes(worker.status) || active.has(id)) throw fail('worker is still running');
     if (!worker.sessionId) throw fail('this worker has no resumable session');
+    const mode = approvalOf(worker.approval);
+    if (requireSubagentApproval || isRosterTask(worker.taskId)) {
+      checkSubagentApproval(entryFor(store.get(), worker.agent), mode);
+    }
     const value = promptOf(prompt);
     const passthrough = normalizeExtraArgs(extraArgs);
     const next = store.updateWorker(id, {
@@ -801,6 +917,7 @@ export function createWorkers({
       signal,
       mcp: mcpRecord,
       extraArgs: passthrough,
+      requireSubagentApproval,
     });
     if (wait) return withMcp(await promise);
     return withMcp(store.getWorker(id));
@@ -809,16 +926,21 @@ export function createWorkers({
   function cancel(id) {
     const worker = store.getWorker(id);
     if (!worker) throw fail('unknown worker');
+    // The visible status changes immediately. A live turn still owns its
+    // files and slot until the runner settles in queueTurn.
+    if (worker.runId && cancellations.has(id)) stoppingTurns.add(id);
     cancellations.get(id)?.abort();
     if (worker.runId) runner.cancel(worker.runId);
     const stopped = store.updateWorker(id, {
       status: 'cancelled',
       runId: null,
+      queuedStart: null,
       failoverPending: false,
       liveOutput: '',
       updatedAt: now(),
     });
     children?.stop(id);
+    drainQueuedStarts();
     return withMcp(stopped);
   }
 
@@ -840,6 +962,8 @@ export function createWorkers({
     }
     active.clear();
     cancellations.clear();
+    stoppingTurns.clear();
+    queuedStarts.clear();
     mcpById.clear();
   }
 
@@ -847,7 +971,9 @@ export function createWorkers({
     start,
     followup,
     cancel,
-    activeCount: () => active.size,
+    supportsSubagentApproval,
+    hasRunningTurn,
+    activeCount: () => active.size - queuedStarts.size,
     steer(id, message) {
       const worker = store.getWorker(id);
       return worker?.status === 'running' && Boolean(worker.runId) && runner.steer?.(worker.runId, message) === true;
@@ -869,12 +995,20 @@ export function createWorkers({
     },
     read,
     list,
+    notifyQueuedStarts: drainQueuedStarts,
     resumePending() {
-      if (!children || disposed) return;
-      for (const worker of store.listWorkers(200)) {
+      if (disposed) return;
+      for (const worker of store.listWorkers(200).reverse()) {
         if (active.has(worker.id)) continue;
-        if (worker.status === 'parked') void queueTurn(worker, null, { timeoutMs: DEFAULT_TIMEOUT_MS });
-        else if (worker.status === 'running' && worker.failoverPending) {
+        if (worker.status === 'queued') {
+          const prompt = worker.transcript.findLast(({ role, internal }) => role === 'user' && !internal)?.text;
+          if (!prompt || !worker.queuedStart || worker.queuedStart.needsOriginalArgs) {
+            store.updateWorker(worker.id, { status: 'interrupted', queuedStart: null, error: 'Resubmit the worker to apply its original launch options.' });
+            continue;
+          }
+          void queueTurn(worker, prompt, { timeoutMs: worker.queuedStart.timeoutMs, mcp: worker.mcp });
+        } else if (children && worker.status === 'parked') void queueTurn(worker, null, { timeoutMs: DEFAULT_TIMEOUT_MS });
+        else if (children && worker.status === 'running' && worker.failoverPending) {
           const prompt = worker.transcript.findLast(({ role }) => role === 'user')?.text;
           if (prompt) void queueTurn(worker, prompt, { timeoutMs: DEFAULT_TIMEOUT_MS, reviewed: worker.childReviewPending ?? null });
           else store.updateWorker(worker.id, { status: 'failed', failoverPending: false, error: 'The worker request is unavailable for retry.' });

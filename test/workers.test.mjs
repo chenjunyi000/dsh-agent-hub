@@ -16,8 +16,10 @@ import { buildInvocation } from '../src/adapters.js';
 import { getAgent } from '../src/catalog.js';
 import { registerTools } from '../src/tools.js';
 import { openTurnMcp } from '../src/turn-mcp.js';
-import { createWorkerReviews } from '../src/worker-reviews.js';
+import { createWorkerReviews, recoverWorkerDispatch, workerDispatchOf } from '../src/worker-reviews.js';
 import { createArchitect } from '../src/architect.js';
+import { createSubagents } from '../src/subagents.js';
+import { createSubagentScheduler } from '../src/subagent-scheduler.js';
 
 function fixture(options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-workers-'));
@@ -320,6 +322,208 @@ test('wait:false returns a running worker and read exposes live state', async ()
   const read = workers.read(worker.id);
   assert.ok(['running', 'idle'].includes(read.status));
   if (read.status === 'idle') assert.equal(read.sessionId, 'native-session-1');
+});
+
+test('fresh direct writes wait for parked writes across teams and existing work can release them', async (t) => {
+  const calls = [];
+  const gates = [];
+  const runner = {
+    run(input) {
+      calls.push(input);
+      const gate = Promise.withResolvers();
+      gates.push(gate);
+      return gate.promise;
+    },
+    cancel() { assert.fail('a parked holder has no process to interrupt'); },
+  };
+  const { dir, store, workers } = fixture({ runner });
+  t.after(() => {
+    for (const gate of gates) gate.resolve({ ok: true, sessionId: 'native-completed' });
+    workers.dispose();
+    store.dispose();
+  });
+  const holder = store.upsertWorker({
+    id: 'team-a-holder', name: 'Parked writer', status: 'parked', agent: 'codex', model: 'gpt-5.4', cwd: dir, approval: 'ask',
+    leadSessionId: 'team-a', files: ['src'],
+  });
+  const spec = { agent: 'codex', model: 'gpt-5.4', cwd: dir, approval: 'auto', wait: false,
+    leadSessionId: 'team-b', files: ['src/app.js'], timeoutSeconds: 23 };
+  const first = await workers.start({ ...spec, prompt: 'First writer' });
+  const second = await workers.start({ ...spec, prompt: 'Second writer' });
+  assert.equal(first.status, 'queued');
+  assert.deepEqual(first.queueReason, { kind: 'files', name: 'Parked writer' });
+  assert.equal(second.status, 'queued');
+  assert.equal(workers.activeCount(), 0);
+  assert.equal(calls.length, 0);
+  const dispatch = workerDispatchOf(first);
+  assert.equal(dispatch.turn, 1);
+  const reviewed = recoverWorkerDispatch(store, workers, dispatch);
+
+  const unrelated = await workers.start({ ...spec, files: ['docs/guide.md'], prompt: 'Unrelated writer' });
+  assert.equal(unrelated.status, 'running');
+  const reader = await workers.start({ ...spec, readOnly: true, prompt: 'Read-only check' });
+  assert.equal(reader.status, 'running');
+  assert.equal(calls[1].approval, 'plan');
+  gates[0].resolve({ ok: true, sessionId: 'unrelated-native' });
+  gates[1].resolve({ ok: true, sessionId: 'reader-native' });
+  await Promise.all([workers.whenSettled(unrelated.id), workers.whenSettled(reader.id)]);
+  assert.equal(calls.length, 2);
+
+  const cancelledHolder = workers.cancel(holder.id);
+  assert.equal(cancelledHolder.status, 'cancelled');
+  assert.equal(workers.hasRunningTurn(cancelledHolder), false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.map(call => call.prompt.split('\n\n').at(-1)), ['Unrelated writer', 'Read-only check', 'First writer']);
+  assert.equal(calls[2].approval, 'auto');
+  assert.equal(calls[2].timeoutMs, 23_000);
+  assert.equal(workers.read(second.id).status, 'queued');
+  assert.equal(workers.read(first.id).queueReason, undefined);
+  gates[2].resolve({ ok: true, output: 'First answer', sessionId: 'first-native' });
+  assert.equal((await reviewed).lastOutput, 'First answer');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(calls[3].prompt, /\n\nSecond writer$/);
+  gates[3].resolve({ ok: true, sessionId: 'second-native' });
+  assert.equal((await workers.whenSettled(second.id)).status, 'idle');
+});
+
+test('a queued start persists across reload, while cancellation and transient arguments avoid replay', async (t) => {
+  const { dir, store, workers, calls, runner, detector } = fixture();
+  const holder = store.upsertWorker({
+    id: 'holder', status: 'parked', cwd: dir, agent: 'codex', approval: 'ask', files: [],
+  });
+  const spec = { agent: 'codex', cwd: dir, wait: false, files: ['data.json'], timeoutSeconds: 37 };
+  const resumable = await workers.start({ ...spec, prompt: 'A request to resume' });
+  const transient = await workers.start({ ...spec, prompt: 'A request with transient arguments', extraArgs: ['--quiet'] });
+  const cancelled = await workers.start({ ...spec, prompt: 'A request to cancel' });
+  assert.equal(resumable.status, 'queued');
+  const cancelledQueued = workers.cancel(cancelled.id);
+  assert.equal(cancelledQueued.status, 'cancelled');
+  assert.equal(workers.hasRunningTurn(cancelledQueued), false);
+  assert.equal((await workers.whenSettled(cancelled.id)).status, 'cancelled');
+  assert.equal(calls.length, 0);
+  workers.dispose();
+  await workers.whenSettled(resumable.id);
+  const reopenedStore = createStore({ file: store.file });
+  const reopenedWorkers = createWorkers({ store: reopenedStore, runner, detector });
+  t.after(() => {
+    reopenedWorkers.dispose();
+    reopenedStore.dispose();
+    store.dispose();
+  });
+  reopenedWorkers.resumePending();
+  assert.equal(reopenedWorkers.read(resumable.id).status, 'queued');
+  assert.equal(reopenedWorkers.read(cancelled.id).status, 'cancelled');
+  assert.equal(reopenedWorkers.read(transient.id).status, 'interrupted');
+  assert.equal(calls.length, 0);
+  reopenedWorkers.cancel(holder.id);
+  assert.equal((await reopenedWorkers.whenSettled(resumable.id)).status, 'idle');
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].prompt, /\n\nA request to resume$/);
+  assert.equal(calls[0].timeoutMs, 37_000);
+});
+
+test('an implicit checkout scope conflicts with a running worker when either writer declares a scope', async (t) => {
+  const { dir, store, workers, calls } = fixture();
+  t.after(() => { workers.dispose(); store.dispose(); });
+  const seed = (id, files) => store.upsertWorker({
+    id, name: id, status: 'running', cwd: dir, agent: 'codex', approval: 'ask', files,
+  });
+  const spec = { agent: 'codex', cwd: dir, wait: false };
+  const implicit = seed('Implicit writer');
+  const explicitStart = await workers.start({ ...spec, files: ['src/app.js'], prompt: 'Explicit writer' });
+  assert.deepEqual(explicitStart.queueReason, { kind: 'files', name: implicit.name });
+  assert.equal(calls.length, 0);
+  workers.cancel(implicit.id);
+  await workers.whenSettled(explicitStart.id);
+  assert.equal(calls.length, 1);
+
+  const explicit = seed('Explicit holder', ['docs']);
+  const implicitStart = await workers.start({ ...spec, prompt: 'Implicit startup' });
+  assert.deepEqual(implicitStart.queueReason, { kind: 'files', name: explicit.name });
+  assert.equal(calls.length, 1);
+  workers.cancel(explicit.id);
+  await workers.whenSettled(implicitStart.id);
+  assert.equal(calls.length, 2);
+});
+
+test('cancelled writers retain their files until the runner drains for child admission and parked reviews', async (t) => {
+  const runnerExit = Promise.withResolvers();
+  const stops = [];
+  let scheduler;
+  const { dir, store, workers } = fixture({
+    runner: { run: () => runnerExit.promise, cancel: (id) => stops.push(id) },
+    children: {
+      starting: (id) => scheduler?.starting(id),
+      hasPending: (id, except) => scheduler?.hasPending(id, except),
+      stop: () => scheduler?.notify(),
+      notify: () => scheduler?.notify(),
+    },
+  });
+  const reviewSignal = new AbortController();
+  t.after(() => {
+    reviewSignal.abort();
+    scheduler?.dispose();
+    workers.dispose();
+    runnerExit.resolve({ ok: false, cancelled: true });
+    store.dispose();
+  });
+  const checkout = path.join(dir, 'checkout');
+  fs.mkdirSync(checkout);
+  const junction = path.join(dir, 'checkout-link');
+  fs.symlinkSync(checkout, junction, process.platform === 'win32' ? 'junction' : 'dir');
+  t.after(() => fs.unlinkSync(junction));
+  const writer = await workers.start({
+    agent: 'codex', model: 'gpt-5.4', name: 'Closing writer', files: ['src'],
+    cwd: checkout, prompt: 'Write in src', wait: false,
+  });
+  const parent = (id, file, cwd) => store.upsertWorker({
+    id, status: 'parked', agent: 'codex', model: 'gpt-5.4', cwd,
+    files: [file], leadSessionId: id,
+  });
+  const dispatching = parent('dispatching', 'src/child.js', `${checkout}${path.sep}.`);
+  const reviewing = parent('reviewing', 'src/review.js', junction);
+  const starts = [];
+  const roster = createSubagents({
+    store,
+    hasRunningTurn: workers.hasRunningTurn,
+    runTurn(row) { starts.push(row.id); roster.complete(row.id); },
+  });
+  const [reviewed] = roster.dispatch(reviewing.id, [{
+    key: 'verified', name: 'Verified', task: 'Inspect review.js', files: ['src/review.js'], readOnly: true,
+  }], { automatic: true }).workers;
+  roster.assign(reviewed.id, reviewed.task);
+  roster.complete(reviewed.id);
+  const [child] = roster.dispatch(dispatching.id, [{
+    key: 'overlap', name: 'Write child.js', task: 'Update child.js', files: ['src/child.js'],
+  }], { automatic: true }).workers;
+  const errors = [];
+  scheduler = createSubagentScheduler({ store, roster, workers, onError: (error) => errors.push(error) });
+  let acceptedReview;
+  const review = scheduler.review(reviewing.id, reviewSignal.signal).then((result) => { acceptedReview = result; });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  assert.deepEqual(starts, []);
+  assert.equal(acceptedReview, undefined);
+
+  const waitingForExit = workers.whenSettled(writer.id);
+  const cancelled = workers.cancel(writer.id);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(workers.hasRunningTurn(cancelled), true);
+  await tick();
+  assert.deepEqual(stops, [writer.runId]);
+  assert.deepEqual(starts, []);
+  assert.equal(acceptedReview, undefined);
+  const queued = roster.queueSnapshot(dispatching.id, scheduler.queueState(dispatching.id)).subagents[0];
+  assert.deepEqual(queued.queueReason, { kind: 'files', name: writer.name });
+
+  runnerExit.resolve({ ok: false, cancelled: true });
+  await waitingForExit;
+  await tick();
+  assert.equal(workers.hasRunningTurn(workers.read(writer.id)), false);
+  assert.deepEqual(starts, [child.id]);
+  assert.deepEqual(acceptedReview?.ids, [reviewed.id]);
+  await review;
+  assert.deepEqual(errors, []);
 });
 
 test('unsupported adapters and missing sessions fail cleanly', async () => {

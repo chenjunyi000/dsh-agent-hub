@@ -31,6 +31,7 @@
 import { cancelledPromise } from './engine-driver.js';
 import { lookupAgent } from './detect.js';
 import { startClaudeTurn } from './claude-driver.js';
+import { PI_RPC_HARNESSES } from './harness-drivers.js';
 
 const SANDBOX_OF_APPROVAL = Object.freeze({
   plan: 'read-only',
@@ -74,10 +75,24 @@ function messageOf(error) {
  * harness's program is started; a harness without a launch runs through the
  * wrapped runner. The wrapped runner's `cancel`, `activeRuns` and `dispose`
  * are extended, not replaced.
+ * `trustedPiRpc` lists the built-in Pi/OMP entries retained after overrides.
  */
-export function withDrivers(runner, { drivers = null, launchFor = null, pooled = null, now = () => Date.now() } = {}) {
+export function withDrivers(runner, {
+  drivers = null, launchFor = null, pooled = null, trustedPiRpc = [], now = () => Date.now(),
+} = {}) {
   if (!runner || typeof runner.run !== 'function') throw new Error('withDrivers requires a runner');
   const table = drivers && typeof drivers === 'object' ? drivers : {};
+  // The composition root knows which entries still point to the shipped RPC
+  // drivers after overrides. Pin those functions so replacing a table entry
+  // later immediately invalidates its capability.
+  const trusted = new Map(PI_RPC_HARNESSES
+    .filter((id) => Array.isArray(trustedPiRpc) && trustedPiRpc.includes(id) && typeof table[id] === 'function')
+    .map((id) => [id, table[id]]));
+  function supportsSubagentApproval(entry, mode) {
+    const id = lookupAgent(entry)?.id;
+    return (mode === 'plan' || mode === 'full') && typeof launchFor !== 'function'
+      && trusted.has(id) && table[id] === trusted.get(id);
+  }
   /** id -> cancel() of a driver-backed run in flight. */
   const active = new Map();
 
@@ -208,22 +223,38 @@ export function withDrivers(runner, { drivers = null, launchFor = null, pooled =
   }
 
   return {
+    supportsSubagentApproval,
     async run(input = {}) {
+      const entry = lookupAgent(input.entry);
+      const harness = typeof entry?.id === 'string' ? entry.id : typeof entry?.adapter === 'string' ? entry.adapter : null;
+      const needsPiBridge = input.requireSubagentApproval === true && input.approval !== 'ask'
+        && PI_RPC_HARNESSES.includes(harness);
+      function checkPiBridge(options) {
+        if (!needsPiBridge) return;
+        if (options.fromDriver === true || options.approval !== input.approval
+          || !supportsSubagentApproval(entry, input.approval)
+          || options.extraArgs?.length
+          || (options.sandbox != null && options.sandbox !== sandboxOfApproval(input.approval))) {
+          throw new Error(`The ${harness} RPC permission bridge cannot enforce approval mode "${input.approval}" on this runner path.`);
+        }
+      }
+      checkPiBridge(input);
       // A driver starts the CLI through the runner itself (a Claude turn on its
       // stream input, a stdout turn). That run is the turn already: handed back
       // to the driver, it would start the turn a second time inside the first.
       if (input?.fromDriver === true) return runner.run(input);
-      const entry = lookupAgent(input.entry);
-      const harness = typeof entry?.id === 'string' ? entry.id : typeof entry?.adapter === 'string' ? entry.adapter : null;
-      const start = harness === 'claude' && input.liveInput === true && runner.supportsStreamInput === true
-        ? startClaudeTurn : harness ? table[harness] : null;
+      const start = needsPiBridge ? trusted.get(harness)
+        : harness === 'claude' && input.liveInput === true && runner.supportsStreamInput === true
+          ? startClaudeTurn : harness ? table[harness] : null;
       if (input.images?.length && (typeof start !== 'function' ||
         input.liveInput === true && runner.supportsStreamInput !== true)) {
         throw new Error('This architect cannot send images using its installed CLI.');
       }
-      const next = (options) => typeof start === 'function'
-        ? runThroughDriver(options, harness, start)
-        : runner.run(options);
+      const next = (options) => {
+        // Connection launch options can add argv after the initial route check.
+        checkPiBridge(options);
+        return typeof start === 'function' ? runThroughDriver(options, harness, start) : runner.run(options);
+      };
       if (pooled?.manages(harness, input.connectionTaskId)) return pooled.run(input, harness, next);
       return next(input);
     },

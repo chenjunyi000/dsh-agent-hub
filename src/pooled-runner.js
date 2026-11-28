@@ -93,6 +93,7 @@ export function createPooledRunner({ connections, pool, now = Date.now }) {
       const initial = !input.fixedConnection && pooled && !controller.signal.aborted && pool.choose(harness, connection, resumeId);
       if (initial) move(initial);
       for (;;) {
+        const attemptResumeId = resumeId;
         const launch = connections.launch(connection);
         const member = pooled ? pool.memberId(harness, connection) : null;
         const release = pooled ? pool.begin(harness, member) : null;
@@ -101,9 +102,13 @@ export function createPooledRunner({ connections, pool, now = Date.now }) {
           (text, secret) => text.replaceAll(secret, '[redacted]'), value,
         );
         let limited = false;
+        let workspaceLimit = null;
         const onAccountEvent = (event) => {
           if (event.type === 'account-limit') {
             limited = true;
+            if (harness === 'codex' && event.limitKind === 'workspace-credits') {
+              workspaceLimit = event;
+            }
             pool.noteLimit(harness, member, event);
           } else if (event.type === 'account-usage') {
             pool.noteUsage(harness, member, event);
@@ -143,16 +148,27 @@ export function createPooledRunner({ connections, pool, now = Date.now }) {
         usage = addUsage(usage, result.usage);
         resumeId = result.sessionId ?? resumeId;
         const elapsed = now() - start;
+        const replay = workspaceLimit?.inputAcceptance === 'not-accepted';
+        const canSwitchWorkspace = !input.fixedConnection
+          && (replay || (workspaceLimit?.inputAcceptance === 'accepted' && Boolean(result.sessionId)));
+        // An unaccepted prompt can be replayed against the history before this attempt.
+        // The failed attempt may have created a new, empty native thread.
+        const switchResumeId = replay ? attemptResumeId : resumeId;
         const change = !input.images?.length && limited && !result.ok && !result.cancelled && !result.timedOut
           && !controller.signal.aborted && elapsed < budget
-          && pool.choose(harness, connection, resumeId, { failed: true, attempted });
+          && (!workspaceLimit || canSwitchWorkspace)
+          && pool.choose(harness, connection, switchResumeId, {
+            failed: true, attempted, ...(workspaceLimit ? { workspaceCreditsExhausted: true } : {}),
+          });
         if (result.output && (!change || result.output !== failure)) output.push(redact(result.output));
         if (!change) return {
-          ...result, poolManaged: true, usage, sessionId: resumeId, output: output.join('\n'),
+          ...result, ...(!result.ok && workspaceLimit ? { limitKind: workspaceLimit.limitKind } : {}),
+          poolManaged: true, usage, sessionId: resumeId, output: output.join('\n'),
           stderr: redact(result.stderr), error: redact(result.error), durationMs: elapsed,
         };
         move(change);
-        if (resumeId) prompt = CONTINUE;
+        resumeId = switchResumeId;
+        if (resumeId && !replay) prompt = CONTINUE;
       }
     } finally {
       active.delete(input.id);

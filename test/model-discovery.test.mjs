@@ -968,6 +968,93 @@ test('codex: the JSON-RPC handshake order and payloads are exact', async () => {
   assert.equal(writes[0].params.clientInfo.name, 'dsh-agent-hub');
 });
 
+test('codex global preferences project only supported settings and follow bounded feature pages', async () => {
+  const requests = [];
+  const script = scriptedSpawn({ 'named-codex': () => ({
+    onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      requests.push(frame);
+      if (frame.method === 'initialize') emit({ id: frame.id, result: {} });
+      if (frame.method === 'config/read') emit({ id: frame.id, result: {
+        config: { personality: 'friendly', credential: 'SECRET_CONFIG' },
+      } });
+      if (frame.method === 'experimentalFeature/list') emit({ id: frame.id, result: {
+        data: frame.params.cursor ? [
+          { name: 'second', stage: 'stable', enabled: false },
+          { name: 'first', stage: 'stable', enabled: false },
+        ] : [
+          { name: 'first', displayName: 'First', description: 'Public description', stage: 'beta', enabled: true },
+          { name: 'preview', stage: 'underDevelopment', enabled: true },
+          { name: 'nested.hide', stage: 'stable', enabled: true },
+          { name: 'invalid_value', stage: 'stable', enabled: 'true' },
+        ],
+        nextCursor: 'repeat-me',
+      } });
+    },
+  }) });
+  const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+  const cwd = '/project';
+  const connection = { executable: 'named-codex', args: ['--profile', 'preferences'], env: { CODEX_HOME: '/profiles/named' } };
+  const result = await models.readCodexGlobalPreferences({ cwd, connection });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.fields.map(({ id, value, type }) => [id, value, type]), [
+    ['personality', 'friendly', 'select'], ['feature:first', true, 'toggle'], ['feature:second', false, 'toggle'],
+  ]);
+  assert.deepEqual(result.notes, []);
+  assert.ok(!JSON.stringify(result).includes('SECRET_CONFIG'));
+  assert.deepEqual(requests.filter(frame => frame.method === 'config/read').map(({ params }) => params), [{ cwd, includeLayers: false }]);
+  assert.deepEqual(requests.filter(frame => frame.method === 'experimentalFeature/list').map(({ params }) => params), [
+    { limit: 50, cursor: null }, { limit: 50, cursor: 'repeat-me' },
+  ]);
+  assert.deepEqual(script.calls.map(({ args, options }) => [args, options.env.CODEX_HOME]), [
+    [['--profile', 'preferences', 'app-server'], '/profiles/named'],
+    [['--profile', 'preferences', 'app-server'], '/profiles/named'],
+  ]);
+});
+
+test('codex global feature writes validate the current native catalog and use a single process', async () => {
+  const requests = [];
+  let stage = 'stable';
+  let onInventory = () => {};
+  const script = scriptedSpawn({ codex: () => ({
+    onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      requests.push(frame);
+      if (frame.method === 'initialize') emit({ id: 1, result: {} });
+      if (frame.method === 'experimentalFeature/list') {
+        onInventory();
+        emit({ id: frame.id, result: { data: [{ name: 'example', stage, enabled: false }], nextCursor: null } });
+      }
+      if (frame.method === 'config/value/write') emit({ id: frame.id, result: { status: 'okOverridden', config: 'SECRET_REPLY' } });
+    },
+  }) });
+  const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+  const opts = { cwd: '/project' };
+  assert.deepEqual(await models.writeCodexGlobalPreference('feature:example', true, opts), { ok: true, status: 'okOverridden' });
+  assert.deepEqual(requests.map(({ method }) => method), [
+    'initialize', 'initialized', 'experimentalFeature/list', 'config/value/write',
+  ]);
+  assert.deepEqual(requests.at(-1).params, { keyPath: 'features.example', value: true, mergeStrategy: 'replace' });
+  assert.equal(script.calls.length, 1);
+  assert.deepEqual(await models.writeCodexGlobalPreference('personality', 'pragmatic', opts), { ok: true, status: 'okOverridden' });
+  assert.deepEqual(requests.at(-1).params, { keyPath: 'personality', value: 'pragmatic', mergeStrategy: 'replace' });
+  assert.equal((await models.writeCodexGlobalPreference('feature:unsafe.path', true, opts)).ok, false);
+  assert.equal((await models.writeCodexGlobalPreference('personality', false, opts)).ok, false);
+  assert.equal(script.calls.length, 2);
+
+  stage = 'removed';
+  assert.equal((await models.writeCodexGlobalPreference('feature:example', true, opts)).ok, false);
+  stage = 'stable';
+  const stale = Object.assign(new Error('Configuration changed'), { code: 'AGENT_HUB_CONFLICT' });
+  await assert.rejects(models.writeCodexGlobalPreference('feature:example', true, {
+    ...opts, assertCurrent() { throw stale; },
+  }), stale);
+  const controller = new AbortController();
+  onInventory = () => controller.abort();
+  assert.equal((await models.writeCodexGlobalPreference('feature:example', true, { ...opts, signal: controller.signal })).ok, false);
+  assert.equal(requests.filter(({ method }) => method === 'config/value/write').length, 2);
+});
+
 test('codex: saved goal refresh sends only a read and validates the native thread', async () => {
   const goal = { threadId: 'thread', objective: 'Check the implementation', status: 'active', tokensUsed: 4, timeUsedSeconds: 1, createdAt: 1, updatedAt: 2, tokenBudget: 10 };
   const requests = [];
@@ -2333,6 +2420,82 @@ test('devin: a model the account cannot switch to, a server that leaves, and nob
   assert.equal(oldEntry.error, 'This Devin version does not support ACP protocol v1. Update Devin.');
 });
 
+test('Hermes console rebind loads exactly the requested session with a scoped loopback bridge', async () => {
+  const cwd = path.join(os.tmpdir(), 'project');
+  const command = 'hermes';
+  const env = { HERMES_HOME: path.join(os.tmpdir(), 'hermes-profile') };
+  const threadId = 'local-' + 'a'.repeat(64);
+  const token = 'b'.repeat(48);
+  const mcpServer = { name: 'agent-hub', type: 'http', url: 'http://127.0.0.1:21042/mcp',
+    headers: [{ name: 'Authorization', value: 'Bearer ' + token }], required: true };
+  const frames = [];
+  let checked = false;
+  const script = scriptedSpawn({ [command]: () => ({
+    onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      frames.push(frame);
+      if (frame.method === 'initialize') emit({ jsonrpc: '2.0', id: 1, result: {
+        protocolVersion: 1, agentInfo: { name: 'hermes-agent' }, agentCapabilities: { loadSession: true },
+      } });
+      if (frame.method === 'session/load') {
+        assert.equal(checked, true);
+        emit({ jsonrpc: '2.0', method: 'session/request_permission', id: 'tool-1' });
+        emit({ jsonrpc: '2.0', id: 2, result: {} });
+      }
+    },
+  }) });
+  const models = makeDiscovery({ store: makeStore(), spawnProcess: script.spawnProcess });
+  assert.deepEqual(await models.rebindHermesConsoleMcp({
+    threadId, cwd, command, env, mcpServer, assertCurrent() { checked = true; },
+  }), { ok: true });
+  assert.deepEqual(script.calls[0], { command, args: ['acp'], options: { cwd, env } });
+  assert.deepEqual(frames.map(frame => frame.method ?? frame.error?.code), ['initialize', 'session/load', -32601]);
+  assert.deepEqual(frames[1].params, { cwd, sessionId: threadId, mcpServers: [{
+    name: 'agent-hub', type: 'http', url: mcpServer.url, headers: mcpServer.headers,
+  }] });
+});
+
+test('Hermes console rebind refuses unsafe transport, changed sessions, and different ACP identities', async () => {
+  const cwd = path.join(os.tmpdir(), 'project');
+  const command = 'hermes-acp';
+  const threadId = 'local-' + 'a'.repeat(64);
+  const token = 'b'.repeat(48);
+  const mcpServer = { name: 'agent-hub', type: 'http', url: 'http://127.0.0.1:32142/mcp',
+    headers: [{ name: 'Authorization', value: 'Bearer ' + token }] };
+  let identity = 'unexpected';
+  let returnedId = 'local-' + 'c'.repeat(64);
+  const frames = [];
+  const script = scriptedSpawn({ [command]: () => ({
+    onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      frames.push(frame.method);
+      if (frame.method === 'initialize') emit({ id: frame.id, result: {
+        protocolVersion: 1, agentInfo: { name: identity }, agentCapabilities: { loadSession: true },
+      } });
+      if (frame.method === 'session/load') emit({ id: frame.id, result: { sessionId: returnedId } });
+    },
+  }) });
+  const models = makeDiscovery({ store: makeStore(), spawnProcess: script.spawnProcess });
+  const options = { cwd, command, threadId, mcpServer };
+  assert.equal((await models.rebindHermesConsoleMcp({
+    ...options, mcpServer: { ...mcpServer, url: 'http://example.test:32142/mcp' },
+  })).ok, false);
+  assert.equal((await models.rebindHermesConsoleMcp({ ...options, signal: AbortSignal.abort() })).ok, false);
+  assert.equal(script.calls.length, 0);
+  assert.equal((await models.rebindHermesConsoleMcp(options)).ok, false);
+  assert.deepEqual(script.calls[0].args, []);
+  assert.deepEqual(frames.splice(0), ['initialize']);
+  identity = 'hermes-agent';
+  const stale = await models.rebindHermesConsoleMcp({ ...options, assertCurrent() { throw new Error(token); } });
+  assert.equal(stale.ok, false);
+  assert.ok(!JSON.stringify(stale).includes(token));
+  assert.deepEqual(frames.splice(0), ['initialize']);
+  assert.equal((await models.rebindHermesConsoleMcp(options)).ok, false);
+  assert.deepEqual(frames.splice(0), ['initialize', 'session/load']);
+  returnedId = threadId;
+  assert.deepEqual(await models.rebindHermesConsoleMcp(options), { ok: true });
+});
+
 test('hermes and antigravity: argv follows the resolved executable', async () => {
   // `hermes-acp` takes no subcommand; the `hermes` CLI needs `acp`.
   const plainHermes = scriptedSpawn(acpPlan('hermes'));
@@ -2516,8 +2679,32 @@ test('ACP harnesses: sign-in, no session, a refused handshake and an early exit 
   const fourth = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: exited.spawnProcess });
   assert.equal(
     (await fourth.discoverAgent('kilo')).error,
-    'Kilo model discovery exited before returning a catalog',
+    'Kilo model discovery exited before returning a catalog (ACP initialize)',
   );
+});
+
+test('Hermes catalog timeout identifies session creation after a successful ACP handshake', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const methods = [];
+  const probe = scriptedSpawn({
+    hermes: () => ({
+      onWrite(line, emit) {
+        const message = JSON.parse(line);
+        methods.push(message.method);
+        if (message.method === 'initialize') {
+          emit({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: 1 } });
+        } else {
+          t.mock.timers.tick(60_000);
+        }
+      },
+    }),
+  });
+  const discovery = makeDiscovery({ store: makeStore(), fetchImpl: null, spawnProcess: probe.spawnProcess });
+  const result = await discovery.discoverAgent('hermes');
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'Hermes Agent model discovery timed out (ACP session/new)');
+  assert.deepEqual(methods, ['initialize', 'session/new']);
+  assert.equal(probe.calls.length, 1);
 });
 
 /* ------------------------------------------------------------- Grok Build */

@@ -7,6 +7,8 @@ import { findInDirectories } from './launch.js';
 
 const MAX_FILES = 20_000;
 const MAX_ENTRIES = 80_000;
+const MIN_SCAN_READS = 64;
+const SCAN_BUDGET_MS = 500;
 const MAX_PATH_BYTES = 2 * 1024 * 1024;
 const CACHE_TTL = 3000;
 const MAX_ROOTS = 3;
@@ -129,20 +131,27 @@ async function gitIgnored(root, index) {
   if (index.length === 0 || !(await isInRepository(root))) return new Set();
   const git = findInDirectories('git', pathDirectories().filter(directory => path.isAbsolute(directory)));
   if (!git || (process.platform === 'win32' && !/\.(?:exe|com)$/i.test(git))) return new Set();
-  return new Promise(resolve => {
-    const child = execFile(git, ['check-ignore', '--no-index', '-z', '--stdin'], {
-      cwd: root, timeout: 1000, maxBuffer: MAX_PATH_BYTES, windowsHide: true,
-      env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)$/i.test(key))),
-    }, (_error, output) => resolve(new Set(String(output).split('\0').filter(Boolean))));
-    child.stdin?.on('error', () => {});
-    child.stdin?.end(index.map(entry => entry.path).join('\0') + '\0');
-  });
+  const input = index.map(entry => entry.path).join('\0') + '\0';
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE)$/i.test(key)));
+  for (const timeout of [1000, 3000]) {
+    const { error, output } = await new Promise(resolve => {
+      const child = execFile(git, ['check-ignore', '--no-index', '-z', '--stdin'], {
+        cwd: root, timeout, maxBuffer: MAX_PATH_BYTES, windowsHide: true, env,
+      }, (error, output) => resolve({ error, output }));
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(input);
+    });
+    // Git exits with 1 when none of the paths are ignored.
+    if (!error || error.code === 1) return new Set(output.split('\0').filter(Boolean));
+    if (!error.killed) break;
+  }
+  return null;
 }
 
 async function scan(root) {
   const index = [];
   const stack = [];
-  const deadline = Date.now() + 500;
+  const deadline = Date.now() + SCAN_BUDGET_MS;
   let bytes = 0;
   let files = 0;
 
@@ -158,7 +167,9 @@ async function scan(root) {
 
   await descend('', []);
   try {
-    for (let count = 0; stack.length && count < MAX_ENTRIES && files < MAX_FILES && Date.now() < deadline; count++) {
+    for (let count = 0; stack.length && count < MAX_ENTRIES && files < MAX_FILES; count++) {
+      // Let small trees finish even when a busy filesystem delays the first reads.
+      if (count >= MIN_SCAN_READS && Date.now() >= deadline) break;
       const { directory, prefix, rules } = stack.at(-1);
       const entry = await directory.read().catch(() => null);
       if (!entry) { stack.pop(); await directory.close().catch(() => {}); continue; }
@@ -177,7 +188,7 @@ async function scan(root) {
     await Promise.all(stack.map(({ directory }) => directory.close().catch(() => {})));
   }
   const excluded = await gitIgnored(root, index);
-  return index.filter(entry => !excluded.has(entry.path));
+  return excluded ? index.filter(entry => !excluded.has(entry.path)) : [];
 }
 
 function indexFor(root) {

@@ -351,6 +351,22 @@ summary.ah-fold:focus-visible{outline:2px solid var(--ah-accent);outline-offset:
 .ah-provider-readiness-state[data-state=ready] svg{color:var(--ah-success)}
 .ah-provider-readiness p{margin:0;color:var(--ah-muted);font-size:12px}
 @media(prefers-reduced-transparency:reduce){.ah-provider-readiness{background:var(--ah-glass-solid)}}
+.ah-codex-global-entry{display:grid;justify-items:start;gap:8px}
+.ah-codex-global-preferences{display:grid;align-self:start;width:100%;box-sizing:border-box;gap:10px;padding:12px 14px;border:1px solid var(--ah-line);border-radius:12px;background:linear-gradient(145deg,color-mix(in srgb,var(--ah-accent-soft) 55%,transparent),transparent 55%),var(--ah-card)}
+.ah-codex-global-preferences :is(header,.ah-codex-global-row,.ah-codex-global-control){display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}
+.ah-codex-global-preferences :is(header,.ah-codex-global-row){justify-content:space-between}
+.ah-codex-global-preferences header strong{display:flex;align-items:center;gap:7px}
+.ah-codex-global-preferences svg{width:15px;height:15px;flex:none}
+.ah-codex-global-preferences :is(p,small){margin:0;color:var(--ah-muted);overflow-wrap:anywhere}
+.ah-codex-global-row{border-top:1px solid var(--ah-line);padding-top:9px}
+.ah-codex-global-label{display:grid;gap:2px;min-width:0;flex:1 1 200px}
+.ah-codex-global-row input{accent-color:var(--ah-accent);width:17px;height:17px}
+.ah-codex-global-features{max-height:min(340px,42vh);overflow:auto;overscroll-behavior:contain;padding:2px 6px 6px 2px}
+.ah-codex-global-features .ah-codex-global-row{padding:9px 0}
+.ah-codex-global-search{display:flex;align-items:center;gap:7px;color:var(--ah-muted)}
+.ah-codex-global-search input{width:100%;min-width:0}
+.ah-codex-global-preferences :is(input,select,button):focus-visible,.ah-codex-global-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
+@media(prefers-reduced-transparency:reduce){.ah-codex-global-preferences{background:var(--ah-glass-solid)}}
 .ah-provider-discovered{display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--ah-line)}
 .ah-provider-discovered small{font-size:12px;color:var(--ah-faint);line-height:1.5}
 .ah-provider-discovered .ah-error{margin:0;padding:6px 8px;font-size:12px}
@@ -463,10 +479,30 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-btw{top:68px;right:18px;width:min(432px,calc(100vw - 36px));max-height:calc(100vh - 86px);display:flex;flex-direction:column;gap:12px}
 .ah-btw-log{min-height:0;max-height:47vh;overflow:auto;display:grid;gap:10px;overscroll-behavior:contain}
 .ah-btw-entry{padding:9px 11px;border:1px solid var(--ah-line);border-radius:9px;background:var(--ah-card-inner)}
+.ah-btw-entry-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ah-btw-entry-head>.ah-icon-btn{width:26px;height:26px;color:var(--ah-accent)}
 .ah-btw-entry strong{font-size:12px;color:var(--ah-muted)}
 .ah-btw-entry p{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.ah-btw-status{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-btw-form{display:grid;gap:8px}
+.ah-btw-session.ah-pop{background:radial-gradient(ellipse at 8% 0,color-mix(in srgb,var(--ah-accent) 12%,transparent),transparent 58%),var(--ah-glass);backdrop-filter:blur(26px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
+.ah-btw-options{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:stretch}
+.ah-btw-option{display:flex;align-items:center;gap:7px;min-width:0;min-height:36px;padding:0 9px;border:1px solid var(--ah-line);border-radius:9px;background:var(--ah-card-inner);color:var(--ah-text)}
+.ah-btw-option>svg{flex:none;color:var(--ah-accent)}
+.ah-btw-option:hover,.ah-btw-option:focus-within{border-color:var(--ah-line-2)}
+.ah-btw-option:focus-visible,.ah-btw-option select:focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
+.ah-btw-model{text-align:left;cursor:pointer}
+.ah-btw-model>span{display:grid;gap:1px;min-width:0;flex:1;line-height:1.2}
+.ah-btw-model strong,.ah-btw-model small{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.ah-btw-model strong{font-size:12px;font-weight:600}
+.ah-btw-model small{font-size:10px;color:var(--ah-muted)}
+.ah-btw-model:disabled{cursor:not-allowed;opacity:.65}
+.ah-btw-permission{padding-inline-end:3px}
+.ah-btw-permission select{width:auto;max-width:145px;min-width:0;min-height:28px;padding:0 4px 0 0;border:0;border-radius:4px;background:transparent;color:inherit;font:inherit;font-size:12px}
+.ah-btw-permission select option{color:var(--ah-text);background:var(--ah-glass-solid)}
+.ah-btw-model-tools{display:flex;justify-content:flex-end}
 .ah-btw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+@media(prefers-reduced-transparency:reduce){.ah-btw-session.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-progress.ah-pop{top:68px;right:18px;width:min(796px,calc(100vw - 36px));max-height:calc(100vh - 86px);padding:0;border-radius:20px;overscroll-behavior:contain}
 .ah-progress.is-large{top:18px;right:18px;bottom:18px;left:18px;width:auto;max-height:none}
 .ah-progress>.ah-pop-head{position:sticky;top:0;z-index:2;padding:11px 15px;background:var(--ah-glass);backdrop-filter:blur(22px) saturate(1.15);border-bottom:1px solid var(--ah-line)}
@@ -681,6 +717,8 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-project-search-form>.ah-btn{min-height:31px;border-radius:9px}
 .ah-project-search-status{margin:0;padding:1px 16px 9px;color:var(--ah-muted);font-size:12px}.ah-project-search-status:empty{display:none}
 .ah-project-search-rows{min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 8px 8px}
+.ah-project-search-section+.ah-project-search-section{margin-top:8px}
+.ah-project-search-section h3{margin:0;padding:5px 8px;color:var(--ah-text);font-size:12px;font-weight:650}
 .ah-project-search-group{border-top:1px solid var(--ah-line);padding:2px 0}.ah-project-search-group summary{display:grid;grid-template-columns:12px 14px minmax(0,1fr) auto;align-items:center;gap:6px;min-height:30px;border-radius:8px;padding:0 7px;color:var(--ah-text);cursor:pointer;list-style:none}
 .ah-project-search-group summary::-webkit-details-marker{display:none}.ah-project-search-group summary:hover,.ah-project-search-line:hover{background:var(--ah-hover)}
 .ah-project-search-group summary>svg{width:13px;height:13px;color:var(--ah-muted)}.ah-project-search-group[open] summary>svg:first-child{transform:rotate(90deg)}
@@ -688,6 +726,8 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-project-search-count{color:var(--ah-muted);font-size:11px;font-variant-numeric:tabular-nums}
 .ah-project-search-line{display:grid;grid-template-columns:4ch minmax(0,1fr) 14px;align-items:start;gap:9px;width:100%;min-height:28px;padding:5px 8px;border:0;border-radius:7px;background:transparent;color:var(--ah-text);text-align:start;cursor:pointer;font:12px/1.5 var(--dsh-font-family-code-default,Consolas,monospace)}
 .ah-project-search-line>svg{width:12px;height:12px;margin-block-start:3px;color:var(--ah-muted)}.ah-project-search-line code{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}.ah-project-search-line mark{color:inherit;background:color-mix(in srgb,var(--ah-accent) 26%,var(--ah-card-inner));border-radius:2px}.ah-project-search-number{color:var(--ah-muted);text-align:end;font-variant-numeric:tabular-nums}
+.ah-project-search-name{grid-template-columns:14px minmax(0,1fr) 14px;align-items:center;font-family:inherit}
+.ah-project-search-name>svg{margin-block-start:0}
 .ah-project-search :focus-visible,.ah-project-search-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
 .ah-project-search .ah-error{margin:0 14px 10px}
 @media(prefers-reduced-transparency:reduce){.ah-project-search.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
@@ -719,6 +759,62 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-skill-inventory-source-label>small{padding:0 5px;border-radius:5px;background:var(--ah-accent-soft);color:var(--ah-text)}
 .ah-skill-inventory-source-label>span{color:var(--ah-muted)}
 .ah-skill-inventory-source code{display:block;margin-top:2px;color:var(--ah-muted);font:11px/1.45 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-skill-compare{margin-top:6px}
+.ah-btn.ah-skill-compare-btn{min-height:25px;max-width:100%;padding:2px 8px;border-radius:999px;gap:5px;color:var(--ah-text);font:inherit;font-size:11px;font-weight:500;white-space:normal;text-align:start;background:linear-gradient(135deg,var(--ah-accent-soft),var(--ah-card-inner));box-shadow:inset 0 1px 0 var(--ah-line-2)}
+.ah-btn.ah-skill-compare-btn:hover{background:var(--ah-accent-soft)}
+.ah-btn.ah-skill-compare-btn[aria-disabled=true]{cursor:progress}
+.ah-skill-compare-btn svg,.ah-skill-compare-status svg{flex:none;width:12px;height:12px;color:var(--ah-info)}
+.ah-skill-compare-status{display:flex;align-items:flex-start;gap:4px;margin:5px 0 0;color:var(--ah-muted);font-size:11px;font-weight:500;line-height:1.45}
+.ah-skill-compare-status:empty{margin:0}
+.ah-skill-compare-status svg{margin-top:2px}
+.ah-skill-compare-status[data-state=incomplete] svg{color:var(--ah-warn)}
+.ah-skill-compare-status[data-state=error] svg{color:var(--ah-danger)}
+.ah-skill-inventory-source-label>.ah-skill-compare-group{padding:0 5px;border:1px solid var(--ah-line-2);border-radius:5px;background:var(--ah-card-inner);color:var(--ah-text)}
+.ah-skill-inventory-source-label>.ah-skill-compare-group[data-unavailable=true]{border-style:dashed;color:var(--ah-muted)}
+.ah-skill-deployment{display:grid;align-content:start;gap:11px}
+.ah-skill-deployment-fields{display:grid;grid-template-columns:minmax(100px,1fr) minmax(0,2fr);gap:8px}
+.ah-skill-deployment-fields label{display:grid;align-content:start;gap:4px;min-width:0;color:var(--ah-muted);font-size:11px}
+.ah-skill-deployment-fields select{width:100%;min-width:0;box-sizing:border-box;color:var(--ah-text)}
+.ah-skill-deployment-fields option{background:var(--ah-glass-solid);color:var(--ah-text)}
+.ah-skill-deployment-note{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0;color:var(--ah-muted);font-size:12px}
+.ah-skill-deployment-note:empty{display:none}
+.ah-skill-deployment-note .ah-btn{min-height:25px;max-width:100%;padding:0 8px;font-size:11px;overflow-wrap:anywhere;white-space:normal}
+.ah-skill-deployment-targets{list-style:none;padding:0;margin:0;border:1px solid var(--ah-line-2);border-radius:14px;background:var(--ah-card-inner)}
+.ah-skill-deployment-target{padding:9px 11px}
+.ah-skill-deployment-target+.ah-skill-deployment-target{border-top:1px solid var(--ah-line)}
+.ah-skill-deployment-target-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px}
+.ah-skill-deployment-target-row>div{flex:1 1 170px;min-width:0}
+.ah-skill-deployment-target-row strong{font-size:13px}
+.ah-skill-deployment-path{display:block;margin:2px 0 0;overflow-wrap:anywhere;color:var(--ah-muted);font:11px/1.45 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-skill-deployment-state{display:inline-flex;align-items:center;gap:4px;color:var(--ah-muted);font-size:11px;white-space:nowrap}
+.ah-skill-deployment-state svg,.ah-skill-deployment .ah-btn svg{width:13px;height:13px;flex:none}
+.ah-skill-deployment-state[data-state=active]{color:var(--ah-text)}
+.ah-skill-deployment-state[data-state=active] svg{color:var(--ah-success)}
+.ah-skill-deployment-state:is([data-state=drifted],[data-state=missing],[data-state=unavailable]) svg{color:var(--ah-warn)}
+.ah-skill-deployment-target-row>.ah-btn,.ah-skill-deployment-confirm .ah-btn{min-height:28px;padding:0 9px;font-size:11px}
+.ah-skill-deployment-confirm{display:grid;gap:9px;margin-top:9px;padding:11px;border:1px solid var(--ah-line-2);border-radius:12px;background:linear-gradient(135deg,var(--ah-accent-soft),transparent 72%),var(--ah-glass);box-shadow:inset 0 1px 0 var(--ah-line-2);font-size:12px}
+.ah-skill-deployment-confirm>strong{justify-self:start;max-width:100%;overflow-wrap:anywhere;font-size:13px}
+.ah-skill-deployment-confirm>strong:focus-visible{outline-offset:3px}
+.ah-skill-deployment-confirm-route{display:flex;align-items:center;gap:8px;margin:0}
+.ah-skill-deployment-confirm-route svg{width:14px;height:14px;flex:none;color:var(--ah-accent)}
+.ah-skill-deployment-confirm-route>span{min-width:0;overflow-wrap:anywhere}
+.ah-skill-deployment-confirm[data-action=deactivate] .ah-skill-deployment-confirm-route svg{color:var(--ah-warn)}
+.ah-skill-deployment-confirm .ah-skill-deployment-stop{color:var(--ah-danger);border-color:color-mix(in srgb,var(--ah-danger) 33%,var(--ah-line-2))}
+.ah-skill-deployment-kept{display:grid;gap:2px;margin:0;padding-inline-start:20px}
+.ah-skill-deployment-kept li{min-width:0}
+.ah-skill-deployment-findings{display:grid;gap:4px;padding-inline-start:20px;margin:0}
+.ah-skill-deployment-findings code{overflow-wrap:anywhere;color:var(--ah-muted)}
+.ah-skill-deployment-confirm label,.ah-skill-deployment-confirm-actions{display:flex;align-items:center;gap:7px}
+.ah-skill-deployment-confirm-actions{justify-content:flex-end;flex-wrap:wrap}
+.ah-skill-rule-form{display:grid;gap:9px}
+.ah-skill-rule-form>label{display:grid;gap:4px;min-width:0;color:var(--ah-muted);font-size:11px}
+.ah-skill-rule-form :is(input,textarea){box-sizing:border-box;width:100%;min-width:0}
+.ah-skill-rule-form textarea{min-height:106px;padding:8px 10px;resize:vertical;font:12px/1.5 var(--dsh-font-family-code-default,Consolas,monospace)}
+.ah-skill-rule-form .ah-btn{justify-self:start}
+.ah-skill-rule-preview{max-height:160px;overflow:auto;margin:0;padding:8px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card-inner);white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.45 var(--dsh-font-family-code-default,Consolas,monospace)}
+@media(max-width:480px){.ah-skill-deployment-target-row[data-multiple=true]>div{flex-basis:100%}.ah-skill-deployment-target-row[data-multiple=true]>.ah-skill-deployment-state{margin-inline-end:auto}}
+@media(max-width:425px){.ah-skill-deployment-fields{grid-template-columns:1fr}}
+@media(prefers-reduced-transparency:reduce){.ah-skill-deployment-confirm{background:var(--ah-glass-solid);box-shadow:none}}
 .ah-command-matrix-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 14px 9px}
 .ah-command-matrix-toolbar>.ah-skill-inventory-status{padding:0 2px}
 .ah-command-matrix-toolbar>.ah-btn{flex:none}
@@ -740,7 +836,7 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-skill-inventory-error{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:0 14px 12px}
 .ah-skill-inventory-error>.ah-error{flex:1 1 180px;margin:0}
 .ah-skill-inventory :focus-visible,.ah-skill-inventory-trigger:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
-@media(prefers-reduced-transparency:reduce){.ah-skill-inventory.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}}
+@media(prefers-reduced-transparency:reduce){.ah-skill-inventory.ah-pop{background:var(--ah-glass-solid);backdrop-filter:none}.ah-btn.ah-skill-compare-btn{background:var(--ah-glass-solid);box-shadow:none}}
 .ah-design-review.ah-root{box-sizing:border-box;display:grid;align-content:start;gap:11px;height:100%;min-height:0;overflow:auto;padding:14px;background:radial-gradient(ellipse at 14% 0%,var(--ah-accent-soft),transparent 68%),var(--ah-page)}
 .ah-design-review-bar,.ah-design-review-card{padding:12px;border:1px solid var(--ah-line-2);border-radius:15px;background:var(--ah-glass);backdrop-filter:blur(24px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .22),var(--ah-shadow-card)}
 .ah-design-review-bar>.ah-pop-head{margin:0 0 10px}.ah-design-review-bar .ah-pop-title svg{color:var(--ah-accent)}
@@ -1385,6 +1481,20 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-terminal-screen{height:min(52vh,430px);padding:8px;border-radius:12px;overflow:hidden}
 .ah-board-terminal-pane .ah-error{margin:5px 8px}
 .ah-board-terminal-note{align-self:center;margin:auto;padding:12px;color:var(--ah-muted)}
+.ah-codex-console-entry{margin:4px 12px 8px;border:1px solid var(--ah-line);border-radius:var(--ah-radius-inner);background:var(--ah-glass);backdrop-filter:blur(14px) saturate(1.2)}
+.ah-codex-console-entry button:focus-visible,.ah-codex-console button:focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
+.ah-codex-console-entry .ah-codex-jobs-trigger>svg:last-child,.ah-codex-console-entry .ah-codex-console-live{margin-inline-start:auto}
+.ah-codex-console-entry .ah-codex-jobs-trigger>.ah-codex-console-live+svg{margin-inline-start:0}
+.ah-codex-console-live{color:var(--ah-success);font-size:11px;font-weight:600;white-space:nowrap}
+.ah-codex-console{box-sizing:border-box;inset:0;width:min(900px,calc(100vw - 32px));max-width:none;max-height:calc(100dvh - 32px);margin:auto;padding:16px;overflow:auto;border:1px solid var(--ah-line-2);border-radius:22px;background:var(--ah-glass);backdrop-filter:blur(28px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .26),var(--ah-shadow-pop)}
+.ah-codex-console::backdrop{background:color-mix(in srgb,var(--ah-page) 44%,transparent);backdrop-filter:blur(4px)}
+.ah-codex-console-title{display:flex;align-items:center;gap:8px;min-width:0}
+.ah-codex-console-title>svg{width:20px;height:20px;flex:none;color:var(--ah-accent)}
+.ah-codex-console .ah-board-terminal-surface{min-height:0}
+.ah-codex-console .ah-board-terminal-screen{height:clamp(160px,calc(100dvh - 180px),440px)}
+.ah-codex-console-status{margin:0;color:var(--ah-muted);font-size:12px}
+.ah-codex-console-empty{display:flex;min-height:180px;align-items:center;justify-content:center;padding:12px;border:1px solid var(--ah-line);border-radius:12px;background:var(--ah-card-inner)}
+@media(prefers-reduced-transparency:reduce){.ah-codex-console,.ah-codex-console-entry{background:var(--ah-glass-solid);backdrop-filter:none}.ah-codex-console::backdrop{background:rgba(0,0,0,.6);backdrop-filter:none}}
 .ah-board-run-preview-link{text-decoration:none}
 .ah-board-run-preview-status{margin:0;color:var(--ah-muted);font-size:12px}
 .ah-board-terminal-confirm-wrap{position:absolute;inset:0;z-index:1;display:grid;place-items:center;padding:16px;background:color-mix(in srgb,var(--ah-glass-solid) 32%,transparent);backdrop-filter:blur(3px)}
@@ -1424,6 +1534,14 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-workers-state.is-warn{color:var(--ah-warn)}
 .ah-workers-meta{flex:0 0 auto;color:var(--ah-faint);font-size:12px;white-space:nowrap}
 .ah-workers-body{display:flex;flex-direction:column;gap:7px;padding:8px 10px 10px;border-top:1px solid var(--ah-line)}
+.ah-worker-queue{border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-glass);backdrop-filter:blur(12px);padding:8px 10px;color:var(--ah-text)}
+.ah-worker-queue h4{display:flex;align-items:center;gap:6px;margin:0 0 5px;font-size:12px;font-weight:600}
+.ah-worker-queue h4 svg{width:14px;height:14px;color:var(--ah-muted)}
+.ah-worker-queue ul{list-style:none;margin:0;padding:0}
+.ah-worker-queue li{display:flex;align-items:flex-start;justify-content:space-between;gap:7px 12px;padding:5px 0;border-top:1px solid var(--ah-line);font-size:12px;overflow-wrap:anywhere}
+.ah-worker-queue li span{color:var(--ah-muted);text-align:end}
+.ah-worker-queue p{margin:0;font-size:12px;color:var(--ah-muted)}
+@media(prefers-reduced-transparency:reduce){.ah-worker-queue{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-workers-checkpoint{display:flex;flex-direction:column;gap:2px;padding:7px 8px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card);color:var(--ah-muted);font-size:12px;line-height:1.5}
 .ah-workers-checkpoint small{color:var(--ah-faint);font-size:12px;overflow-wrap:anywhere}
 .ah-workers-blocker{color:var(--ah-danger)}
@@ -1457,6 +1575,18 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-codex-goal-form p{margin:2px 0 0}
 .ah-codex-goal-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(118px,29%);gap:6px;align-items:start}
 .ah-codex-child-list{list-style:none;margin:8px 0;padding:0;display:grid;gap:4px}
+.ah-codex-jobs{margin:4px 12px 8px;border:1px solid var(--ah-line);border-radius:var(--ah-radius-inner);background:var(--ah-glass);backdrop-filter:blur(14px) saturate(1.2)}
+.ah-codex-jobs-trigger{display:flex;align-items:center;gap:7px;width:100%;min-height:32px;padding:5px 9px;border:0;border-radius:inherit;background:transparent;color:var(--ah-text);font:inherit;font-weight:600;text-align:start;cursor:pointer}
+.ah-codex-jobs-trigger:hover{background:var(--ah-hover)}
+.ah-codex-jobs-trigger svg{width:15px;height:15px;flex:none;color:var(--ah-muted)}
+.ah-codex-jobs-trigger .ah-chevron{margin-inline-start:auto}
+.ah-codex-jobs-body{display:grid;gap:6px;padding:6px 9px 9px;border-top:1px solid var(--ah-line);font-size:12px}
+.ah-codex-jobs-body p{margin:0;color:var(--ah-muted)}
+.ah-codex-jobs-toolbar{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.ah-codex-jobs-list{display:grid;max-height:34vh;overflow:auto;overscroll-behavior:contain;list-style:none;margin:0;padding:0}
+.ah-codex-jobs-list li{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid var(--ah-line);overflow-wrap:anywhere}
+.ah-codex-jobs-list li:last-child{border-bottom:0}
+@media(prefers-reduced-transparency:reduce){.ah-codex-jobs{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-picker-side{display:flex;flex-direction:column;gap:6px;min-height:0;overflow:hidden;padding:10px 8px 4px;border-right:1px solid var(--ah-line)}
 .ah-picker-scopes,.ah-picker-rail{display:flex;flex-direction:column;gap:2px;min-width:0}
 .ah-picker-scopes{flex:none;padding-bottom:6px;border-bottom:1px solid var(--ah-line)}
@@ -1934,6 +2064,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       flow: icon(h('path', { d: 'M2 2.5h4v3.8H2zM10 9.7h4v3.8h-4zM4 6.5v3a2 2 0 0 0 2 2h3' })),
       editPrompt: icon(h('path', { d: 'm4 10 7-7 2 2-7 7-3 1zM9.5 4.5l2 2' })),
       sideChat: icon(h('path', { d: 'M2 3.5h9v6H6l-2.6 2V9.5H2zM13 6.5h1v6h-1.5V14l-2-1.5H8' })),
+      draftInsert: icon(h('path', { d: 'M2.5 3.5h11v8h-5M2.5 6v5.5h2m1.5-3L3.5 11l2.5 2.5' })),
       fork: icon([h('path', { key: 'stem', d: 'M4 5v6.5m0-2h3.5A3.5 3.5 0 0 0 11 6V5' }),
         h('circle', { key: 'main', cx: 4, cy: 3.5, r: 1.5 }), h('circle', { key: 'end', cx: 4, cy: 13, r: 1.5 }),
         h('circle', { key: 'child', cx: 11, cy: 3.5, r: 1.5 })]),
@@ -2783,7 +2914,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     function ModelPicker({
       data, initial, onSelect, onClose, onRefresh, runnableOnly = false,
       conversation = null, anchorRef = null, error = '', conversationOnly = false,
-      onTeamSelect = null, onEffortSelect = null, connectionControl = null,
+      onTeamSelect = null, onEffortSelect = null, connectionControl = null, allowTeams = true,
+      label = conversationOnly ? '选择当前对话的模型' : '选择模型',
     }) {
       const catalog = useMemo(() => buildModelCatalog(data), [data]);
       const directory = useMemo(
@@ -2791,7 +2923,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         [conversation, conversation?.snapshot],
       );
       // A named agent team in use: the panel opens on Teams and sets no effort of its own (model-picker.ts `teamSelected`).
-      const teamSelected = catalog.teams.some((team) => team.rosterOnly === true && team.active === true);
+      const teamSelected = allowTeams && catalog.teams.some((team) => team.rosterOnly === true && team.active === true);
       // The saved selection's harness seeds the view; else the first installed one.
       const seedAgent = catalog.harnesses.find((item) => item.id === initial?.agent)?.id
         ?? catalog.harnesses.find((item) => item.installed)?.id
@@ -2820,7 +2952,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const connectionFor = id => namedConnections.find(row => row.id === id);
       const railHarnesses = catalog.harnesses.filter(item => listed(item)
         || namedConnections.some(row => row.provider === item.id));
-      const hasNamed = provider => namedConnections.some(row => row.provider === provider);
+      const hasNamed = provider => (provider === 'pi' && conversation?.scopedPiChoices === true)
+        || namedConnections.some(row => row.provider === provider);
       const defaultConnection = provider => ({ id: null, provider, name: '默认配置' });
       const connectionChoice = side === 'connection' ? connectionFor(connectionView)
         : side === 'harness' && hasNamed(agentId) ? defaultConnection(agentId) : null;
@@ -3103,13 +3236,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // Opening the picker refreshes the selected harness when its live rows are
       // missing or stale; a cached fresh entry is reused (backend TTL).
       useEffect(() => {
-        if (!harness?.id || !browsingHarnesses) return;
+        if (!harness?.id || !browsingHarnesses || (harness.id === 'pi' && conversation?.scopedPiChoices)) return;
         if (harness.live && discovery.agent === harness.id && !discovery.error) return;
         void discover(harness.id);
         // `harness` identity changes with every overview reload, so this is
         // keyed on the harness id and its live flag on purpose.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [harness?.id, harness?.live, browsingHarnesses]);
+      }, [harness?.id, harness?.live, browsingHarnesses, conversation?.scopedPiChoices]);
 
       /**
        * Ask the host for one 提供方 row's real catalog. A provider is read on its
@@ -3288,7 +3421,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         // Named agent teams are searched by name and by their line, and by the
         // word "team" itself (model-picker.ts `matchedTeams`).
         const named = catalog.teams.filter((team) => team.rosterOnly === true);
-        if (named.length > 0 && !conversationOnly) {
+        if (allowTeams && named.length > 0 && !conversationOnly) {
           const teamQuery = q === 'team' || q === '团队';
           const hits = named.filter((team) => teamQuery
             || [team.name, team.detail].some((value) => typeof value === 'string' && value.toLowerCase().includes(q)));
@@ -3328,7 +3461,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           result.push({ id: `p:${entry.id}`, title: `${entry.name} · ${entry.agentName}`, owner: entry, provider: entry, models });
         }
         return result;
-      }, [catalog, directory, q, seedAgent, namedConnections, connectionCatalogs, previewPi]);
+      }, [catalog, directory, q, seedAgent, namedConnections, connectionCatalogs, previewPi, allowTeams]);
 
       // Same tile as every other row: the real mark when the id has one (the owner
       // of a picker entry is a catalog harness or a catalog provider row).
@@ -3405,7 +3538,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       /** The rail's stops in order: 当前对话, 最近使用, 团队, then every listed harness (model-picker.ts `stepView`). */
       const railStops = [
         ...(directory ? ['conversation'] : []),
-        ...(conversationOnly ? [] : ['recent', 'teams']),
+        ...(conversationOnly ? [] : ['recent', ...(allowTeams ? ['teams'] : [])]),
         ...railHarnesses.flatMap(item => [
           item.id, ...namedConnections.filter(connection => connection.provider === item.id).map(connection => 'connection:' + connection.id),
         ]),
@@ -4089,7 +4222,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         'aria-modal': 'true',
         ref: panelRef,
         onKeyDown: onPanelKey,
-        'aria-label': conversationOnly ? '选择当前对话的模型' : '选择模型',
+        'aria-label': label,
         ...(panelStyle ? { style: panelStyle } : {}),
       },
       h('div', { className: 'ah-picker-search' },
@@ -4142,7 +4275,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             className: `ah-picker-side-item${q.length === 0 && side === 'recent' ? ' is-active' : ''}`,
             onClick: () => showStop('recent', true),
           }, pickerSymbols.history, h('span', null, '最近使用'), h('span', { className: 'ah-picker-side-count' }, String(recent.length))),
-          h('button', {
+          allowTeams ? h('button', {
             key: 'teams',
             'data-stop': 'teams',
             type: 'button',
@@ -4151,7 +4284,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             tabIndex: q.length === 0 && side === 'teams' ? 0 : -1,
             className: `ah-picker-side-item${q.length === 0 && side === 'teams' ? ' is-active' : ''}`,
             onClick: () => showStop('teams', true),
-          }, icons.team, h('span', null, '团队'), h('span', { className: 'ah-picker-side-count' }, String(catalog.teams.length)))),
+          }, icons.team, h('span', null, '团队'), h('span', { className: 'ah-picker-side-count' }, String(catalog.teams.length))) : null),
           h('div', { className: 'ah-picker-rail', ref: sideRef, onScroll: syncRailOverflow },
           h('div', {
             key: 'head',
@@ -4914,6 +5047,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }, [accounts, provider]);
       const activeId = accounts?.active?.[provider] ?? null;
       const pool = Boolean(accounts?.pools?.[provider]);
+      let poolDescription = pool ? '在多个账号间轮换' : '始终使用当前账号';
+      if (provider === 'codex') {
+        poolDescription += `。${pool ? '' : '开启后，'}普通会话遇到工作区额度耗尽时，可切换到池中其他已登录的独立工作区。`;
+      }
       const run = (accounts?.runs ?? []).find((item) => item.provider === provider);
       const native = rows.find((item) => item.source === 'native');
 
@@ -4965,7 +5102,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           h('label', { className: 'ah-check' },
             h('input', { type: 'checkbox', checked: pool, onChange: (event) => void act('/accounts/pool', { provider, enabled: event.target.checked }) }),
             '账号池'),
-          h('span', null, pool ? '在多个账号间轮换' : '始终使用当前账号')),
+          h('span', null, poolDescription)),
         run ? h('div', { className: 'ah-login' },
           h('div', { className: 'ah-login-title' },
             h('span', { className: 'ah-spinner' }),
@@ -5491,6 +5628,165 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           (failed ? '可重试检查已保存的 Antigravity 程序设置。' : '检查 ACP 启动和会话建立，无需发送消息。')) : null);
     }
 
+    const codexPersonalityLabels = Object.freeze({ none: '默认', friendly: '友好', pragmatic: '务实' });
+
+    function CodexGlobalPreferences({ connection }) {
+      const [open, setOpen] = useState(false);
+      const [filter, setFilter] = useState('');
+      const [snapshot, setSnapshot] = useState(null);
+      const [drafts, setDrafts] = useState({});
+      const [phase, setPhase] = useState('');
+      const [notice, setNotice] = useState('');
+      const [error, setError] = useState('');
+      const [stale, setStale] = useState(false);
+      const pending = useRef(null);
+      const endpoint = '/codex/preferences';
+      const query = connection ? `?connectionId=${encodeURIComponent(connection.id)}` : '';
+      const scope = connection ? `命名连接 · ${connection.name}` : '默认 Codex 配置';
+
+      useEffect(() => () => {
+        pending.current?.abort();
+        pending.current = null;
+      }, []);
+
+      const read = signal => api(endpoint + query, { signal });
+
+      async function refresh() {
+        if (pending.current) return;
+        const request = new AbortController();
+        pending.current = request;
+        setPhase('loading');
+        setNotice('');
+        setError('');
+        try {
+          const result = await read(request.signal);
+          if (request.signal.aborted) return;
+          setSnapshot(result);
+          setDrafts({});
+          setStale(false);
+        } catch (failure) {
+          if (!request.signal.aborted) {
+            setError(messageOf(failure));
+            setStale(true);
+          }
+        } finally {
+          if (pending.current === request) {
+            pending.current = null;
+            setPhase('');
+          }
+        }
+      }
+
+      async function save(field) {
+        if (pending.current || stale || !snapshot?.revision || !Object.hasOwn(drafts, field.id)
+          || drafts[field.id] === field.value) return;
+        const request = new AbortController();
+        pending.current = request;
+        setPhase('saving');
+        setNotice('');
+        setError('');
+        try {
+          const result = await api(endpoint, {
+            method: 'PUT',
+            body: { id: field.id, value: drafts[field.id], revision: snapshot.revision,
+              ...(connection ? { connectionId: connection.id } : {}) },
+          });
+          if (request.signal.aborted) return;
+          setNotice(result.status === 'okOverridden'
+            ? '已保存为用户默认值。当前配置层覆盖了此值。'
+            : '已保存。下次启动或恢复 Codex 会话时生效。');
+          setStale(true);
+          const next = await read(request.signal);
+          if (request.signal.aborted) return;
+          const effective = next.fields?.find(item => item.id === field.id);
+          if (result.status !== 'okOverridden' && effective && effective.value !== drafts[field.id]) {
+            setNotice('已保存为用户默认值。Codex 当前报告的生效值与保存值不同。');
+          }
+          setSnapshot(next);
+          setDrafts(previous => {
+            const remaining = { ...previous };
+            delete remaining[field.id];
+            return remaining;
+          });
+          setStale(false);
+        } catch (failure) {
+          if (!request.signal.aborted) {
+            setError(messageOf(failure));
+            if (failure.status === 409) setStale(true);
+          }
+        } finally {
+          if (pending.current === request) {
+            pending.current = null;
+            setPhase('');
+          }
+        }
+      }
+
+      function toggle() {
+        if (phase === 'saving') return;
+        if (!open) {
+          setOpen(true);
+          void refresh();
+          return;
+        }
+        pending.current?.abort();
+        pending.current = null;
+        setPhase('');
+        setOpen(false);
+        setFilter('');
+      }
+
+      const fields = snapshot?.fields ?? [];
+      const features = fields.filter(field => field.type === 'toggle');
+      const term = filter.trim().toLowerCase();
+      const matchedFeatures = features.filter(field => [field.label, field.id.slice(8)].some(text => text.toLowerCase().includes(term)));
+      function renderField(field) {
+        const value = Object.hasOwn(drafts, field.id) ? drafts[field.id] : field.value;
+        const label = field.id === 'personality' ? '回复风格' : field.label;
+        const disabled = Boolean(phase) || stale || !snapshot.revision;
+        return h('div', { key: field.id, className: 'ah-codex-global-row', 'data-preference-id': field.id },
+          h('div', { className: 'ah-codex-global-label' }, h('strong', null, label),
+            field.description ? h('small', null, field.id === 'personality' ? '新建或恢复会话时采用的回复语气。' : field.description) : null),
+          h('div', { className: 'ah-codex-global-control' },
+            field.type === 'select'
+              ? h('select', { className: 'ah-select', value, disabled, 'aria-label': label,
+                onChange: event => setDrafts(previous => ({ ...previous, [field.id]: event.target.value })),
+              }, (field.options ?? []).map(option => h('option', { key: option.value, value: option.value },
+                field.id === 'personality' ? codexPersonalityLabels[option.value] ?? option.label : option.label)))
+              : h('input', { type: 'checkbox', checked: value === true, disabled, 'aria-label': label,
+                onChange: event => setDrafts(previous => ({ ...previous, [field.id]: event.target.checked })),
+              }),
+            h('button', { type: 'button', className: 'ah-btn', disabled: disabled || value === field.value,
+              'aria-label': `保存${label}`, onClick: () => void save(field),
+            }, '保存')));
+      }
+
+      return h('div', { className: 'ah-codex-global-entry' },
+        h('button', {
+          type: 'button', className: 'ah-btn ah-codex-global-trigger', 'aria-expanded': open,
+          'aria-label': connection ? `Codex 全局偏好：${connection.name}` : 'Codex 全局偏好',
+          disabled: phase === 'saving', onClick: toggle,
+        }, icons.gear, 'Codex 全局偏好'),
+        open ? h('section', { className: 'ah-codex-global-preferences', 'aria-label': scope, 'aria-busy': Boolean(phase) },
+          h('header', null,
+            h('strong', null, scope),
+            h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: Boolean(phase), onClick: () => void refresh() },
+              icons.refresh, '刷新偏好')),
+          phase === 'loading' ? h('p', { role: 'status' }, '正在读取 Codex 偏好…') : null,
+          phase === 'saving' ? h('p', { role: 'status' }, '正在保存偏好…') : null,
+          notice ? h('p', { role: 'status' }, notice) : null,
+          errorBox(error),
+          fields.filter(field => field.type === 'select').map(renderField),
+          features.length ? h('label', { className: 'ah-codex-global-search' }, icons.search,
+            h('input', { type: 'search', className: 'ah-input', value: filter, 'aria-label': '筛选 Codex 功能',
+              placeholder: '筛选 Codex 功能', onChange: event => setFilter(event.target.value),
+            })) : null,
+          matchedFeatures.length ? h('div', { className: 'ah-codex-global-features', role: 'region',
+            'aria-label': 'Codex 功能列表', tabIndex: 0,
+          }, matchedFeatures.map(renderField)) : features.length ? h('p', { role: 'status' }, '没有匹配的功能。') : null,
+          (snapshot?.notes ?? []).map(note => h('small', { key: note }, note))) : null);
+    }
+
     function ProvidersTab({ overview }) {
       const data = overview.data;
       const rows = data?.providers ?? [];
@@ -5660,6 +5956,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                   provider.installed ? h('span', { className: 'ah-chip is-ok' }, '已安装') : h('span', { className: 'ah-chip' }, '未安装')),
                 Object.hasOwn(PROVIDER_QUOTA_LABELS, provider.id)
                   ? h(ProviderQuota, { provider, key: provider.id + ':' + quotaVersion }) : null,
+                provider.id === 'codex' ? h(CodexGlobalPreferences) : null,
                 h('div', { className: 'ah-provider-discovered' },
                   h('div', { className: 'ah-provider-actions' },
                     h('button', {
@@ -5900,7 +6197,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               row.provider === 'claude' && quotaConnectionId === row.id ? h(ProviderQuota, {
                 key: row.id + ':' + row.revision,
                 provider: { id: 'claude', name: 'Claude Code' }, connection: row,
-              }) : null))),
+              }) : null,
+              row.provider === 'codex' ? h(CodexGlobalPreferences, { key: row.id + ':' + row.revision, connection: row }) : null))),
           draft ? h('div', { className: 'ah-provider' }, h('div', { className: 'ah-provider-body' },
             h('label', { className: 'ah-field' }, h('span', null, 'CLI'),
               h('select', {
@@ -6014,6 +6312,98 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         errorBox(error));
     }
 
+    const codexJobsGlyph = icon([
+      h('path', { key: 'shell', d: 'M2.5 3.5h11v9h-11z' }),
+      h('path', { key: 'prompt', d: 'm5 6 1.5 1.5L5 9m3.2 0H11' }),
+    ]);
+
+    function CodexJobsPanel({ sessionId, initialOpen = false }) {
+      const [open, setOpen] = useState(initialOpen);
+      const [answer, setAnswer] = useState(null);
+      const [working, setWorking] = useState(null);
+      const [error, setError] = useState('');
+      const request = useRef(null);
+      const focusAfterStop = useRef(false);
+      const refreshButton = useRef(null);
+
+      const load = useCallback(async (id = null) => {
+        if (request.current) return;
+        const controller = new AbortController();
+        request.current = controller;
+        setWorking(id === null ? 'refresh' : 'stop');
+        setError('');
+        try {
+          const result = id === null
+            ? await api(`/codex-jobs?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal })
+            : await api('/codex-jobs', { method: 'DELETE', body: { sessionId, id }, signal: controller.signal });
+          if (!controller.signal.aborted) {
+            focusAfterStop.current = id !== null;
+            setAnswer(result);
+          }
+        } catch (failure) {
+          if (!controller.signal.aborted) {
+            const status = failure.payload;
+            if (status?.supported === false || status?.active === false) setAnswer(status);
+            setError(messageOf(failure));
+          }
+        } finally {
+          if (request.current === controller) {
+            request.current = null;
+            setWorking(null);
+          }
+        }
+      }, [sessionId]);
+
+      useEffect(() => {
+        if (open) void load();
+        return () => {
+          request.current?.abort();
+          request.current = null;
+        };
+      }, [open, load]);
+
+      useEffect(() => {
+        if (working !== null || !focusAfterStop.current) return;
+        focusAfterStop.current = false;
+        refreshButton.current?.focus();
+      }, [working]);
+
+      const jobs = Array.isArray(answer?.jobs) ? answer.jobs : [];
+      const status = working === 'stop' ? '正在停止任务…' : working === 'refresh' ? '正在读取…'
+        : answer?.supported === false ? '此 Codex 版本不支持查询后台任务。'
+        : answer?.active === false ? '当前会话没有运行中的 Codex 进程。'
+        : answer && jobs.length === 0 ? '没有后台任务。' : null;
+
+      return h('section', { className: 'ah-codex-jobs', 'aria-label': 'Codex 后台任务' },
+        h('button', {
+          type: 'button', className: 'ah-codex-jobs-trigger',
+          'data-ah-task-setting': '', 'aria-expanded': open, onClick: () => setOpen(value => !value),
+        }, codexJobsGlyph, '后台任务', h('span', { className: `ah-chevron${open ? ' is-open' : ''}` }, icons.chevron)),
+        open ? h('div', { className: 'ah-codex-jobs-body', 'aria-busy': working !== null },
+          h('div', { className: 'ah-codex-jobs-toolbar' },
+            h('p', { role: 'status' }, status),
+            h('button', {
+              type: 'button', className: 'ah-btn ah-btn-ghost', 'data-ah-task-setting': '',
+              ref: refreshButton, disabled: working !== null, onClick: () => void load(),
+            }, icons.refresh, '刷新任务')),
+          errorBox(error),
+          jobs.length ? h('ul', { className: 'ah-codex-jobs-list' }, jobs.map(job =>
+            h('li', { key: job.id },
+              h('span', null, job.title || job.id),
+              job.canStop ? h('button', {
+                type: 'button', className: 'ah-btn ah-btn-ghost', 'data-ah-task-setting': '', disabled: working !== null,
+                'aria-label': `停止 ${job.title || job.id}`, onClick: () => void load(job.id),
+              }, '停止') : null))) : null) : null);
+    }
+
+    const codexJobsActions = new Set();
+
+    function onCodexJobsCommandExecuted(sessionId, name, result) {
+      if (name !== 'jobs' || result?.kind !== 'success') return;
+      const action = [...codexJobsActions].find(item => item.sessionId === sessionId && item.visible());
+      action?.open();
+    }
+
     const goalStatusLabels = {
       active: '正在执行目标', paused: '已暂停', blocked: '需要处理',
       usageLimited: '已达用量上限', budgetLimited: '已达 Token 预算上限', complete: '目标已完成',
@@ -6030,7 +6420,42 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return parts.join(' · ');
     }
 
-    function CodexTaskActivity({ sessionId, sessionRunning }) {
+    function NativeConsoleEntry({ name, active, onOpen }) {
+      const label = `${name} 原生终端`;
+      return h('div', { className: 'ah-codex-console-entry' },
+        h('button', { type: 'button', className: 'ah-codex-jobs-trigger', 'data-ah-task-setting': '',
+          'aria-label': label, 'aria-haspopup': 'dialog', onClick: onOpen,
+          'aria-description': active ? '终端运行中，退出后可返回主对话。' : undefined,
+        }, icons.terminal, label,
+        active ? h('small', { className: 'ah-codex-console-live', 'aria-hidden': 'true' }, '运行中') : null,
+        icons.external));
+    }
+
+    function NativeConsoleMenu({ sessionId, harness, name, sessionRunning, onOpen }) {
+      const endpoint = `/sessions/terminal-state?sessionId=${encodeURIComponent(sessionId)}`;
+      const [state, setState] = useState(null);
+      useEffect(() => {
+        const controller = new AbortController();
+        let timer;
+        async function refresh() {
+          try {
+            const answer = await api(endpoint, { signal: controller.signal });
+            if (controller.signal.aborted) return;
+            setState({ ...answer, endpoint });
+            if (answer.harness === harness && answer.active) timer = setTimeout(refresh, 1000);
+          } catch {
+            if (!controller.signal.aborted) setState(null);
+          }
+        }
+        void refresh();
+        return () => { controller.abort(); clearTimeout(timer); };
+      }, [endpoint, harness, sessionRunning]);
+      return state?.endpoint === endpoint && state.harness === harness && (state.available || state.active)
+        ? h(NativeConsoleEntry, { name, active: state.active, onOpen: () => onOpen(state.fresh, state.notice) })
+        : null;
+    }
+
+    function CodexTaskActivity({ sessionId, sessionRunning, onOpenConsole }) {
       const [state, setState] = useState(null);
       const [expanded, setExpanded] = useState(false);
       const [selected, setSelected] = useState(null);
@@ -6064,7 +6489,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             const answer = await api(endpoint);
             if (live) {
               setState(answer);
-              if (expanded && (sessionRunning || answer.pauseSettling)) timer = setTimeout(refresh, 1000);
+              if (answer.consoleActive || (expanded && (sessionRunning || answer.pauseSettling))) timer = setTimeout(refresh, 1000);
             }
           } catch (failure) {
             if (live) {
@@ -6195,7 +6620,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 tool.error && tool.error !== tool.output ? h('pre', { 'aria-label': '错误' }, tool.error) : null)))) : null,
           detail.toolsHidden ? h('p', null, '更早的工具调用已隐藏。') : null)
           : !childError ? h('p', { role: 'status' }, '正在读取子线程…') : null);
-      return h('details', {
+      return h(React.Fragment, null,
+        state?.consoleAvailable && onOpenConsole
+          ? h(NativeConsoleEntry, { name: 'Codex', active: state.consoleActive, onOpen: () => onOpenConsole(state.consoleFresh) })
+          : null,
+        h('details', {
         className: 'ah-codex-activity', open: expanded,
         onToggle: (event) => setExpanded(event.currentTarget.open),
       },
@@ -6248,7 +6677,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             },
             onClick: () => setSelected(row.id),
           }, `${childLabel(row)} · ${statusLabel(row.status)}`,
-          childrenById.has(row.parent) ? h('small', null, ` · 由 ${childLabel(childrenById.get(row.parent))} 发起`) : null)))) : null);
+          childrenById.has(row.parent) ? h('small', null, ` · 由 ${childLabel(childrenById.get(row.parent))} 发起`) : null)))) : null));
     }
 
     /** The variables of one scope (the global list, or a harness's own), and a row to add one. */
@@ -7269,7 +7698,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const worker = overviewWorker ?? (storedWorker?.id === task.workerId ? storedWorker : null);
       const runs = Array.isArray(task.runs) ? task.runs : [];
       const live = boardLiveRun(task);
-      const workerBusy = ['running', 'parked'].includes(worker?.status);
+      const workerBusy = ['queued', 'running', 'parked'].includes(worker?.status);
       const working = live || workerBusy;
       const replyAvailable = task.stage !== 'completed' && (task.stage === 'pending' || working || Boolean(worker?.sessionId));
       const enqueue = working || Boolean(task.queue?.length);
@@ -7278,8 +7707,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         ? h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => onReopen(task) }, '重新打开')
         : task.stage === 'review'
           ? h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: busy, onClick: () => onSettle(task) }, icons.check, '结算')
-          : live
-            ? h('span', { className: 'ah-board-detail-working' }, h('span', { className: 'ah-board-running' }), '智能体工作中')
+          : working
+            ? h('span', { className: 'ah-board-detail-working' }, h('span', { className: 'ah-board-running' }),
+              worker?.status === 'queued' ? workerStatusText(worker) : '智能体工作中')
             : h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: busy, onClick: () => onStart(task) },
               icons.play, task.stage === 'pending' ? '启动任务' : '重试任务');
       const turns = worker && Array.isArray(worker.transcript) ? worker.transcript.slice(-10) : [];
@@ -7621,6 +8051,46 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('div', { className: 'ah-board-drawer-body' }, children));
     }
 
+    function workerQueueText(reason) {
+      switch (reason?.kind) {
+        case 'dependency': return reason.name ? `等待依赖 ${reason.name}` : '等待依赖完成';
+        case 'capacity': return '等待可用的并发名额';
+        case 'files': return reason.name ? `等待 ${reason.name} 释放共享文件` : '等待共享文件可用';
+        default: return '';
+      }
+    }
+
+    function WorkerChildQueue({ parentId, active }) {
+      const [rows, setRows] = useState([]);
+      const [error, setError] = useState('');
+      useEffect(() => {
+        const controller = new AbortController();
+        let timer;
+        async function load() {
+          try {
+            const answer = await api(`/subagents?parent_id=${encodeURIComponent(parentId)}`, { signal: controller.signal });
+            if (controller.signal.aborted) return;
+            setRows(Array.isArray(answer.subagents) ? answer.subagents : []);
+            setError('');
+          } catch (failure) {
+            if (!controller.signal.aborted) setError(messageOf(failure));
+          } finally {
+            if (active && !controller.signal.aborted) timer = setTimeout(load, 1600);
+          }
+        }
+        void load();
+        return () => { controller.abort(); clearTimeout(timer); };
+      }, [parentId, active]);
+      if (!rows.length && !error) return null;
+      return h('section', { className: 'ah-worker-queue', 'aria-label': '子智能体调度' },
+        h('h4', null, icons.flow, '子智能体'),
+        error ? h('p', { role: 'status' }, `无法刷新子智能体：${error}`) : null,
+        rows.length ? h('ul', null, rows.map(row => h('li', { key: row.id },
+          h('strong', null, row.name || row.id),
+          h('span', null, workerQueueText(row.queueReason)
+            || (row.stopped ? '已取消' : row.abandoned ? '已替换' : subagentStatusWord(row.status)))))) : null);
+    }
+
     /**
      * Persistent worker roster (PandaCode architect-panel): name, model, state,
      * turns and session id, with the transcript, live output, a follow-up box
@@ -7703,6 +8173,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           h('span', { className: `ah-chevron${open ? ' is-open' : ''}` }, icons.chevron)),
           open ? h('div', { className: 'ah-workers-body' },
             checkpoint(worker),
+            h(WorkerChildQueue, { key: worker.id, parentId: worker.id,
+              active: ['running', 'parked'].includes(worker.status) }),
             h('div', { className: 'ah-workers-transcript' }, turns.length === 0
               ? h('div', { className: 'ah-board-detail-empty' }, '还没有回合')
               : turns.map((turn, index) => h('div', {
@@ -7723,7 +8195,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               h('button', {
                 type: 'button',
                 className: 'ah-btn ah-btn-primary',
-                disabled: busy === `followup:${worker.id}` || !String(drafts[worker.id] ?? '').trim(),
+                disabled: worker.status === 'queued' || busy === `followup:${worker.id}` || !String(drafts[worker.id] ?? '').trim(),
                 onClick: () => void followUp(worker),
               }, '发送')),
             h('div', { className: 'ah-workers-actions' },
@@ -8090,8 +8562,32 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return boardTerminalRuntime;
     }
 
-    function BoardTerminalPane({ route, scope, terminal, active, focusOnActivate, onUpdate }) {
-      const { id, replayUntil = 0 } = terminal;
+    function filterWindowsNativeTerminalOutput() {
+      let pending = '';
+      return (output, final) => {
+        let data = pending + output;
+        pending = '';
+        if (!final) {
+          // A private CSI can straddle output polls or the replay/live boundary.
+          const tail = data.slice(-512).match(/(?:\x1b(?:\[(?:\?[0-9:;]*)?)?|\u009b(?:\?[0-9:;]*)?)(?![\s\S])/);
+          if (tail) {
+            pending = tail[0];
+            data = data.slice(0, -pending.length);
+          }
+        }
+        // ConPTY owns focus reporting. Suppress DECSET 1004 before xterm can emit a
+        // duplicate focus report after the CLI exits, preserving other modes in order.
+        return data.replace(/(\x1b\[|\u009b)\?([0-9:;]+)h/g, (sequence, prefix, parameters) => {
+          const modes = parameters.split(';');
+          const kept = modes.filter(mode => Number(mode.split(':', 1)[0]) !== 1004);
+          if (kept.length === modes.length) return sequence;
+          return kept.length ? `${prefix}?${kept.join(';')}h` : '';
+        });
+      };
+    }
+
+    function BoardTerminalPane({ route, scope, terminal, active, focusOnActivate, onUpdate, label }) {
+      const { id, platform, replayUntil = 0 } = terminal;
       const host = useRef(null);
       const activeRef = useRef(active);
       activeRef.current = active;
@@ -8108,13 +8604,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         let renderer, observer, timer, removeInput, removeResize;
         let cursor = 0;
         let stopped = false;
+        let filter = platform === 'win32' ? filterWindowsNativeTerminalOutput() : null;
         let inputQueue = Promise.resolve();
         const identity = { ...scope, terminalId: id };
         const write = (endpoint, values) => api(route + '/' + endpoint, {
           method: 'POST', signal, body: { ...identity, ...values },
         });
         const error = failure => { if (!signal.aborted) setIssue(messageOf(failure)); };
-        const render = data => new Promise(resolve => renderer.write(data, resolve));
+        const render = (data, final = false) => {
+          const output = filter ? filter(data, final) : data;
+          return output ? new Promise(resolve => renderer.write(output, resolve)) : Promise.resolve();
+        };
         const poll = async () => {
           if (signal.aborted) return;
           try {
@@ -8123,13 +8623,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             if (signal.aborted) return;
             cursor = answer.cursor;
             stopped = answer.terminal.status !== 'running';
-            if (answer.reset) renderer.reset();
+            if (answer.reset) {
+              renderer.reset();
+              if (filter) filter = filterWindowsNativeTerminalOutput();
+            }
             // Repainting scrollback must not send xterm's answers to historical terminal queries.
             const historyLength = Math.max(0, Math.min(answer.output.length, replayUntil - cursor + answer.output.length));
             if (historyLength) await render(answer.output.slice(0, historyLength));
             if (signal.aborted) return;
             renderer.options.disableStdin = stopped || cursor < replayUntil;
-            if (historyLength < answer.output.length) await render(answer.output.slice(historyLength));
+            const final = stopped && !answer.more;
+            if (historyLength < answer.output.length || final) await render(answer.output.slice(historyLength), final);
             if (signal.aborted) return;
             onUpdate(answer.terminal);
             if (!stopped || answer.more) timer = setTimeout(poll, answer.more ? 0 : activeRef.current ? 125 : 400);
@@ -8148,6 +8652,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             fontFamily: 'Cascadia Mono, Consolas, monospace',
             theme: { background: color('bg'), foreground: color('text'), cursor: color('cursor'), selectionBackground: color('selection') },
           });
+          // ConPTY answers native color queries. Forwarding xterm's duplicate answers with user input
+          // can leave OSC text in the Windows CLI prompt. Keep color setting and real keystrokes intact.
+          if (platform === 'win32') {
+            for (const code of [10, 11, 12]) renderer.parser.registerOscHandler(code, value => value === '?');
+          }
           const fit = new FitAddon();
           renderer.loadAddon(fit);
           renderer.open(host.current);
@@ -8183,15 +8692,157 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           renderer?.dispose();
           activator.current = null;
         };
-      }, [route, scope, id, replayUntil, onUpdate]);
-      return h('div', { className: 'ah-board-terminal-pane', hidden: !active, role: 'tabpanel',
-        id: 'ah-terminal-pane-' + terminal.id, 'aria-labelledby': 'ah-terminal-tab-' + terminal.id },
+      }, [route, scope, id, platform, replayUntil, onUpdate]);
+      const accessibility = label ? { role: 'region', 'aria-label': label }
+        : { role: 'tabpanel', id: 'ah-terminal-pane-' + terminal.id, 'aria-labelledby': 'ah-terminal-tab-' + terminal.id };
+      return h('div', { className: 'ah-board-terminal-pane', hidden: !active, ...accessibility },
       h('div', { className: 'ah-board-terminal-screen', ref: host }), errorBox(issue));
     }
 
     async function startBoardTerminal(route, scope, kind) {
       const { terminal } = await api(route, { method: 'POST', body: { ...scope, cols: 80, rows: 24, ...(kind ? { kind } : {}) } });
       return terminal;
+    }
+
+    function NativeConsole({ sessionId, harness, name, fresh, notice, sessionRunning, onClose }) {
+      const route = '/sessions/terminals';
+      const label = `${name} 原生终端`;
+      const scope = useMemo(() => ({ sessionId }), [sessionId]);
+      const [terminal, setTerminal] = useState(null);
+      const [loaded, setLoaded] = useState(false);
+      const [work, setWork] = useState('');
+      const [error, setError] = useState('');
+      const [confirmEnd, setConfirmEnd] = useState(false);
+      const dialog = useRef(null);
+      const pending = useRef(null);
+      const closeButton = useRef(null);
+      const confirmButton = useRef(null);
+      const restoreEndFocus = useRef(false);
+
+      const act = useCallback(async (name, action) => {
+        if (pending.current) return;
+        const controller = new AbortController();
+        pending.current = controller;
+        setWork(name);
+        setError('');
+        try {
+          await action(controller.signal);
+        } catch (failure) {
+          if (!controller.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (pending.current === controller) {
+            pending.current = null;
+            setWork('');
+          }
+        }
+      }, []);
+      const load = useCallback(() => act('load', async signal => {
+        const { terminals } = await api(route + '?' + new URLSearchParams(scope), { signal });
+        if (!signal.aborted) {
+          const matching = terminals.filter(item => (item.harness ?? 'codex') === harness);
+          setTerminal(matching.find(item => item.status === 'running') ?? matching.at(-1) ?? null);
+          setLoaded(true);
+        }
+      }), [act, scope, harness]);
+      useEffect(() => {
+        const node = dialog.current;
+        if (node && !node.open) node.showModal();
+        void load();
+        return () => {
+          pending.current?.abort();
+          pending.current = null;
+          if (node?.open) node.close();
+        };
+      }, [load]);
+      useEffect(() => {
+        if (confirmEnd) confirmButton.current?.focus({ preventScroll: true });
+        else if (restoreEndFocus.current) {
+          restoreEndFocus.current = false;
+          closeButton.current?.focus({ preventScroll: true });
+        }
+      }, [confirmEnd]);
+      const update = useCallback(value => {
+        setTerminal(previous => previous?.id === value.id && (previous.status !== value.status || previous.exitCode !== value.exitCode)
+          ? { ...previous, ...value } : previous);
+      }, []);
+      const running = terminal?.status === 'running';
+      const openingFresh = fresh === true;
+      const terminalNotice = terminal?.notice ?? notice;
+      const restartNotice = terminal && !running && notice !== terminalNotice ? notice : null;
+      const separateHistory = `终端中的消息保存在独立的 ${name} 会话中。`;
+      const terminalHistory = terminal?.fresh === true ? separateHistory : `终端中的消息保存在 ${name} 原生会话中。`;
+      const start = () => {
+        if (!loaded || running || sessionRunning) return;
+        void act('start', async signal => {
+          await loadBoardTerminalRuntime();
+          if (signal.aborted) return;
+          if (terminal) {
+            await api(route, { method: 'DELETE', signal, body: { ...scope, terminalId: terminal.id } });
+            if (signal.aborted) return;
+            setTerminal(null);
+          }
+          const result = await api(route, { method: 'POST', signal, body: { ...scope, harness, cols: 80, rows: 24,
+            ...(typeof fresh === 'boolean' ? { fresh } : {}),
+          } });
+          if (!signal.aborted) setTerminal(result.terminal);
+        });
+      };
+      const dismiss = () => {
+        dialog.current?.close();
+        onClose();
+      };
+      const end = () => {
+        if (!running || !confirmEnd) return;
+        void act('end', async signal => {
+          await api(route, { method: 'DELETE', signal, body: { ...scope, terminalId: terminal.id } });
+          if (!signal.aborted) dismiss();
+        });
+      };
+      const cancelEnd = () => {
+        restoreEndFocus.current = true;
+        setConfirmEnd(false);
+      };
+      const status = work === 'load' ? '正在查找终端…' : work === 'start' ? (openingFresh ? `正在打开 ${name} 终端…` : `正在续接 ${name} 会话…`)
+        : work === 'end' ? '正在结束终端…' : running ? `结束终端后可在主对话继续。${terminalHistory}`
+          : terminal ? terminal.status === 'failed' ? '终端运行失败。'
+            : '终端已退出' + (terminal.exitCode == null ? '。' : `，退出码 ${terminal.exitCode}。`)
+            : loaded ? sessionRunning ? (openingFresh ? '等主对话结束后，再打开终端。' : '等主对话结束后，再从终端续接。')
+              : openingFresh ? separateHistory : `在终端继续当前 ${name} 会话。` : null;
+      return h('dialog', { className: 'ah-root ah-codex-console', ref: dialog, 'aria-label': label,
+        onCancel: event => {
+          event.preventDefault();
+          if (confirmEnd) { if (!work) cancelEnd(); return; }
+          if (!work && !dialog.current?.querySelector('.xterm:focus-within')) dismiss();
+        },
+      }, h('div', { className: 'ah-board-terminal-content', 'aria-busy': Boolean(work) },
+        h('div', { className: 'ah-board-dialog-head' },
+          h('h2', { className: 'ah-codex-console-title' }, icons.terminal, label),
+          h('div', { className: 'ah-board-pull-toolbar' },
+            running && !confirmEnd ? h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(work),
+              ref: closeButton, onClick: () => setConfirmEnd(true),
+            }, '结束终端') : null,
+            h('button', { type: 'button', className: 'ah-icon-btn', autoFocus: true, disabled: Boolean(work) || confirmEnd,
+              title: running ? '收起终端' : '关闭终端', 'aria-label': running ? '收起终端' : '关闭终端', onClick: dismiss,
+            }, running ? icons.down : icons.close))),
+        confirmEnd ? h('div', { className: 'ah-board-dialog-head', role: 'group', 'aria-label': '确认结束终端' },
+          h('p', { className: 'ah-codex-console-status' }, '结束终端会停止其中正在进行的操作。'),
+          h('div', { className: 'ah-board-pull-toolbar' },
+            h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(work), ref: confirmButton, onClick: cancelEnd }, '继续使用'),
+            h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(work) || !running, onClick: running ? end : dismiss }, '确认结束'))) : null,
+        status ? h('p', { className: 'ah-codex-console-status', role: 'status' }, status) : null,
+        terminalNotice ? h('p', { className: 'ah-codex-console-status' }, terminalNotice) : null,
+        errorBox(error),
+        terminal ? h('div', { className: 'ah-board-terminal-surface', inert: confirmEnd || undefined },
+          h(BoardTerminalPane, { key: terminal.id, route, scope, terminal, active: true, focusOnActivate: running,
+            onUpdate: update, label: `${name} 终端输出` }))
+          : h('div', { className: 'ah-codex-console-empty' },
+            loaded ? h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: Boolean(work) || sessionRunning, onClick: start },
+              icons.terminal, openingFresh ? '打开终端' : '续接会话')
+              : !work ? h('button', { type: 'button', className: 'ah-btn', onClick: () => void load() }, icons.refresh, '重新读取') : null),
+        terminal && !running && !confirmEnd ? h('div', { className: 'ah-board-pull-toolbar' },
+          h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(work) || sessionRunning, onClick: start },
+            icons.terminal, openingFresh ? '重新打开终端' : '重新续接'),
+          restartNotice ? h('p', { className: 'ah-codex-console-status' }, `再次启动时，${restartNotice}`) : null) : null));
     }
 
     function openBoardProjectTerminal(key, route, scope) {
@@ -12147,6 +12798,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     /* ---------------------------------------------------------- status card */
 
     function workerStatusText(worker) {
+      if (worker?.status === 'queued') return workerQueueText(worker.queueReason) || '等待启动';
       if (worker?.status === 'running') return '工作中…';
       if (worker?.status === 'parked') return '等待子任务…';
       if (worker?.status === 'failed') return '失败';
@@ -12157,7 +12809,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
     function workerStatusClass(worker) {
       if (worker?.status === 'running' || worker?.status === 'parked') return 'is-running';
-      if (worker?.status === 'failed' || worker?.status === 'interrupted' || worker?.status === 'cancelled' || worker?.checkpoint?.blocker) return 'is-warn';
+      if (['queued', 'failed', 'interrupted', 'cancelled'].includes(worker?.status) || worker?.checkpoint?.blocker) return 'is-warn';
       return 'is-done';
     }
 
@@ -13538,6 +14190,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return nodes;
     }
 
+    function projectSearchPath(path) {
+      const separator = path.lastIndexOf('/');
+      return h('span', { className: 'ah-project-search-path' }, h('b', null, path.slice(separator + 1)),
+        separator >= 0 ? h('small', null, path.slice(0, separator)) : null);
+    }
+
     function ProjectContentSearchAction({ sessionId, openFile }) {
       const [open, setOpen] = useState(false);
       const [query, setQuery] = useState('');
@@ -13587,7 +14245,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         pending.current = request;
         try {
           const answer = await api('/project-content-search', {
-            method: 'POST', body: { sessionId, query: text, ...filters }, signal: request.signal,
+            method: 'POST', body: { sessionId, query: text, ...filters, includeNames: true }, signal: request.signal,
           });
           if (pending.current === request && !request.signal.aborted) setResult(answer);
         } catch (failure) {
@@ -13609,7 +14267,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         try {
           const parts = path.split('/');
           if (parts.some(part => !part || part === '.' || part === '..' || /[\\\0]/.test(part))
-            || /^[A-Za-z]:/.test(path) || !Number.isSafeInteger(line) || line < 1) {
+            || /^[A-Za-z]:/.test(path) || (line !== null && (!Number.isSafeInteger(line) || line < 1))) {
             throw new Error('该匹配无法定位到项目文件。');
           }
           const address = `dsh-resource://file/session/${encodeURIComponent(sessionId)}/${parts.map(encodeURIComponent).join('/')}`;
@@ -13629,7 +14287,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           return;
         }
         if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
-        const rows = [...event.currentTarget.querySelectorAll('.ah-project-search-group[open] .ah-project-search-line')];
+        const rows = [...event.currentTarget.querySelectorAll('.ah-project-search-name, .ah-project-search-group[open] .ah-project-search-line')];
         const index = rows.indexOf(event.target);
         if (event.target !== field.current && index < 0) return;
         const next = event.key === 'ArrowDown' ? rows[index + 1] : index < 0 ? rows.at(-1) : rows[index - 1] ?? field.current;
@@ -13641,9 +14299,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       if (!sessionId || typeof openFile !== 'function') return null;
       const files = result?.files ?? [];
+      const names = result?.nameMatches ?? [];
       const matches = files.reduce((sum, file) => sum + file.matches.reduce((count, row) => count + Math.max(1, row.ranges.length), 0), 0);
-      const status = busy ? '正在搜索项目…' : result
-        ? `${matches ? `${files.length} 个文件，${matches} 处匹配` : '未找到匹配'}${result.truncated ? '，搜索已达到上限' : ''}。` : '';
+      const contentStatus = `${matches ? `${files.length} 个文件，${matches} 处匹配` : '未找到内容匹配'}${result?.truncated ? '，搜索已达到上限' : ''}。`;
       return h(React.Fragment, null,
         h('button', { ref: trigger, type: 'button', className: 'ah-root ah-project-search-trigger',
           'aria-label': '项目内搜索', title: '项目内搜索', 'aria-haspopup': 'dialog', 'aria-expanded': open,
@@ -13662,13 +14320,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             h('div', { className: 'ah-pop-title' }, icons.search, h('strong', null, '项目内搜索')),
             h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭项目内搜索', onClick: () => close() }, icons.close)),
           h('form', { className: 'ah-project-search-form', role: 'search', onSubmit: submit },
-            h('input', { ref: field, className: 'ah-input', type: 'search', value: query, 'aria-label': '搜索文件内容',
-              placeholder: '搜索文件内容', autoComplete: 'off', spellCheck: false, maxLength: 512,
+            h('input', { ref: field, className: 'ah-input', type: 'search', value: query, 'aria-label': '搜索文件名和内容',
+              placeholder: '搜索文件名和内容', autoComplete: 'off', spellCheck: false, maxLength: 512,
               onCompositionStart: () => { composing.current = true; },
               onCompositionEnd: event => { composing.current = false; update(event.currentTarget.value, options, 250); },
               onChange: event => { setQuery(event.target.value); update(event.target.value, options, 250); },
             }),
-            h('div', { className: 'ah-project-search-options', role: 'group', 'aria-label': '搜索选项' },
+            h('div', { className: 'ah-project-search-options', role: 'group', 'aria-label': '内容搜索选项' },
               projectSearchOptions.map(([key, glyph, label]) => h('button', {
                 key, type: 'button', 'aria-pressed': options[key], 'aria-label': label, title: label,
                 onClick: () => {
@@ -13679,22 +14337,186 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               }, glyph))),
             h('button', { type: 'submit', className: 'ah-btn', disabled: !query.trim() }, '搜索')),
           errorBox(error),
-          h('p', { className: 'ah-project-search-status', role: 'status' }, status),
-          files.length ? h('div', { className: 'ah-project-search-rows', 'aria-label': '文件内容匹配' },
-            files.map(file => {
-              const separator = file.path.lastIndexOf('/');
-              const name = file.path.slice(separator + 1);
-              return h('details', { key: file.path, className: 'ah-project-search-group', open: true },
+          busy ? h('p', { className: 'ah-project-search-status', role: 'status' }, '正在搜索项目…') : null,
+          result ? h('div', { className: 'ah-project-search-rows' },
+            names.length || result.nameSearchError ? h('section', { className: 'ah-project-search-section', 'aria-label': '文件名匹配' },
+              h('h3', null, '文件名'),
+              errorBox(result.nameSearchError),
+              names.map(path => h('button', {
+                key: path, type: 'button', className: 'ah-project-search-line ah-project-search-name',
+                title: path, 'aria-label': path, onClick: () => select(path, null),
+              }, icons.changes, projectSearchPath(path), icons.external))) : null,
+            h('section', { className: 'ah-project-search-section', 'aria-label': '文件内容匹配' },
+              h('h3', null, '内容'),
+              errorBox(result.contentSearchError),
+              result.contentSearchError ? null : h('p', { className: 'ah-project-search-status', role: 'status' }, contentStatus),
+              files.map(file => h('details', { key: file.path, className: 'ah-project-search-group', open: true },
                 h('summary', { title: file.path }, icons.chevron, icons.changes,
-                  h('span', { className: 'ah-project-search-path' }, h('b', null, name),
-                    separator >= 0 ? h('small', null, file.path.slice(0, separator)) : null),
+                  projectSearchPath(file.path),
                   h('span', { className: 'ah-project-search-count' }, file.matches.length)),
                 file.matches.map(row => h('button', { key: row.line, type: 'button', className: 'ah-project-search-line',
                   title: `${file.path}:${row.line}`, 'aria-label': `${file.path} 第 ${row.line} 行`,
                   onClick: () => select(file.path, row.line),
-                }, h('span', { className: 'ah-project-search-number', 'aria-hidden': true }, row.line),
-                h('code', null, ...projectSearchHighlight(row)), icons.external)));
-            })) : null)) : null);
+                },
+                h('span', { className: 'ah-project-search-number', 'aria-hidden': true }, row.line),
+                h('code', null, ...projectSearchHighlight(row)), icons.external)))))) : null)) : null);
+    }
+
+    const emptySkillDeployment = {
+      name: '', source: '', result: null, phase: '', error: '', feedback: null, confirmation: null, acknowledge: false,
+    };
+    const skillDeploymentStates = {
+      off: ['未部署', icons.plus],
+      active: ['已部署', icons.check],
+      outdated: ['可更新', icons.refresh],
+      drifted: ['有本地改动', icons.editPrompt],
+      missing: ['文件缺失', icons.alert],
+      unmanaged: ['已有未托管副本', icons.folder],
+      unavailable: ['暂不可用', icons.alert],
+    };
+    const skillDeploymentActions = { deploy: '部署', update: '更新', restore: '恢复', deactivate: '停用' };
+    const skillDeploymentFindings = { secret: '疑似凭据', approvals: '关闭审批或沙箱', 'pipe-to-shell': '下载内容直接交给 Shell' };
+    const emptySkillRules = { name: '', markdown: '', rules: [], result: null, confirmation: null, phase: '', feedback: null, acknowledge: false };
+
+    function useSkillRules(sessionId) {
+      const [rules, setRules] = useState(emptySkillRules);
+      const pending = useRef(null);
+      const opener = useRef(null);
+
+      function invalidate() {
+        pending.current?.controller?.abort();
+        pending.current = null;
+      }
+
+      function clear() {
+        invalidate();
+        setRules(emptySkillRules);
+      }
+
+      function edit(fields) {
+        if (rules.phase === 'applying') return;
+        invalidate();
+        setRules(prior => ({ ...prior, ...fields, result: null, confirmation: null, phase: '', feedback: null, acknowledge: false }));
+      }
+
+      async function request(selection, action) {
+        if (rules.phase === 'applying' || pending.current && action) return;
+        invalidate();
+        const handle = { controller: action ? null : new AbortController() };
+        pending.current = handle;
+        setRules(prior => ({ ...prior, result: action ? prior.result : null, phase: action ? 'applying' : 'loading', feedback: null }));
+        try {
+          const result = await api('/skills/rules', { method: 'POST', body: { sessionId, ...selection }, signal: handle.controller?.signal });
+          if (pending.current !== handle) return;
+          const warning = result.gitExclude === 'unavailable' ? '。Git 排除规则未能更新' : '';
+          setRules(prior => ({ ...prior, result, rules: result.rules ?? prior.rules, phase: '', confirmation: null, acknowledge: false,
+            feedback: action ? { message: `已${skillDeploymentActions[action]} ${selection.name}${warning}` } : null,
+          }));
+        } catch (failure) {
+          if (pending.current !== handle) return;
+          setRules(prior => ({ ...prior, result: null, phase: '', confirmation: null, acknowledge: false,
+            feedback: { error: true, message: messageOf(failure) },
+          }));
+        } finally {
+          if (pending.current === handle) pending.current = null;
+        }
+      }
+
+      function cancel() {
+        if (rules.phase === 'applying') return;
+        setRules(prior => ({ ...prior, confirmation: null, acknowledge: false }));
+        opener.current?.focus();
+      }
+
+      function confirm(target, action, token, event) {
+        if (pending.current || !rules.result || !skillDeploymentActions[action] || !token) return;
+        opener.current = event.currentTarget;
+        setRules(prior => ({ ...prior, confirmation: { target: target.id, action, token }, acknowledge: false, feedback: null }));
+      }
+
+      const input = { name: rules.name.trim(), ...(rules.markdown.trim() ? { markdown: rules.markdown } : {}) };
+      const findings = rules.confirmation?.action === 'deactivate' ? [] : rules.result?.findings ?? [];
+      const apply = () => {
+        if (!rules.confirmation || !rules.result || (findings.length && !rules.acknowledge)) return;
+        const { action } = rules.confirmation;
+        void request({ ...input, ...rules.confirmation, ...(findings.length ? { acknowledge: true } : {}) }, action);
+      };
+      return { rules, invalidate, clear, edit, list: () => request({}), preview: () => request(input),
+        cancel, confirm, apply, findings, acknowledge: checked => setRules(prior => ({ ...prior, acknowledge: checked })) };
+    }
+
+    function SkillRulesPanel({ form, targetLabel, focusPreview, activateKey }) {
+      const { rules, findings } = form;
+      const applying = rules.phase === 'applying';
+      function actionButton(target, action, token) {
+        const label = skillDeploymentActions[action];
+        if (!label || !token) return null;
+        const onClick = event => form.confirm(target, action, token, event);
+        return h('button', { type: 'button', className: 'ah-btn', 'aria-label': `预览${label}规则到 ${targetLabel(target)}`,
+          'aria-expanded': rules.confirmation?.target === target.id && rules.confirmation.action === action,
+          disabled: applying, onClick, onKeyDown: event => activateKey(event, onClick),
+        }, action === 'deactivate' ? icons.unlink : icons.editPrompt, `预览${label}`);
+      }
+
+      function confirmation(target) {
+        const action = rules.confirmation.action;
+        const label = skillDeploymentActions[action];
+        const deactivate = action === 'deactivate';
+        return h('section', { className: 'ah-skill-deployment-confirm', role: 'group', 'aria-label': `确认${label}规则`,
+          'data-action': action, 'aria-busy': applying },
+        h('strong', { ref: focusPreview, tabIndex: -1 }, `${label}规则 ${rules.name.trim()}`),
+        h('p', { className: 'ah-skill-deployment-confirm-route' }, deactivate ? icons.unlink : icons.download,
+          h('span', null, targetLabel(target), h('code', { className: 'ah-skill-deployment-path' }, target.location))),
+        deactivate ? h('p', { className: 'ah-skill-deployment-note' }, '移除此文件中的托管规则区块。')
+          : h('pre', { className: 'ah-skill-rule-preview', 'aria-label': '待写入的规则 Markdown' }, rules.markdown),
+        findings.length ? h(React.Fragment, null,
+          h('ul', { className: 'ah-skill-deployment-findings', 'aria-label': '规则内容检查结果' }, findings.map((finding, index) =>
+            h('li', { key: index }, skillDeploymentFindings[finding.rule] || '需要核对', ' ',
+              h('code', null, `${finding.file}:${finding.line}`)))),
+          h('label', null, h('input', { type: 'checkbox', checked: rules.acknowledge, disabled: applying,
+            onChange: event => form.acknowledge(event.target.checked) }), '我已核对这些内容，继续写入')) : null,
+        h('div', { className: 'ah-skill-deployment-confirm-actions' },
+          h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: applying, onClick: form.cancel }, '取消'),
+          h('button', { type: 'button', className: deactivate ? 'ah-btn ah-skill-deployment-stop' : 'ah-btn ah-btn-primary',
+            disabled: applying || (findings.length > 0 && !rules.acknowledge), onClick: form.apply,
+            onKeyDown: event => activateKey(event, form.apply),
+          }, deactivate ? icons.unlink : icons.download, applying ? '正在处理…' : `确认${label}规则`)));
+      }
+
+      const ruleSaved = rules.rules.includes(rules.name) ? rules.name : '';
+      return h('div', { className: 'ah-skill-inventory-results ah-skill-deployment', onKeyDown: event => {
+        if (event.key !== 'Escape' || !rules.confirmation || isImeKey(event.nativeEvent ?? event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        form.cancel();
+      } }, h('form', { className: 'ah-skill-rule-form', onSubmit: event => {
+        event.preventDefault();
+        if (rules.name.trim() && !rules.phase) void form.preview();
+      } },
+      h('div', { className: 'ah-skill-deployment-fields' },
+        h('label', null, '规则名称', h('input', { className: 'ah-input', 'aria-label': '规则名称', value: rules.name,
+          autoComplete: 'off', spellCheck: false, disabled: applying,
+          onChange: event => form.edit({ name: event.target.value }) })),
+        rules.rules.length ? h('label', null, '已有规则', h('select', { className: 'ah-input', 'aria-label': '已有规则',
+          value: ruleSaved, disabled: applying, onChange: event => form.edit({ name: event.target.value, markdown: '' }),
+        }, h('option', { value: '' }, '选择已有规则'), rules.rules.map(name => h('option', { key: name, value: name }, name)))) : null),
+      h('label', null, '规则 Markdown', h('textarea', { className: 'ah-textarea', 'aria-label': '规则 Markdown', value: rules.markdown,
+        rows: 5, spellCheck: false, disabled: applying, onChange: event => form.edit({ markdown: event.target.value }) })),
+      h('button', { type: 'submit', className: 'ah-btn', disabled: !rules.name.trim() || Boolean(rules.phase) },
+        icons.search, '检查规则部署')),
+      rules.phase === 'loading' ? h('p', { className: 'ah-skill-deployment-note', role: 'status' }, '正在检查规则部署…') : null,
+      rules.feedback ? h('p', { className: 'ah-skill-deployment-note', tabIndex: -1, ref: focusPreview,
+        role: rules.feedback.error ? 'alert' : 'status' }, rules.feedback.message) : null,
+      rules.result?.targets?.length ? h('ul', { className: 'ah-skill-deployment-targets', 'aria-label': '规则部署目标' },
+        rules.result.targets.map(target => {
+          const [label, icon] = skillDeploymentStates[target.status] ?? skillDeploymentStates.unavailable;
+          return h('li', { key: target.id, className: 'ah-skill-deployment-target' },
+            h('div', { className: 'ah-skill-deployment-target-row', 'data-multiple': Boolean(target.token && target.deactivation?.token) },
+              h('div', null, h('strong', null, targetLabel(target)), h('code', { className: 'ah-skill-deployment-path' }, target.location)),
+              h('span', { className: 'ah-skill-deployment-state', 'data-state': target.status }, icon, label),
+              actionButton(target, target.action, target.token), actionButton(target, 'deactivate', target.deactivation?.token)),
+            rules.confirmation?.target === target.id ? confirmation(target) : null);
+        })) : null);
     }
 
     function SkillInventoryAction({ sessionId }) {
@@ -13704,16 +14526,32 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [view, setView] = useState('skills');
       const [inventory, setInventory] = useState({ result: null, error: '' });
       const [commands, setCommands] = useState({ result: null, error: '' });
+      const [comparison, setComparison] = useState(null);
+      const [deployment, setDeployment] = useState(emptySkillDeployment);
+      const ruleForm = useSkillRules(sessionId);
+      const applyingRule = ruleForm.rules.phase === 'applying';
       const trigger = useRef(null);
       const field = useRef(null);
       const pending = useRef(null);
+      const pendingComparison = useRef(null);
+      const pendingDeployment = useRef(null);
+      const sourceField = useRef(null);
+      const previewButton = useRef(null);
+      const inventoryNeedsRefresh = useRef(false);
       const showPanel = useCallback(node => {
         if (!node) return;
         node.showPopover?.();
         field.current?.focus();
       }, []);
+      const focusPreview = useCallback(node => node?.focus(), []);
 
-      useEffect(() => () => pending.current?.abort(), [sessionId]);
+      useEffect(() => () => {
+        pending.current?.abort();
+        pendingComparison.current?.abort();
+        pendingDeployment.current?.controller?.abort();
+        pendingDeployment.current = null;
+        ruleForm.invalidate();
+      }, [sessionId]);
 
       async function loadInventory() {
         pending.current?.abort();
@@ -13749,8 +14587,158 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }
       }
 
+      function clearComparison() {
+        pendingComparison.current?.abort();
+        pendingComparison.current = null;
+        setComparison(null);
+      }
+
+      async function compareSkill(name) {
+        if (comparison?.name === name && pendingComparison.current) return;
+        pendingComparison.current?.abort();
+        const request = new AbortController();
+        pendingComparison.current = request;
+        setComparison({ sessionId, name, result: null, error: '' });
+        try {
+          const result = await api(`/skill-inventory/compare?sessionId=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}`, {
+            method: 'GET', signal: request.signal,
+          });
+          if (!request.signal.aborted && pendingComparison.current === request) {
+            setComparison({ sessionId, name, result, error: '' });
+          }
+        } catch (failure) {
+          if (!request.signal.aborted && pendingComparison.current === request) {
+            setComparison({ sessionId, name, result: null, error: messageOf(failure) });
+          }
+        } finally {
+          if (pendingComparison.current === request) pendingComparison.current = null;
+        }
+      }
+
+      function clearDeployment() {
+        pendingDeployment.current?.controller?.abort();
+        pendingDeployment.current = null;
+        setDeployment(emptySkillDeployment);
+      }
+
+      async function loadDeployment(name, source = '', feedback = null) {
+        if (!name) {
+          clearDeployment();
+          return;
+        }
+        pendingDeployment.current?.controller?.abort();
+        const request = { controller: new AbortController() };
+        pendingDeployment.current = request;
+        setDeployment(prior => ({
+          ...emptySkillDeployment, name, source, feedback, phase: 'loading',
+          result: prior.name === name && prior.result ? { sources: prior.result.sources } : null,
+        }));
+        const query = new URLSearchParams({ sessionId, name });
+        if (source) query.set('source', source);
+        try {
+          const result = await api(`/skill-inventory/deployment?${query}`, { signal: request.controller.signal });
+          if (pendingDeployment.current === request) {
+            setDeployment({ ...emptySkillDeployment, name, source: result.source === source ? source : '', result, feedback });
+          }
+        } catch (failure) {
+          if (pendingDeployment.current === request) {
+            setDeployment(prior => ({ ...prior, phase: '', error: messageOf(failure) }));
+          }
+        } finally {
+          if (pendingDeployment.current === request) pendingDeployment.current = null;
+        }
+      }
+
+      function cancelPreview() {
+        setDeployment(prior => ({ ...prior, confirmation: null, acknowledge: false }));
+        previewButton.current?.focus();
+      }
+
+      function previewDeployment(target, action, event) {
+        const plan = action === 'deactivate' ? target.deactivation : target;
+        const ready = action === 'remove-library' ? libraryRemovalReady
+          : action === 'deactivate' ? deactivationReady : deploymentReady;
+        if (pendingDeployment.current || !ready || !plan?.token) return;
+        previewButton.current = event.currentTarget;
+        const confirmation = { id: target.id, action, token: plan.token, removeCount: plan.removeCount, keepCount: plan.keepCount };
+        setDeployment(prior => ({ ...prior, confirmation, acknowledge: false, feedback: null }));
+      }
+
+      async function applyDeployment() {
+        const { confirmation, name, source, acknowledge, result } = deployment;
+        if (pendingDeployment.current || !confirmation) return;
+        const deactivating = confirmation.action === 'deactivate';
+        const saving = confirmation.action === 'save-library';
+        const removing = confirmation.action === 'remove-library';
+        if (removing ? !libraryRemovalReady
+          : deactivating ? !deactivationReady : !deploymentReady || (!saving && result.findings?.length && !acknowledge)) return;
+        const request = {};
+        pendingDeployment.current = request;
+        inventoryNeedsRefresh.current = true;
+        setDeployment(prior => ({ ...prior, phase: 'applying' }));
+        try {
+          const updated = await api('/skill-inventory/deployment', {
+            method: 'POST',
+            body: { sessionId, name, ...(!saving && !removing ? { target: confirmation.id } : {}), token: confirmation.token,
+              ...(source && !removing ? { source } : {}),
+              ...(deactivating || saving || removing ? { action: confirmation.action } : {}),
+              ...(!deactivating && !saving && !removing && acknowledge ? { acknowledge: true } : {}) },
+          });
+          if (pendingDeployment.current !== request) return;
+          if (removing) {
+            setInventory(prior => prior.result ? {
+              ...prior, result: { ...prior.result, library: (prior.result.library ?? []).filter(row => row.name !== name) },
+            } : prior);
+            const hasSource = updated.sources?.some(row => row.harness !== 'library');
+            const remainingSource = updated.sources?.some(row => row.id === source && row.harness !== 'library');
+            const feedback = { message: `已将 ${name} 移出技能库` };
+            if (remainingSource) void loadDeployment(name, source, feedback);
+            else setDeployment({ ...emptySkillDeployment, name: hasSource ? name : '', result: hasSource ? updated : null, feedback });
+            return;
+          }
+          if (saving) {
+            if (updated.library) setInventory(prior => prior.result ? {
+              ...prior, result: { ...prior.result, library: [
+                ...(prior.result.library ?? []).filter(row => row.name !== updated.library.name), updated.library,
+              ] },
+            } : prior);
+            setDeployment({ ...emptySkillDeployment, name,
+              source: updated.sources?.some(row => row.id === updated.source) ? updated.source : '', result: updated,
+              feedback: { message: result.library ? `已更新技能库中的 ${name}` : `已将 ${name} 保存到技能库` },
+            });
+            return;
+          }
+          const action = skillDeploymentActions[confirmation.action];
+          const { removed, kept, keptCount } = updated.deactivated ?? {};
+          const retained = Array.isArray(kept) ? kept : [];
+          const count = Number.isSafeInteger(keptCount) ? keptCount : retained.length;
+          const removal = Number.isSafeInteger(removed) ? `，已移除 ${removed} 个文件` : '';
+          const preservation = keptCount === null ? '，已保留无法核对的文件' : count ? `，保留 ${count} 个文件` : '';
+          const gitWarning = updated.gitExclude === 'unavailable' ? '。Git 排除规则未能更新' : '';
+          setDeployment({ ...emptySkillDeployment, name, source: updated.source === source ? source : '', result: updated,
+            feedback: { message: `已${action} ${name}${removal}${preservation}${gitWarning}`, kept: retained },
+          });
+        } catch (failure) {
+          if (pendingDeployment.current !== request) return;
+          void loadDeployment(name, source, { message: messageOf(failure), failed: true });
+        } finally {
+          if (pendingDeployment.current === request) pendingDeployment.current = null;
+        }
+      }
+
+      function deploymentKey(event, action) {
+        if (!['Enter', ' '].includes(event.key) || isImeKey(event.nativeEvent ?? event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) action(event);
+      }
+
       function close() {
+        if (deployment.phase === 'applying' || applyingRule) return;
         pending.current?.abort();
+        clearComparison();
+        clearDeployment();
+        ruleForm.clear();
         setOpen(false);
         trigger.current?.focus();
       }
@@ -13759,24 +14747,46 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         if (event.key !== 'Escape' || isImeKey(event.nativeEvent ?? event)) return;
         event.preventDefault();
         event.stopPropagation();
-        close();
+        if (deployment.confirmation && deployment.phase !== 'applying') cancelPreview();
+        else close();
       }
 
       if (!sessionId) return null;
       const showingSkills = view === 'skills';
       const showingCommands = view === 'commands';
+      const showingDeployment = view === 'deployment';
+      const showingRules = view === 'rules';
       const { result, error } = showingCommands ? commands : inventory;
       const integrationKinds = { mcp: 'MCP', hook: 'Hook', plugin: '插件' };
       const integrationInventory = inventory.result?.integrations;
       const visibleInventory = view === 'integrations' ? integrationInventory : result;
       const harnessNames = new Map(visibleInventory?.harnesses?.map(row => [row.id, row.name]));
-      const filterLabel = showingSkills ? '筛选技能' : showingCommands ? '筛选命令' : '筛选配置';
+      const filterLabel = showingSkills || showingDeployment ? '筛选技能' : showingCommands ? '筛选命令' : '筛选配置';
       const needle = query.trim().toLowerCase();
       const items = showingSkills ? result?.skills : showingCommands ? [] : integrationInventory?.entries;
-      const rows = (items ?? []).filter(row => row.name.toLowerCase().includes(needle))
-        .map(row => harness ? { ...row, sources: row.sources.filter(source => source.harness === harness) } : row)
-        .filter(row => row.sources.length);
+      const rows = (items ?? []).filter(row => row.name.toLowerCase().includes(needle)
+        && (!harness || row.sources.some(source => source.harness === harness)));
       const loading = !result && !error;
+      const deploySkills = showingDeployment ? [...new Set([
+        ...(inventory.result?.skills ?? []).map(row => row.name),
+        ...(inventory.result?.library ?? []).map(row => row.name),
+      ])].sort((first, second) => first.localeCompare(second))
+        .filter(name => name === deployment.name || name.toLowerCase().includes(needle)) : [];
+      const exactDeployName = query.trim();
+      const canLookupDeployName = exactDeployName && exactDeployName !== deployment.name
+        && !deploySkills.includes(exactDeployName);
+      const deployResult = deployment.result;
+      const selectedSource = deployResult?.sources?.find(source => source.id === deployment.source);
+      const deploymentReady = Boolean(selectedSource && deployResult.fileCount > 0 && deployment.source === deployResult.source
+        && !deployment.phase && !deployment.error);
+      const deactivationReady = Boolean(deployResult && !deployment.phase && !deployment.error);
+      const applyingDeployment = deployment.phase === 'applying';
+      const libraryLabel = deployResult?.library ? '更新技能库' : '保存到技能库';
+      const libraryImport = selectedSource?.harness !== 'library' ? deployResult?.libraryImport : null;
+      const savingLibrary = deployment.confirmation?.action === 'save-library';
+      const removingLibrary = deployment.confirmation?.action === 'remove-library';
+      const libraryRemoval = deployResult?.libraryRemoval;
+      const libraryRemovalReady = Boolean(deactivationReady && libraryRemoval?.token && !libraryRemoval.blocked);
       const matrixColumns = showingCommands ? (result?.harnesses ?? []).filter(column => !harness || column.id === harness) : [];
       const matrixRows = showingCommands ? (result?.rows ?? []).filter(row => row.name.toLowerCase().includes(needle)
         && (!harness || Object.hasOwn(row.states, harness))) : [];
@@ -13788,7 +14798,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const pendingCount = matrixColumns.filter(column => column.status === 'pending').length;
         if (pendingCount) status += ` · ${pendingCount} 个 CLI 待发现`;
         if (result.truncated) status += ' · 命令目录已达到显示上限';
-      } else if (result) {
+      } else if (result && !showingDeployment) {
         const kind = showingSkills ? '技能' : '配置';
         if (rows.length) status = rows.length + ' 项' + kind;
         else status = query.trim() || harness ? '没有符合筛选条件的' + kind + '。' : '当前项目和本机 CLI 中未发现' + kind + '。';
@@ -13800,17 +14810,57 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           h('thead', null, h('tr', null,
             h('th', { scope: 'col' }, showingSkills ? '技能' : '配置'), h('th', { scope: 'col' }, 'CLI 与来源'))),
           h('tbody', null, rows.map(row => {
-            const sources = row.sources.map(({ harness: id, scope, location, connection }) =>
-              h('li', { key: JSON.stringify([id, scope, location, connection]), className: 'ah-skill-inventory-source' },
-                h('div', { className: 'ah-skill-inventory-source-label' },
-                  h('b', null, harnessNames.get(id) ?? id),
-                  h('small', null, scope === 'project' ? '项目' : '用户'),
-                  connection ? h('span', null, connection) : null),
-                h('code', null, location)));
+            const canCompare = showingSkills && row.sources.length > 1;
+            const compared = canCompare && comparison?.sessionId === sessionId && comparison.name === row.name ? comparison : null;
+            const report = compared?.result;
+            const records = report?.sources ?? row.sources;
+            const groups = report && new Set(records.map(source => source.group).filter(Number.isSafeInteger));
+            const differs = groups?.size > 1;
+            const incomplete = report && (report.truncated || records.some(source => !Number.isSafeInteger(source.group)));
+            const comparing = Boolean(compared && !report && !compared.error);
+            let compareState = '';
+            let compareMessage = '';
+            let compareIcon = null;
+            if (comparing) compareMessage = '正在读取技能文件…';
+            else if (compared?.error) {
+              compareState = 'error';
+              compareMessage = compared.error;
+              compareIcon = icons.alert;
+            } else if (report) {
+              compareState = incomplete || records.length < 2 ? 'incomplete' : differs ? 'different' : 'same';
+              compareIcon = compareState === 'same' ? icons.check : compareState === 'different' ? icons.compare : icons.alert;
+              if (incomplete) compareMessage = differs ? '内容不同，部分来源未完成比对' : '比对结果不完整';
+              else if (records.length < 2) compareMessage = records.length ? '当前仅有一个来源' : '当前未找到技能来源';
+              else compareMessage = differs ? '内容不同' : '内容一致';
+            }
+            const sources = records.filter(source => !harness || source.harness === harness)
+              .map(({ harness: id, scope, location, connection, group }) => {
+                const unavailable = report && !Number.isSafeInteger(group);
+                const groupLabel = unavailable ? '无法比对' : differs ? `内容组 ${group}` : '';
+                return h('li', { key: JSON.stringify([id, scope, location, connection]), className: 'ah-skill-inventory-source' },
+                  h('div', { className: 'ah-skill-inventory-source-label' },
+                    h('b', null, harnessNames.get(id) ?? id),
+                    h('small', null, scope === 'project' ? '项目' : '用户'),
+                    connection ? h('span', null, connection) : null,
+                    groupLabel ? h('small', { className: 'ah-skill-compare-group', 'data-unavailable': Boolean(unavailable) }, groupLabel) : null),
+                  h('code', null, location));
+              });
             return h('tr', { key: [row.kind, row.name].join('/') },
               h('th', { scope: 'row' }, row.name,
-                row.kind ? h('small', { className: 'ah-skill-inventory-kind' }, integrationKinds[row.kind]) : null),
-              h('td', null, h('ul', null, sources)));
+                row.kind ? h('small', { className: 'ah-skill-inventory-kind' }, integrationKinds[row.kind]) : null,
+                canCompare ? h('div', { className: 'ah-skill-compare' },
+                  h('button', { type: 'button', className: 'ah-btn ah-skill-compare-btn',
+                    'aria-label': `比对 ${row.name} 内容`, 'aria-disabled': comparing,
+                    title: '比对同名技能的所有来源', onClick: () => { void compareSkill(row.name); },
+                    onKeyDown: event => {
+                      if (!['Enter', ' '].includes(event.key) || isImeKey(event.nativeEvent ?? event)) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (!event.repeat) void compareSkill(row.name);
+                    },
+                  }, icons.compare, '比对内容'),
+                  h('p', { className: 'ah-skill-compare-status', role: 'status', 'data-state': compareState }, compareIcon, compareMessage)) : null),
+              h('td', null, sources.length ? h('ul', null, sources) : null));
           })))) : null;
       const matrix = matrixColumns.length ? h('div', { className: 'ah-skill-inventory-results ah-command-matrix-scroll',
         role: 'region', 'aria-label': '斜杠命令列表', tabIndex: 0 },
@@ -13826,6 +14876,135 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               return h('td', { key: column.id, 'data-state': state }, h('span', null, stateIcon, cellLabels[state]));
             })))))) : null;
 
+      function deploymentLocation(row) {
+        if (row.harness === 'library') return '本机技能库';
+        const scope = row.scope === 'project' ? '项目' : '用户';
+        const fallback = row.harness === 'codex' ? 'Codex' : row.harness === 'claude' ? 'Claude Code' : row.harness;
+        return [harnessNames.get(row.harness) ?? fallback, row.connection || scope].join(' / ');
+      }
+
+      function renderDeploymentConfirmation(target, action) {
+        const { action: command, removeCount, keepCount } = deployment.confirmation;
+        const deactivating = command === 'deactivate';
+        const removing = command === 'remove-library';
+        const findings = deactivating || removing || savingLibrary ? [] : deployResult.findings ?? [];
+        const removeLabel = Number.isSafeInteger(removeCount) ? `移除 ${removeCount} 个文件` : '移除仍与部署记录一致的文件';
+        const keepLabel = Number.isSafeInteger(keepCount) ? `，保留 ${keepCount} 个文件` : '，保留无法核对的文件';
+        return h('section', { key: command, className: 'ah-skill-deployment-confirm', role: 'group', 'aria-label': `确认${action}`,
+          'data-action': command,
+          'aria-busy': applyingDeployment },
+        h('strong', { ref: focusPreview, tabIndex: -1 }, `${action} ${deployment.name}`),
+        removing ? null : deactivating ? h('p', { className: 'ah-skill-deployment-confirm-route' }, icons.unlink,
+          h('span', null, h('b', null, '目标 '), deploymentLocation(target),
+            h('code', { className: 'ah-skill-deployment-path' }, target.location))) : h('p', { className: 'ah-skill-deployment-confirm-route' },
+          icons.flow,
+          h('span', null, h('b', null, '来源 '), deploymentLocation(selectedSource),
+            h('code', { className: 'ah-skill-deployment-path' }, selectedSource.location))),
+        removing ? h('p', { className: 'ah-skill-deployment-note' }, '将移除本机技能库中保存的副本。')
+          : deactivating ? h('p', { className: 'ah-skill-deployment-note' }, `${removeLabel}${keepLabel}。`)
+          : savingLibrary ? h('p', { className: 'ah-skill-deployment-note' },
+            `保存 ${libraryImport.fileCount} 个文件。已部署的副本需要单独更新。`)
+          : h('p', { className: 'ah-skill-deployment-confirm-route' },
+          icons.download,
+          h('span', null, h('b', null, '写入 '), deploymentLocation(target),
+            Number.isSafeInteger(deployResult.fileCount) ? `，${deployResult.fileCount} 个文件` : '',
+            h('code', { className: 'ah-skill-deployment-path' }, target.location))),
+        findings.length ? h(React.Fragment, null,
+          h('ul', { className: 'ah-skill-deployment-findings', 'aria-label': '来源检查结果' }, findings.map((finding, index) =>
+            h('li', { key: index }, skillDeploymentFindings[finding.rule] || '需要核对',
+              ' ', h('code', null, `${finding.file}:${finding.line}`)))),
+          h('label', null,
+            h('input', { type: 'checkbox', checked: deployment.acknowledge, disabled: applyingDeployment,
+              onChange: event => setDeployment(prior => ({ ...prior, acknowledge: event.target.checked })) }),
+            '我已核对这些内容，继续写入')) : null,
+        h('div', { className: 'ah-skill-deployment-confirm-actions' },
+          h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: applyingDeployment, onClick: cancelPreview }, '取消'),
+          h('button', { type: 'button', className: deactivating || removing ? 'ah-btn ah-skill-deployment-stop' : 'ah-btn ah-btn-primary',
+            disabled: applyingDeployment || (findings.length > 0 && !deployment.acknowledge),
+            onClick: () => { void applyDeployment(); },
+            onKeyDown: event => deploymentKey(event, () => { void applyDeployment(); }),
+          }, deactivating || removing ? icons.unlink : icons.download,
+          applyingDeployment ? (removing ? '正在移出…' : deactivating ? '正在停用…' : '正在写入…') : `确认${action}`)));
+      }
+
+      function renderDeploymentTarget(target) {
+        const action = skillDeploymentActions[target.action];
+        const [label, symbol] = skillDeploymentStates[target.status] ?? skillDeploymentStates.unavailable;
+        const confirmation = deployment.confirmation?.id === target.id ? deployment.confirmation : null;
+        const canDeploy = Boolean(action && target.token && (deploymentReady || applyingDeployment));
+        const canDeactivate = Boolean(target.deactivation?.token && (deactivationReady || applyingDeployment));
+        return h('li', { key: target.id, className: 'ah-skill-deployment-target' },
+          h('div', { className: 'ah-skill-deployment-target-row', 'data-multiple': canDeploy && canDeactivate },
+            h('div', null, h('strong', null, deploymentLocation(target)),
+              h('code', { className: 'ah-skill-deployment-path' }, target.location)),
+            h('span', { className: 'ah-skill-deployment-state', 'data-state': target.status }, symbol, label),
+            canDeploy ? h('button', {
+              type: 'button', className: 'ah-btn', 'aria-label': `预览${action}到 ${deploymentLocation(target)}`,
+              'aria-expanded': confirmation?.action === target.action, disabled: applyingDeployment,
+              onClick: event => previewDeployment(target, target.action, event),
+              onKeyDown: event => deploymentKey(event, keyEvent => previewDeployment(target, target.action, keyEvent)),
+            }, `预览${action}`) : null,
+            canDeactivate ? h('button', {
+              type: 'button', className: 'ah-btn', 'aria-label': `预览停用到 ${deploymentLocation(target)}`,
+              'aria-expanded': confirmation?.action === 'deactivate', disabled: applyingDeployment,
+              onClick: event => previewDeployment(target, 'deactivate', event),
+              onKeyDown: event => deploymentKey(event, keyEvent => previewDeployment(target, 'deactivate', keyEvent)),
+            }, icons.unlink, '预览停用') : null),
+          confirmation ? renderDeploymentConfirmation(target, skillDeploymentActions[confirmation.action]) : null);
+      }
+
+      const deploymentFeedback = deployment.feedback;
+      const deploymentNotice = deployment.phase === 'loading' ? '正在检查部署状态…'
+        : !deployment.name ? '选择技能，或输入完整名称查询。'
+          : deployResult && !deployment.source ? (deployResult.sources?.length ? '选择要部署的来源。' : '当前没有可部署的来源。')
+            : selectedSource && deployResult.fileCount === null && !deployment.error ? '无法完整读取此来源，请选择其他来源。'
+              : deployResult?.truncated ? '扫描已达到上限，部分来源可能未列出。' : '';
+      const deploymentContents = showingDeployment && result ? h('div', { className: 'ah-skill-inventory-results ah-skill-deployment' },
+        h('div', { className: 'ah-skill-deployment-fields' },
+          h('label', null, '技能', h('select', { className: 'ah-input', value: deployment.name, 'aria-label': '部署技能',
+            disabled: applyingDeployment, onChange: event => { void loadDeployment(event.target.value); },
+          }, h('option', { value: '' }, '请选择技能'),
+          deployment.name && !deploySkills.includes(deployment.name)
+            ? h('option', { value: deployment.name }, deployment.name) : null,
+          deploySkills.map(name => h('option', { key: name, value: name }, name)))),
+          h('label', null, '来源', h('select', { className: 'ah-input', value: deployment.source, ref: sourceField, 'aria-label': '部署来源',
+            disabled: !deployResult?.sources?.length || applyingDeployment,
+            onChange: event => { void loadDeployment(deployment.name, event.target.value); },
+          }, h('option', { value: '' }, '请选择来源'),
+          (deployResult?.sources ?? []).map(source => h('option', { key: source.id, value: source.id },
+            source.harness === 'library' ? deploymentLocation(source) : `${deploymentLocation(source)} · ${source.location}`))))),
+        h('p', { className: 'ah-skill-deployment-note', role: 'status' }, deploymentNotice,
+          canLookupDeployName ? h('button', { type: 'button', className: 'ah-btn', disabled: applyingDeployment,
+            onClick: () => { void loadDeployment(exactDeployName); },
+          }, icons.search, `查询「${exactDeployName}」`) : null,
+          deployment.name ? h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(deployment.phase),
+            onClick: () => { void loadDeployment(deployment.name, deployment.source); },
+          }, icons.refresh, '刷新部署状态') : null,
+          libraryImport?.token && (deploymentReady || savingLibrary && applyingDeployment) ? h('button', {
+            type: 'button', className: 'ah-btn', 'aria-label': libraryLabel, 'aria-expanded': savingLibrary, disabled: applyingDeployment,
+            onClick: event => previewDeployment(libraryImport, 'save-library', event),
+            onKeyDown: event => deploymentKey(event, keyEvent => previewDeployment(libraryImport, 'save-library', keyEvent)),
+          }, icons.skillInventory, libraryLabel) : null,
+          libraryRemoval && h('button', {
+            type: 'button', className: 'ah-btn', 'aria-label': '预览移出技能库', 'aria-expanded': removingLibrary,
+            disabled: !libraryRemovalReady,
+            onClick: event => previewDeployment(libraryRemoval, 'remove-library', event),
+            onKeyDown: event => deploymentKey(event, keyEvent => previewDeployment(libraryRemoval, 'remove-library', keyEvent)),
+          }, icons.unlink, '预览移出技能库')),
+        libraryRemoval?.blocked ? h('p', { className: 'ah-skill-deployment-note' }, '请先停用此技能的所有托管部署。') : null,
+        savingLibrary ? renderDeploymentConfirmation(null, libraryLabel) : null,
+        removingLibrary ? renderDeploymentConfirmation(null, '移出技能库') : null,
+        deploymentFeedback ? h('p', { ref: focusPreview, tabIndex: -1, className: 'ah-skill-deployment-note',
+          role: deploymentFeedback.failed ? 'alert' : 'status' },
+          deploymentFeedback.message) : null,
+        deploymentFeedback?.kept?.length ? h('ul', { className: 'ah-skill-deployment-kept', 'aria-label': '保留的文件' },
+          deploymentFeedback.kept.map((file, index) => h('li', { key: index }, h('code', { className: 'ah-skill-deployment-path' }, file)))) : null,
+        deployment.error ? h('div', { className: 'ah-skill-deployment-note' }, errorBox(deployment.error),
+          h('button', { type: 'button', className: 'ah-btn', onClick: () => { void loadDeployment(deployment.name, deployment.source); } },
+            '重试')) : null,
+        deployResult?.targets?.length ? h('ul', { className: 'ah-skill-deployment-targets', 'aria-label': '部署目标' },
+          deployResult.targets.map(renderDeploymentTarget)) : null) : null;
+
       return h(React.Fragment, null,
         h('button', { ref: trigger, type: 'button', className: 'ah-root ah-skill-inventory-trigger',
           'aria-label': 'CLI 技能总览', title: 'CLI 技能总览', 'aria-haspopup': 'dialog', 'aria-expanded': open,
@@ -13836,6 +15015,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               setHarness('');
               setView('skills');
               setCommands({ result: null, error: '' });
+              inventoryNeedsRefresh.current = false;
               void loadInventory();
               setOpen(true);
             }
@@ -13846,35 +15026,52 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }, h('div', { className: 'ah-skill-inventory-inner' },
           h('div', { className: 'ah-pop-head' },
             h('div', { className: 'ah-pop-title' }, icons.skillInventory, h('strong', null, 'CLI 技能与配置')),
-            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 CLI 技能总览', onClick: close }, icons.close)),
+            h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭 CLI 技能总览',
+              disabled: applyingDeployment || applyingRule, onClick: close }, icons.close)),
           h('div', { className: 'ah-skill-inventory-filters' },
-            h('input', { ref: field, className: 'ah-input', type: 'search', value: query, 'aria-label': filterLabel,
+            !showingRules ? h('input', { ref: field, className: 'ah-input', type: 'search', value: query, 'aria-label': filterLabel,
               placeholder: filterLabel, autoComplete: 'off', spellCheck: false,
               onChange: event => setQuery(event.target.value),
-            }),
-            h('select', { className: 'ah-input', value: harness, 'aria-label': '按 CLI 筛选', disabled: !harnessNames.size,
+              onKeyDown: showingDeployment && canLookupDeployName && !applyingDeployment ? event => {
+                if (event.key === 'Enter') deploymentKey(event, () => { void loadDeployment(exactDeployName); });
+              } : undefined,
+            }) : null,
+            !showingDeployment && !showingRules ? h('select', { className: 'ah-input', value: harness, 'aria-label': '按 CLI 筛选', disabled: !harnessNames.size,
               onChange: event => setHarness(event.target.value),
             }, h('option', { value: '' }, '全部 CLI'),
-            [...harnessNames].map(([id, name]) => h('option', { key: id, value: id }, name))),
-            integrationInventory ? h('select', { className: 'ah-input', value: view, 'aria-label': '查看内容',
+            [...harnessNames].map(([id, name]) => h('option', { key: id, value: id }, name))) : null,
+            h('select', { className: 'ah-input', value: view, 'aria-label': '查看内容', disabled: applyingDeployment || applyingRule,
               onChange: event => {
                 const next = event.target.value;
+                clearComparison();
+                clearDeployment();
+                ruleForm.clear();
                 setView(next);
                 setHarness('');
-                if (next === 'commands' && !commands.result && !pending.current) void loadCommands();
+                if (next === 'rules') {
+                  void ruleForm.list();
+                } else if (next === 'commands' && (!commands.result || inventoryNeedsRefresh.current)) {
+                  void loadCommands();
+                } else if (next === 'skills' && inventoryNeedsRefresh.current) {
+                  inventoryNeedsRefresh.current = false;
+                  setCommands({ result: null, error: '' });
+                  void loadInventory();
+                }
               },
-            }, h('option', { value: 'skills' }, '技能'), h('option', { value: 'integrations' }, '集成配置'),
-            h('option', { value: 'commands' }, '斜杠命令')) : null),
-          h('div', { className: showingCommands && result ? 'ah-command-matrix-toolbar' : undefined },
+            }, h('option', { value: 'skills' }, '技能'), integrationInventory ? h('option', { value: 'integrations' }, '集成配置') : null,
+            integrationInventory ? h('option', { value: 'commands' }, '斜杠命令') : null,
+            h('option', { value: 'deployment' }, '部署'), h('option', { value: 'rules' }, '规则'))),
+          !showingRules ? h('div', { className: showingCommands && result ? 'ah-command-matrix-toolbar' : undefined },
             h('p', { className: 'ah-skill-inventory-status', role: 'status' }, status),
             showingCommands && result ? h('button', { type: 'button', className: 'ah-btn',
-              onClick: () => { field.current?.focus(); void loadCommands(); } }, icons.refresh, '刷新命令') : null),
-          error ? h('div', { className: 'ah-skill-inventory-error' }, errorBox(error),
+              onClick: () => { field.current?.focus(); void loadCommands(); } }, icons.refresh, '刷新命令') : null) : null,
+          error && !showingRules ? h('div', { className: 'ah-skill-inventory-error' }, errorBox(error),
             h('button', { type: 'button', className: 'ah-btn', onClick: () => {
               field.current?.focus();
               void (showingCommands ? loadCommands() : loadInventory());
             } }, '重试')) : null,
-          showingCommands ? matrix : contents)) : null);
+          showingRules ? h(SkillRulesPanel, { form: ruleForm, targetLabel: deploymentLocation, focusPreview, activateKey: deploymentKey })
+            : showingDeployment ? deploymentContents : showingCommands ? matrix : contents)) : null);
     }
 
     function LocalServicesAction({ sessionId, openBrowser }) {
@@ -15105,53 +16302,226 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : null);
     }
 
-    function BtwAction({ sessionId }) {
+    const BTW_PERMISSION_LABELS = new Map([
+      ['read-only', '仅可查看'],
+      ['workspace-write', '工作区内修改'],
+      ['danger-full-access', '完全权限'],
+    ]);
+
+    function BtwFirstSendOptions({ sessionId, settings, onChange, permissions, locked, render }) {
+      const [pickerOpen, setPickerOpen] = useState(false);
+      const [connections, setConnections] = useState([]);
+      const [pi, setPi] = useState(null);
+      const [piReload, setPiReload] = useState(0);
+      const [connectionError, setConnectionError] = useState('');
+      const trigger = useRef(null);
+      const overview = useOverview({ poll: false });
+      const conversation = hostServices.conversationFor?.(sessionId);
+      const directory = conversation?.directory;
+      const snapshot = useExternalStore(
+        (listener) => directory?.subscribe?.(listener) ?? (() => {}),
+        () => directory?.getSnapshot?.() ?? null,
+      );
+      const current = selectionOf(settings) ?? selectionOf(snapshot?.pending) ?? selectionOf(snapshot?.current);
+      const connectionId = settings?.connectionId ?? null;
+      const connection = connections.find(row => row.id === connectionId);
+      const catalog = useMemo(() => buildModelCatalog(overview.data), [overview.data]);
+      const harness = routeHarnessOf(catalog, current?.provider);
+      const previewPi = useCallback(async (id, signal) => {
+        const result = await api(`/models/session?sessionId=${encodeURIComponent(sessionId)}&connectionId=${encodeURIComponent(id)}`, { signal });
+        return result.pi ?? { ok: false, models: [], error: '无法读取此配置的 Pi 模型目录。' };
+      }, [sessionId]);
+      const readConnections = pickerOpen || connectionId !== null;
+      useEffect(() => {
+        if (!readConnections) return undefined;
+        const controller = new AbortController();
+        setConnectionError('');
+        api('/connections', { signal: controller.signal }).then(result => {
+          if (!controller.signal.aborted) setConnections(result.connections ?? []);
+        }, failure => {
+          if (!controller.signal.aborted) setConnectionError(messageOf(failure));
+        });
+        return () => controller.abort();
+      }, [readConnections, sessionId]);
+      const currentPi = current?.provider === 'agent-hub:pi';
+      const piKey = connectionId ?? 'default';
+      const piRevision = connection?.revision ?? null;
+      useEffect(() => {
+        if (!pickerOpen || !currentPi) return undefined;
+        const controller = new AbortController();
+        const update = entry => {
+          if (!controller.signal.aborted) setPi({ key: piKey, revision: piRevision, entry });
+        };
+        void previewPi(piKey, controller.signal).then(update, failure => update({ ok: false, models: [], error: messageOf(failure) }));
+        return () => controller.abort();
+      }, [pickerOpen, currentPi, piKey, piRevision, previewPi, piReload]);
+      const piEntry = currentPi && pi?.key === piKey && pi.revision === piRevision ? pi.entry : null;
+      const groups = (snapshot?.groups ?? []).filter(group => group.id !== 'agent-hub:pi');
+      if (piEntry?.ok) groups.push({
+        id: 'agent-hub:pi', name: 'Pi',
+        models: piEntry.models.map(row => ({
+          ...row, reasoning: { efforts: row.reasoningEfforts ?? [], defaultEffort: row.defaultReasoningEffort },
+        })),
+      });
+      const pickerSnapshot = { ...snapshot, groups, current };
+      const view = conversationCatalog(pickerSnapshot);
+      const caption = conversationLabel(view);
+      const namedConnections = connections.filter(row => catalog.harnesses.some(item =>
+        item.id === row.provider && (item.installed || row.executable) && item.adapter));
+      const effort = caption.effort ?? (settings?.reasoningEffort ? effortLabelOf(settings.reasoningEffort) : null);
+      const details = [connection?.name, effort].filter(Boolean).join(' · ');
+      const modelLabel = settings?.model ? (view.chosen?.model.name ?? settings.model) : '跟随主会话模型';
+      const close = (reason) => {
+        setPickerOpen(false);
+        if (reason !== 'backdrop') trigger.current?.focus({ preventScroll: true });
+      };
+      const refreshModels = () => {
+        conversation?.load?.();
+        if (currentPi) setPiReload(previous => previous + 1);
+      };
+      const choose = async (selection, { preserveConnection }) => {
+        const nextConnectionId = Object.hasOwn(selection, 'connectionId')
+          ? selection.connectionId : preserveConnection ? connectionId : null;
+        const accepted = await onChange({
+          provider: selection.provider, model: selection.model,
+          reasoningEffort: selection.reasoningEffort ?? null,
+          ...(harnessRouteOf(selection.provider) ? { connectionId: nextConnectionId } : {}),
+        });
+        return accepted?.ok === false ? accepted : { ok: true, connectionId: nextConnectionId };
+      };
+      const clearModel = async () => {
+        const accepted = await onChange({ provider: null, model: null, reasoningEffort: null, connectionId: null });
+        if (accepted?.ok !== false) close('select');
+      };
+      if (!settings) return render(null, null);
+      return render(
+        h('div', { className: 'ah-btw-options', role: 'group', 'aria-label': '首次发送设置' },
+          h('button', {
+            type: 'button', ref: trigger, disabled: locked, className: 'ah-btw-option ah-btw-model',
+            'aria-label': '选择旁路模型', 'aria-haspopup': 'dialog', 'aria-expanded': pickerOpen,
+            title: [modelLabel, details].filter(Boolean).join(' · '),
+            onClick: () => {
+              if (pickerOpen) { close('button'); return; }
+              conversation?.load?.();
+              void overview.reload();
+              setPickerOpen(true);
+            },
+          }, pickerSymbols.model, h('span', null, h('strong', null, modelLabel),
+            details ? h('small', null, details) : null), icons.chevron),
+          permissions.length ? h('label', { className: 'ah-btw-option ah-btw-permission' },
+            icon(h('path', { d: 'M8 2.2 13 4v3.3a6.5 6.5 0 0 1-5 6.5 6.5 6.5 0 0 1-5-6.5V4zM5.9 7.9l1.4 1.4 2.8-2.9' })),
+            h('select', {
+              'aria-label': '旁路权限', disabled: locked, value: settings.permissionPreset ?? '',
+              onChange: event => void onChange({ permissionPreset: event.target.value || null }),
+            }, permissions.map(({ id, label }) => h('option', { key: id, value: id }, BTW_PERMISSION_LABELS.get(id) ?? label)),
+            h('option', { value: '' }, '跟随主会话权限'))) : null),
+        pickerOpen ? h('div', { className: 'ah-root' }, h(ModelPicker, {
+          data: overview.data, allowTeams: false, runnableOnly: true, onClose: close, onRefresh: overview.reload,
+          label: '选择旁路模型', error: connectionError || overview.error,
+          initial: {
+            agent: harness?.id, model: current?.model, effort: current?.reasoningEffort,
+            providerId: catalog.providers.find(row => row.id === harnessRouteOf(current?.provider))?.id,
+          },
+          conversation: {
+            snapshot: pickerSnapshot, load: refreshModels, select: choose, namedConnections, currentConnectionId: connectionId,
+            connectionSelection: true, previewPi, scopedPiChoices: true,
+          },
+          connectionControl: settings.model ? h('div', { className: 'ah-btw-model-tools' },
+            h('button', { type: 'button', className: 'ah-link-btn', onClick: () => void clearModel() }, '恢复跟随主会话模型')) : null,
+        })) : null);
+    }
+
+    function BtwAction({ sessionId, eventSource }) {
       const [open, setOpen] = useState(false);
       const [value, setValue] = useState(null);
       const [question, setQuestion] = useState('');
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
+      const [draftStatus, setDraftStatus] = useState('');
+      const [draftLoading, setDraftLoading] = useState(false);
       const notice = useRef(undefined);
       const field = useRef(null);
       const bottom = useRef(null);
+      const replyRequest = useRef(null);
+      const operation = useRef(false);
+      const readVersion = useRef(0);
+      const sideId = useRef(null);
+      sideId.current = value?.sideId ?? null;
       const endpoint = `/btw?sessionId=${encodeURIComponent(sessionId ?? '')}`;
+      useEffect(() => {
+        if (!eventSource) return undefined;
+        let last = eventSource.getSnapshot();
+        return eventSource.subscribe(() => {
+          const snapshot = eventSource.getSnapshot();
+          if (snapshot === last) return;
+          last = snapshot;
+          // Only live admissions open the panel. Loading older conversation
+          // pages or returning to a session must not replay a command.
+          if (snapshot.change?.kind === 'append' && snapshot.change.entries.some(({ event }) =>
+            event.type === 'command/run' && event.data?.name === 'btw')) setOpen(true);
+        });
+      }, [eventSource]);
       useEffect(() => {
         if (!sessionId) return undefined;
         let stopped = false;
         let timer;
         const load = async () => {
+          const version = readVersion.current;
           try {
             const next = await api(endpoint + (open ? '&messages=1' : ''));
             if (stopped) return;
-            setValue(next);
-            if (notice.current !== undefined && next.opening && next.opening !== notice.current) setOpen(true);
+            if (version === readVersion.current && !operation.current) {
+              setValue(previous => !open && !next.sideId && previous?.options
+                ? { ...next, options: previous.options, permissions: previous.permissions } : next);
+            }
+            if (!eventSource && notice.current !== undefined && next.opening && next.opening !== notice.current) setOpen(true);
             notice.current = next.opening;
           } catch (failure) {
-            if (!stopped && open) setError(messageOf(failure));
+            if (!stopped && open && version === readVersion.current && !operation.current) setError(messageOf(failure));
           } finally {
             if (!stopped) timer = setTimeout(load, open ? 500 : 1600);
           }
         };
         void load();
         return () => { stopped = true; clearTimeout(timer); };
-      }, [endpoint, open, sessionId]);
+      }, [endpoint, open, sessionId, eventSource]);
+      useEffect(() => () => {
+        replyRequest.current?.abort();
+        replyRequest.current = null;
+      }, [sessionId]);
       useEffect(() => { if (open) field.current?.focus(); }, [open]);
       useEffect(() => {
         const log = bottom.current?.parentElement;
         if (log && log.scrollHeight - log.scrollTop - log.clientHeight < 170) log.scrollTop = log.scrollHeight;
       }, [value?.messages?.length, value?.live, open]);
-      const change = async (method) => {
-        if (busy) return;
+      const change = async (method, options) => {
+        if (operation.current) return { ok: false, error: '旁路会话正在处理上一项操作。' };
+        if (method === 'DELETE') cancelReply();
+        operation.current = true;
+        readVersion.current++;
         setBusy(true);
         setError('');
+        setDraftStatus('');
         try {
-          await api('/btw', { method, body: { sessionId, question } });
+          const result = await api('/btw', { method, body: {
+            sessionId,
+            ...(method === 'POST' ? { question } : {}),
+            ...(method === 'PATCH' ? { options } : {}),
+          } });
+          if (method === 'PATCH') {
+            setValue(previous => ({ ...previous, options: result.options }));
+            return { ok: true };
+          }
           if (method === 'POST') setQuestion('');
           const next = await api(endpoint + '&messages=1');
           setValue(next);
+          return { ok: true };
         } catch (failure) {
-          setError(messageOf(failure));
+          const detail = messageOf(failure);
+          setError(detail);
+          return { ok: false, error: detail };
         } finally {
+          operation.current = false;
           setBusy(false);
         }
       };
@@ -15160,39 +16530,101 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         event.preventDefault();
         if (question.trim() && !busy && !value.running) void change('POST');
       };
-      return h(React.Fragment, null,
-        h('button', {
-          type: 'button', className: `ah-root ah-trigger ah-tool-trigger${open ? ' is-open' : ''}`, title: '旁路提问', 'aria-label': '旁路提问',
-          'aria-expanded': open, onClick: () => setOpen((current) => !current),
-        }, icons.sideChat, h('span', { className: 'ah-tool-label' }, '旁路提问')),
-        open ? h('section', {
-          className: 'ah-root ah-pop ah-btw', role: 'region', 'aria-label': '旁路会话',
-          onKeyDown: (event) => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); } },
+      const changeSettings = (patch) => {
+        if (value.sideId || value.running) return { ok: false, error: '旁路会话正在创建。' };
+        const options = { ...value.options, ...patch };
+        if (patch.provider === null) {
+          delete options.provider;
+          delete options.model;
+          delete options.reasoningEffort;
+          delete options.connectionId;
+        } else if (patch.provider && !Object.hasOwn(patch, 'connectionId')) delete options.connectionId;
+        if (patch.permissionPreset === null) delete options.permissionPreset;
+        return change('PATCH', options);
+      };
+      function cancelReply() {
+        replyRequest.current?.abort();
+        replyRequest.current = null;
+        setDraftLoading(false);
+      }
+      function close() {
+        cancelReply();
+        setOpen(false);
+      }
+      async function insertReply(row) {
+        if (replyRequest.current) return;
+        setError('');
+        setDraftStatus('');
+        let text = row.text;
+        if (row.clipped === true) {
+          const controller = new AbortController();
+          const sourceId = value.sideId;
+          replyRequest.current = controller;
+          setDraftLoading(true);
+          try {
+            const replyPath = `${endpoint}&replySeq=${encodeURIComponent(row.seq)}&sideId=${encodeURIComponent(sourceId)}`;
+            const reply = await api(replyPath, { signal: controller.signal });
+            if (replyRequest.current !== controller || sideId.current !== sourceId) return;
+            text = reply.text;
+          } catch (failure) {
+            if (replyRequest.current === controller && sideId.current === sourceId) setError(messageOf(failure));
+            return;
+          } finally {
+            if (replyRequest.current === controller) {
+              replyRequest.current = null;
+              setDraftLoading(false);
+            }
+          }
+        }
+        if (hostServices.appendBtwReply?.(sessionId, text)) setDraftStatus('已插入主会话草稿。');
+        else setError('主会话草稿当前无法插入，请稍后重试。');
+      }
+      const panel = (options = null) => h('section', {
+          className: 'ah-root ah-pop ah-btw ah-btw-session', role: 'region', 'aria-label': '旁路会话',
+          onKeyDown: (event) => { if (event.key === 'Escape') { event.stopPropagation(); close(); } },
         },
         h('div', { className: 'ah-pop-head' },
           h('strong', null, '旁路会话'),
-          h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭旁路会话', onClick: () => setOpen(false) }, icons.close)),
+          h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭旁路会话', onClick: close }, icons.close)),
         errorBox(error),
         h('div', { className: 'ah-btw-log', 'aria-label': '旁路消息' },
           (value.messages ?? []).map((row) => h('article', { className: 'ah-btw-entry', key: row.seq },
-            h('strong', null, row.role === 'user' ? '你' : '智能体'), h('p', null, row.text))),
+            h('div', { className: 'ah-btw-entry-head' },
+              h('strong', null, row.role === 'user' ? '你' : '智能体'),
+              row.role === 'assistant' && row.insertable === true && hostServices.appendBtwReply
+                ? h('button', { type: 'button', className: 'ah-icon-btn', disabled: busy || draftLoading,
+                  'aria-label': '插入主会话草稿', title: '插入主会话草稿', onClick: () => void insertReply(row) }, icons.draftInsert)
+                : null),
+            h('p', null, row.text))),
           value.live ? h('article', { className: 'ah-btw-entry' },
             h('strong', null, '正在回答'), h('p', null, value.live)) : null,
           h('div', { ref: bottom })),
+        draftLoading || draftStatus ? h('p', { role: 'status', className: 'ah-btw-status' },
+          draftLoading ? '正在读取完整回复…' : draftStatus) : null,
         h('form', { className: 'ah-btw-form', onSubmit: submit },
           h('textarea', {
             ref: field, className: 'ah-textarea', 'aria-label': '旁路问题', value: question,
             placeholder: '问一个与当前会话有关的问题', onChange: (event) => setQuestion(event.target.value),
             onKeyDown: (event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) submit(event); },
           }),
+          options,
           h('div', { className: 'ah-btw-actions' },
             value.sideId && hostServices.openSession ? h('button', {
               type: 'button', className: 'ah-btn', onClick: () => hostServices.openSession(value.sideId),
             }, '打开完整会话') : null,
             value.sideId ? h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => void change('DELETE') }, '新建旁路') : null,
             value.running ? h('button', { type: 'button', className: 'ah-btn', disabled: busy, onClick: () => void change('PUT') }, '停止回答') : null,
-            h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: busy || value.running || !question.trim() }, '发送旁路问题'))))
-          : null);
+            h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: busy || value.running || !question.trim() }, '发送旁路问题'))));
+      return h(React.Fragment, null,
+        h('button', {
+          type: 'button', className: `ah-root ah-trigger ah-tool-trigger${open ? ' is-open' : ''}`, title: '旁路提问', 'aria-label': '旁路提问',
+          'aria-expanded': open, onClick: () => { if (open) close(); else setOpen(true); },
+        }, icons.sideChat, h('span', { className: 'ah-tool-label' }, '旁路提问')),
+        !open ? null : value.sideId ? panel() : h(BtwFirstSendOptions, {
+          sessionId, settings: value.options, onChange: changeSettings,
+          permissions: value.permissions ?? [], locked: busy || value.running,
+          render: (options, picker) => h(React.Fragment, null, panel(options), picker),
+        }));
     }
 
     function TeamAction({ sessionId = null }) {
@@ -15358,7 +16790,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
      * seat injects); surfaces opened inside a session use it to show and change
      * the conversation's own model. null where the host has no such service.
      */
-    const hostServices = { conversationFor: null, openSession: null, openRewind: null, boardWorkspaces: null };
+    const hostServices = { conversationFor: null, eventSourceFor: null, openSession: null, openRewind: null, appendBtwReply: null, boardWorkspaces: null };
 
     /**
      * The face the composer model seat injects for one session, the same one
@@ -15422,6 +16854,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // panel opens: no third poll next to the two controls that already have one.
       const overview = useOverview({ poll: false });
       const [open, setOpen] = useState(false);
+      const [jobsOpening, setJobsOpening] = useState(0);
+      const [consoleSession, setConsoleSession] = useState(null);
       const [saveError, setSaveError] = useState('');
       const triggerRef = useRef(null);
       const [piScope, setPiScope] = useState(null);
@@ -15492,6 +16926,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }, [snapshot, piEntry]);
       const view = useMemo(() => conversationCatalog(pickerSnapshot), [pickerSnapshot]);
       const catalog = useMemo(() => buildModelCatalog(data), [data]);
+      useEffect(() => { setConsoleSession(null); }, [sessionId, view.current?.provider]);
       if (!available && !resolved?.available) {
         if (addressed || resolved?.addressed || !inputActions?.setDraft) return null;
         return h('button', {
@@ -15512,6 +16947,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // The mark is the harness that answers the composer: the CLI of a harness
       // route, else DSH's own agent. Never the team's default CLI.
       const answering = routeHarnessOf(catalog, view.current?.provider) ?? CONVERSATION_AGENT;
+      const nativeHarness = harnessRouteOf(view.current?.provider);
+      const consoleKey = sessionId && nativeHarness && answering.id !== CONVERSATION_AGENT.id
+        ? JSON.stringify([sessionId, nativeHarness]) : null;
+      const consoleName = nativeHarness === 'codex' ? 'Codex'
+        : nativeHarness === answering.id ? answering.name
+          : catalog.providers.find(row => row.id === nativeHarness)?.name ?? answering.name;
+      const openNativeConsole = (fresh, notice) => {
+        setOpen(false);
+        setConsoleSession({ key: consoleKey, fresh: typeof fresh === 'boolean' ? fresh : undefined, notice });
+      };
       const savedConnectionId = connectionInventory?.sessionId === sessionId ? connectionInventory?.tasks?.[sessionId] : null;
       const currentConnectionId = connectionInventory?.connections?.some(row =>
         row.id === savedConnectionId && row.provider === answering.id) ? savedConnectionId : null;
@@ -15534,6 +16979,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         else await overview.reload();
         setOpen(true);
       };
+      useEffect(() => {
+        if (!sessionId) return undefined;
+        const action = {
+          sessionId,
+          visible: () => Boolean(triggerRef.current?.getClientRects().length),
+          open() {
+            setJobsOpening(version => version + 1);
+            void show();
+          },
+        };
+        codexJobsActions.add(action);
+        return () => codexJobsActions.delete(action);
+      }, [sessionId, available, overview.data]);
 
       /**
        * A plain model leaves a named agent team, back to a single agent (main.ts
@@ -15682,7 +17140,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           'aria-expanded': open,
           'aria-busy': busy,
           disabled: Boolean(locked),
-          onClick: () => { if (open) setOpen(false); else void show(); },
+          onClick: () => { if (open) setOpen(false); else { setJobsOpening(0); void show(); } },
         },
         agentAvatar(answering, 'ah-cli-avatar'),
         h('span', { className: 'ah-cli-label ah-model-label' }, label.model),
@@ -15715,7 +17173,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               answering.id === 'codex' ? h(React.Fragment, null,
                 h(CodexTaskSettings, { sessionId }), h(CodexTaskActivity, {
                   key: sessionId, sessionId, sessionRunning: sessionState?.running,
-                })) : null)
+                  onOpenConsole: openNativeConsole,
+                }), h(CodexJobsPanel, { key: `jobs:${sessionId}:${jobsOpening}`, sessionId, initialOpen: jobsOpening > 0 }))
+                : consoleKey ? h(NativeConsoleMenu, { key: consoleKey, sessionId, harness: nativeHarness, name: consoleName,
+                  sessionRunning: sessionState?.running, onOpen: openNativeConsole }) : null)
             : null,
           anchorRef: triggerRef,
           error: saveError,
@@ -15729,6 +17190,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             if (reason !== 'backdrop') triggerRef.current?.focus?.();
           },
           onRefresh: () => overview.reload(),
+        }) : null,
+        consoleKey && consoleSession?.key === consoleKey ? h(NativeConsole, {
+          key: consoleKey, sessionId, harness: nativeHarness, name: consoleName, fresh: consoleSession.fresh,
+          notice: consoleSession.notice, sessionRunning: sessionState?.running,
+          onClose: () => { setConsoleSession(null); triggerRef.current?.focus?.(); },
         }) : null);
     }
 
@@ -15872,8 +17338,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       if (!limit || ((running || limit.busy) && !limit.held)) return null;
       const now = Date.now();
-      const until = limit.limitedUntil;
+      const workspaceCredits = limit.limitKind === 'workspace-credits';
+      const until = workspaceCredits ? null : limit.limitedUntil;
       const passed = until != null && until <= now;
+      const alternatives = limit.alternatives ?? [];
       const act = async (action, extra = {}) => {
         if (pending.current) return;
         pending.current = true;
@@ -15893,7 +17361,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }
       };
       let status = '已达到用量上限，重置时间未知';
-      if (passed) status = '用量上限已重置';
+      if (workspaceCredits) {
+        status = alternatives.length
+          ? '工作区额度已耗尽。可尝试切换工作区，或补充额度后手动继续。'
+          : '工作区额度已耗尽。当前没有备用工作区，请登录其他独立工作区，或补充额度后手动继续。';
+      } else if (passed) status = '用量上限已重置';
       else if (until != null) {
         const date = new Date(until);
         const weekday = date.toDateString() === new Date(now).toDateString() ? undefined : 'short';
@@ -15904,8 +17376,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         until != null && !passed && !limit.held ? h('label', { className: 'ah-limit-schedule' },
           h('input', { type: 'checkbox', checked: limit.resumeAtReset === true, disabled: saving,
             onChange: (event) => void act('schedule', { enabled: event.target.checked }) }), '重置后继续') : null,
-        h('button', { type: 'button', className: 'ah-btn', disabled: saving, onClick: () => void act('continue') }, '立即继续'),
-        passed ? null : (limit.alternatives ?? []).map(({ id, name }) => h('button', {
+        h('button', { type: 'button', className: 'ah-btn', disabled: saving, onClick: () => void act('continue') },
+          workspaceCredits ? '补充额度后继续' : '立即继续'),
+        passed ? null : alternatives.map(({ id, name }) => h('button', {
           key: id ?? 'default', type: 'button', className: 'ah-btn', disabled: saving,
           onClick: () => void act('switch', { connectionId: id }),
         }, `使用「${name}」继续`)),
@@ -16037,7 +17510,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
     function apply(ctx) {
       installStyle();
-      ctx.on?.('command/executed', onExportCommandExecuted);
+      ctx.on?.('command/executed', (sessionId, name, result) => {
+        onExportCommandExecuted(sessionId, name, result);
+        onCodexJobsCommandExecuted(sessionId, name, result);
+      });
       ctx.inject?.(['inputTriggers'], scope => {
         if (typeof scope.inputTriggers?.registerSource !== 'function') return;
         scope.effect(() => scope.inputTriggers.registerSource({
@@ -16088,7 +17564,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         if (typeof scope.sidebarRight?.openResource !== 'function') return;
         const openFile = (sessionId, address, line) => {
           if (scope.sidebarRight.mounted?.getSnapshot() !== sessionId) throw new Error('会话已切换，请重新打开项目搜索。');
-          scope.sidebarRight.openResource(address, { params: { line } });
+          if (line === null) scope.sidebarRight.openResource(address);
+          else scope.sidebarRight.openResource(address, { params: { line } });
         };
         try {
           const dispose = ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
@@ -16106,6 +17583,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       });
       ctx.inject?.(['sessions'], scope => {
         if (typeof scope.sessions?.binding !== 'function') return;
+        hostServices.eventSourceFor = sessionId => scope.sessions.binding(sessionId)?.eventSource;
         try {
           const dispose = ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
             name: 'conversation.chat.turnTail',
@@ -16154,7 +17632,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           id: 'agent-hub-btw',
           order: -9,
           label: '旁路提问',
-          inject: (sessionId) => ({ sessionId, key: sessionId }),
+          inject: (sessionId) => ({ sessionId, key: sessionId, eventSource: hostServices.eventSourceFor?.(sessionId) }),
         }, BtwAction));
         ctx.effect?.(() => dispose, 'dsh-agent-hub: side conversation');
         ctx.inject?.(['uiWorkspace'], (scope) => {
@@ -16184,6 +17662,25 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               scope.uiWorkspace.openSession(id);
             } finally {
               reference.release();
+            }
+          };
+        });
+        ctx.inject?.(['sessions', 'conversation'], (scope) => {
+          hostServices.appendBtwReply = (id, reply) => {
+            const binding = scope.sessions.binding?.(id);
+            if (!binding || typeof reply !== 'string' || !reply.trim()) return false;
+            try {
+              const input = scope.conversation.input.for(binding.ctx);
+              const text = input.projection?.detectText;
+              const actions = input.actions;
+              if (typeof text !== 'string' || !actions?.captureInsertion || !actions.insertText) return false;
+              // The host uses detect offsets to keep structured references intact.
+              const span = actions.captureInsertion();
+              const end = text.length;
+              const start = text.trimEnd().length;
+              return actions.insertText(`${start ? '\n\n' : ''}${reply}`, { ...span, start, end });
+            } catch {
+              return false;
             }
           };
         });

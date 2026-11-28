@@ -9,7 +9,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRouteHandler } from '../src/routes.js';
 import { createSubagents } from '../src/subagents.js';
+import { createSubagentScheduler } from '../src/subagent-scheduler.js';
 import { createStore } from '../src/store.js';
 
 test('batch dispatch validates the parent scope and is atomic and idempotent after reloading', () => {
@@ -31,6 +33,83 @@ test('batch dispatch validates the parent scope and is atomic and idempotent aft
   assert.throws(() => reopened.dispatch('writer', [task('new', ['src']), { ...valid[0], task: 'Changed task' }]), /different request/);
   assert.equal(reopened.roster('writer').length, 2);
   assert.equal(reopened.dispatch('reader', [valid[1]]).workers.length, 1, 'keys are per parent');
+});
+
+test('dispatch persists the permission ceiling and keeps it across replacements', () => {
+  const store = makeStore();
+  let parent = { approval: 'auto', files: ['src'] };
+  store.getWorker = () => parent;
+  const assignment = (key, options = {}) => ({ key, name: key, task: key, files: ['src'], agent: 'claude', ...options });
+  const roster = createSubagents({ store });
+  const specs = [assignment('writer'), assignment('reader', { readOnly: true }), assignment('ask', { approval: 'ask' })];
+  const { workers } = roster.dispatch('parent', specs);
+  assert.deepEqual(workers.map(({ approval }) => approval), ['auto', 'plan', 'ask']);
+  for (const row of workers) {
+    roster.assign(row.id, row.task);
+    roster.complete(row.id, { ok: false });
+  }
+  parent = { ...parent, approval: 'full' };
+  const reopened = createSubagents({ store });
+  assert.deepEqual(reopened.dispatch('parent', specs).duplicates, workers.map(({ id }) => id));
+  const replacements = reopened.dispatch('parent', workers.map((row) => assignment(`retry-${row.name}`, { replaces: row.id })));
+  assert.deepEqual(replacements.workers.map(({ approval }) => approval), ['auto', 'plan', 'ask']);
+  assert.equal(replacements.workers[1].readOnly, true);
+});
+
+test('a keyless spawn carries a permission mode: full for the architect, plan when read-only', () => {
+  const store = makeStore();
+  const roster = createSubagents({ store });
+  const spawn = (spec) => roster.spawn('architect', spec);
+
+  assert.equal(spawn({ name: 'Claude writer' }).approval, 'full');
+  assert.equal(spawn({ name: 'Codex writer', agent: 'codex' }).approval, 'full');
+  assert.equal(spawn({ name: 'Reader', readOnly: true }).approval, 'plan');
+  assert.equal(spawn({ name: 'Planner', approval: 'plan' }).readOnly, true);
+  assert.equal(spawn({ name: 'Reviewer', approval: 'review' }).approval, 'review');
+  assert.equal(spawn({ name: 'Asker', approval: 'ask' }).approval, 'ask');
+  assert.equal(spawn({ name: 'Pi writer', agent: 'pi' }).approval, 'ask', 'Pi takes no permission flags');
+  assert.equal(store.getSection('subagents').every((row) => typeof row.approval === 'string'), true,
+    'every created row persists its mode');
+  assert.throws(() => spawn({ name: 'Bad', approval: 'yolo' }), /unknown approval mode/);
+
+  // A parent's own ceiling still caps a keyless spawn, and a read-only parent forces plan.
+  let owner = { approval: 'ask', files: [] };
+  store.getWorker = () => owner;
+  assert.equal(roster.spawn('parent', { name: 'Capped', agent: 'claude' }).approval, 'ask');
+  owner = { approval: 'auto', files: [] };
+  assert.equal(roster.spawn('parent', { name: 'Auto', agent: 'claude' }).approval, 'auto');
+  owner = { readOnly: true, files: [] };
+  assert.equal(roster.spawn('parent', { name: 'Under reader', agent: 'claude', approval: 'full' }).approval, 'plan');
+  owner = { approval: 'plan', files: [] };
+  assert.equal(roster.spawn('parent', { name: 'Under planner', agent: 'claude' }).approval, 'plan');
+});
+
+test('a harness without permission flags stores ask under an auto ceiling instead of a mode it cannot honour', () => {
+  const store = makeStore();
+  store.getWorker = () => ({ approval: 'auto', files: [] });
+  const roster = createSubagents({ store });
+  assert.equal(roster.spawn('parent', { name: 'Pi child', agent: 'pi' }).approval, 'ask');
+  assert.equal(roster.spawn('parent', { name: 'OMP child', agent: 'omp', approval: 'auto' }).approval, 'ask');
+  assert.equal(roster.spawn('parent', { name: 'Pi reader', agent: 'pi', readOnly: true }).approval, 'plan',
+    'a plan refusal is deliberate and kept');
+  assert.equal(roster.spawn('parent', { name: 'Claude child', agent: 'claude' }).approval, 'auto');
+  const keyed = roster.dispatch('parent', [
+    { key: 'pi', name: 'Keyed Pi', task: 'Work', files: [], agent: 'pi' },
+  ]).workers[0];
+  assert.equal(keyed.approval, 'ask');
+});
+
+test('replacing a legacy row without a stored mode falls back to the parent default', () => {
+  const store = makeStore({
+    subagents: [legacyRow({ id: 'sub-old', parentId: 'parent', status: 'failed', reason: 'failed' })],
+  });
+  store.getWorker = () => ({ approval: 'full', files: [] });
+  const roster = createSubagents({ store });
+  const [retry] = roster.dispatch('parent', [
+    { key: 'retry', name: 'Retry', task: 'Try again', files: [], replaces: 'sub-old' },
+  ]).workers;
+  assert.equal(retry.replaces, 'sub-old');
+  assert.equal(retry.approval, 'full', 'not the old hard-coded ask');
 });
 
 test('a queued writer waits for overlapping reservations while sibling readers stay eligible', () => {
@@ -55,6 +134,234 @@ test('a queued writer waits for overlapping reservations while sibling readers s
   roster.assign(independent.id, independent.task);
   roster.complete(second.id);
   assert.equal(roster.nextReady('worker').id, dependent.id);
+});
+
+test('the live roster reports dependency, capacity and file waits as the scheduler advances', async (t) => {
+  const store = makeStore();
+  const getState = store.get;
+  store.get = () => ({ ...getState(), profiles: [{ maxParallel: 2 }] });
+  const parent = { id: 'parent', status: 'parked', cwd: 'D:/workspace', files: ['src'] };
+  store.getWorker = (id) => id === parent.id ? parent : null;
+  store.listWorkers = () => [parent];
+  const events = [];
+  const errors = [];
+  const gates = new Map();
+  const roster = createSubagents({ store, async runTurn(row) {
+    const gate = Promise.withResolvers();
+    gates.set(row.name, gate);
+    events.push(row.name);
+    await gate.promise;
+    roster.complete(row.id);
+  } });
+  const subagentScheduler = createSubagentScheduler({
+    store, roster, workers: {}, onError: (error) => errors.push(error),
+  });
+  t.after(() => {
+    subagentScheduler.dispose();
+    for (const gate of gates.values()) gate.resolve();
+  });
+  const handle = createRouteHandler({ store, detector: {}, runner: {}, subagents: roster, subagentScheduler });
+  const readRoster = async () => {
+    const reply = await handle({ method: 'GET', pathname: '/subagents', query: new URLSearchParams({ parent_id: parent.id }) });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.body.parentId, parent.id);
+    return Object.fromEntries(reply.body.subagents.map((row) => [row.name, row]));
+  };
+  const assignment = (key, name, files, extras = {}) => ({ key, name, task: name, files, ...extras });
+  const [, writer] = roster.dispatch(parent.id, [
+    assignment('hold', '目录写入', ['src']),
+    assignment('write', '文件写入', ['src/main.js']),
+    assignment('read', '只读检查', ['src'], { readOnly: true }),
+  ], { automatic: true }).workers;
+  roster.dispatch(parent.id, [
+    assignment('follow', '验证写入', ['src'], { dependsOn: [writer.id] }),
+  ], { automatic: true });
+
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const release = async (name) => { gates.get(name).resolve(); await tick(); };
+  subagentScheduler.notify();
+  await tick();
+  assert.deepEqual(events, ['目录写入', '只读检查']);
+  const savedBeforeRead = store.getSection('subagents');
+  let rows = await readRoster();
+  assert.deepEqual(rows['文件写入'].queueReason, { kind: 'capacity' });
+  assert.deepEqual(rows['验证写入'].queueReason, { kind: 'dependency', name: '文件写入' });
+  assert.equal(rows['只读检查'].queueReason, undefined);
+  assert.deepEqual(store.getSection('subagents'), savedBeforeRead);
+
+  await release('只读检查');
+  rows = await readRoster();
+  assert.deepEqual(rows['文件写入'].queueReason, { kind: 'files', name: '目录写入' });
+  assert.equal(rows['文件写入'].reason, null);
+  assert.deepEqual(rows['验证写入'].queueReason, { kind: 'dependency', name: '文件写入' });
+
+  await release('目录写入');
+  rows = await readRoster();
+  assert.equal(rows['文件写入'].status, 'running');
+  assert.equal(rows['文件写入'].queueReason, undefined);
+  await release('文件写入');
+  rows = await readRoster();
+  assert.equal(rows['验证写入'].status, 'running');
+  assert.equal(rows['验证写入'].queueReason, undefined);
+  await release('验证写入');
+  rows = await readRoster();
+  assert.ok(Object.values(rows).every(row => row.status === 'done' && !row.queueReason));
+  assert.deepEqual(events, ['目录写入', '只读检查', '文件写入', '验证写入']);
+  assert.deepEqual(errors, []);
+});
+
+test('parked workers reserve their files from other parents in the same team and checkout', () => {
+  const store = makeStore();
+  const parent = { id: 'parent', status: 'running', cwd: 'D:/workspace', leadSessionId: 'team', files: [] };
+  const holder = {
+    id: 'holder', name: '目录持有者', status: 'parked', cwd: parent.cwd, leadSessionId: parent.leadSessionId, files: ['src'],
+  };
+  const workers = [parent, holder];
+  store.getWorker = id => workers.find(worker => worker.id === id);
+  store.listWorkers = () => workers;
+  const roster = createSubagents({ store });
+  const [writer, reader] = roster.dispatch(parent.id, [
+    { key: 'writer', name: '写入', task: 'Update the source', files: ['SRC/app.js'] },
+    { key: 'reader', name: '只读', task: 'Inspect the source', files: ['src'], readOnly: true },
+  ], { automatic: true }).workers;
+  const [own] = roster.dispatch(holder.id, [
+    { key: 'own', name: '直属写入', task: 'Update the source', files: ['src/app.js'] },
+  ], { automatic: true }).workers;
+  const reason = () => roster.queueSnapshot(parent.id, { parentActive: true, atCapacity: false, workers }).subagents[0].queueReason;
+
+  assert.deepEqual(reason(), { kind: 'files', name: '目录持有者' });
+  assert.throws(() => roster.assign(writer.id, writer.task), /holds this file scope/);
+  assert.equal(roster.nextReady(parent.id).id, reader.id);
+  parent.status = 'idle';
+  assert.equal(roster.nextReady(holder.id).id, own.id);
+  parent.status = 'running';
+
+  holder.cwd = 'D:/other-worktree';
+  assert.equal(reason(), undefined);
+  holder.cwd = parent.cwd;
+  holder.architectScope = 'architect:other';
+  assert.equal(reason(), undefined);
+  delete holder.architectScope;
+  holder.approval = 'plan';
+  assert.equal(reason(), undefined);
+  holder.approval = 'ask';
+  holder.files = [];
+  assert.deepEqual(reason(), { kind: 'files', name: '目录持有者' });
+  holder.status = 'cancelled';
+  assert.equal(reason(), undefined);
+  assert.equal(roster.nextReady(parent.id).id, writer.id);
+});
+
+test('children can make progress from old overlapping parked parent records', () => {
+  const store = makeStore();
+  const cwd = 'D:/workspace';
+  const first = { id: 'older', name: 'Older', status: 'parked', cwd, files: ['src'], createdAt: 10 };
+  const second = { id: 'newer', name: 'Newer', status: 'parked', cwd, files: ['src'], createdAt: 20 };
+  const workers = [second, first];
+  store.getWorker = id => workers.find(worker => worker.id === id);
+  store.listWorkers = () => workers;
+  const roster = createSubagents({ store });
+  const assignment = { key: 'child', name: '子任务', task: 'Update the source', files: ['src/app.js'] };
+  const [older] = roster.dispatch(first.id, [assignment], { automatic: true }).workers;
+  const [newer] = roster.dispatch(second.id, [assignment], { automatic: true }).workers;
+  assert.equal(roster.nextReady(first.id).id, older.id);
+  assert.equal(roster.nextReady(second.id), null);
+  assert.deepEqual(roster.queueSnapshot(second.id, { parentActive: true, atCapacity: false, workers }).subagents[0].queueReason,
+    { kind: 'files', name: first.name });
+
+  roster.assign(older.id, older.task);
+  roster.complete(older.id);
+  assert.equal(roster.nextReady(second.id), null);
+  first.status = 'idle';
+  assert.equal(roster.nextReady(second.id).id, newer.id);
+});
+
+test('a ready child can release an old overlapping reservation while the older parent is dependency-blocked', () => {
+  const store = makeStore();
+  const cwd = 'D:/workspace';
+  const first = { id: 'older', name: 'Older', status: 'parked', cwd, files: ['src'], createdAt: 10 };
+  const second = { id: 'newer', name: 'Newer', status: 'parked', cwd, files: ['src'], createdAt: 20 };
+  const workers = [first, second];
+  store.getWorker = id => workers.find(worker => worker.id === id);
+  store.listWorkers = () => workers;
+  const roster = createSubagents({ store });
+  const assignment = { key: 'writer', name: 'Write the source', task: 'Update the source', files: ['src/app.js'] };
+  const [dependency] = roster.dispatch(first.id, [
+    { key: 'check', name: 'Check the source', task: 'Read the source', files: ['src'], readOnly: true },
+  ], { automatic: true }).workers;
+  roster.checkpoint(dependency.id, { summary: 'Waiting for updated input', nextSteps: 'Check the update', blocker: 'Source update pending' });
+  const [older] = roster.dispatch(first.id, [
+    { ...assignment, dependsOn: [dependency.id] },
+  ], { automatic: true }).workers;
+  const [newer] = roster.dispatch(second.id, [assignment], { automatic: true }).workers;
+
+  assert.equal(roster.nextReady(first.id), null);
+  assert.equal(roster.nextReady(second.id)?.id, newer.id);
+  const queued = roster.queueSnapshot(second.id, { parentActive: true, atCapacity: false, workers });
+  assert.equal(queued.subagents[0].queueReason, undefined);
+  roster.assign(newer.id, newer.task);
+  roster.complete(newer.id);
+  second.status = 'idle';
+  roster.complete(dependency.id);
+  assert.equal(roster.nextReady(first.id)?.id, older.id);
+});
+
+test('overlapping parked parents resume one at a time across teams', async (t) => {
+  const store = makeStore();
+  const getState = store.get;
+  store.get = () => ({ ...getState(), profiles: [{ maxParallel: 2 }] });
+  const cwd = path.resolve('workspace');
+  const first = { id: 'first', status: 'parked', leadSessionId: 'team-a', cwd, files: ['src'] };
+  const second = { id: 'second', status: 'parked', leadSessionId: 'team-b', cwd: `${cwd}${path.sep}.`, files: ['src'] };
+  const workers = [first, second];
+  store.getWorker = id => workers.find(worker => worker.id === id);
+  store.listWorkers = () => workers;
+  const roster = createSubagents({ store });
+  const assignment = { key: 'child', name: '子任务', task: 'Inspect a fixture', files: ['src'], readOnly: true };
+  for (const worker of workers) {
+    const [row] = roster.dispatch(worker.id, [assignment], { automatic: true }).workers;
+    roster.assign(row.id, row.task);
+    roster.complete(row.id);
+  }
+  const errors = [];
+  const scheduler = createSubagentScheduler({ store, roster, workers: {}, onError: error => errors.push(error) });
+  const controller = new AbortController();
+  t.after(() => { controller.abort(); scheduler.dispose(); });
+  let secondReview;
+  const firstResult = scheduler.review(first.id, controller.signal);
+  const secondResult = scheduler.review(second.id, controller.signal).then(result => { secondReview = result; });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  assert.ok(await firstResult);
+  await tick();
+  assert.equal(secondReview, undefined, 'the first review has reserved its scope before the worker launches');
+
+  first.status = 'running';
+  scheduler.starting(first.id);
+  await tick();
+  assert.equal(secondReview, undefined, 'the first review still holds the scope while running');
+  first.status = 'idle';
+  scheduler.notify();
+  await tick();
+  assert.ok(secondReview);
+  await secondResult;
+  assert.deepEqual(errors, []);
+});
+
+test('a child waits for a writer in the same checkout when its path is spelled differently', () => {
+  const store = makeStore();
+  const cwd = path.resolve('workspace');
+  const alias = process.platform === 'win32' ? cwd.toUpperCase() : cwd;
+  const first = { id: 'first', status: 'running', cwd, files: [] };
+  const second = { id: 'second', status: 'running', cwd: `${alias}${path.sep}.`, files: [] };
+  store.getWorker = id => [first, second].find(worker => worker.id === id);
+  const roster = createSubagents({ store });
+  const assignment = { key: 'writer', name: 'Writer', task: 'Update the source', files: ['src'] };
+  const [writer] = roster.dispatch(first.id, [assignment]).workers;
+  const [waiting] = roster.dispatch(second.id, [assignment]).workers;
+  roster.assign(writer.id, writer.task);
+  assert.equal(roster.nextReady(second.id), null);
+  second.cwd = path.resolve('separate-worktree');
+  assert.equal(roster.nextReady(second.id)?.id, waiting.id);
 });
 
 test('replacements preserve results, reject stopped work, and cap each retry chain at three assignments', () => {
@@ -116,7 +423,7 @@ test('reloaded cross-harness attempts consume the same budget as explicit replac
 
 const ROW_KEYS = [
   'id', 'parentId', 'name', 'provider', 'providerId', 'model', 'effort', 'status',
-  'dependsOn', 'task', 'reason', 'checkpoint', 'updatedAt',
+  'dependsOn', 'approval', 'task', 'reason', 'checkpoint', 'updatedAt',
 ];
 
 /** Map-backed fake store: deep clones in and out, no disk. */
@@ -203,6 +510,9 @@ test('spawn records an idle row, persists it and returns the documented view', (
   assert.equal(row.reason, null);
   assert.equal(row.checkpoint, null);
   assert.equal(row.updatedAt, clock.now());
+  // No worker record for `worker-1`, so the parent ceiling is the `ask` default:
+  // only the architect (or a `full`/unknown-record-free ceiling) yields `full`.
+  assert.equal(row.approval, 'ask');
 
   const persisted = store.getSection('subagents');
   assert.equal(persisted.length, 1);
@@ -215,6 +525,7 @@ test('spawn records an idle row, persists it and returns the documented view', (
     model: 'gpt-6.2-sol',
     effort: 'high',
     status: 'idle',
+    approval: 'ask',
     task: '',
     reason: null,
     dependsOn: [],

@@ -22,7 +22,7 @@
 
 ## 2. DSH 宿主的接口事实（0.2.0-rc.2，都读过源码）
 
-包在 `C:/Users/30397/AppData/Roaming/npm/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/`。
+包在 `%APPDATA%\npm\node_modules\@deepseek-ai\dsh\node_modules\@deepseek-ai\`。
 
 | 事实 | 出处 |
 |---|---|
@@ -318,11 +318,13 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 | 没验证 | 原因 |
 |---|---|
-| **GLM / MiMo 上游账号推理** | 真实 Claude Code 的本地链路已验证。使用厂商端点进行推理仍缺两家的账号密钥。 |
+| **GLM / MiMo 上游账号推理** | 真实 Claude Code 的本地链路已验证。厂商推理需要各自有效的专用凭据，MiMo 还需有效集群。 |
 | **Devin 登录后的模型目录、推理及桌面** | 无登录的真实 CLI 只返回默认项，并在发送提示时要求登录。 |
 | **Command Code 1.93.3 的商业账号** | 官方 npm CLI 已在临时目录启动。正式桌面曾用隔离的合成凭据读取原生 ACP 目录并完成本地模型回合。无密钥的官方本地模式在创建 ACP 会话时要求登录，商业账号和上游推理仍待验。隔离桌面中的真实 CLI 两轮使用同一原生会话，第二轮保留首轮用户文字、图片及助手回复；单次批准只读宿主工具后，模型收到的图板 ID 和名称与项目记录一致（`dsh-command-code-host-resume-desktop-0207YD`）。 |
 | Kilo Code / Oh My Pi / Cline / Kimi Code / GitHub Copilot CLI / Hermes / Grok / Muse / Antigravity 的真实模型供应商 | 已用官方 Windows CLI 和本地模拟模型验证协议、续接与桌面交互。各 CLI 的宿主工具覆盖见上表。上游供应商的推理仍需各自账号。 |
 | `ds` 这个提供方的 DeepSeek 模型 | 该配置档里 `ds` 的卡密过期了（`403 卡密已过期`）；同一配置档里的 glm 模型能跑 |
+| **Claude Code / Codex 商业账号的实际限额触发与恢复** | Codex 的只读额度卡有真实订阅账号证据。限额事件、切换连接及续接采用替身协议、临时账号或回环 429，真实触发需要可达限额的商业账号池。见 §9。 |
+| **Harbor Agent 程序及回合** | 目前仅接入探测，本机未发现可运行程序。 |
 | **图像的上游验收边界** | OpenCode、Claude Code、Codex、Pi 已验收图片输入。Kilo、Kimi、GitHub Copilot、Muse、Antigravity、Oh My Pi、Cline、Grok、Hermes 和 Command Code 的真实 CLI 已将 PNG 送至本地模型服务。Devin 登录后的具体模型是否能接收图片仍待验证。 |
 | 其他未安装 CLI 上的宿主工具和桌面测试 | 已接入可测的协议路径。各 CLI 的实际能力与本机可用性仍需按 §8 验证 |
 
@@ -346,7 +348,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 | 12 团队名单和指导 | 正式桌面切到单智能体后，重新打开团队配置仍显示原领队和名单。在同一个真实 Claude Opus 原生会话里，验证了全局指导、团队覆盖、清空覆盖后回退到全局指导，以及清空全局指导。验收后恢复原配置。 | 已验证。 |
 | 13 提问 | 正式桌面的真实 Codex 普通问题可提交非默认选项或关闭。正式桌面另用真实 Codex 0.169.1、本地模拟模型和独立命名连接验证私密字段遮罩、提交、Esc 取消。DSH 的压缩会话日志无两组合成值，Codex 自己的 rollout 保留已提交的值。独立桌面用真实 Muse 验证多选，并用替身 Codex 覆盖混合表单。 | 已通过（私密测试使用合成值）。 |
 | 14 附件 | 独立桌面验证 Claude、Codex、OpenCode 的真实 PNG 输入及 Codex 五张上限。宿主 0.2.0-rc.2 的真实会话控制器配合当前插件，验证 ZCode、Harbor 的普通发送和插话均拒绝 PNG，拒绝发生在附件入库及消息排队前。 | 正式桌面已验证 ZCode 拒绝发送 PNG，并保留草稿、提示切换模型。 |
-| 15 插话与排队 | 正式桌面验证 Codex、Pi 和 Oh My Pi 的插话与排队。正式安装版的隔离桌面用真实 Claude Code、ZCode、Muse、OpenCode 和本地端点验证 Ctrl+Enter 插话、Enter 排队及回复顺序。过程和日志证据见 §9。 | Windows Recovery 快捷方式启动的当前配置待单独复核。 |
+| 15 插话与排队 | 正式桌面验证 Codex、Pi 和 Oh My Pi 的插话与排队。正式安装版的隔离桌面用真实 Claude Code、ZCode、Muse、OpenCode 和本地端点验证 Ctrl+Enter 插话、Enter 排队及回复顺序。Windows Recovery 补验使用复制快捷方式的目标和隔离参数，由 CreateProcess 启动正式桌面。真实 Claude Code 2.1.325 经回环 Anthropic SSE，用 CDP 键盘验证三条主输入各一次。过程和日志证据见 §9。 | 此场景的 Explorer 双击路径及商业端点未覆盖。 |
 | 16 非终端启动检测 | 从 Windows 注册的正式安装入口启动 DSH 后，设置刷新显示 Claude Code 2.1.325、Codex 0.169.1、OpenCode 1.19.6、Pi 1.5.2、DeepSeek 0.2.0-rc.2。限制 PATH 的插件路由测试及用户目录回退回归见 §9。 | 已验证非终端启动。 |
 | 17 CLI 程序与环境变量 | 正式桌面验证 ZCode 程序覆盖与清除、变量校验、专属变量保存与移除、切换全局继承。实际回合使用指定的 0.18.0 程序。隔离 HTTP 路由、真实 DSH 会话循环和真实 Codex 验证版本探测、模型发现与新一轮运行都应用保存的专属变量，另一 harness 的版本探测保持隔离。 | 正式桌面用真实 Kilo 复验路径变化刷新选择器、变量校验失败后保留专属表单草稿。全局表单在独立预览复验。 |
 
@@ -370,6 +372,10 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - `tools/e2e/engine-turn.mjs <harness> --host-tool` 给独立 DSH Session 提供单个验证工具。真实 Pi、OpenCode、Codex 都返回了工具标记，且会话日志中有 `tool/call` / `tool/result`。OpenCode 覆盖拒绝和放行两条审批路径。
 - 本机 Codex 0.171.0-alpha.13 已通过真实推理、动态工具、自定义原生 `/review` 和带预算的 `/goal`。桌面模型弹层触发原生 `/compact`，会话显示本轮完成。假 app-server 另覆盖服务档位、实时协作切换及子线程。桌面尺寸预览验证了命名连接保存和密钥遮盖。
 - 按 `providers.rs::codex_prompt`，审查入口留空时发送 `uncommittedChanges`，填写说明时发送 `custom`，保留说明内的换行。临时 Git 工作区中，真实 Codex 0.171.0-alpha.13 完成两类 `review/start`，均为 `inline`，未发送普通 `turn/start`。1440 × 1000 的预览用替身路由验证了两种入口及多行说明。回归测试还验证了带截图的原生命令与带参数的 `/compact` 会在读取附件或启动 CLI 前返回错误。
+- Windows 安装版搭配真实 Codex 0.169.1、本地 Responses 端点和隔离 Git 项目，从模型控件分别提交空白说明和两行自定义说明。同一原生线程各收到一次 `review/start`，分别为 `uncommittedChanges` 和 `custom`，均为 `inline`。本地端点收到完整换行，桌面显示两次结果。审查阶段普通 `turn/start` 为零。见 `dsh-codex-native-review-desktop-LAEX36/report.json`。
+- 输入框 `/compact` 按 `providers.rs::codex_prompt` 接入 Codex 会话范围，和模型控件共用原生压缩。Windows 安装版搭配真实 Codex 0.169.1 和本地模型端点验证，两条入口在同一原生线程各发出一次 `thread/compact/start`，普通 `turn/start` 为零。切回内置 DeepSeek 后由 DSH 写入压缩检查点，摘要随宿主最近已完成回合的模型选择。见 `dsh-codex-compact-desktop-xQWjRb/report.json`。
+- `/compact` 入队后切换框架时，引擎在派发前按宿主当前步骤确认命令归属。回归覆盖切到内置 DeepSeek、切到 Pi、同一步骤混入普通消息，以及随后用内置模型和 Codex 继续对话。Windows 安装版用新版引擎复验两个原生入口及切回 DSH 后的宿主检查点，见 `dsh-codex-compact-desktop-0ekraR/report.json`。
+- 模型面板排队的 `/review` 和空闲 `/goal` 操作沿用同一宿主步骤保护。回归覆盖排队后切到宿主模型、混入普通消息、拦截期间零推理，以及继续发送正常消息。运行中的目标控制仍使用已有原生实时请求。新版安装包在 Windows 使用真实 Codex 复验，空白说明与双行自定义说明分别在同一原生线程发出一次 `review/start`，审查阶段零普通 `turn/start`。见 `dsh-codex-native-review-desktop-d4dnql/report.json`。
 - 按 `task_controls.rs::preference_gate`，同一会话的 Codex 计划协作和速度设置依请求顺序等待 CLI 确认并保存。不同会话可以各自保存。回归测试延迟第一条确认，验证了第二条设置等待，以及连接或模型更换后旧确认返回冲突且不会覆盖当前设置。模型比较使用 DSH 的当前选择，包含提供方、模型及推理档位。真实 DSH Session 配合替身确认还验证了等待期间只切换推理档位也会返回冲突。
 - 按 `command_operations.rs::fast_service_tier`，空闲会话启用快速模式前，插件使用当前会话的 Codex 连接和工作目录查询原生模型目录，按 `isDefault` 解析默认模型并支持分页。只有目录声明快速档位才会保存。用真实 Codex 0.171.0-alpha.13 验证默认项与 `gpt-6.2-sol` 支持快速档位，设置路由能保存、关闭，并拒绝目录中不存在的模型。已列出但不支持快速档位的模型由替身目录覆盖。1440 × 1000 的浏览器预览用替身路由确认，拒绝时设置页显示原因且开关保持关闭，保存成功后开关选中并清除旧错误。
 - 按 `task_controls.rs::set_task_preference` 和 `command_operations.rs::resolved_model`，空闲时开启或关闭计划协作均先核对当前连接的模型目录。真实 DSH Session 与 Codex 0.171.0-alpha.13 验证默认项解析为 `gpt-6.2-sol`，目录缺少当前选择时不改已有设置，恢复有效选择后可关闭。真实 app-server 在 `turn/start` 前确认了 `thread/settings/update`，两条请求都使用实际模型和同一协作设置。
@@ -418,6 +424,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - Claude 团队对话统一用 `providers/mcp_host.rs::claude_config` 的逐回合 HTTP 配置。缺少宿主 Agent 也会按当前会话的权限挂载工具，权限未知时使用只读目录。真实 Claude 在无宿主 Agent 的只读 DSH Session 上经批准查询成功，回归覆盖派单被拒绝、无权限信息以及端点随回合关闭。
 - 依 `architect.rs::host` 和 `sub_worker_catalog`，内置 worker 每轮的工具调用核对宿主保存的 worker ID 和运行 ID。直接 worker 能运行自己的子任务名册，子 worker 可使用团队邮件、便笺和自己的检查点。回归用真实 loopback 端点验证跨名册隔离、子 worker 无派单工具、消息发件人及检查点归属，以及取消后拒绝调用。
 - 依 `architect.rs::{validate_files, within, conflicts, eligible}`，持久 worker 和子任务保存项目相对文件范围，子任务继承父 worker 的目录和只读边界。写任务须位于父 worker 的文件范围内。目录匹配按组件区分大小写，写入冲突按不区分大小写的重叠范围判断，只读任务可以并行。与原版一样，逐文件范围用于派单校验、预留及 worker 指令，CLI 只读模式另行生效。`agent_hub_subagents` 的 `dispatch` 整批保存任务，按父 worker 和稳定键去重。
+- 子任务的权限默认值按 `subagents.js::subagentApproval` 与 `createRow` 计算：新行默认 `full`，再受父 worker 当前审批上限压制；`readOnly` / `read_only`、只读父会话或父的 `plan` 都落到 `plan`。显式 `approval` 在 `spawn` 顶层和每条 `assignments[]` 上生效，`POST /subagents` 用同一个默认值并拒绝未知模式，`replaces` 沿用被替换行记录的模式，旧行没有存模式时回落父默认。被夹逼后的模式只有 Claude Code、Codex 认识，其他 harness 存成 `ask`；`plan` 原样保留，由启动路径拒绝。Pi / Oh My Pi 的 `plan` / `full` 只有随包的 RPC 权限桥能约束该模式时才允许启动。只读父会话只能读 roster 和 digest，`dispatch`、`spawn` 和跑排队行都会被拒绝。
 - 依 `architect.rs::{resumable, child_results}`，直接 worker 派出的批次自动按并发上限、依赖和文件预留调度。父 worker 结束当前 CLI 回合后释放运行槽位，子任务结算后用原生会话 ID 续接。停驻状态和报告确认写入磁盘，重开时恢复尚未确认的报告。真实 Claude Code 在并发上限为 1 时后台调度两个 Kilo Code 子任务，随后用同一原生会话审核结果。测试覆盖部分报告已确认后的恢复、再次重开去重、取消父 worker 时停止活动子任务。
 - 依 `architect.rs::dispatch` 和 `architect/routing.rs::{replaceable, failed_chain}`，派单可用 `replaces` 和 `replace_reason` 替换同一名册里失败或验收未通过的任务。旧结果保留并显示后续任务，依赖仍引用原来的任务 ID。真实 Claude Code 在首个 Kilo Code 报告后派出替代任务，第三个原生回合收到了第二份报告。回归覆盖原子提交、重开去重、停止与跨名册拒绝，以及 HTTP 禁止手动结算后台任务。
 - 依 `architect.rs::fail_over` 和 `architect/routing.rs::failed_chain`，名册子任务遇到 CLI 故障时暂停该入口，并可在其他可用 CLI 的同一模型上新开原生会话。故障切换和替代派单共享三次预算，重开会保留耗用次数。自动路由只用验收未通过的已完成结果作为模型升级历史。用模拟启动失败和真实 Kilo 验证了同一任务、同一模型、新原生会话。回归验证了自动升级、取消后的行为及预算持久化。
@@ -473,7 +480,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - 正式安装的 DSH Desktop 0.2.1-rc.5 使用独立 DSH 数据目录和 Electron 配置，从欢迎页的「添加 API Key → 稍后」进入工作区。用本机调试端口在真实渲染器输入开场，首段回复到达后按 Ctrl+Enter 插话、按 Enter 排队。Claude Code、ZCode、Muse 和 OpenCode 均显示「开场、首段回复、插话、插话回复、排队消息、下一轮回复」。四份 DSH 持久日志都记录两个完成的回合，三个回复分别位于第 1 轮第 1、2 步和第 2 轮第 1 步，三条用户输入各出现一次，并保存原生会话绑定。各 CLI 连接隔离的本地模型端点，三条主对话输入各收到一次。OpenCode 另外在独立原生会话请求标题，原生 SQLite 记录确认三条输入均属于绑定的同一个主会话。本次插话验收使用预设模型。Windows Recovery 快捷方式的启动复核及后续宿主选模覆盖见下文。
 - 工具执行中插话修复后的基线为 1463 项测试，1460 通过、0 失败、3 跳过。语法与 Hook 检查覆盖 135 个文件。Windows 启动器回归按目录列表核对 PATH 的原顺序，适用于所需目录已齐全的宿主环境。
 - 对照 PandaCode `src/model-picker.ts::loadCatalogs` 的逐提供方更新，启动探测在每个新的非空目录准备好时立即通知宿主。回归核对首个目录在下一项探测开始前已公布。隔离正式桌面由宿主 `/model` 从 DeepSeek 默认项切换到实际探测出的 Claude Haiku 4.5 或 Muse Code Default。Muse 无模型缓存启动，首次探测写入目录后重新打开命令弹层即可选中，应用未重启。已打开的宿主弹层保留打开时的目录。两次选择均以真实 CLI、本地模型端点和持久会话绑定验证。
-- Windows 开始菜单 **DeepSeek Harness Recovery** 快捷方式使用隔离 DSH 数据目录启动，确认注册目标进程、窗口句柄及指定的独立 Electron 配置目录。原工作区恢复路径在本轮仅复核启动，既有会话的载入证据见上文。
+- Windows 开始菜单 **DeepSeek Harness Recovery** 快捷方式使用隔离 DSH 数据目录启动，确认注册目标进程、窗口句柄及指定的独立 Electron 配置目录。该轮仅复核启动，既有会话的载入证据见上文。
+- **2026-11-28 Recovery 插话与排队补验**（`%TEMP%/dsh-recovery-shortcut-verification-d0d82bf2-1f37-4ecf-a7a3-215678dcb873/evidence.json`）。复制快捷方式使用正式 DSH 0.2.1-rc.5 的同一目标与工作目录，保留 `--user-data-dir` 启动选项并指向隔离目录，另加回环调试参数。读取副本的目标和参数后用 CreateProcess 启动，Explorer 双击未覆盖。DSH 数据、Electron、Claude 配置及工作目录均隔离。真实 Claude Code 2.1.325 使用合成回环 Anthropic Messages SSE，真实渲染器通过 CDP 键盘发送开场、Ctrl+Enter 插话及 Enter 排队。三条主对话输入在本地端点和宿主、原生日志各出现一次，宿主完成两轮，回复顺序为第 1 轮第 1、2 步及第 2 轮第 1 步。本地另有一次辅助开场请求。采集脚本因原生输入精确匹配过严退出 1，同一次运行的原始消息提取标记后复核通过。真实 Anthropic 服务未纳入。
 
 - **独立架构师紧急消息重启**（`dsh-urgent-restart-0ab2ca4c6d5e4f1fb6e429e14efed7ec/evidence.json`）。隔离安装版 DSH Desktop 0.2.1-rc.5 通过真实渲染器调用面板的 `POST /plugin/dsh-agent-hub/architect/start`。首次请求退出等待后，磁盘保留待审查批次和一封未读紧急消息。真实 Claude worker 用同一稳定键重发后，邮箱仍只有原消息。完全退出 Electron 后以同一隔离配置重开，恢复请求的 `sessionId` 和 `resumeId` 均与重启前保存的原生会话 ID 相同。原生 JSONL 在该会话内先记录一次回执（once-ack），再记录一次审查（once-review）。原邮件被标为已读，审查包含已完成 worker 的结果，待审查批次清空。再次提交只发出普通请求。DSH 数据、Electron 用户数据、Claude 配置和工作目录均位于临时目录，未改动用户设置。推理走本地模拟端点，面板可视按钮及 CSS 样式未纳入本项验收。
 - **宿主选模与本地回合**（`dsh-remaining-picker-{cvek2r,q42Nsr,5Te29q,53mg4A,dX4wqa,3U3LzC}/report.json`）。隔离安装版 Electron 从真实宿主界面选择模型后，用真实 CLI 向本机模拟端点发送请求并收到回复。九个通过项均核对了所选模型、持久化绑定的模型和 CLI 原生会话 ID。Command Code、GLM 和 MiMo 还核对了同一 DSH 会话的 `model/selection` 记录。GLM 和 MiMo 都选 Default，由真实 Claude Code 分别向本机 `/v1/messages` 发送 `glm-5.3` 和 `mimo-v2.6-pro`。这是桌面选模交互及本地协议验收，CSS 外观和上游推理另计。
@@ -487,8 +495,10 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
   | `3U3LzC` | | 早期 Hermes 探测在 ACP `session/new` 阶段超时，未发出本地模型请求。 |
 
 - **Hermes 正式桌面复验**（`hermes-desktop-cold-foseSC/report.json`、`native-proof.json` 及桌面截图）。隔离安装版 DSH Desktop 0.2.1-rc.5 使用 Hermes 0.23.4 冷启动，网关自动启动。约 42.54 秒后宿主公布目录，`/model` 选择并持久化 `agent-hub:hermes / custom:agent-hub-fixture`。普通提示通过本机模拟端点约 24.07 秒完成，宿主绑定与 Hermes SQLite 中的 ACP 会话 ID 一致，原生会话记录了原提示以及正常结束的回复。早期偶发超时本轮未复现，原因待确认。
+- **Hermes 冷目录等待**。基线安装包在 75 秒桌面等待窗口内未发布目录。宿主日志中其他 CLI 先完成串行探测，Hermes 网关在验收结束前约 23 秒才启动。同机独立冷探测完成 `initialize` 约需 6.8 秒，再用约 35 秒完成 `session/new`，目录探测没有模型 POST。验证记录为 `dsh-hermes-steer-reopen-desktop-A2zhlZ/report.json` 和 `hermes-cold-ro-aXO0RO/main-trace/dsh-probe.json`。宿主现在优先加载显式配置了程序路径的 CLI，并在 ACP 探测超时或退出时显示协议阶段。目录总期限维持原版 60 秒。旧报告中的偶发超时仍无直接证据可归因。
+- 新版从 npm 包启动 Windows 隔离实例，Hermes 目录在夹具开始后约 43.5 秒公布。桌面显示配置的 Hermes 模型，真实 CLI 向本地端点依次投递开场、插话与排队消息，宿主坐标为 (1,1)、(1,2)、(2,1)。重启后沿用同一原生会话，第四条消息收到成功回复，并核对前三组问答仍在上下文中。见 `dsh-hermes-steer-reopen-desktop-vWEoDD/report.json`。
 
-  Harbor 保持仅检测，本机未发现可运行的程序。上游验收仍需 GLM 和 MiMo 各自有效的专用凭据（MiMo 还需有效集群）、已登录的 Devin 环境以验证完整目录、思考档位及推理，以及能产生真实限额事件的账号池以验证实际换号和续接。账号池已有替身协议和临时账号证据，真实限额触发待验。
+  Harbor 保持仅检测，本机未发现可运行的程序。上游验收需要 GLM 和 MiMo 各自有效的专用凭据（MiMo 还需有效集群）、已登录的 Devin 环境以验证完整目录、思考档位及推理，以及已商业登录的 Command Code 以验证账号和上游推理。Claude Code 和 Codex 的商业账号实际限额触发、换号及续接需要能产生真实限额事件的账号池。账号池已有替身协议、临时账号及 Codex 本地 429 证据。
 
 - **重启后从可视按钮恢复独立架构师**（`dsh-architect-panel-confirm-6ba5e01d433b459ca00aa2e2614ed41d/panel-result.json` 及同目录 `evidence.json`）。空白会话输入区的「团队 → 任务看板 → 架构师 → 继续上次运行」已通过隔离正式安装版 Electron 复验。点击可见按钮后，面板向 `POST /architect/resume` 提交运行 ID。宿主当前目录与原项目不同时，真实 Claude 仍在原项目和同一原生会话先确认紧急消息，再审查后台结果。两项各一次，待审查批次已清空，再次提交普通请求也未重复处理。模型服务运行在本机。
 - 面板按运行 ID 取回目标、项目、团队和模型设置。双击恢复或尝试恢复已被替换的记录会返回 409。旧记录按唯一原生会话匹配已有设置。有多个匹配、团队不可用或原生会话已替换时，恢复会给出错误。对应路由和存储回归覆盖了 20,000 字目标重载及同名运行。
@@ -622,6 +632,78 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 ## 10. 后续功能候选
 
+**Codex 全局偏好**。按 PandaCode 的 `command_operations.rs::{preferences,feature_inventory}`，展开默认 Codex 提供方或 Codex 命名连接可进入同一偏好面板。只读取回复风格和原生公布的 beta、stable 布尔项。保存通过对应配置的 app-server 写入，布尔项在同一进程内重新校验原生目录。确认绑定所选程序、命名连接及环境版本，过期确认返回冲突。保存后重新读取生效值，并沿用原生配置覆盖状态。
+
+Windows 安装版从 npm 包加载插件，用两个隔离的 Codex 配置目录核对默认页面和命名连接页面。面板显示 69 个可编辑原生开关，可按名称或原生键筛选，列表在桌面视口内独立滚动。默认项从面板保存回复风格，命名连接经原生接口保存回复风格和一个功能开关。两个 TOML 文件及原生回读值分别验证，跨配置使用旧确认返回 409。全过程零模型请求。见 `dsh-codex-global-preferences-desktop-ZkkXb9/proof.json`。
+
+**Codex 原生终端续接**。根据 PandaCode 的 `task_controls.rs::start_harness_terminal` 和 `terminal.rs`，模型菜单可用当前目录、模型、推理强度、权限和绑定的 Codex 原生会话直接启动交互终端。它复用宿主 PTY 和看板终端组件，仅在本机开放。启动前读取原生目标并校验连接及会话配置。活动目标须先暂停。宿主维护期间保留待发消息，确认终端进程退出后才恢复投递。终端中的消息留在 Codex 原生历史中。未建立绑定的会话和带额外启动参数的命名连接仍待支持。
+
+Windows 安装版使用隔离配置、Codex 0.169.1 和本地推理端点复验。终端读到主对话历史并完成一轮问答。收起再打开后终端标识相同，主对话等待期间新增模型请求为零。确认结束终端后，主对话沿用同一原生线程，待发消息只发出一次，请求包含终端问答。在终端执行 `/exit` 自然退出后，主对话也续接同一线程。Windows 原生终端避免 xterm 重复发送颜色与焦点回报，保留正常键盘和粘贴。复验中 152 个终端请求无服务错误，宿主保持连通。见 `dsh-codex-native-console-desktop-M1GsyQ/report.json` 和同目录的桌面截图。
+
+**其他 CLI 的原生终端续接**。Claude Code、GLM、MiMo、Kimi、OpenCode、Pi 和 Oh My Pi 共用同一终端面板、PTY 和宿主会话占用机制。成功回合保存工作目录和启动配置指纹。连接版本、环境或工作目录变化后，先在新配置中完成一轮再开放续接。旧存档也在下一次成功回合补齐该字段。模型菜单按当前 CLI 显示入口，GLM 和 MiMo 保留各自的连接与凭据。Pi 和 Oh My Pi 只在完全访问模式开放。Oh My Pi 19.2 的交互 CLI 使用 `--resume`，与 PandaCode 的 `providers/pi.rs` 和实机命令一致。在完全访问模式下显式选择 Oh My Pi 的 `yolo` 审批模式，与现有 RPC 路径一致。
+
+Windows 安装版通过隔离配置和本地推理端点验证 Claude Code 2.1.325 与 OpenCode 1.19.6。两个终端都读到主对话历史，在终端另发一轮后收起并重新打开，保持同一个终端。主对话在终端持有会话时无新增推理请求，确认关闭后只发送一次待发消息，并携带终端中产生的历史。各自新开的终端执行 `/exit` 后也能回到原生会话，宿主保持连通。见 `dsh-claude-native-console-desktop-2yOmqR/report.json` 和 `dsh-opencode-native-console-desktop-hWbH9D/report.json`。
+
+Windows 直接用真实 Pi 与 Oh My Pi 核对 RPC 会话在 ConPTY 中读取历史，并向本地端点发送带有此前问答的新请求。Kimi 2.7.3 也用同一 ACP 会话在 Windows ConPTY 中读到旧回复，终端新请求带上旧问答。测试只对新建的空临时工作区确认了 Kimi 的首次信任提示。见 `dsh-kimi-native-pty-MQscdg/proof.json`。GLM 和 MiMo 已验证默认模型与凭据隔离的启动参数，真实上游还待账号验收。
+
+**Pi 与 Oh My Pi 正式桌面往返**。隔离 Windows DSH 0.2.1-rc.5 使用真实 Pi 1.5.2 和 Oh My Pi 19.2.0，在完全访问模式下从主对话进入原生终端并返回。两份报告均记录终端持有期间待发提示 0 次，终端正常退出后待发提示投递 1 次。继续使用相同原生会话 ID，回环端点收到带主对话与终端问答的历史。见 `%TEMP%/dsh-pi-native-console-desktop-85AmhR/report.json` 和 `%TEMP%/dsh-omp-native-console-desktop-91HHax/report.json`。
+
+**Kimi 正式桌面往返**。隔离 Windows DSH 0.2.1-rc.5 与真实 Kimi 2.7.3 在「仅可查看」下完成主对话、终端、正常 `/exit` 后的待发提示，三项主请求在回环端点各一次。终端持有期间请求总数为 3 → 3，待发请求为零。退出后续接同一 ACP 原生会话 ID，带上主对话和终端问答，宿主两轮均完成且权限仍为「仅可查看」。协议记录显示已恢复的 Plan 收到再次设置 Plan 的 `Already in plan mode`，随后同一 ID 的 `session/prompt` 成功。最终报告为 `%TEMP%/dsh-kimi-console-desktop-hYHDCN/report.json`。早期 `dsh-kimi-console-desktop-ukOs1E/report.json` 在退出后等待待发提示超时，`dsh-kimi-console-desktop-oqAQ8g/report.json` 的续接回合返回 `PROVIDER_ERROR`。`dsh-kimi-acp-resume-diagnostic-0hnc2L/report.json` 为独立协议诊断。
+
+**Muse Code、Grok 和 Cline 原生终端**。Muse 使用 MSP 会话 ID 和对应的审批、沙箱、推理与遥测设置。Grok 使用 ACP 会话 ID，交互只读模式选用原生 Plan。Cline 从同一目录读取 ACP 任务 ID，除完全访问以外明确关闭自动审批。Windows ConPTY 分别复验 Muse 1.4.25、Grok 1.0.92 和 Cline 3.0.75 在协议对话与交互终端间往返，三个 CLI 都续接原生历史。见 `dsh-muse-native-pty-6xXDBL/proof.json`、`dsh-grok-native-pty-1Kmnea/proof.json` 和 `dsh-cline-native-pty-n5CTdX/proof.json`。Muse 的只读与工作区写入在未初始化的 Windows 环境中会出示原生沙箱设置提示。真实双向验收使用隔离会话的完全访问模式。
+
+Muse 和 Grok 同时通过 Windows 安装版验收。模型菜单打开的终端读到主对话历史，完成终端问答后收起再打开仍是同一进程。主对话在终端持有会话时保留待发消息，确认结束后发送一次，原生会话 ID 保持一致。再次打开终端后用 `/exit` 自然退出，主对话继续同一线程，终端请求无服务错误。见 `dsh-muse-native-console-desktop-DCWNR9/report.json` 和 `dsh-grok-native-console-desktop-0ZxYxj/report.json`。
+
+**Hermes 原生终端**。支持原策略为完全访问的本机网关 ACP 会话。启动前从当前 Hermes 配置的 SQLite 只读查询原生会话策略，核对会话归属、工作区、模型和显式推理配置。启动使用 `--resume <id> --no-restore-cwd` 并沿用原策略。配置指纹包含实际的 Hermes 配置目录，用户更换连接或原生配置后，需要先在主对话确认。独立 `hermes-acp` 程序没有交互终端。外部网关续接还缺少可核对的本机会话策略。Windows Hermes 0.23.4 的协议与 ConPTY 双向验证见 `dsh-hermes-native-pty-zUMRVw/proof.json`。
+
+Hermes 网关会保留 ACP 回合注册的工作区 MCP。桌面回合结束时关闭该连接，直接打开终端会导致网关拒绝新消息。插件核对保存的工具连接指纹后，在终端占用会话期间另开只读本机桥接，用原生 ACP `session/load` 为同一会话重新登记，并确认网关持久化记录后才启动终端。预检没有发送聊天提示。终端退出即关闭桥接，下一轮主对话重新登记该回合自己的工具连接。
+
+Windows 安装版使用 Hermes 0.23.4 和本地推理端点复验。终端读到主对话历史，终端问答后收起重开仍保留会话。主对话等待期间没有提交待发提示，确认结束终端后只发送一次，并带上终端问答。再次打开后执行 `/exit`，宿主继续同一原生会话。444 次终端请求无服务错误。见 `dsh-hermes-native-console-desktop-AQbgeH/report.json`。实际保存的策略也通过了变更模型、目录、权限、外部网关和工具指纹的拒绝检查，见同目录 `receipt-proof.json`。
+
+**空白 Codex 会话的原生终端**。按照 PandaCode 的 `task_controls.rs::start_harness_terminal` 和 `context_recovery.rs::pending`，只有没有原生绑定、可见历史或待恢复上下文的空白会话可以直接打开独立终端。启动沿用会话的工作目录、连接、模型、权限与推理强度。终端开启期间主对话保留待发消息。终端问答写入独立的 Codex 会话，主对话的第一轮自行建立原生绑定。Codex 0.169.1 的无回合预分配没有可供后续续接的日志。见 `dsh-fresh-codex-trials-LEuFDG/proof.json`。
+
+Windows 安装版使用真实 Codex 0.169.1 和本地推理端点复验。打开空白终端时模型请求为零。终端问答与主对话首轮生成不同的原生会话 ID。终端关闭前首轮消息保持排队，关闭后发送一次。之后从同一模型菜单续接已绑定的主对话，终端和主对话在 `/exit` 前后保持该绑定。86 次终端请求无服务错误。见 `dsh-codex-native-console-desktop-k6JZCZ/report.json`。
+
+**其他空白 CLI 会话的原生终端**。沿用 PandaCode 在没有原生 ID 时省略续接参数的启动方式，扩展到 Claude Code、GLM、MiMo、Kimi、OpenCode、Pi、Oh My Pi、Muse Code、Grok 和 Cline。入口共用历史保护、会话占用、模型菜单和独立历史说明。Pi 与 Oh My Pi 保留完全访问要求。十条新路径的启动参数已用本机真实 CLI 解析，见 `dsh-blank-cli-parser-zx5BmC/proof.json`。
+
+Windows 安装版使用真实 Claude Code 2.1.325 和本地推理端点复验。空白终端启动时没有模型请求。终端问答与主对话首轮分别生成原生会话 ID，第一条主对话消息在终端结束后只发送一次。已绑定的主对话之后仍可续接原生终端，`/exit` 后主对话沿用该绑定及其中的问答。161 次终端请求无服务错误。见 `dsh-claude-fresh-console-desktop-OmYSxJ/report.json`。
+
+OpenCode 也使用项目启动器在真实 Windows ConPTY 打开空白终端。只读模式传入原生 Plan，打开时零模型请求，输入后只收到一次请求及回复。见 `dsh-opencode-fresh-direct-Ip1lFF/proof.json`。
+
+**空白 Hermes 会话的原生终端**。在完全访问模式下按 PandaCode 的启动方式直接进入交互 CLI，由 Hermes 创建独立会话。启动器核对本机配置目录、外部端点和工作区路径，显式传入选定的工作区与模型。Hermes 配置仍决定工具执行后端。已有会话的续接继续核对原策略与编辑器工具指纹。
+
+Windows 安装版使用真实 Hermes 0.23.4 与本地端点复验。打开空白终端时没有模型请求。终端问答和主对话首轮分别写入不同的原生会话。关闭终端后，首条等待消息只发送一次。已有绑定的终端仍可续接，使用 `/exit` 后主对话沿用同一绑定及对应历史。根据原生日志和 SQLite 记录复核，首次终端输入产生一轮问答及一条独立标题请求。见 `dsh-hermes-fresh-console-desktop-lFmfBC/audit-proof.json`、同目录原始报告和截图。
+
+Devin 的终端参数已核对，隔离配置缺登录时 ACP 初始化超时，尚无同一会话的往返证据。
+
+**GitHub Copilot 原生终端**。沿用 PandaCode 0.3.100 `terminal.rs` 中空白 Standard 的启动参数，并用 Copilot CLI 1.0.116 已验证的原生参数加入空白 Plan 和 ACP 会话的 Plan 续接。续接要求完整原生 UUID，启动前读取 Copilot 保存的工作区并与当前工作区核对。启动器通过选定的 CLI 程序检查版本，保留同一连接的配置目录及提供方设置。完整访问、额外启动参数和显式非默认推理强度会阻止启动。空白终端拒绝检测到的自动审批默认设置，工具审批仍受 Copilot 的策略和已记住的许可影响。见 `dsh-copilot-fresh-plan-standard-vUiBeI/proof.json`、`dsh-copilot-fresh-plan-standard-FgGv95/proof.json` 与 `dsh-copilot-native-audit-wIxNgD/proof.json`。
+
+Windows 安装版搭配真实 Copilot CLI 1.0.116 与本地推理端点验收。空白 Standard 和 Plan 启动期间均为零模型请求，输入后各收到一轮问答。Standard 显示原生手动审批。Plan 从主对话续接同一个 ACP UUID，收起面板后保留原终端。执行 `/exit` 后，主对话的待发消息只提交一次，并包含原有主对话和终端问答。空白终端历史留在独立会话。验收见 `dsh-copilot-console-desktop-standard-VBRQ2T/report.json` 和 `dsh-copilot-console-desktop-plan-IyMI3s/report.json`。
+
+**旁路回复追加到主草稿**。对照 `src/btw-panel.ts::paintThread`，用 DSH 回合结束记录确认回复已完成。通过宿主输入动作追加到当前草稿，保留已有文字和附件引用。长回复按旁路 ID 和消息序号读取全文，面板列表仍只显示有界预览。Windows 安装版搭配真实 Codex 0.169.1 和本地推理端点验收短回复和长回复，插入期间零模型请求。主动发送后，原草稿和两段回复各到达一次，沿用同一原生主线程。重启后保留旁路关联，打开面板零模型请求，追问续接原生旁路线程。报告见 `dsh-btw-submit-desktop-gWmqkr/report.json` 和 `dsh-btw-restart-desktop-a2R1rC/report.json`。[桌面截图](btw-insert-main-draft.png)
+
+**旁路首次发送设置**。对照 `src/main.ts::applyBtwDraft`，面板复用已有模型选择器和宿主权限预设。面板与 `/btw 问题` 共用当前会话的设置草稿，首条问题被宿主接收后清除。Windows 安装版搭配真实 Codex 0.169.1 和本地端点，验证关闭再打开面板、分别通过两个入口发送。旁路用所选命名连接、GPT-6.1-Sol、高推理和只读模式。原生 `thread/start` 与 `turn/start` 记录验证了连接目录、模型、推理参数和沙箱。主会话以默认连接、GPT-6.2-Sol 续接同一原生线程。设置期间零模型请求。报告见 `dsh-btw-options-desktop-qFsCzz/report.json` 与 `dsh-btw-options-slash-desktop-RV29e8/report.json`。[桌面截图](btw-first-send-settings.png)
+
+旁路按宿主事件序号同步用户原文和助手回复。Windows 安装版核对首条旁路原生调用的上下文，主会话的运行说明、技能目录和时间信息均已过滤。此次复验还覆盖面板重开、斜杠派发、长回复插入与主会话续接。见 `dsh-btw-options-slash-desktop-yLzRbc/report.json`。
+
+Windows 安装版用真实 Codex 0.169.1 验证旁路的归档和恢复。通过宿主归档后，主会话的旁路入口隐藏已归档会话。恢复后重新显示关联，追问沿用原生线程。协议记录显示对同一线程各执行一次 `thread/archive`、`thread/unarchive` 和 `thread/resume`。见 `dsh-btw-archive-desktop-lF4ke6/report.json`。
+
+`/btw` 实时监听当前会话的 `command/run`，兼容旧宿主轮询。Windows 安装版延迟首个状态请求后，命令仍可打开旁路。关闭或重进会话不会再次打开旧命令。使用同一候选包复验归档、恢复和原生线程续接，归档和恢复阶段为零模型请求。见 `dsh-btw-archive-desktop-x6rn9S/report.json` 和 `dsh-btw-archive-desktop-2a4hik/report.json`。
+
+**Codex 后台任务**。对照 `src-tauri/src/task_controls.rs::codex_jobs`，模型选择器复用原生线程，在 Windows Codex 0.169.1 上调用 `thread/backgroundTerminals/list` 和 `thread/backgroundTerminals/terminate`，两者均带当前原生线程 ID。宿主注册 `/jobs` 打开同一个面板，保留原生 `/stop`。本机回环接口验证会话可见性与任务归属，停止前重新读取该线程的任务列表。Windows 安装版从 npm 包加载后，两个隔离会话排除跨线程停止，点击后只有所选任务收到一次停止请求，两个回合结束后列表均为空。打开面板、查看和停止均未增加模型请求。报告见 `dsh-cli-handoff-desktop-SNDnu0/report.json` 和 `dsh-codex-jobs-desktop-hA14zE/report.json`。[桌面截图](codex-jobs.png)
+
+**子智能体排队原因**。对照 `src/worker-scheduling.ts::workerQueueReason`，调度器按依赖、并发名额、共享文件占用解释自动任务当前的等待状态。后端按实际调度状态计算原因，和工作智能体的失败、取消及检查点记录分开。Windows 安装版搭配真实 Codex 和本地端点，把并发上限从 2 调到 3 后，桌面从等待并发名额更新为等待指定智能体释放共享文件。前置任务完成后依赖解除，子任务启动时清除相应原因。打开面板及刷新无新增模型请求。报告见 `dsh-child-queue-desktop-GWRgZM/report.json`。[桌面截图](worker-queue-reasons.png)
+
+对照 `src-tauri/src/architect.rs::eligible` 和 `resumable`，同团队、同工作树的停驻父级保留写入范围，自己的直属子任务可以继续。旧记录中多个停驻父级互相重叠时，已满足依赖的写入任务按稳定顺序推进。Windows 安装版使用真实 Codex 0.169.1、本地端点和测试专用的停驻记录，验证重叠子任务显示文件持有者名称，取消后自动启动。浏览面板与停驻记录均未产生模型请求。见 `dsh-parked-worker-scope-desktop-YVVu7G/report.json`。
+
+按 `architect.rs` 的跨团队调度规则，新派直属写任务等待同一工作树的停驻持有者。恢复中的父级仍可推进。Windows 安装版验证等待期间零模型请求、取消等待任务后零启动、释放文件后另一任务只启动一次，并在看板更新状态。回归测试核对重启恢复及临时启动参数需要重新提交。双方都省略 `files` 的旧调用保留原有并行行为。报告见 `dsh-direct-worker-reservation-desktop-3WA9hH/report.json`。[桌面截图](direct-worker-queued.png)
+
+Windows 安装版从 182 文件的暂存包加载插件，使用真实 Codex 0.169.1、本地模型端点和可延迟结束的测试执行器。看板取消后，执行器仍持有文件和并发名额，重叠写入与只读排队任务都没有提前发送请求。执行器结算后，两项任务各启动一次并完成，等待审查的父任务收到子任务结果。按原版 `storage.rs::workspace_root` 的规范路径比较规则，子任务派发、父级恢复和原生续接识别大小写、末尾 `\.` 及指向同一目录的联接。回归测试另核对不同工作目录可以并行。见 `dsh-worker-teardown-desktop-LmkJkj/report.json` 和 `dsh-worker-teardown-desktop-QDGgax/report.json`。
+
+**看板任务工作树绑定**。对照 `src-tauri/src/lib.rs::prepare_task_run_in_project` 对执行目录的核对，任务开始后保留工作树绑定。加载旧状态发现任务与原生 worker 的目录不一致时，保留队列及历史，暂停投递。恢复原目录后可以手动恢复队列。Windows 安装版用真实 Codex 和两个 Git 工作树核对启动前选择、运行中及结算后改绑、原状态刷新和重启。旧记录错绑时，插话、立即发送、手动发送及恢复队列均未发出额外模型请求。修复绑定后，原线程收到一条排队回复。见 `dsh-board-checkout-nX2mIo/report.json` 和 `dsh-board-queue-rebind-1RoSQx/report.json`。
+
+**看板文件补全**。目录扫描保留最少 64 次目录读取，再按 500 毫秒预算停止，避免高负载下的小项目返回不完整结果。定向测试模拟超过时间预算。Windows 安装版使用两个 Git 工作树，核对普通隐藏文件、根目录与嵌套 `.gitignore`、`.git/info/exclude`、工作区隔离、Tab 与 Enter 插入和重载后的草稿引用。全过程零模型请求、零 worker 启动。见 `dsh-board-mention-ignore-Q21fRH/report.json`。
+
 **提供方默认额度**。对照原版 `agent_usage.rs` 的提供方额度入口。展开 Claude Code、GLM、OpenCode 或 DeepSeek 的提供方行可读取缓存，单独刷新会使用该 CLI 保存的默认配置。Claude 自定义端点和 API 凭据跳过订阅查询。OpenCode Go 从内联认证、`auth.json` 或只读 SQLite 读取专用凭据。Windows 安装版搭配模拟供应商响应，核对剩余额度 76.6%、40%、15%、66% 与 DeepSeek 余额 37.42 CNY。模拟刷新失败后保留上次成功的窗口及时间。减少透明度时改用实色材质，全程零模型调用。见 `dsh-provider-quota-desktop-WtT3z9/proof.json`。[桌面截图](provider-quota.png)
 
 **Claude 命名连接额度**。对照原版 `agent_usage.rs::connection_usage`，从「提供方 → 命名连接」打开额度卡，按连接 ID 和配置版本读取缓存。显式刷新复用 CLI 启动环境。用模拟供应商在 Windows 安装版验证默认配置 76.6%、北区连接 85%、南区连接 29%，自定义端点无额度请求。回归测试覆盖编辑、删除及 CLI 配置变化时丢弃晚到响应。验收全程零模型调用。见 `dsh-named-quota-desktop-cOJpyq/proof.json`。[桌面截图](named-claude-quota.png)
@@ -635,6 +717,26 @@ Windows 安装版从 npm 包加载插件，在「提供方 → CLI 程序与环�
 **CLI 集成配置总览**。按 PandaCode `src-tauri/src/capabilities.rs::scan_harness_configs`，右侧文件栏原有技能总览可以切换到「集成配置」，查看 MCP 服务器、Claude Hook 事件和已启用插件。列表标注项目、默认用户配置及当前会话的命名连接来源。配置读取仅返回名称与脱敏位置。隔离 Windows 安装版用两个工作区和真实 Codex 验证，默认服务器均可见，两个项目的 `.mcp.json` 独立显示，独立 Codex 配置只出现在绑定的会话。两个会话均未因查询和浏览追加模型请求。证据见 `dsh-cli-config-inventory-desktop-4B5sxL/report.json`。[桌面截图](cli-configuration-inventory.png)
 
 **CLI 斜杠命令对照**。对照 `src-tauri/src/slash_commands.rs::catalog` 和 `src-tauri/src/recipes.rs`，技能总览使用现有流程预检的目录发现，进入「斜杠命令」后才加载。服务端按当前会话的项目和连接版本读取，最多并发三项，返回命令名称与可用状态。Windows 安装版在两个隔离工作区核对项目私有命令、命名连接私有技能、原生 `/review` 和目录状态。两个项目浏览期间均为零模型请求。桌面分别滚动两个方向，核对了固定命令列、固定表头及 SVG 状态标记。见 `dsh-cli-command-matrix-desktop-lXI8WU/report.json`。[桌面截图](cli-command-matrix.png)
+
+**跨 CLI 同名技能比对**。按 PandaCode `src-tauri/src/skills.rs::content_hash`，点击「CLI 技能总览」中的「比对内容」后，比较 `SKILL.md` 和资源文件的相对路径与原始字节。结果显示一致、不同或部分来源无法比对，保留项目、用户与命名连接的来源标签。同一文件路径被多家 CLI 发现时共用摘要，平铺技能按 `SKILL.md` 参与比对。Windows 安装版搭配真实 Codex 0.169.1 和本地模型端点，从 npm 包加载插件，核对一致、资源文件变化、无法完成比对、Enter 与空格激活、切换工作区和解除命名连接。两个会话在浏览和比对期间均为零新增模型请求。工作区副本另验证 SVG、减少透明度和源文件摘要保持一致。见 `dsh-skill-compare-desktop-B3Xsfr/report.json`、`dsh-skill-compare-desktop-yuDVlW/report.json`。
+
+**跨 CLI 技能部署和状态**。按 `src-tauri/src/skills.rs::{activate,status,matrix}` 和 `skills/adapter.rs::surface`，在技能总览选择现有技能来源，预览并确认后把 `SKILL.md` 和资源部署到 Codex 或 Claude Code 的文件目录。目标支持项目、用户和当前会话的命名连接。部署基线以文件摘要和目标目录持久化，界面区分未部署、已部署、来源有更新、本地有改动、文件缺失以及未托管副本。已修改的内容和未托管目录会保留。确认时重新核对来源字节和目标状态。按原版扫描本地技能内容，界面只列规则、文件名和行号。替换文件通过暂存目录和 SQLite 部署日志进行，测试验证进程退出后可重新确认并继续。
+
+按 `skills.rs::deactivate` 和 `skills/adapter.rs::remove_folder`，停用时逐项核对已部署文件，只移除仍匹配基线的文件。项目部署按照 Git 的 `info/exclude` 位置添加本地规则。多个关联工作树共用 Git 排除文件，各自持有独立标记。停用后目录还有保留内容时继续保留规则，目录为空时才移除该工作树的标记及规则。手工排除规则保留。
+
+Windows 安装版从 npm 包加载插件，凭隔离项目的合成技能验证确认前零写入、部署后重启识别、更新、保留手工调整、恢复缺失副本及第二项目隔离。磨砂面板使用 SVG 状态图标，在减少透明度设置下使用实色背景。部署流程及第二项目均为零新增模型请求。验收报告见 `dsh-skill-deploy-desktop-Ab0Yqj/report.json`。
+
+Windows 安装版从新版 npm 包加载插件，验证项目部署写入 Git 排除规则，完整停用移除两项托管文件及插件规则，并保留既有手工规则。修改一个资源并新增一份文件后，键盘确认只移除仍匹配的 `SKILL.md`，保留两份文件和排除规则，将焦点移到结果提示。两个工作区的部署与停用均为零新增模型请求。测试另覆盖旧版缺少逐文件摘要时的停用，以及中断后重新确认。验收报告见 `dsh-skill-deactivate-desktop-bbl5r9/report.json`。
+
+**本机技能库**。对照 `skills.rs::import_as`，现有目录中的技能可显式保存到本机。SQLite 同一事务写入文件和版本元数据，确认同时绑定来源、文件摘要和旧版本。库中副本可在原路径离线时用于部署。替换库中版本后，当前项目及连接中的已部署副本仍按原基线判断是否需要更新。部署前继续检查选定版本的内容。当前入口覆盖本机已发现的技能，保留库中最近确认的一个版本。
+
+Windows 安装版从 npm 包加载插件，验证键盘预览和保存、预览期间零部署写入、重启读取同一保存记录，以及更新库中版本后命名连接文件仍保留旧内容。移走原目录后，用技能库将新内容部署到该命名连接。技能操作期间为零新增模型请求。见 `dsh-skill-library-desktop-hJLLpK/report.json`。
+
+对照 `skills.rs::remove`，从库中移除前查询所有工作区和命名连接的部署记录。已有记录按同名技能保护，包含正在写入或恢复的部署。移出确认只对应当前库版本，同一事务删除该记录及所保存文件。原始目录和未托管副本继续保留。
+
+Windows 安装版验证了第二工作区能看到另一命名连接造成的移出限制。停用最后一个托管副本后，键盘预览可用，确认移出后焦点回到结果提示。原始文件、手工编辑及未托管副本保留，重放旧确认返回冲突。操作期间零新增模型请求。见 `dsh-skill-library-remove-desktop-435P8i/report.json`。
+
+**跨 CLI 规则部署**。对照 `src-tauri/src/skills/adapter.rs::{surface,write_block,remove_block}`，在现有「CLI 技能总览」输入名称和 Markdown，使用相同的规则标记写入 Codex 的 `AGENTS.md` 或 Claude Code 的 `CLAUDE.md`。项目使用 Git 工作区根目录，用户与命名连接沿用各 CLI 的配置目录。预览从会话解析目标，确认令牌同时绑定目标、现有文件版本、动作和草稿。部署与停用保留相邻文字、文件换行和 BOM。匹配已记录摘要的区块才可更新或停用。项目中由规则部署新建的文件使用本地 Git 排除，插件移除该文件后清理其排除条目。详见 [规则部署验收](#11-规则部署验收2026-11-28)。
 
 **跨 CLI 续聊记录**。对照 `src-tauri/src/storage.rs` 的切换记录及 `src/provider-handoff.ts` 的历史归属，使用宿主会话事件和回合尾部扩展位，从已完成的助手回复读取实际 CLI 和模型。回合末尾使用 SVG 磨砂条显示切换，展开只展示两侧模型。宿主加载更早回复时会补齐跨页边界。Windows 安装版从 npm 包载入插件，用真实 Codex、Pi 与本地模型端点验证第一条 Pi 回复旁出现一条 Codex → Pi 记录。单独选模、同 CLI 换模型与连接均无新增记录。Enter 展开为零模型请求，减少透明度时关闭模糊。见 `dsh-cli-handoff-desktop-BaaQMk/report.json`。[桌面截图](cli-handoff.png)
 
@@ -650,7 +752,7 @@ Windows 安装版从 npm 包加载插件，在「提供方 → CLI 程序与环�
 
 | 优先级 | 原版行为 | 在 DSH 中的落点 |
 | --- | --- | --- |
-| 已接入并完成桌面验收 | **项目内全文搜索**。见原版 `src-tauri/src/workspace/text_search.rs` 和 `src/search-panel.ts`。文本查找支持大小写、全字、正则、文件分组和行内高亮。 | 在右侧文件栏打开磨砂搜索面板。后端从当前授权会话取得目录，优先使用宿主的 ripgrep，并限制搜索量。选中结果用 DSH 原生文件预览和行号定位。安装版用两个工作区的同名文件验证搜索范围，同时核对中文及 `#` 路径、emoji、CRLF、高亮、键盘焦点与第 207 行定位。搜索及打开结果没有发起模型请求（`dsh-project-search-desktop-RXvMNI/report.json`）。[桌面截图](project-content-search.png) |
+| 已接入并完成桌面验收 | **项目内搜索**。PandaCode 0.3.100 的 `src/search-panel.ts` 并行请求 `search_files` 和 `search_text`，分别见 `src-tauri/src/workspace/file_search.rs` 和 `src-tauri/src/workspace/text_search.rs`。正文支持区分大小写、全字、正则、文件分组和行内高亮。 | 右侧「文件」工具栏按当前授权会话的目录查找文件名和正文。`src/routes.js` 的 `POST /project-content-search` 由 `includeNames` 开启文件名搜索，复用 `src/task-file-search.js` 的有界文件索引。正文由 `src/project-content-search.js` 优先使用宿主 ripgrep。文件名按字面查询，正文正则错误时仍可使用文件名结果。两类结果共用宿主原生预览，正文附带行号。 |
 | 已接入并完成桌面验收 | **跨 CLI 技能来源总览**。见原版 `src-tauri/src/capabilities.rs::{skill_roots,scan_skill_dirs}` 和 `src-tauri/src/skills.rs`。 | 在右侧「文件」工具栏打开磨砂表格，按名称或 CLI 筛选 Codex、Claude Code、Pi、DeepSeek、OpenCode、Kimi Code 和 Cline 的项目与用户技能。接口使用宿主会话授权，仅返回技能名和脱敏来源。Windows 安装版已验证同名归组、命名连接切回默认、两个工作区隔离、Esc 焦点恢复以及减少透明度（`dsh-skill-inventory-desktop-7GmKZw/report.json`）。另用相同面板验证 OpenCode、Kimi Code 和 Cline 的项目与用户来源、同名归组、筛选和零模型请求（`dsh-skill-inventory-extra-cli-x271HV/report.json`）。OpenCode 专用连接目录与默认来源并列的行为由单元测试覆盖。[桌面截图](skill-inventory-extra-cli.png) |
 | 已接入并完成主要桌面验收 | **会话对照**。见原版 `src/thread-tiles.ts` 和 `src/tile-layout.ts`。最多六条会话并排，焦点会话保留原生交互。 | 左侧会话菜单可加入对照，右侧磨砂标签显示最多五条后台会话。每张卡片读取宿主可见文字的最近 32 条用户和智能体消息，包含流式回复。点击标题时使用原生会话导航，减少透明度时使用实色材质。Windows 安装版用两个真实 Codex 会话和本地 Responses 测试端点验证主视图的原生审批、后台流式文字、切换、移除、关闭标签释放引用，以及退出重开后恢复对照列表。浏览、切换、移除及重开未增加模型请求（`dsh-session-comparison-product-QMZbkJ/report.json`、`dsh-session-comparison-lifecycle-mOl7Qk/report.json`）。六会话上限由客户端测试覆盖。[桌面截图](session-comparison.png) |
 | 已接入并完成桌面验收 | **运行中的智能体**。见原版 `src-tauri/src/agents_dock.rs` 和 `src/agents-dock.ts`。在全局入口汇总运行及等待处理的任务。 | 左下角「智能体活动」订阅 DSH 会话状态，显示运行中、待审批、待审阅计划、待回答及可用的项目和模型信息。宿主状态未提供统一的开始时间，因此面板省略运行时长。隔离安装版用真实 Codex 和本地 Responses 端点验证后台运行、原生审批和普通问题（`dsh-agent-activity-desktop-UmwZCK/report.json`、`dsh-agent-activity-question-KqEN1P/report.json`）。原生 DeepSeek 路由通过本地 Messages 端点调用 `exit_plan_mode`，桌面显示「待审阅计划」，可用 End 和 Enter 返回宿主计划卡。点击「同意执行」后，宿主把批准结果送回同一会话并实时移除条目。面板打开与键盘跳转均为零模型请求（`dsh-agent-activity-plan-X0NxLY/report.json`）。[桌面截图](agent-activity.png) |
@@ -666,8 +768,18 @@ Windows 安装版从 npm 包加载插件，在「提供方 → CLI 程序与环�
 | 已实现 | **按回合查看团队改动**。原版按写工具保存快照，按需读取补丁，并通过持久化的父子关系汇总已结算 worker。见 `src-tauri/src/turn_changes.rs`、`src-tauri/src/turn_changes/team.rs` 和 `src/turn-changes.ts`。 | `src/turn-file-tools.js` 接收显式写入边界及具名编辑工具事件。`src/turn-changes.js` 保存限量快照和补丁，遇到同一路径的并发编辑会标记归属不确定。父会话只汇总有持久化关系、已结算的 worker 记录，晚于父回合结束的 worker 可在下一次父回合结算时汇入。桌面验证见 §9。 |
 | 已实现并完成桌面验收 | **项目参考图板**。原版按项目管理图像与图注，模型分页检索后按 ID 取图。见 `src-tauri/src/moodboards.rs` 和 `src/moodboards.ts`。 | SQLite 按项目保存图板和图注。桌面完成建板、粘贴、预览、附到下一条消息、取消和删除。真实 Codex 的主会话和两轮持久 worker 均通过工具读取了与数据库渲染结果逐字节一致的 JPEG。删除已附加的图板时保留原消息，提供方收到零请求。 |
 
+Windows DSH 0.2.1-rc.5 的项目内搜索最终报告为 `%TEMP%/dsh-project-filename-desktop-ITYNtp/report.json`，阶段为 `desktop-project-filename-search-complete`，临时验收包的 134 个运行文件与源码匹配。两个 Git 工作区分别返回各自独占的文件和同名文件的不同正文，排除 Git 忽略文件。文件名打开宿主预览并从页首显示，正文命中定位到第 207 行。无效正则 `[` 保留 `review[.md`，且可打开原生 Markdown 预览。方向键可跨文件名和正文结果移动，Esc 归还焦点，减少透明度会关闭模糊。全程零回环模型请求、零原生回合。早期正文报告 `dsh-project-search-desktop-RXvMNI/report.json` 保留中文及 `#` 路径、emoji、CRLF 与高亮的覆盖。[早期正文桌面截图](project-content-search.png)
+
 Token Saver 的三组纯提示包已支持。RTK 命令输出压缩提示也已接入。需本机 RTK 可执行文件，安装入口仅在 Homebrew 可用时显示。
 
 进度快照另在隔离安装版验证两版自动播放、放大宽度及 Esc 焦点恢复。桌面媒体模拟设置 `prefers-reduced-transparency: reduce` 时，面板改用实色背景并关闭模糊（`dsh-visual-progress-desktop-dsMXAD/report.json`）。
 
 会话对照另使用七条隔离 Codex 会话验收容量与恢复。主会话加五张只读卡片达到上限，第七条的菜单显示「会话对照已满」。正常重启桌面后恢复原选择顺序，再打开标签时显示同一组会话。通过宿主归档一条后台会话后，该卡片消失，第七条可以补入。浏览、重启和归档验收均为零模型请求（`dsh-session-comparison-cap-vBmcV1/report.json`、`archive-report.json`）。
+
+## 11. 规则部署验收（2026-11-28）
+
+- **存储与路由回归。** 规则存储 26/26、HTTP 53/53 通过。预览零写入；确认绑定 Markdown 原稿、目标、动作和读取到的文件版本。测试覆盖过期确认、并发确认后重新预览、手改／重复标记／未托管区块保护，并核对 CRLF、BOM、尾部字节、块间手工文字及不同停用顺序。注入暂存写入错误和进程退出，实测发布前后的日志恢复、原文件回滚、启动时重试 Git 排除的添加与移除，以及保留替换文件和手工 Git 规则。无法核实归属的旧暂存文件会保留。
+- **桌面与运行快照。** Windows 安装版 DeepSeek Harness Desktop 0.2.1-rc.5 使用 Electron 44.7.0 和 Chromium 152.0.7977.130。隔离环境使用独立的桌面配置、用户目录和两个 Git 工作区，并通过本地模型端点、Codex app-server 夹具和隔离代理观察网络。报告记录本机 Codex 版本为 0.169.1。载入的运行快照归档含 192 个文件，逐字节比对了其中 133 个运行文件，并记录了 13 个关键文件的 SHA-256。
+- **桌面界面。** 在「CLI 技能总览 → 规则」通过界面预览、取消并确认 Codex 项目规则。核对 Enter 和空格打开预览，Enter 取消及 Esc 都能恢复焦点，减少透明度时滤镜为 `none`。桌面视口为 1279 × 820，截图像素为 2558 × 1640。
+- **同一桌面渲染进程的真实插件接口。** 覆盖 Codex 项目 `AGENTS.md`、用户 `CODEX_HOME/AGENTS.md`、Claude Code 项目 `CLAUDE.md` 和用户 `CLAUDE_CONFIG_DIR/CLAUDE.md`。核对预览前后原文件、Git 排除和存储状态，验证过期更新返回 409、重新预览后更新保留相邻文字、正式退出重启后仍可读取、手改后停用返回 409，以及未修改的托管目标可停用。新建的项目 `CLAUDE.md` 由 `git check-ignore` 确认命中本地排除，停用后排除文件恢复原始 CRLF 字节，已有 `AGENTS.md` 与另一工作区均保持独立。
+- **证据与范围。** `%TEMP%/dsh-skill-rule-desktop-811y8X/report.json` 为 `verified`，记录 0 个本地模型请求和 0 次原生回合启动。命名连接的路径解析由自动化测试覆盖。真实 CLI 在模型回合中读取部署后的规则、外部登录及商业额度触发未纳入本轮桌面验证。最终 Windows 日志位于 `%TEMP%/dsh-agent-hub-integration-fd3929d7aac545098b845220003d855e/`。`npm test` 共 2,032 项、2,029 通过、0 失败、3 项 ONNX 跳过。`npm run check` 的 242 个文件语法检查及客户端 Hook 检查均通过，`git diff --check` 退出码为 0。

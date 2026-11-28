@@ -238,11 +238,21 @@ test('named model selection previews a Pi connection without assigning it and co
   let refuse = false;
   let failWrite = false;
   let invalidations = 0;
+  let compact = null;
   const pending = Promise.withResolvers();
   const validating = Promise.withResolvers();
   const agent = {
-    session, status: 'idle',
+    id: session.id, session, status: 'idle',
     get options() { return activeSelection; },
+    ctx: {
+      inject(_dependencies, register) {
+        register({ commands: { register(definition) {
+          compact = definition;
+          return () => { compact = null; };
+        } } });
+        return { dispose() {} };
+      },
+    },
     async runMaintenance(operation) {
       withinMaintenance = true;
       try {
@@ -277,7 +287,7 @@ test('named model selection previews a Pi connection without assigning it and co
     models: { ...fakeModels(), async readPiAvailableModels({ connection }) {
       return connection ? catalog : { ok: true, models: [{ id: 'pi-model' }] };
     } },
-    services: { sessionController: {
+    services: { agents: { get: () => agent, list: () => [agent] }, sessionController: {
       resolveAgent: async () => writerHeld
         ? { error: { code: 'session/writer-held', message: 'Another host owns the session.' } }
         : { agent },
@@ -461,6 +471,191 @@ test('a Codex usage limit carries the transcript, persists the new account and r
   assert.equal(connections.find('sess-1', 'codex'), null);
   assert.equal(engine.bindingOf('sess-1').connectionKey, null);
   assert.equal(engine.bindingOf('sess-1').lastMessageId, 'q2');
+});
+
+test('Codex workspace credit failures only switch to a distinct authenticated workspace with safe input recovery', async (t) => {
+  const message = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.';
+  const code = 'CODEX_WORKSPACE_CREDITS_EXHAUSTED';
+  for (const scenario of [
+    { name: 'rejected opening input is resent without carrying an unused thread', acceptance: 'not-accepted', switch: 'replay' },
+    { name: 'rejected input to an existing thread is resent after carrying its history', acceptance: 'not-accepted', prior: true, switch: 'replay' },
+    { name: 'accepted input and a completed action are continued without replay', acceptance: 'accepted', action: 'completed', switch: 'continue' },
+    { name: 'a backup rejection only resends the continuation to a third workspace', acceptance: 'accepted', action: 'completed', switch: 'continue', third: true },
+    { name: 'the legacy pool tries each workspace once with the named pool disabled', acceptance: 'accepted', switch: 'continue', legacy: true, third: true },
+    { name: 'terminal backup failure leaves a fresh default session unbound', acceptance: 'not-accepted', terminalBackup: 'accepted' },
+    { name: 'terminal backup failure restores the explicit source and its earlier history', acceptance: 'not-accepted', terminalBackup: 'not-accepted', prior: true, namedSource: true },
+    { name: 'terminal backup failure preserves accepted original input on the default source', acceptance: 'accepted', terminalBackup: 'not-accepted', prior: true },
+    { name: 'terminal backup failure respects a concurrent manual selection', acceptance: 'accepted', terminalBackup: 'accepted', concurrent: 'selection' },
+    { name: 'terminal backup failure respects a concurrent connection revision', acceptance: 'accepted', terminalBackup: 'accepted', concurrent: 'revision' },
+    { name: 'a workspace credit event supersedes an earlier usage signal', acceptance: 'not-accepted', usageFirst: true, noCandidate: true },
+    { name: 'ambiguous input is never resent', acceptance: 'unknown' },
+    { name: 'a tool still in progress prevents an automatic continuation', acceptance: 'accepted', action: 'running' },
+    { name: 'accepted input without a migratable transcript fails', acceptance: 'accepted', noTranscript: true },
+    { name: 'only unsigned, held, excluded and duplicate alternatives remain', acceptance: 'not-accepted', noCandidate: true },
+    { name: 'a signed-out default is ineligible', acceptance: 'not-accepted', noCandidate: true, namedSource: true },
+  ]) {
+    await t.test(scenario.name, async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-workspace-credits-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const store = createStore({ file: path.join(dir, 'state.json') });
+      const connections = createConnections({ store, secrets: createSecrets({ file: path.join(dir, 'secrets.json') }) });
+      const writeLogin = (home, workspace) => {
+        fs.mkdirSync(home);
+        fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({
+          auth_mode: 'chatgpt', tokens: { account_id: workspace, access_token: 'fake-fixture-token' },
+        }));
+      };
+      const native = path.join(dir, 'native');
+      if (!scenario.namedSource) writeLogin(native, 'original-workspace');
+      const add = (name, workspace) => {
+        const home = path.join(dir, name);
+        if (workspace) writeLogin(home, workspace);
+        else {
+          fs.mkdirSync(home);
+          fs.writeFileSync(path.join(home, 'auth.json'), '{}');
+        }
+        return connections.save({ provider: 'codex', name, configDir: home }).connections.at(-1);
+      };
+      const namedSource = scenario.namedSource && add('source', 'original-workspace');
+      if (namedSource) connections.assign('sess-1', namedSource.id);
+      add('duplicate', 'original-workspace');
+      add('unsigned', null);
+      const held = add('held', 'held-workspace');
+      const excluded = add('excluded', 'excluded-workspace');
+      const backup = !scenario.noCandidate && add('backup', 'backup-workspace');
+      const third = scenario.third && add('third', 'third-workspace');
+      const tick = 100_000;
+      connections.setPoolHold('codex', held.id, tick + 60_000, tick);
+      connections.setPoolMember('codex', excluded.id, false);
+      if (scenario.legacy) connections.legacyWorkspaceCredits = () => ({ enabled: true, candidates: [backup, third] });
+      else connections.setPool('codex', true);
+      const connectionPool = createConnectionPool({ connections, environmentFor: () => ({ CODEX_HOME: native }), now: () => tick });
+      assert.equal(connectionPool.enabled('codex'), !scenario.legacy);
+      const nativeId = 'credit-thread';
+      const relative = path.join('sessions', '2026', '11', '26', `rollout-fixture-${nativeId}.jsonl`);
+      const transcript = path.join(namedSource?.configDir ?? native, relative);
+      if (scenario.prior || (scenario.acceptance === 'accepted' && !scenario.noTranscript)) {
+        fs.mkdirSync(path.dirname(transcript), { recursive: true });
+        fs.writeFileSync(transcript, 'fixture checkpoint with original input and any finished action');
+      }
+      const calls = [];
+      const records = [];
+      let bindingBeforeConcurrentEdit;
+      let executed = 0;
+      const fixtureSession = fakeSession();
+      const { engine, dir: engineDir } = makeEngine({
+        store, connections, connectionPool, session: fixtureSession,
+        taskLimits: { record: (...args) => {
+          const selected = connections.find('sess-1', 'codex');
+          assert.equal(args[3], selected?.id ?? null);
+          assert.equal(args[4], connections.contextEpoch('sess-1'));
+          assert.equal(args[7], selected?.revision ?? null);
+          records.push(args);
+        } },
+        drivers: { codex(options) {
+          calls.push(options);
+          const prior = scenario.prior && calls.length === 1;
+          const firstFailure = calls.length === (scenario.prior ? 2 : 1);
+          const secondFailure = scenario.third && calls.length === 2;
+          const terminalBackup = scenario.terminalBackup && calls.length === (scenario.prior ? 3 : 2);
+          const failed = firstFailure || secondFailure || terminalBackup;
+          if (terminalBackup && scenario.concurrent) {
+            bindingBeforeConcurrentEdit = engine.bindingOf('sess-1');
+            if (scenario.concurrent === 'selection') connections.assign('sess-1', excluded.id);
+            else connections.save({ id: backup.id, provider: backup.provider, configDir: backup.configDir, name: 'Updated backup' });
+          }
+          const events = [];
+          if (firstFailure && scenario.action) {
+            executed += 1;
+            events.push({ type: 'tool-start', callId: 'run-once', name: 'Bash', input: '{"command":"fixture"}' });
+            if (scenario.action === 'completed') events.push({ type: 'tool-end', callId: 'run-once', output: 'finished' });
+          }
+          if (failed && scenario.usageFirst) events.push({ type: 'account-limit', resetsAt: null, window: null });
+          if (failed) events.push({
+            type: 'account-limit', limitKind: 'workspace-credits',
+            inputAcceptance: terminalBackup ? scenario.terminalBackup : secondFailure ? 'not-accepted' : scenario.acceptance,
+            resetsAt: null, window: null,
+          }, { type: 'error', message });
+          else events.push({ type: 'text', text: prior ? 'earlier response' : 'finished the turn' });
+          return {
+            state: { decoded: 1, sessionId: terminalBackup ? 'other-backup-thread' : nativeId },
+            events: { next: async () => events.length
+              ? { done: false, value: events.shift() }
+              : { done: true, value: { result: { ok: !failed, error: failed ? message : null } } } },
+            stdout: () => '', cancel() {},
+          };
+        } },
+      });
+      t.after(() => fs.rmSync(engineDir, { recursive: true, force: true }));
+      const request = (...messages) => ({ provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages });
+      const earlier = [user('earlier', 'Earlier request')];
+      if (scenario.prior) assert.equal(finishOf(await collect(engine.stream(request(...earlier)))).kind, 'stop');
+      const originalEpoch = connections.contextEpoch('sess-1');
+      const original = user('credits', 'Run the fixture action exactly once');
+      const chunks = await collect(engine.stream(request(...(scenario.prior ? earlier : []), original)));
+      assert.equal(executed, scenario.action ? 1 : 0);
+      assert.equal(connections.list().poolHolds[`codex/${namedSource?.id ?? ''}`], undefined);
+      if (scenario.terminalBackup) {
+        assert.equal(calls.length, scenario.prior ? 3 : 2);
+        assert.equal(calls.at(-1).env.CODEX_HOME, backup.configDir);
+        assert.deepEqual(byType(chunks, 'finish').map(({ reason }) => reason), [{ kind: 'error', failure: { message, code } }]);
+        const assigned = connections.find('sess-1', 'codex');
+        const binding = engine.bindingOf('sess-1');
+        if (scenario.concurrent) {
+          assert.equal(assigned.id, scenario.concurrent === 'selection' ? excluded.id : backup.id);
+          if (scenario.concurrent === 'revision') assert.equal(assigned.revision, backup.revision + 1);
+          assert.equal(engine.bindingOf('sess-1'), bindingBeforeConcurrentEdit);
+          assert.equal(records.length, 0);
+          return;
+        }
+        assert.equal(connections.contextEpoch('sess-1'), originalEpoch);
+        assert.equal(assigned?.id ?? null, namedSource?.id ?? null);
+        assert.deepEqual(records.map(args => [args[3], args[4], args[5], args[7], args[8]]), [
+          [namedSource?.id ?? null, originalEpoch, null, namedSource?.revision ?? null, 'workspace-credits'],
+        ]);
+        if (scenario.prior) {
+          assert.equal(binding.cliSessionId, nativeId);
+          assert.equal(binding.connectionKey, namedSource ? `${namedSource.id}#${namedSource.revision}` : null);
+          assert.equal(binding.connectionEpoch, originalEpoch);
+          assert.equal(binding.lastMessageId, scenario.acceptance === 'accepted' ? 'credits' : 'earlier');
+        } else {
+          assert.equal(binding, null);
+        }
+        return;
+      }
+      if (!scenario.switch) {
+        assert.equal(calls.length, 1);
+        assert.deepEqual(finishOf(chunks), { kind: 'error', failure: { message, code } });
+        assert.equal(connections.find('sess-1', 'codex')?.id ?? null, namedSource?.id ?? null);
+        assert.equal(records.length, 1);
+        assert.equal(records[0][5], null);
+        assert.equal(records[0][8], 'workspace-credits');
+        return;
+      }
+      assert.deepEqual(finishOf(chunks), { kind: 'stop' });
+      assert.equal(records.length, 0);
+      assert.equal(calls.length, scenario.prior || third ? 3 : 2);
+      assert.equal(calls.at(-1).env.CODEX_HOME, (third || backup).configDir);
+      assert.equal(connections.find('sess-1', 'codex').id, (third || backup).id);
+      assert.equal(engine.bindingOf('sess-1').lastMessageId, 'credits');
+      if (scenario.switch === 'replay') {
+        assert.equal(calls.at(-1).prompt, calls.at(-2).prompt);
+        assert.equal(calls.at(-1).resumeSessionId, scenario.prior ? nativeId : null);
+      } else {
+        assert.equal(calls.at(-1).prompt, 'Continue where you left off.');
+        assert.equal(calls.at(-1).resumeSessionId, nativeId);
+        assert.equal(byType(fixtureSession.log, 'tool/result').length, scenario.action ? 1 : 0);
+        if (third) {
+          assert.equal(calls[1].env.CODEX_HOME, backup.configDir);
+          assert.equal(calls[1].prompt, 'Continue where you left off.');
+          assert.equal(calls[1].resumeSessionId, nativeId);
+        }
+      }
+      if (scenario.prior || scenario.switch === 'continue') {
+        assert.equal(fs.readFileSync(path.join((third || backup).configDir, relative), 'utf8'), fs.readFileSync(transcript, 'utf8'));
+      }
+    });
+  }
 });
 
 test('a quota switch during connection recovery resumes the new transcript and preserves delivery of steers', async (t) => {
@@ -1155,6 +1350,165 @@ test('Codex review controls queue the two native review targets with multiline i
   assert.deepEqual(queued.map(({ content }) => content[0].text), ['/review', '/review Review the diff for regressions.\nCheck error paths.']);
 });
 
+test('The composer compact command follows the selected model and uses the native Codex turn', async () => {
+  const codex = engineProviderId('codex');
+  const agents = new Map();
+  const listeners = new Map();
+  const commands = new Map();
+  const sessions = new Map();
+  const queued = [];
+  const methods = [];
+  const { engine } = makeEngine({ drivers: {
+    codex(options) {
+      const protocol = createCodexProtocol({ prompt: options.prompt });
+      methods.push(...protocol.receive({ id: 2, result: { thread: { id: 'thread' } } }).write.map(row => row.method));
+      return {
+        state: { sessionId: 'thread' },
+        stdout: () => '',
+        cancel() {},
+        events: (async function* () {
+          if (methods.at(-1) === 'turn/start') yield { type: 'text', text: 'Done.' };
+          return { result: { ok: true } };
+        })(),
+      };
+    },
+  } });
+  const open = (id, provider) => {
+    const agent = {
+      id, session: { id }, status: 'idle', options: { provider },
+      inbox: { nextStep: [] },
+      followup: message => queued.push(message),
+      ctx: {
+        inject(dependencies, register) {
+          assert.deepEqual(dependencies, ['commands']);
+          register({ commands: { register(definition) { commands.set(agent, definition); } } });
+          return { dispose() { commands.delete(agent); } };
+        },
+      },
+    };
+    agents.set(id, agent);
+    return agent;
+  };
+  const first = open('sess-1', codex);
+  const second = open('sess-2', 'deepseek');
+  const emit = (event, agent) => listeners.get(event)({ agent });
+  const select = (agent, provider) => {
+    agent.options.provider = provider;
+    engine.observeModelSelection(agent.session, { type: 'model/selection', data: { provider } });
+  };
+  engine.attach({
+    get(name) {
+      if (name === 'sessions') return sessions;
+      if (name === 'agents') return { get: id => agents.get(id), list: () => [...agents.values()] };
+    },
+    on(event, listener) {
+      listeners.set(event, listener);
+      return () => listeners.delete(event);
+    },
+  });
+  assert.deepEqual([...commands.keys()], [first]);
+  const handler = commands.get(first).handler;
+  const invoke = (rawInput = '', signal = new AbortController().signal) => handler({ agent: first, rawInput, signal });
+  assert.equal(commands.get(first).input?.attachments, undefined);
+  assert.match(invoke(' extra ').text, /does not accept arguments/);
+  assert.throws(() => invoke('', AbortSignal.abort()), { name: 'AbortError' });
+  first.status = 'running';
+  assert.equal(invoke().kind, 'error');
+  first.status = 'idle';
+  first.inbox.nextStep = [user('steer', 'steer')];
+  assert.equal(invoke().kind, 'error');
+  first.inbox.nextStep = [];
+  assert.equal(queued.length, 0);
+
+  assert.deepEqual(invoke(), { kind: 'success' });
+  assert.equal(queued.length, 1);
+  const request = messages => engine.stream({ provider: codex, model: 'gpt', sessionId: first.id, messages });
+  const completed = queued.shift();
+  const log = [
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'user/message', data: completed },
+  ];
+  sessions.set(first.id, { snapshotEvents: () => log });
+  const result = await collect(request([completed]));
+  assert.equal(finishOf(result).kind, 'stop', finishOf(result).failure?.message);
+  assert.deepEqual(methods, ['thread/compact/start']);
+
+  const admitStep = (turn, ...messages) => log.push(
+    { type: 'step/end', data: { turn: turn - 1, step: 1 } },
+    { type: 'step/start', data: { turn, step: 1 } },
+    ...messages.map(data => ({ type: 'user/message', data })),
+  );
+  assert.deepEqual(invoke(), { kind: 'success' });
+  const switched = queued.shift();
+  select(second, codex);
+  select(first, 'deepseek');
+  assert.deepEqual([...commands.keys()], [second]);
+  assert.equal(invoke().kind, 'error');
+  const normal = user('new-message', '继续普通对话');
+  admitStep(2, switched, normal);
+  let hostCalls = 0;
+  const hostRequest = (messages, purpose) => engine.stream({
+    provider: 'deepseek', model: 'deepseek-chat', sessionId: first.id, messages, purpose,
+  }, async function* () {
+    hostCalls += 1;
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  });
+  const messages = [completed, switched, normal];
+  const blocked = await collect(hostRequest(messages));
+  assert.match(finishOf(blocked).failure.message, /model changed while \/compact was queued/);
+  const otherCli = await collect(engine.stream({
+    provider: engineProviderId('pi'), model: 'pi', sessionId: first.id, messages,
+  }));
+  assert.equal(finishOf(otherCli).failure.code, 'AGENT_HUB_ENGINE_COMMAND');
+  assert.equal(hostCalls, 0);
+  assert.equal(finishOf(await collect(hostRequest(messages, 'compaction'))).kind, 'stop');
+
+  const following = user('following', '继续这次对话');
+  admitStep(3, following);
+  assert.equal(finishOf(await collect(hostRequest([...messages, following]))).kind, 'stop');
+  assert.equal(hostCalls, 2);
+
+  const reopened = open(first.id, codex);
+  emit('agent/created', reopened);
+  emit('agent/disposed', first);
+  assert.deepEqual([...commands.keys()], [second, reopened]);
+  assert.equal(invoke().kind, 'error');
+  const later = user('back-on-codex', '继续 Codex 对话');
+  admitStep(4, later);
+  const resumed = await collect(request([...messages, following, later]));
+  assert.equal(finishOf(resumed).kind, 'stop', finishOf(resumed).failure?.message);
+  assert.deepEqual(methods, ['thread/compact/start', 'turn/start']);
+
+  const review = engine.codexCommand(first.id, 'review', 'Check the error paths.');
+  assert.equal(review.queued, true);
+  const reviewMessage = queued.shift();
+  const goal = await engine.codexGoalAction(first.id, 'set', 'Finish validation', 300);
+  assert.equal(goal.queued, true);
+  const goalMessage = queued.shift();
+  const laterHistory = [...messages, following, later];
+  admitStep(5, reviewMessage, normal);
+  const mixed = await collect(request([...laterHistory, reviewMessage, normal]));
+  assert.match(finishOf(mixed).failure.message, /Send \/review separately/);
+
+  select(reopened, 'deepseek');
+  for (const [index, [name, message]] of [['review', reviewMessage], ['goal', goalMessage]].entries()) {
+    admitStep(6 + index, message);
+    const wrongProvider = await collect(hostRequest([...laterHistory, message]));
+    assert.ok(finishOf(wrongProvider).failure.message.includes(`model changed while /${name} was queued`));
+  }
+  assert.equal(hostCalls, 2);
+  assert.deepEqual(methods, ['thread/compact/start', 'turn/start']);
+
+  const afterCommands = user('after-native-commands', '继续普通对话');
+  admitStep(8, afterCommands);
+  const continued = await collect(hostRequest([...laterHistory, reviewMessage, goalMessage, afterCommands]));
+  assert.equal(finishOf(continued).kind, 'stop');
+  assert.equal(hostCalls, 3);
+  engine.dispose();
+  assert.equal(commands.size, 0);
+  assert.equal(listeners.size, 0);
+});
+
 test('Invalid Codex native commands fail before reading screenshots or starting the CLI', async () => {
   let imageReads = 0;
   let driverStarts = 0;
@@ -1404,6 +1758,211 @@ test('Codex metadata stays on the profile that owns the bound thread', () => {
   assert.equal(engine.bindingOf(sessionId).cliSessionId, threadId);
   home = original;
   assert.deepEqual(engine.codexMetadataTarget(sessionId), first);
+});
+
+test('only a blank Codex conversation without a saved binding can open a fresh terminal', t => {
+  const sessionId = 'sess-1';
+  const session = fakeSession();
+  const messages = [];
+  session.deriveMessages = () => messages;
+  const agent = { session, options: { provider: engineProviderId('codex'), model: 'gpt', reasoningEffort: 'high' } };
+  const { engine, dir } = makeEngine({
+    session, sandbox: 'workspace-write', services: { agents: { get: () => agent } },
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fresh = engine.nativeConsoleSource(sessionId);
+  assert.equal(fresh.fresh, true);
+  assert.equal(fresh.scope.fresh, true);
+  assert.equal(fresh.launch.threadId, undefined);
+  assert.equal(fresh.launch.sandbox, 'workspace-write');
+  assert.equal(fresh.launch.effort, 'high');
+  assert.equal(fresh.readGoal, undefined);
+  assert.equal(engine.codexTaskState(sessionId).consoleFresh, true);
+  for (const message of [
+    user('earlier', 'Prior visible request'),
+    { ...user('image', ''), content: [{ type: 'image', mimeType: 'image/png' }] },
+    { role: 'assistant', content: 'Prior visible reply' },
+    { role: 'user', source: { kind: 'compact-checkpoint' }, content: 'Condensed conversation' },
+  ]) {
+    messages.push(message);
+    assert.equal(engine.nativeConsoleSource(sessionId), null);
+    messages.pop();
+  }
+  session.header.isSeeded = true;
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+  session.header.isSeeded = false;
+  engine.adoptImportedConversation(sessionId, { harness: 'claude', cliSessionId: 'old-claude', model: 'sonnet', lastMessageId: 'earlier' });
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+  engine.adoptImportedConversation(sessionId, { harness: 'codex', cliSessionId: 'old-codex', model: 'gpt', lastMessageId: 'earlier' });
+  assert.equal(engine.nativeConsoleSource(sessionId).launch.threadId, 'old-codex');
+  assert.equal(engine.codexTaskState(sessionId).consoleFresh, false);
+});
+
+test('blank CLI consoles share the history guard and keep provider permission requirements', t => {
+  const session = fakeSession();
+  const messages = [];
+  const sessionId = 'sess-1';
+  session.deriveMessages = () => messages;
+  const agent = { session, options: {} };
+  let sandbox = 'workspace-write';
+  const { engine, dir } = makeEngine({ session, services: {
+    agents: { get: () => agent }, sandboxPolicy: { resolve: () => ({ mode: sandbox }) },
+  } });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const harness of ['claude', 'kimi', 'opencode', 'muse', 'grok', 'cline']) {
+    agent.options = { provider: engineProviderId(harness), model: 'fixture' };
+    const source = engine.nativeConsoleSource(sessionId);
+    assert.equal(source.launch.harness, harness);
+    assert.equal(source.launch.fresh, true);
+    assert.equal(source.launch.threadId, undefined);
+    assert.equal(engine.nativeConsoleState(sessionId).fresh, true);
+    messages.push(user('prior', 'Recover this conversation'));
+    assert.equal(engine.nativeConsoleSource(sessionId), null);
+    messages.pop();
+  }
+  for (const harness of ['pi', 'omp', 'hermes']) {
+    agent.options = { provider: engineProviderId(harness), model: 'fixture' };
+    sandbox = 'workspace-write';
+    assert.equal(engine.nativeConsoleSource(sessionId), null);
+    sandbox = 'danger-full-access';
+    assert.equal(engine.nativeConsoleSource(sessionId).fresh, true);
+  }
+});
+
+test('Copilot exposes fresh Standard and Plan consoles and resumes a matching ACP binding in Plan mode', async t => {
+  const sessionId = 'sess-1';
+  const session = fakeSession();
+  const messages = [];
+  session.deriveMessages = () => messages;
+  const provider = engineProviderId('github-copilot');
+  const agent = { session, options: { provider, model: 'gpt-5-mini' } };
+  const threadId = '0446e5ac-6d48-4935-892c-b2bc5a3a9d18';
+  let sandbox = 'workspace-write';
+  let profile = 'D:/fixtures/copilot';
+  const { engine, dir } = makeEngine({
+    session, installed: ['github-copilot'], environmentFor: () => ({ COPILOT_HOME: profile }),
+    services: { agents: { get: () => agent }, sandboxPolicy: { resolve: () => ({ mode: sandbox }) } },
+    drivers: { 'github-copilot'() {
+      return { state: { decoded: 1, sessionId: threadId }, stdout: () => '', cancel() {},
+        events: { next: async () => ({ done: true, value: { result: { ok: true } } }) } };
+    } },
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.match(engine.nativeConsoleState(sessionId).notice, /Standard/);
+  assert.equal(engine.nativeConsoleSource(sessionId).launch.fresh, true);
+  sandbox = 'danger-full-access';
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+  sandbox = 'read-only';
+  assert.match(engine.nativeConsoleState(sessionId).notice, /Plan/);
+  assert.equal(engine.nativeConsoleSource(sessionId).launch.fresh, true);
+  agent.options.reasoningEffort = 'high';
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+  delete agent.options.reasoningEffort;
+  messages.push(user('copilot-turn', 'Start this session'));
+  await collect(engine.stream({ ...agent.options, sessionId, messages }));
+  const source = engine.nativeConsoleSource(sessionId);
+  assert.equal(source.launch.threadId, threadId);
+  assert.equal(source.scope.cwd, session.header.cwd);
+  assert.equal(engine.nativeConsoleState(sessionId).fresh, false);
+  assert.equal(engine.nativeConsoleState(sessionId).notice, source.scope.notice);
+  sandbox = 'workspace-write';
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+  sandbox = 'read-only';
+  profile = 'D:/fixtures/other-copilot';
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+});
+
+test('native console uses the successful CLI turn binding, workspace and launch settings', async t => {
+  const sessionId = 'sess-1';
+  const session = fakeSession();
+  const selection = { provider: engineProviderId('claude'), model: 'sonnet', reasoningEffort: 'high' };
+  const agent = { session, options: selection };
+  let profile = '/isolated-claude';
+  let authorized = true;
+  const { engine, dir } = makeEngine({
+    session, sandbox: 'workspace-write', environmentFor: () => ({ CLAUDE_CONFIG_DIR: profile }),
+    services: { agents: { get: () => agent }, remoteAccess: { allows: () => authorized } },
+    drivers: { claude() {
+      return { state: { decoded: 1, sessionId: 'claude-thread-1' }, stdout: () => '', cancel() {},
+        events: { next: async () => ({ done: true, value: { result: { ok: true } } }) } };
+    } },
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+  await collect(engine.stream({ ...selection, sessionId, messages: [user('request-1', 'Start the session')] }));
+  const opened = engine.nativeConsoleSource(sessionId);
+  assert.equal(opened.harness, 'claude');
+  assert.equal(opened.scope.cwd, session.header.cwd);
+  assert.equal(opened.launch.threadId, 'claude-thread-1');
+  assert.equal(opened.launch.env.CLAUDE_CONFIG_DIR, profile);
+  assert.equal(opened.launch.sandbox, 'workspace-write');
+  assert.equal(opened.readGoal, undefined);
+  assert.deepEqual(engine.nativeConsoleState(sessionId), { available: true, active: false, harness: 'claude', fresh: false });
+  profile = '/other-claude';
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+  profile = '/isolated-claude';
+  assert.equal(engine.nativeConsoleSource(sessionId).scope.nativeKey, opened.scope.nativeKey);
+  session.header.cwd = 'D:/work/another-checkout';
+  assert.equal(engine.nativeConsoleSource(sessionId), null);
+  authorized = false;
+  assert.throws(() => engine.checkNativeConsoleAccess(sessionId), { code: 'AGENT_HUB_NOT_FOUND' });
+});
+
+test('Codex background jobs only use the requesting session’s current driver', async () => {
+  let authorized = true;
+  let finishTurn;
+  let driverEntered;
+  let completeList;
+  const entered = new Promise(resolve => { driverEntered = resolve; });
+  const sessionId = 'sess-1';
+  const { engine } = makeEngine({ services: {
+    remoteAccess: { allows: ({ id }) => id !== sessionId || authorized },
+  }, drivers: {
+    codex() {
+      driverEntered();
+      return {
+        state: { decoded: 1, sessionId: 'native' },
+        events: { next: () => new Promise(resolve => {
+          finishTurn = () => resolve({ done: true, value: { result: { ok: true } } });
+        }) },
+        stdout: () => '',
+        cancel() {},
+        backgroundJobs(jobId, isCurrent) {
+          return new Promise(resolve => {
+            completeList = () => resolve({ ok: isCurrent(), jobs: [{ id: jobId, title: 'verify', canStop: true }] });
+          });
+        },
+      };
+    },
+  } });
+  const idle = { ok: true, active: false, supported: true, jobs: [] };
+  assert.deepEqual(await engine.codexJobs(sessionId), idle);
+  assert.equal((await engine.codexJobs(sessionId, 'dead-job')).ok, false);
+
+  const turn = collect(engine.stream({
+    provider: engineProviderId('codex'), model: 'gpt', sessionId, messages: [user('jobs-prompt', 'go')],
+  }));
+  await entered;
+  assert.deepEqual(await engine.codexJobs('different-session'), idle);
+  const jobId = '0'.repeat(64);
+  const scopedList = engine.codexJobs(sessionId, jobId);
+  completeList();
+  assert.deepEqual(await scopedList, { ok: true, active: true, supported: true, jobs: [{ id: jobId, title: 'verify', canStop: true }] });
+
+  const revoked = engine.codexJobs(sessionId);
+  authorized = false;
+  completeList();
+  await assert.rejects(revoked, { code: 'AGENT_HUB_NOT_FOUND' });
+  authorized = true;
+
+  const stale = engine.codexJobs(sessionId);
+  finishTurn();
+  await turn;
+  completeList();
+  const answer = await stale;
+  assert.equal(answer.ok, false);
+  assert.equal(answer.active, false);
+  assert.deepEqual(answer.jobs, []);
 });
 
 test('Codex goal refresh reads and persists the saved thread without queuing another turn', async () => {
@@ -2607,6 +3166,25 @@ test('warm() lists the models of an installed harness that has none, then announ
   assert.equal(calls.length, 2, 'the catalog change is announced');
   assert.equal(engine.adapter.providerInfo('agent-hub:opencode').name, 'OpenCode');
   assert.deepEqual((await engine.adapter.listModels('agent-hub:opencode')).map((row) => row.id), ['default', 'found']);
+});
+
+test('warm() discovers explicitly configured CLI programs before programs found on PATH', async () => {
+  const probes = [];
+  const models = {
+    list: () => ({ agents: {} }),
+    async discoverAgent(harness) { probes.push(harness); },
+  };
+  const engine = createEngine({
+    store: { file: '', get: () => ({}) },
+    detector: fakeDetector(['claude', 'opencode', 'hermes']),
+    runner: fakeRunner(async () => []),
+    models,
+    harnesses: ['hermes'],
+    executableOverride: harness => harness === 'hermes' ? 'C:/tools/hermes.exe' : null,
+  });
+  await engine.warm();
+  assert.equal(probes[0], 'hermes');
+  assert.ok(probes.includes('claude') && probes.includes('opencode'));
 });
 
 test('A protocol driver adds its harness: a route, its own turns, the sandbox passed through', async () => {

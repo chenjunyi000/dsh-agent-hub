@@ -53,6 +53,108 @@ async function fixture(t, spawn, platform = 'windows') {
   return { parent, checkout, specs, ptys, boardTerminal };
 }
 
+test('native CLI terminals launch trusted argv and retain output after the PTY exits', async t => {
+  const { checkout, specs, ptys, boardTerminal } = await fixture(t);
+  const scope = { sessionId: 'chat', cwd: checkout, nativeKey: 'resume-selection', notice: 'Native permission notice' };
+  const size = { cols: 90, rows: 40 };
+  const launch = { argv: ['resolved-cli', 'resume', 'thread-id'], env: { CODEX_HOME: 'isolated', OPENAI_API_KEY: undefined } };
+  const { terminal, done } = await boardTerminal.startHarness(scope, size, () => scope, launch);
+  const { signal, ...spec } = specs[0];
+  assert.deepEqual(spec, { ...launch, cwd: await realpath(checkout), ...size, terminalType: 'xterm-256color', graceMs: 1500 });
+  assert.equal(terminal.kind, 'harness');
+  assert.equal(terminal.nativeKey, undefined);
+  assert.equal(terminal.notice, scope.notice);
+  assert.deepEqual(boardTerminal.list({ taskId: 'chat' }), []);
+  assert.throws(() => boardTerminal.read({ sessionId: 'different' }, terminal.id, 0), { code: 'AGENT_HUB_NOT_FOUND' });
+  await assert.rejects(boardTerminal.startHarness(scope, size, () => scope, launch), { code: 'AGENT_HUB_CONFLICT' });
+
+  await boardTerminal.input(scope, terminal.id, 'input\r');
+  await boardTerminal.resize(scope, terminal.id, { cols: 100, rows: 42 });
+  const { handle, completion, operations } = ptys[0];
+  const ended = once(handle.output, 'end');
+  handle.output.end('original CLI output');
+  await ended;
+  assert.equal(boardTerminal.read(scope, terminal.id, 0).terminal.status, 'running');
+  assert.deepEqual(operations, [['input', 'input\r'], ['resize', 100, 42]]);
+  completion.resolve({ exitCode: 0 });
+  await done;
+  assert.deepEqual(operations.at(-1), ['terminate']);
+  const output = boardTerminal.read(scope, terminal.id, 0);
+  assert.equal(output.output, 'original CLI output');
+  assert.equal(output.terminal.status, 'exited');
+  assert.equal(output.terminal.notice, scope.notice);
+  assert.equal(output.terminal.exitCode, 0);
+  assert.equal(signal.aborted, false);
+  assert.equal(await boardTerminal.close(scope, terminal.id), true);
+});
+
+test('a native CLI lease outlives transport failure and holds through confirmed termination', async t => {
+  const attempted = Promise.withResolvers();
+  const termination = Promise.withResolvers();
+  const observed = await fixture(t, ({ handle }) => {
+    const terminate = handle.terminate;
+    handle.terminate = async () => {
+      attempted.resolve();
+      await termination.promise;
+      await terminate();
+    };
+    return handle;
+  });
+  const { boardTerminal, checkout, ptys, specs } = observed;
+  const scope = { sessionId: 'chat', cwd: checkout, nativeKey: 'first-selection' };
+  let live = scope;
+  const { terminal, done } = await boardTerminal.startHarness(scope, { cols: 90, rows: 40 }, () => live,
+    { argv: ['resolved-cli'] });
+  let finished = false;
+  void done.then(() => { finished = true; });
+  ptys[0].completion.reject(new Error('PTY transport lost'));
+  await attempted.promise;
+  assert.equal(boardTerminal.read(scope, terminal.id, 0).terminal.status, 'failed');
+  live = { ...scope, nativeKey: 'second-selection' };
+  assert.throws(() => boardTerminal.read(scope, terminal.id, 0), { code: 'AGENT_HUB_CONFLICT' });
+  assert.equal(specs[0].signal.aborted, true);
+  assert.equal(finished, false);
+  termination.resolve();
+  await done;
+  await boardTerminal.close(scope, terminal.id);
+  assert.deepEqual(boardTerminal.list(scope), []);
+});
+
+test('a native CLI allocation failure leaves the session eligible for a new launch', async t => {
+  let fail = true;
+  const { checkout, boardTerminal } = await fixture(t, ({ handle }) => {
+    if (fail) throw new Error('PTY allocation failed');
+    return handle;
+  });
+  const scope = { sessionId: 'chat', cwd: checkout, nativeKey: 'resume-selection' };
+  const start = () => boardTerminal.startHarness(scope, { cols: 90, rows: 40 }, () => scope, { argv: ['resolved-cli'] });
+  await assert.rejects(start(), { code: 'AGENT_HUB_INVALID' });
+  assert.deepEqual(boardTerminal.list(scope), []);
+  fail = false;
+  const { terminal, done } = await start();
+  await boardTerminal.close(scope, terminal.id);
+  await done;
+});
+
+test('changing the native scope during allocation closes the unpublished terminal', async t => {
+  const entered = Promise.withResolvers();
+  const allocated = Promise.withResolvers();
+  const { checkout, boardTerminal, ptys } = await fixture(t, async ({ handle }) => {
+    entered.resolve();
+    await allocated.promise;
+    return handle;
+  });
+  const scope = { sessionId: 'chat', cwd: checkout, nativeKey: 'first-selection' };
+  let live = scope;
+  const start = boardTerminal.startHarness(scope, { cols: 90, rows: 40 }, () => live, { argv: ['resolved-cli'] });
+  await entered.promise;
+  live = { ...scope, nativeKey: 'second-selection' };
+  allocated.resolve();
+  await assert.rejects(start, { code: 'AGENT_HUB_CONFLICT' });
+  assert.deepEqual(ptys[0].operations, [['terminate']]);
+  assert.deepEqual(boardTerminal.list(scope), []);
+});
+
 test('terminal routes use the task worktree and serialize user input, resize and close', async t => {
   const { parent, checkout, specs, ptys, boardTerminal } = await fixture(t);
   const tasksById = new Map([

@@ -71,6 +71,11 @@ async function main(params, note) {
 
   const shell = document.getElementById('shell');
   shell.hidden = false;
+  if (scene === 'project-search') {
+    renderProjectSearch();
+    note('文件');
+    return;
+  }
 
   // ---- the host's session model directory (stand-in for ctx.modelDirectories) ----
   const directory = createSessionDirectory({ refuse: params.get('refuse') ?? '', slow: Number(params.get('slow') ?? 300) });
@@ -97,6 +102,27 @@ async function main(params, note) {
         <div class="msg msg-user"><div class="bubble">把登录页的表单校验补上测试</div></div>
         <div class="msg"><div class="msg-agent">${label}</div></div>
       </div>`;
+  }
+
+  function renderProjectSearch() {
+    document.querySelector('.composer-wrap').remove();
+    const host = document.getElementById('host-main');
+    host.replaceChildren(document.getElementById('project-search-scene').content.cloneNode(true));
+    const status = document.getElementById('project-search-open-file');
+    const corner = document.getElementById('host-header-corner');
+    const { flushSync } = load('react-dom');
+    const root = createRoot(corner);
+    flushSync(() => root.render(h(probe.ProjectContentSearchAction, {
+      sessionId: 'sess-preview-project-search',
+      openFile(sessionId, address, line) {
+        window.__log.push({ openFile: { sessionId, address, line } });
+        const prefix = `dsh-resource://file/session/${encodeURIComponent(sessionId)}/`;
+        const file = decodeURIComponent(address.slice(prefix.length));
+        status.textContent = line === null ? `已定位 ${file}` : `已定位 ${file} 第 ${line} 行`;
+        status.hidden = false;
+      },
+    })));
+    corner.querySelector('button').click();
   }
 
   function renderComposer() {

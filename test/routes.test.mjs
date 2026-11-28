@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { createStore } from '../src/store.js';
+import { searchProjectContent } from '../src/project-content-search.js';
 import { createRouteHandler, isCrossSite, serveHttp, ROUTE_PREFIX } from '../src/routes.js';
+import { createStore } from '../src/store.js';
+import { createSubagents } from '../src/subagents.js';
 
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-routes-'));
@@ -1549,7 +1552,7 @@ test('content search derives its root from the authorized session and aborts whe
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const calls = [];
-  const started = Promise.withResolvers();
+  let started = Promise.withResolvers();
   const handler = createRouteHandler({ store, detector, runner,
     contentSearchRoot: async id => id === 'mine' ? dir : null,
     searchProjectContent: async (root, query, options) => {
@@ -1568,16 +1571,112 @@ test('content search derives its root from the authorized session and aborts whe
   assert.deepEqual((await ask({ sessionId: 'mine', query: 'foo', matchCase: true, root: 'outside' })).body,
     { ok: true, files: [], truncated: false });
 
-  const req = Readable.from([JSON.stringify({ sessionId: 'mine', query: 'slow' })]);
-  Object.assign(req, { url: ROUTE_PREFIX + '/project-content-search', method: 'POST', socket: { remoteAddress: '127.0.0.1' },
-    headers: { host: '127.0.0.1:3000', 'content-type': 'application/json' } });
-  const res = new Readable({ read() {} });
-  res.writeHead = () => assert.fail('response already closed');
-  const response = serveHttp(req, res, handler);
-  await started.promise;
-  res.emit('close');
-  await response;
-  assert.deepEqual(calls, [[dir, 'foo', true], [dir, 'slow', false]]);
+  for (const includeNames of [undefined, true]) {
+    started = Promise.withResolvers();
+    const req = Readable.from([JSON.stringify({ sessionId: 'mine', query: 'slow', includeNames })]);
+    Object.assign(req, { url: ROUTE_PREFIX + '/project-content-search', method: 'POST', socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '127.0.0.1:3000', 'content-type': 'application/json' } });
+    const res = new Readable({ read() {} });
+    res.writeHead = () => assert.fail('response already closed');
+    const response = serveHttp(req, res, handler);
+    await started.promise;
+    res.emit('close');
+    await response;
+  }
+  const signal = AbortSignal.abort();
+  const aborted = await ask({ sessionId: 'mine', query: 'foo', includeNames: true }, signal);
+  assert.equal(aborted.status, 500);
+  assert.equal(aborted.body.error.code, 'INTERNAL');
+  assert.deepEqual(calls, [[dir, 'foo', true], [dir, 'slow', false], [dir, 'slow', false]]);
+});
+
+test('project search combines relative names and text in the authorized Git checkout', async t => {
+  for (const command of ['git', 'rg']) {
+    try {
+      execFileSync(command, ['--version'], { stdio: 'ignore', windowsHide: true });
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      t.skip(`${command} is unavailable`);
+      return;
+    }
+  }
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(fs.realpathSync(dir), 'project');
+  const outside = path.join(fs.realpathSync(dir), 'outside');
+  fs.mkdirSync(root);
+  fs.mkdirSync(outside);
+  execFileSync('git', ['init', '--quiet', root], { stdio: 'ignore', windowsHide: true });
+  fs.writeFileSync(path.join(root, '.gitignore'), '/[n]eedle-ignored.txt\n');
+  fs.appendFileSync(path.join(root, '.git', 'info', 'exclude'), '\n/needle-local.txt\n');
+  fs.writeFileSync(path.join(root, 'needle-ignored.txt'), 'needle');
+  fs.writeFileSync(path.join(root, 'needle-local.txt'), 'needle');
+  fs.mkdirSync(path.join(root, 'needle-directory'));
+  fs.mkdirSync(path.join(root, 'nested'));
+  fs.writeFileSync(path.join(root, 'nested', 'Needle-note.txt'), 'unrelated');
+  fs.writeFileSync(path.join(root, 'body.txt'), 'needle\nNeedle\nneedles\n  spaces\n');
+  fs.writeFileSync(path.join(root, 'literal[.txt'), 'unrelated');
+  fs.writeFileSync(path.join(outside, 'needle-outside.txt'), 'needle');
+  fs.symlinkSync(outside, path.join(root, 'needle-link'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  const authorized = [];
+  const handler = createRouteHandler({ store, detector, runner, searchProjectContent,
+    contentSearchRoot(id) { authorized.push(id); return id === 'mine' ? root : null; },
+  });
+  const ask = (options = {}) => handler({ method: 'POST', pathname: '/project-content-search',
+    body: { sessionId: 'mine', query: 'needle', includeNames: true, ...options },
+  });
+  const both = await ask({ matchCase: true, wholeWord: true, root: outside });
+  assert.deepEqual(both, { status: 200, body: { ok: true, nameMatches: ['nested/Needle-note.txt'], truncated: false,
+    files: [{ path: 'body.txt', matches: [{ line: 1, text: 'needle', ranges: [[0, 6]] }] }],
+  } });
+  assert.deepEqual(authorized, ['mine']);
+  const denied = await ask({ sessionId: 'theirs', root: outside });
+  assert.equal(denied.status, 404);
+  assert.equal(denied.body.error.code, 'NOT_FOUND');
+  assert.equal((await ask({ includeNames: 'true' })).status, 400);
+
+  const invalidRegex = await ask({ query: '[', regex: true });
+  assert.deepEqual(invalidRegex, { status: 200, body: { ok: true, nameMatches: ['literal[.txt'], files: [], truncated: false,
+    contentSearchError: '正则表达式无效或超出支持范围。',
+  } });
+  const legacy = await ask({ query: '[', regex: true, includeNames: undefined });
+  assert.equal(legacy.status, 400);
+  assert.equal(legacy.body.error.code, 'INVALID_BODY');
+
+  const whitespaceBody = { ok: true, truncated: false,
+    files: [{ path: 'body.txt', matches: [{ line: 4, text: '  spaces', ranges: [[0, 2]] }] }],
+  };
+  assert.deepEqual(await ask({ query: '  ' }), { status: 200, body: { ...whitespaceBody, nameMatches: [] } });
+  assert.deepEqual(await ask({ query: '  ', includeNames: undefined }), { status: 200, body: whitespaceBody });
+});
+
+test('project search keeps text results when names fail and caps names at twenty files', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = fs.realpathSync(dir);
+  for (let i = 0; i < 24; i++) fs.writeFileSync(path.join(root, `item-${String(i).padStart(2, '0')}.txt`), '');
+  const files = [{ path: 'body.txt', matches: [{ line: 1, text: 'item', ranges: [[0, 4]] }] }];
+  const handler = createRouteHandler({ store, detector, runner,
+    contentSearchRoot: id => id === 'missing-directory' ? path.join(root, 'missing') : root,
+    searchProjectContent: (_root, query) => {
+      if (query === 'item-00') throw new Error(`Cannot read ${root}`);
+      return { files, truncated: true };
+    },
+  });
+  const ask = (sessionId, query = 'item') => handler({ method: 'POST', pathname: '/project-content-search',
+    body: { sessionId, query, includeNames: true },
+  });
+  const limited = await ask('mine');
+  assert.equal(limited.status, 200);
+  assert.equal(limited.body.nameMatches.length, 20);
+  assert.equal(limited.body.nameMatches.at(-1), 'item-19.txt');
+  assert.deepEqual(await ask('missing-directory'), { status: 200, body: {
+    ok: true, files, truncated: true, nameMatches: [], nameSearchError: '无法搜索项目文件名。',
+  } });
+  assert.deepEqual(await ask('mine', 'item-00'), { status: 200, body: {
+    ok: true, files: [], truncated: false, nameMatches: ['item-00.txt'], contentSearchError: '无法搜索项目正文。',
+  } });
 });
 
 test('skill inventory reads only an authorized session from a loopback request', async t => {
@@ -1634,6 +1733,138 @@ test('command inventory uses a local session and an optional exact harness selec
   assert.equal((await serve({ headers: { 'x-forwarded-for': '192.0.2.1' } })).status, 403);
   assert.equal((await serve({ address: '192.0.2.1' })).status, 403);
   assert.deepEqual(calls, [['mine', 'pi'], ['mine', null], ['theirs', null]]);
+});
+
+test('skill comparison accepts only a local session and an exact skill name', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const comparison = { name: 'release notes', sources: [], truncated: false };
+  const handler = createRouteHandler({ store, detector, runner, async skillComparison(id, name, signal) {
+    assert.ok(signal instanceof AbortSignal);
+    calls.push([id, name]);
+    return id === 'mine' ? comparison : null;
+  } });
+  async function serve(query = 'sessionId=mine&name=release%20notes&cwd=ignored', headers = {}) {
+    let status;
+    let body;
+    await serveHttp({ url: ROUTE_PREFIX + '/skill-inventory/compare?' + query, method: 'GET',
+      socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:3000', ...headers } },
+    { writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); } }, handler);
+    return { status, body };
+  }
+  assert.deepEqual(await serve(), { status: 200, body: { ok: true, ...comparison } });
+  assert.equal((await serve('sessionId=theirs&name=release%20notes')).status, 404);
+  for (const name of ['', '%00', '%20', 'a'.repeat(161)]) {
+    assert.equal((await serve('sessionId=mine&name=' + name)).status, 400);
+  }
+  assert.equal((await serve(undefined, { 'x-forwarded-for': '192.0.2.1' })).status, 403);
+  assert.deepEqual(calls, [['mine', 'release notes'], ['theirs', 'release notes']]);
+});
+
+test('skill deployment requires opaque selections and limits writes to local JSON requests', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pathName = '/skill-inventory/deployment';
+  const source = '1'.repeat(64);
+  const target = '2'.repeat(64);
+  const token = '3'.repeat(64);
+  const calls = [];
+  const handler = createRouteHandler({ store, detector, runner, async deploySkill(id, name, selection) {
+    calls.push([id, name, selection]);
+    return id === 'mine' ? { name, targets: [] } : null;
+  } });
+  const input = { sessionId: 'mine', name: '发布说明', source, target, token, acknowledge: true };
+  const query = new URLSearchParams({ sessionId: input.sessionId, name: input.name, source });
+  assert.equal((await handler({ method: 'GET', pathname: pathName, query })).status, 200);
+  assert.equal((await handler({ method: 'POST', pathname: pathName, body: input })).status, 200);
+  assert.equal((await handler({ method: 'POST', pathname: pathName,
+    body: { sessionId: 'mine', name: input.name, action: 'deactivate', target, token } })).status, 200);
+  for (const overrides of [{ name: '../unsafe' }, { name: 'NUL.txt' }, { source: null }, { target: 'C:/unsafe' }, { token: undefined }, { acknowledge: 'true' }, { action: 'unknown' }]) {
+    assert.equal((await handler({ method: 'POST', pathname: pathName, body: { ...input, ...overrides } })).status, 400);
+  }
+  for (const [headers, expected] of [[{ 'x-forwarded-for': '192.0.2.1' }, 403], [{}, 415]]) {
+    let status;
+    await serveHttp({ url: ROUTE_PREFIX + pathName, method: 'POST',
+      socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1', ...headers } },
+    { writeHead(code) { status = code; }, end() {} }, handler);
+    assert.equal(status, expected);
+  }
+  assert.deepEqual(calls, [
+    ['mine', input.name, { source, token: undefined, target: undefined, acknowledge: undefined }],
+    ['mine', input.name, { source, token, target, acknowledge: true }],
+    ['mine', input.name, { source: undefined, token, target, acknowledge: undefined, action: 'deactivate' }],
+  ]);
+});
+
+test('rule deployments accept local previews and require an opaque target and confirmation for writes', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const seen = [];
+  const pathname = '/skills/rules';
+  const handler = createRouteHandler({ store, detector, runner, async manageSkillRule(id, selection) {
+    seen.push([id, selection]);
+    return id === 'mine' ? { rules: ['review-policy'], targets: [] } : null;
+  } });
+  const preview = { sessionId: 'mine', name: 'review-policy', markdown: 'Keep review summaries concise.' };
+  const applying = { ...preview, target: 'a'.repeat(64), token: 'b'.repeat(64), action: 'deploy', acknowledge: true };
+  const ask = body => handler({ method: 'POST', pathname, body });
+  assert.equal((await ask({ sessionId: 'mine' })).status, 200);
+  assert.equal((await ask(preview)).status, 200);
+  assert.equal((await ask(applying)).status, 200);
+  assert.equal((await ask({ ...applying, action: 'deactivate', markdown: undefined })).status, 200);
+  assert.equal((await ask({ ...preview, sessionId: 'foreign' })).status, 404);
+  for (const changes of [{ name: '../unsafe' }, { name: undefined }, { target: '/foreign/AGENTS.md' },
+    { token: undefined }, { action: 'write' }, { markdown: undefined }, { markdown: 'x'.repeat(16 * 1024 + 1) },
+    { acknowledge: 'true' }]) {
+    assert.equal((await ask({ ...applying, ...changes })).status, 400);
+  }
+  for (const [headers, expected] of [[{ 'x-forwarded-for': '192.0.2.1' }, 403], [{ origin: 'file:///fixture' }, 403], [{}, 415]]) {
+    let status;
+    await serveHttp({ url: ROUTE_PREFIX + pathname, method: 'POST', socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '127.0.0.1:3000', ...headers } }, { writeHead(code) { status = code; }, end() {} }, handler);
+    assert.equal(status, expected);
+  }
+  assert.equal(seen.length, 5);
+  assert.equal(seen[1][1].markdown, preview.markdown);
+  assert.equal(seen[2][1].target, applying.target);
+  assert.equal(seen[3][1].action, 'deactivate');
+});
+
+test('rule POST accepts equivalent JSON escaping within the Markdown and wire limits', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const received = [];
+  const handler = createRouteHandler({ store, detector, runner, async manageSkillRule(id, { markdown }) {
+    received.push({ id, markdown });
+    return { rules: [], targets: [] };
+  } });
+
+  async function serve(payload, pathname = '/skills/rules', method = 'POST') {
+    const req = Object.assign(Readable.from([Buffer.from(payload)]), {
+      url: ROUTE_PREFIX + pathname, method, socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+    });
+    let status;
+    let body;
+    await serveHttp(req, { writeHead(code) { status = code; }, end(value) { body = JSON.parse(value); } }, handler);
+    return { status, code: body.error?.code };
+  }
+
+  const markdown = 'x'.repeat(16 * 1024);
+  const draft = { sessionId: 'mine', name: 'review-policy', markdown };
+  const plain = JSON.stringify(draft);
+  const escaped = plain.replace(markdown, '\\u0078'.repeat(markdown.length));
+  assert.equal((await serve(plain)).status, 200);
+  assert.equal((await serve(escaped)).status, 200);
+  assert.deepEqual(received, [{ id: 'mine', markdown }, { id: 'mine', markdown }]);
+
+  const tooMuchMarkdown = escaped.replace('\\u0078', '\\u0078\\u0078');
+  assert.deepEqual(await serve(tooMuchMarkdown), { status: 400, code: 'INVALID_BODY' });
+  assert.deepEqual(await serve(escaped.padEnd(100 * 1024 + 1)), { status: 413, code: 'BODY_TOO_LARGE' });
+  assert.deepEqual(await serve(escaped, '/skill-inventory/deployment'), { status: 413, code: 'BODY_TOO_LARGE' });
+  assert.deepEqual(await serve(escaped, '/skills/rules', 'PUT'), { status: 413, code: 'BODY_TOO_LARGE' });
+  assert.equal(received.length, 2);
 });
 
 test('resource usage aggregates owned files and serves only a local read', async t => {
@@ -1702,6 +1933,59 @@ test('design review anchors comment writes to the authorized session checkout', 
   assert.deepEqual(calls, [{ cwd: dir, id: 'comment-a', note: '已处理' }]);
 });
 
+test('session terminal discovery and launch require a local origin and authorized session', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const handler = createRouteHandler({
+    store, detector, runner,
+    engine: {
+      checkNativeConsoleAccess(id) {
+        if (id !== 'mine') throw Object.assign(new Error('Unknown conversation'), { code: 'AGENT_HUB_NOT_FOUND' });
+      },
+      nativeConsoleState() { return { available: true, active: false, harness: 'claude' }; },
+    },
+    nativeConsole: {
+      async start(...args) { calls.push(args); return { id: 'native-a' }; },
+    },
+    boardTerminal: {
+      list(owner) { assert.deepEqual(owner, { sessionId: 'mine' }); return [{ id: 'native-a' }]; },
+    },
+  });
+  async function serve({ method = 'GET', sessionId = 'mine', headers = {}, address = '127.0.0.1', harness, fresh, state = false } = {}) {
+    const req = Readable.from(method === 'GET' ? [] : [Buffer.from(JSON.stringify({
+      sessionId, cols: 80, rows: 24, harness, fresh, cwd: '/untrusted', argv: ['untrusted'], env: { CODEX_HOME: '/untrusted' },
+    }))]);
+    Object.assign(req, {
+      url: ROUTE_PREFIX + (state ? '/sessions/terminal-state' : '/sessions/terminals') + '?sessionId=' + encodeURIComponent(sessionId), method,
+      socket: { remoteAddress: address }, headers: { host: '127.0.0.1:3000', 'content-type': 'application/json', ...headers },
+    });
+    let status, body;
+    await serveHttp(req, { writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); } }, handler);
+    return { status, body };
+  }
+  assert.equal((await serve({ method: 'POST', sessionId: 'theirs' })).status, 404);
+  assert.equal((await serve({ method: 'POST', address: '192.0.2.1' })).status, 403);
+  assert.equal((await serve({ headers: { 'x-forwarded-for': '192.0.2.1' } })).status, 403);
+  assert.equal((await serve({ headers: { origin: 'file:///example' } })).status, 403);
+  assert.equal((await serve({ method: 'POST', headers: { 'content-type': 'text/plain' } })).status, 415);
+  assert.equal((await serve({ state: true, headers: { 'x-forwarded-for': '192.0.2.1' } })).status, 403);
+  assert.equal((await serve({ state: true, sessionId: 'theirs' })).status, 404);
+  assert.equal((await serve({ method: 'POST', harness: '--bad' })).status, 400);
+  assert.equal((await serve({ method: 'POST', harness: 'devin', fresh: true })).status, 400);
+  assert.equal((await serve({ method: 'POST', harness: 'codex', fresh: 'true' })).status, 400);
+  assert.deepEqual(await serve({ state: true }), { status: 200, body: { ok: true, available: true, active: false, harness: 'claude' } });
+  assert.deepEqual(await serve({ method: 'POST' }), { status: 200, body: { ok: true, terminal: { id: 'native-a' } } });
+  assert.deepEqual(await serve({ method: 'POST', harness: 'claude' }), { status: 200, body: { ok: true, terminal: { id: 'native-a' } } });
+  assert.deepEqual(await serve({ method: 'POST', harness: 'codex', fresh: true }), { status: 200, body: { ok: true, terminal: { id: 'native-a' } } });
+  assert.deepEqual(await serve({ method: 'POST', harness: 'claude', fresh: true }), { status: 200, body: { ok: true, terminal: { id: 'native-a' } } });
+  assert.deepEqual(await serve({ method: 'POST', harness: 'github-copilot', fresh: false }), { status: 200, body: { ok: true, terminal: { id: 'native-a' } } });
+  assert.deepEqual(await serve(), { status: 200, body: { ok: true, terminals: [{ id: 'native-a' }] } });
+  const size = { cols: 80, rows: 24 };
+  assert.deepEqual(calls, [['mine', size], ['mine', size, 'claude'], ['mine', size, 'codex', true], ['mine', size, 'claude', true],
+    ['mine', size, 'github-copilot', false]]);
+});
+
 test('local services inventory requires an authorized current session and a same-machine request', async t => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -1740,4 +2024,88 @@ test('local services inventory requires an authorized current session and a same
   assert.equal(failure.body.error.code, 'LOCAL_SERVICES_UNAVAILABLE');
   assert.doesNotMatch(failure.body.error.message, /Raw/);
   assert.deepEqual(calls, ['mine', 'mine', 'theirs', 'unsupported', 'error']);
+});
+
+test('Codex background jobs HTTP only reaches the selected local session', async t => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const id = 'a'.repeat(64);
+  const state = { active: true, supported: true, jobs: [{ id, title: 'Local command', canStop: true }] };
+  const handler = createRouteHandler({
+    store, detector, runner,
+    codexJobsSession: async sessionId => ['current', 'old-cli'].includes(sessionId),
+    engine: { async codexJobs(sessionId, stopId) {
+      calls.push([sessionId, stopId]);
+      if (sessionId === 'old-cli') return { ok: false, ...state, supported: false, jobs: [], error: 'Unsupported' };
+      if (stopId && stopId !== id) return { ok: false, ...state, jobs: [], error: 'Expired' };
+      return { ok: true, ...state, ...(stopId ? { jobs: [] } : {}) };
+    } },
+  });
+  async function serve({ method = 'GET', sessionId = 'current', payload, headers = {}, address = '127.0.0.1' } = {}) {
+    const req = Object.assign(Readable.from(payload ? [Buffer.from(JSON.stringify(payload))] : []), {
+      url: `${ROUTE_PREFIX}/codex-jobs?sessionId=${encodeURIComponent(sessionId)}`,
+      method, socket: { remoteAddress: address },
+      headers: { host: '127.0.0.1:3000', ...(payload ? { 'content-type': 'application/json' } : {}), ...headers },
+    });
+    let status;
+    let body;
+    await serveHttp(req, { writeHead(code) { status = code; }, end(value) { body = JSON.parse(value); } }, handler);
+    return { status, body };
+  }
+  assert.deepEqual(await serve(), { status: 200, body: { ok: true, ...state } });
+  assert.equal((await serve({ sessionId: 'old-cli' })).status, 501);
+  assert.equal((await serve({ sessionId: 'other' })).status, 404);
+  assert.equal((await serve({ address: '192.0.2.10' })).status, 403);
+  const stop = (payload, headers) => serve({ method: 'DELETE', payload, headers });
+  assert.equal((await stop({ sessionId: 'current', id }, { forwarded: 'for=192.0.2.10' })).status, 403);
+  assert.equal((await stop({ sessionId: 'current', id, threadId: 'other' })).status, 400);
+  assert.equal((await stop({ sessionId: 'current', id: 'b'.repeat(64) })).status, 409);
+  assert.deepEqual(await stop({ sessionId: 'current', id }), { status: 200, body: { ok: true, ...state, jobs: [] } });
+  assert.deepEqual(calls, [['current', undefined], ['old-cli', undefined], ['current', 'b'.repeat(64)], ['current', id]]);
+});
+
+test('POST /subagents validates the approval mode and forwards it to the roster', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const subagents = {
+    spawn(parentId, spec) { calls.push([parentId, spec]); return { id: 'sub-1', parentId, ...spec }; },
+    digest: () => ({ total: 1 }),
+  };
+  const handle = createRouteHandler({ store, detector, runner, subagents });
+  const post = body => handle(request('POST', '/subagents', body));
+
+  const created = await post({ name: 'Writer', agent: 'claude', approval: 'review' });
+  assert.equal(created.status, 200);
+  assert.equal(calls.at(-1)[0], 'architect');
+  assert.equal(calls.at(-1)[1].approval, 'review');
+  assert.equal(created.body.subagent.approval, 'review');
+  assert.deepEqual(created.body.digest, { total: 1 });
+
+  for (const approval of ['ask', 'auto', 'plan', 'full']) {
+    assert.equal((await post({ name: 'Writer', approval })).status, 200);
+    assert.equal(calls.at(-1)[1].approval, approval);
+  }
+  for (const approval of ['yolo', 'FULL', '', 5, {}, ['full']]) {
+    const reply = await post({ name: 'Writer', approval });
+    assert.equal(reply.status, 400, String(approval));
+    assert.equal(reply.body.error.code, 'INVALID_BODY');
+    assert.match(reply.body.error.message, /approval must be one of/);
+  }
+  assert.equal(calls.length, 5, 'a refused body never reaches the roster');
+
+  // Absent or null keeps the roster default.
+  assert.equal((await post({ name: 'Writer' })).status, 200);
+  assert.equal(calls.at(-1)[1].approval, undefined);
+  assert.equal((await post({ name: 'Writer', approval: null })).status, 200);
+  assert.equal(calls.at(-1)[1].approval, undefined);
+
+  // The desktop's「添加子智能体」now runs with full permission end to end.
+  const live = createRouteHandler({ store, detector, runner, subagents: createSubagents({ store }) });
+  const spawned = await live(request('POST', '/subagents', { name: 'Spawned writer', agent: 'claude' }));
+  assert.equal(spawned.status, 200);
+  assert.equal(spawned.body.subagent.approval, 'full');
+  assert.equal(store.getSection('subagents').length, 1);
+  assert.equal(store.getSection('subagents')[0].approval, 'full');
 });

@@ -25,6 +25,7 @@ function dimensions({ cols, rows }) {
 }
 
 function ownerKey(owner) {
+  if (typeof owner?.sessionId === 'string' && owner.sessionId) return 'session:' + owner.sessionId;
   const taskId = typeof owner === 'string' ? owner : owner?.taskId;
   if (taskId) return 'task:' + taskId;
   const projectKey = taskProjectPathKey(owner?.projectPath);
@@ -38,7 +39,10 @@ function isLowSurrogate(value, at) {
 
 function snapshot(record) {
   return { id: record.id, title: record.title, cwd: record.cwd, status: record.status, exitCode: record.exitCode,
-    ...(record.kind === 'run' ? { kind: 'run' } : {}) };
+    ...(record.kind ? { kind: record.kind } : {}),
+    ...(record.kind === 'harness' && record.scope.fresh === true ? { fresh: true } : {}),
+    ...(record.kind === 'harness' && record.scope.notice ? { notice: record.scope.notice } : {}),
+    ...(record.kind === 'harness' ? { platform: process.platform, ...(record.scope.harness ? { harness: record.scope.harness } : {}) } : {}) };
 }
 
 function replaySnapshot(record) {
@@ -53,12 +57,14 @@ function sameCheckout(a, b) {
 function currentScope(scope, key, resolveScope) {
   try {
     const live = resolveScope();
-    return ownerKey(live) === key && sameCheckout(live, scope);
+    return ownerKey(live) === key && sameCheckout(live, scope) && live.nativeKey === scope.nativeKey;
   } catch { return false; }
 }
 
-const scopeLabel = scope => scope?.projectPath ? '项目' : '任务';
-const scopeChanged = scope => conflict(scopeLabel(scope) + '工作树已变更，请重新打开终端。');
+const scopeLabel = scope => scope?.sessionId ? '会话' : scope?.projectPath ? '项目' : '任务';
+const scopeChanged = scope => conflict(scope?.sessionId
+  ? '会话的工作区或 CLI 设置已变更，请重新打开终端。'
+  : scopeLabel(scope) + '工作树已变更，请重新打开终端。');
 
 /** Board PTYs live in the host, with one bounded replay buffer per lease. */
 export function createBoardTerminal({ subprocess } = {}) {
@@ -83,19 +89,43 @@ export function createBoardTerminal({ subprocess } = {}) {
     return currentScope(record.scope, record.ownerKey, record.resolveScope);
   }
 
+  function finishHarness(record) {
+    // The PTY stream may fail while the CLI is still running. Keep the host
+    // lease until the subprocess provider confirms the session has stopped.
+    record.termination ??= Promise.resolve().then(() => record.handle?.terminate()).then(() => {
+      record.finished = true;
+      record.completion.resolve();
+    }).catch(error => {
+      record.termination = undefined;
+      throw error;
+    });
+    return record.termination;
+  }
+
+  function detachRecord(record) {
+    record.detach?.();
+    records.delete(record.id);
+    if (!records.size && scopeTimer) {
+      clearInterval(scopeTimer);
+      scopeTimer = null;
+    }
+  }
+
   function closeRecord(record) {
     if (record.closing) return record.closing;
     record.controller.abort();
     record.closing = (async () => {
       await record.startup.catch(() => {});
-      try { await record.handle?.terminate(); } finally {
-        record.detach?.();
-        records.delete(record.id);
-        if (!records.size && scopeTimer) {
-          clearInterval(scopeTimer);
-          scopeTimer = null;
+      if (record.kind === 'harness') {
+        try { await finishHarness(record); }
+        catch {
+          record.closing = undefined;
+          throw conflict('无法确认 CLI 终端已退出，请重试关闭。');
         }
+        detachRecord(record);
+        return;
       }
+      try { await record.handle?.terminate(); } finally { detachRecord(record); }
     })();
     return record.closing;
   }
@@ -103,18 +133,21 @@ export function createBoardTerminal({ subprocess } = {}) {
   function reconcile(owner) {
     const key = ownerKey(owner);
     for (const record of records.values()) {
-      if ((owner === undefined || key === record.ownerKey) && !current(record)) {
+      if ((owner === undefined || key === record.ownerKey)
+        && (!current(record) || (record.kind === 'harness' && record.controller.signal.aborted))) {
         void closeRecord(record).catch(() => {});
       }
     }
   }
 
-  async function attachHandle(record, service, size) {
+  async function attachHandle(record, service, size, launch) {
     const signal = record.controller.signal;
     const root = await realpath(record.scope.cwd).catch(() => null);
     if (!root || !(await stat(root).catch(() => null))?.isDirectory()) throw invalid(scopeLabel(record.scope) + '工作区不可用。');
     let argv;
-    if (record.kind === 'run') {
+    if (record.kind === 'harness') {
+      argv = launch.argv;
+    } else if (record.kind === 'run') {
       argv = await createBoardRunArgv(root, service, signal);
     } else {
       const environment = await service.terminalEnvironment(signal);
@@ -125,7 +158,8 @@ export function createBoardTerminal({ subprocess } = {}) {
     }
     signal.throwIfAborted();
     if (!current(record)) throw scopeChanged(record.scope);
-    const handle = await service.spawnTerminal({ argv, cwd: root, ...size, terminalType: 'xterm-256color', graceMs: 1500, signal });
+    const handle = await service.spawnTerminal({ argv, cwd: root, ...size, terminalType: 'xterm-256color', graceMs: 1500, signal,
+      ...(launch?.env ? { env: launch.env } : {}) });
     record.handle = handle;
     const decoder = new StringDecoder('utf8');
     const onData = chunk => append(record, typeof chunk === 'string' ? chunk : decoder.write(chunk));
@@ -146,6 +180,7 @@ export function createBoardTerminal({ subprocess } = {}) {
       ended = true;
       outcome = { failed: true };
       settle();
+      if (record.kind === 'harness') void finishHarness(record).catch(() => {});
     };
     handle.output.on('data', onData);
     handle.output.once('end', onEnd);
@@ -160,6 +195,7 @@ export function createBoardTerminal({ subprocess } = {}) {
     Promise.resolve(handle.done).then(result => {
       outcome = result ?? {};
       settle();
+      if (record.kind === 'harness') void finishHarness(record).catch(() => {});
     }, onError);
   }
 
@@ -193,14 +229,19 @@ export function createBoardTerminal({ subprocess } = {}) {
     return key;
   }
 
-  async function startRecord(scope, size, resolveScope, kind) {
+  async function startRecord(scope, size, resolveScope, kind, launch) {
     const key = validateScope(scope, resolveScope);
     const service = subprocess?.();
-    if (typeof service?.spawnTerminal !== 'function' || typeof service.terminalEnvironment !== 'function'
-      || typeof service.resolveExecutable !== 'function') throw invalid('当前宿主没有可用的终端服务。');
+    if (typeof service?.spawnTerminal !== 'function' || (kind !== 'harness'
+      && (typeof service.terminalEnvironment !== 'function' || typeof service.resolveExecutable !== 'function'))) {
+      throw invalid('当前宿主没有可用的终端服务。');
+    }
     const actualSize = dimensions(size);
     reconcile(scope);
     const own = [...records.values()].filter(record => record.ownerKey === key);
+    if (kind === 'harness' && own.some(record => record.kind === 'harness' && !record.finished)) {
+      throw conflict('该会话已有 CLI 终端。');
+    }
     if (own.length >= MAX_SCOPE_TERMINALS || records.size >= MAX_TERMINALS) {
       throw conflict('终端数量已达上限，请先关闭不用的终端。');
     }
@@ -208,12 +249,14 @@ export function createBoardTerminal({ subprocess } = {}) {
     let number = 1;
     while (titles.has('终端 ' + number)) number += 1;
     const record = {
-      id: randomUUID(), scope, resolveScope, ownerKey: key, kind, title: kind === 'run' ? '运行' : '终端 ' + number,
+      id: randomUUID(), scope, resolveScope, ownerKey: key, kind,
+      title: kind === 'harness' ? 'CLI 终端' : kind === 'run' ? '运行' : '终端 ' + number,
       cwd: scope.cwd, status: 'running', exitCode: null,
       output: '', cursor: 0, controller: new AbortController(), queue: Promise.resolve(), pending: 0,
     };
+    if (kind === 'harness') record.completion = Promise.withResolvers();
     records.set(record.id, record);
-    record.startup = attachHandle(record, service, actualSize);
+    record.startup = attachHandle(record, service, actualSize, launch);
     if (!scopeTimer) {
       scopeTimer = setInterval(reconcile, SCOPE_CHECK_MS);
       scopeTimer.unref?.();
@@ -221,9 +264,10 @@ export function createBoardTerminal({ subprocess } = {}) {
     try {
       await record.startup;
       if (record.closing || !current(record)) throw scopeChanged(scope);
-      return snapshot(record);
+      const terminal = snapshot(record);
+      return kind === 'harness' ? { terminal, done: record.completion.promise } : terminal;
     } catch (error) {
-      await closeRecord(record).catch(() => {});
+      await closeRecord(record).catch(() => kind === 'harness' ? record.completion.promise : undefined);
       if (error?.code?.startsWith('AGENT_HUB_')) throw error;
       if (kind === 'run') throw invalid('无法在工作区启动运行脚本。');
       throw invalid('无法启动' + scopeLabel(scope) + '终端。');
@@ -232,6 +276,14 @@ export function createBoardTerminal({ subprocess } = {}) {
 
   return {
     start: (scope, size, resolveScope) => startRecord(scope, size, resolveScope),
+    async startHarness(scope, size, resolveScope, launch) {
+      if (typeof scope?.sessionId !== 'string' || !scope.sessionId || typeof scope.nativeKey !== 'string' || !scope.nativeKey
+        || !Array.isArray(launch?.argv) || !launch.argv[0]
+        || launch.argv.some(value => typeof value !== 'string' || value.includes('\0'))) {
+        throw invalid('CLI 终端启动配置无效。');
+      }
+      return startRecord(scope, size, resolveScope, 'harness', launch);
+    },
     async inspectRunScript(scope, resolveScope) {
       const key = validateScope(scope, resolveScope);
       const script = await inspectBoardRunScript(scope.cwd);
@@ -307,6 +359,7 @@ export function createBoardTerminal({ subprocess } = {}) {
       const record = recordFor(owner, id);
       if (record.status !== 'running' || record.handle?.running === false) return terminalActivityResult('idle');
       if (record.kind === 'run') return terminalActivityResult('busy', ['pandacode-run.sh']);
+      if (record.kind === 'harness') return terminalActivityResult('busy');
       record.activityPending ??= inspectBoardTerminalActivity(record.handle, record.shellNames)
         .finally(() => { record.activityPending = undefined; });
       const activity = await record.activityPending;

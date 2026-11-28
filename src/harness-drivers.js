@@ -72,15 +72,19 @@ function rowEndpoint(store, id) {
  * A GLM or MiMo turn: Claude Code's stdout driver with the family's endpoint,
  * key and settings isolation in front of the Claude argv.
  */
-function claudeFamilyDriver(family, { store, secrets }) {
+export function configuredClaudeFamily(family, { store, secrets }) {
   const keyEnv = family === 'glm' ? GLM_KEY_ENV : MIMO_KEY_ENV;
+  const sources = keySources(secrets, keyEnv);
+  return claudeFamilyFor(family, {
+    saved: sources.saved,
+    environment: sources.environment,
+    endpoint: family === 'mimo' ? rowEndpoint(store, 'mimo') : null,
+  });
+}
+
+function claudeFamilyDriver(family, configuration) {
   return (options) => {
-    const sources = keySources(secrets, keyEnv);
-    const launch = claudeFamilyFor(family, {
-      saved: sources.saved,
-      environment: sources.environment,
-      endpoint: family === 'mimo' ? rowEndpoint(store, 'mimo') : null,
-    });
+    const launch = configuredClaudeFamily(family, configuration);
     // The family's arguments lead, as in the reference; what the caller adds follows.
     const extraArgs = [...launch.args, ...(options.extraArgs ?? [])];
     // Token-level text, as for Claude Code itself, unless the caller set it.

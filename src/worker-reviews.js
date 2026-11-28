@@ -11,7 +11,7 @@ const assignmentOf = (worker) => worker.transcript?.findLast(({ role, internal }
 
 export function workerDispatchOf(worker) {
   return {
-    id: worker.id, turn: dispatchedTurns(worker) + Number(worker.status === 'running' && !worker.childReviewPending?.length),
+    id: worker.id, turn: dispatchedTurns(worker) + Number(['queued', 'running'].includes(worker.status) && !worker.childReviewPending?.length),
     name: worker.name, assignment: preview(assignmentOf(worker), 600),
   };
 }
@@ -19,7 +19,7 @@ export function workerDispatchOf(worker) {
 export async function recoverWorkerDispatch(store, workers, { id, turn, name, assignment }) {
   let worker;
   try { worker = await (workers?.whenSettled?.(id) ?? store.getWorker?.(id)); } catch { /* report the unavailable result */ }
-  if (worker && dispatchedTurns(worker) === turn && !['running', 'parked', 'interrupted'].includes(worker.status)) return worker;
+  if (worker && dispatchedTurns(worker) === turn && !['queued', 'running', 'parked', 'interrupted'].includes(worker.status)) return worker;
   if (worker?.status === 'failed' && dispatchedTurns(worker) + 1 === turn) return { ...worker, lastOutput: '' };
   return {
     id, name, status: 'cancelled', transcript: [{ role: 'user', text: assignment }],

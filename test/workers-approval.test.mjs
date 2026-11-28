@@ -9,6 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createWorkers } from '../src/workers.js';
+import { withDrivers } from '../src/runner-drivers.js';
 
 function memoryStore() {
   const state = {
@@ -71,7 +72,7 @@ function failedResult(id) {
   };
 }
 
-function fixture({ fail = false } = {}) {
+function fixture({ fail = false, driverOptions = null } = {}) {
   const store = memoryStore();
   const calls = [];
   const cancelled = [];
@@ -86,7 +87,9 @@ function fixture({ fail = false } = {}) {
     get(id) { return { installed: true, path: `C:\\bin\\${id}.cmd` }; },
   };
   const secrets = { source() { return 'none'; }, get() { return ''; } };
-  const workers = createWorkers({ store, detector, runner, secrets, now: () => 2000 });
+  const workers = createWorkers({
+    store, detector, runner: driverOptions ? withDrivers(runner, driverOptions) : runner, secrets, now: () => 2000,
+  });
   return { store, workers, calls, cancelled };
 }
 
@@ -244,4 +247,53 @@ test('start refuses a non-ask mode for a harness with no permission mapping', as
     /does not support approval mode "plan"/,
   );
   assert.equal(calls.length, 0, 'no worker turn may start under a mode we cannot enforce');
+});
+
+test('only roster starts can use a trusted Pi or OMP driver for plan or full', async () => {
+  const started = [];
+  const start = (options) => {
+    started.push(options);
+    return {
+      events: (async function* () {
+        yield { type: 'text', text: 'Done' };
+        return { result: { ok: true, sessionId: 'rpc-session' } };
+      })(),
+    };
+  };
+  const drivers = { pi: start, omp: start };
+  const { workers, calls, store } = fixture({ driverOptions: { drivers, trustedPiRpc: ['pi', 'omp'] } });
+  const cwd = process.cwd();
+  const taskId = 'roster-task';
+  store.getSection = (name) => name === 'subagents' ? [{ id: taskId }] : null;
+  assert.equal(workers.supportsSubagentApproval('opencode', 'ask'), true);
+  assert.equal(workers.supportsSubagentApproval('opencode', 'plan'), false);
+  assert.equal(workers.supportsSubagentApproval('claude', 'plan'), true);
+  for (const [agent, approval, sandbox] of [['pi', 'plan', 'read-only'], ['oh-my-pi', 'full', 'danger-full-access']]) {
+    assert.equal(workers.supportsSubagentApproval(agent, approval), true);
+    assert.equal(workers.supportsSubagentApproval(agent, 'auto'), false);
+    await assert.rejects(workers.start({ agent, prompt: 'direct', cwd, approval, taskId }), /does not support approval mode/);
+    const worker = await workers.start({ agent, prompt: 'roster', cwd, approval, taskId, requireSubagentApproval: true });
+    assert.equal(worker.status, 'idle');
+    assert.equal(started.at(-1).sandbox, sandbox);
+    assert.equal((await workers.followup({ id: worker.id, prompt: 'continue', requireSubagentApproval: true })).status, 'idle');
+    assert.equal(started.at(-1).sandbox, sandbox);
+    assert.equal(started.at(-1).resumeSessionId, 'rpc-session');
+    delete drivers[worker.agent];
+    await assert.rejects(workers.followup({ id: worker.id, prompt: 'continue' }), /subagent runner/);
+  }
+  assert.equal(started.length, 4);
+  assert.equal(calls.length, 0);
+});
+
+test('a raw runner still accepts Pi ask and refuses guarded plan or full before creating a worker', async () => {
+  const { workers, calls, store } = fixture();
+  const input = { agent: 'pi', prompt: 'roster', cwd: process.cwd(), requireSubagentApproval: true };
+  for (const approval of ['plan', 'full']) {
+    assert.equal(workers.supportsSubagentApproval('pi', approval), false);
+    await assert.rejects(workers.start({ ...input, approval }), /subagent runner/);
+  }
+  assert.equal(store.records.size, 0);
+  assert.equal(calls.length, 0);
+  assert.equal((await workers.start({ ...input, approval: 'ask' })).status, 'idle');
+  assert.equal(calls.length, 1);
 });

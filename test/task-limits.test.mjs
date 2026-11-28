@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
+import { createConnectionPool } from '../src/connection-pool.js';
 import { createTaskLimits } from '../src/task-limits.js';
 
-function fixture(t, { isSelectingModel } = {}) {
+function fixture(t, { isSelectingModel, connectionPool, onError } = {}) {
   const id = 'conversation';
   const workspace = { archivedSessionIds: [] };
   let rows = [];
@@ -12,17 +17,68 @@ function fixture(t, { isSelectingModel } = {}) {
     session: { id, header: {}, snapshotEvents: (seq) => log.filter((entry) => entry.seq >= seq) },
   };
   const connections = { list: () => ({ connections: [] }), find: () => null, contextEpoch: () => null };
-  const manager = createTaskLimits({
-    ctx: { get: (name) => ({ agents: { get: () => agent }, workspaceRegistry: workspace })[name] },
-    store: { getSection: () => structuredClone(rows), setSection: (_section, value) => { rows = structuredClone(value); } },
-    connections, isSelectingModel,
-  });
-  t.after(() => manager.dispose());
-  const record = (until) => {
-    manager.record(id, 'codex', 'test-model', null, null, until, 10);
+  function start() {
+    const manager = createTaskLimits({
+      ctx: { get: (name) => ({ agents: { get: () => agent }, workspaceRegistry: workspace })[name] },
+      store: { getSection: () => structuredClone(rows), setSection: (_section, value) => { rows = structuredClone(value); } },
+      connections, connectionPool, isSelectingModel, onError,
+    });
+    t.after(() => manager.dispose());
+    return manager;
+  }
+  const manager = start();
+  const record = (until, limitKind) => {
+    const current = connections.find();
+    manager.record(id, 'codex', 'test-model', current?.id ?? null, connections.contextEpoch(), until, 10,
+      current?.revision ?? null, limitKind);
     return manager.get(id);
   };
-  return { id, agent, log, manager, record, workspace, connections, stored: () => structuredClone(rows) };
+  return { id, agent, log, manager, record, workspace, connections, start, stored: () => structuredClone(rows),
+    restore: (value) => { rows = structuredClone(value); } };
+}
+
+function workspaceFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-task-limits-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const errors = [];
+  const harness = fixture(t, {
+    connectionPool: { workspaceCreditAlternatives: (...args) => pool.workspaceCreditAlternatives(...args) },
+    onError: (error) => errors.push(error),
+  });
+  const { agent, connections } = harness;
+  const rows = [];
+  const assignments = [];
+  let selected = null;
+  let epoch = 0;
+  function add(id, workspace, env = {}) {
+    const configDir = path.join(root, id);
+    fs.mkdirSync(configDir);
+    if (workspace) fs.writeFileSync(path.join(configDir, 'auth.json'), JSON.stringify({
+      auth_mode: 'chatgpt', tokens: { account_id: workspace, access_token: 'synthetic' },
+    }));
+    const row = { id, name: id, provider: 'codex', configDir, env, secretEnv: [], revision: 1 };
+    if (id !== 'default') rows.push(row);
+    return row;
+  }
+  const defaultHome = add('default', 'source').configDir;
+  connections.list = () => ({ connections: rows });
+  connections.find = () => rows.find(({ id }) => id === selected) ?? null;
+  connections.contextEpoch = () => epoch;
+  connections.launch = () => {};
+  connections.assign = (_id, target) => {
+    assignments.push(target);
+    selected = target;
+    epoch += 1;
+  };
+  const pool = createConnectionPool({ connections, environmentFor: () => ({ CODEX_HOME: defaultHome }) });
+  const delivered = [];
+  agent.inbox = { nextTurn: [], remove(id) { this.nextTurn = this.nextTurn.filter((item) => item.id !== id); } };
+  agent.followup = (message) => {
+    delivered.push(message);
+    agent.inbox.nextTurn.push(message);
+  };
+  agent.runMaintenance = async (run) => run();
+  return { ...harness, add, assignments, delivered, errors };
 }
 
 test('a past limit action cannot clear a newer failure in the same conversation', async (t) => {
@@ -148,4 +204,106 @@ test('unloading while maintenance waits preserves the intent without submitting 
   await assert.rejects(request, { code: 'AGENT_HUB_CONFLICT' });
   assert.deepEqual(stored(), beforeUnload);
   assert.equal(sends, 0);
+});
+
+test('workspace credits expose only safe named choices and ignore saved reset guesses', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const { manager, id, record, add, stored, restore, start, assignments, delivered } = workspaceFixture(t);
+  add('same', 'source');
+  add('loopback', 'other', { OPENAI_BASE_URL: 'http://127.0.0.1:1234/v1' });
+  add('signed-out', null);
+  const spare = add('spare', 'other');
+  const view = record(Date.now() + 10, 'workspace-credits');
+  assert.equal(view.limitKind, 'workspace-credits');
+  assert.equal(view.limitedUntil, null);
+  assert.deepEqual(view.alternatives, [{ id: spare.id, name: spare.name }]);
+  assert.equal(stored()[0].limitKind, 'workspace-credits');
+  assert.equal(stored()[0].limitedUntil, null);
+  for (const target of ['same', 'loopback', 'signed-out', 'unregistered']) {
+    await assert.rejects(manager.act(id, { id: view.id, action: 'switch', connectionId: target }),
+      { code: 'AGENT_HUB_INVALID' });
+  }
+  await assert.rejects(manager.act(id, { id: view.id, action: 'schedule', enabled: true }), { code: 'AGENT_HUB_INVALID' });
+  manager.dispose();
+  restore([{ ...stored()[0], limitedUntil: Date.now() + 10, resumeAtReset: true }]);
+  fs.rmSync(path.join(spare.configDir, 'auth.json'));
+  const restarted = start();
+  assert.equal(restarted.get(id).limitedUntil, null);
+  assert.equal(restarted.get(id).resumeAtReset, false);
+  assert.deepEqual(restarted.get(id).alternatives, []);
+  t.mock.timers.tick(1_000);
+  assert.deepEqual(assignments, []);
+  assert.deepEqual(delivered, []);
+  await restarted.act(id, { id: view.id, action: 'continue' });
+  assert.deepEqual(delivered.map(({ id }) => id), ['agent-hub-limit-' + view.id]);
+});
+
+test('workspace switch revalidates a new selection before committing it', async (t) => {
+  const { manager, id, agent, record, add, stored, assignments, delivered } = workspaceFixture(t);
+  const spare = add('spare', 'other');
+  const view = record(null, 'workspace-credits');
+  agent.runMaintenance = async (run) => {
+    assert.equal(stored()[0].pending.target, spare.id);
+    fs.writeFileSync(path.join(spare.configDir, 'config.toml'), 'openai_base_url = "http://localhost:1234/v1"');
+    return run();
+  };
+  await assert.rejects(manager.act(id, { id: view.id, action: 'switch', connectionId: spare.id }),
+    { code: 'AGENT_HUB_CONFLICT' });
+  assert.equal(stored()[0].pending, null);
+  assert.deepEqual(manager.get(id).alternatives, []);
+  assert.deepEqual(assignments, []);
+  assert.deepEqual(delivered, []);
+});
+
+test('workspace pending switch rechecks eligibility on restart, including after assignment', async (t) => {
+  for (const alreadyAssigned of [false, true]) {
+    for (const signedOut of [false, true]) {
+      await t.test(JSON.stringify({ alreadyAssigned, signedOut }), async (t) => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+        const { manager, id, agent, record, add, connections, start, assignments, delivered, errors } = workspaceFixture(t);
+        const source = add('original', 'source');
+        const spare = add('spare', 'other');
+        connections.assign(id, source.id);
+        const view = record(null, 'workspace-credits');
+        agent.runMaintenance = async (run) => {
+          if (alreadyAssigned) connections.assign(id, spare.id);
+          manager.dispose();
+          return run();
+        };
+        await assert.rejects(manager.act(id, { id: view.id, action: 'switch', connectionId: spare.id }),
+          { code: 'AGENT_HUB_CONFLICT' });
+        if (signedOut) fs.rmSync(path.join(spare.configDir, 'auth.json'));
+        agent.runMaintenance = async (run) => run();
+        const restarted = start();
+        t.mock.timers.tick(0);
+        await setImmediate();
+        assert.deepEqual(assignments, alreadyAssigned || !signedOut ? [source.id, spare.id] : [source.id]);
+        assert.deepEqual(delivered.map(({ id }) => id), signedOut ? [] : ['agent-hub-limit-' + view.id]);
+        assert.deepEqual(errors.map(({ code }) => code), signedOut ? ['AGENT_HUB_CONFLICT'] : []);
+        if (alreadyAssigned && signedOut) assert.equal(restarted.get(id), null);
+      });
+    }
+  }
+});
+
+test('restart removes the queued workspace continuation if its committed target signed out', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const { manager, id, agent, record, add, connections, stored, start, assignments, delivered } = workspaceFixture(t);
+  const source = add('original', 'source');
+  const spare = add('spare', 'other');
+  connections.assign(id, source.id);
+  const view = record(null, 'workspace-credits');
+  await manager.act(id, { id: view.id, action: 'switch', connectionId: spare.id });
+  assert.equal(stored()[0].connectionId, source.id);
+  assert.equal(stored()[0].pending.epoch, connections.contextEpoch());
+  agent.inbox.nextTurn.push({ id: 'other-user-work' });
+  manager.dispose();
+  fs.rmSync(path.join(spare.configDir, 'auth.json'));
+  const restarted = start();
+  t.mock.timers.tick(0);
+  await setImmediate();
+  assert.deepEqual(agent.inbox.nextTurn.map(({ id }) => id), ['other-user-work']);
+  assert.deepEqual(assignments, [source.id, spare.id]);
+  assert.deepEqual(delivered.map(({ id }) => id), ['agent-hub-limit-' + view.id]);
+  assert.equal(restarted.get(id), null);
 });

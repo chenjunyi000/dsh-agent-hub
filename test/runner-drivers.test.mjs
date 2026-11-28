@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { sandboxOfApproval, withDrivers } from '../src/runner-drivers.js';
 import { getAgent } from '../src/catalog.js';
+import { createHarnessDrivers } from '../src/harness-drivers.js';
 
 /** A driver with the shape of `engine-driver.js`, fed by a script of engine events. */
 function fakeDriver(started, script, hooks = {}) {
@@ -220,4 +222,88 @@ test('A run a driver starts through the runner goes to the CLI, not back to a dr
   // Without the mark the same run is the driver's, as for a worker.
   assert.equal((await runner.run(input)).output, 'twice');
   assert.equal(started.length, 1);
+});
+
+test('guarded Pi and OMP turns launch the shipped RPC driver with the required bridge mode', async () => {
+  const launches = [];
+  const spawnImpl = (command, args, options) => {
+    launches.push({ command, args, mode: JSON.parse(options.env.DSH_AGENT_HUB_PI_BRIDGE).mode });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    const send = (frame) => child.stdout.emit('data', `${JSON.stringify(frame)}\n`);
+    child.stdin = {
+      writable: true,
+      write(line) {
+        const frame = JSON.parse(line);
+        queueMicrotask(() => {
+          if (frame.type === 'get_state') {
+            send({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'agent-hub-bridge', statusText: 'ready' });
+            send({ type: 'response', id: frame.id, success: true,
+              data: { sessionId: '01a15ba3-9096-76db-bd69-35168c0ecfa9' } });
+          }
+          if (frame.type === 'prompt') {
+            send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'done' } });
+            send({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'done' }], stopReason: 'stop' } });
+            send({ type: 'agent_end', messages: [], willRetry: false });
+            if (command === 'omp') {
+              send({ type: 'prompt_result', id: frame.id, agentInvoked: true, status: 'completed', sessionSettled: true });
+            } else {
+              send({ type: 'agent_settled', aborted: false });
+            }
+          }
+        });
+      },
+      end() { this.writable = false; },
+    };
+    return child;
+  };
+  const { drivers } = createHarnessDrivers();
+  for (const harness of ['pi', 'omp']) {
+    const start = drivers[harness];
+    drivers[harness] = (options) => start({ ...options, platform: 'linux', spawnImpl });
+  }
+  const runner = withDrivers({ async run() { assert.fail('guarded turns must not reach raw CLI'); } }, {
+    drivers, trustedPiRpc: ['pi', 'omp'],
+  });
+  for (const harness of ['pi', 'omp']) {
+    for (const approval of ['plan', 'full']) {
+      assert.equal(runner.supportsSubagentApproval(harness, approval), true);
+      const result = await runner.run({ id: `${harness}-${approval}`, entry: getAgent(harness), prompt: 'go',
+        timeoutMs: 1000, approval, requireSubagentApproval: true });
+      assert.equal(result.ok, true, result.error);
+      const { command, args, mode } = launches.at(-1);
+      assert.equal(command, harness);
+      assert.deepEqual(args.slice(0, 2), ['--mode', 'rpc']);
+      assert.match(args[args.indexOf('--extension') + 1], /agent-hub-pi-bridge\.mjs$/);
+      assert.equal(mode, approval);
+    }
+  }
+  assert.equal(launches.length, 4);
+});
+
+test('guarded Pi routing refuses untrusted drivers, raw reentry, and permission-altering launch options', async () => {
+  const started = [];
+  const raw = { async run() { return { output: 'raw' }; } };
+  const drivers = { pi: fakeDriver(started, () => [{ type: 'text', text: 'driver' }]) };
+  const input = { id: 'pi-plan', entry: getAgent('pi'), approval: 'plan', requireSubagentApproval: true };
+  const untrusted = withDrivers(raw, { drivers });
+  const missing = withDrivers(raw, { trustedPiRpc: ['pi'] });
+  const trusted = withDrivers(raw, { drivers, trustedPiRpc: ['pi'] });
+  const pooled = withDrivers(raw, { drivers, trustedPiRpc: ['pi'], pooled: {
+    manages: () => true,
+    run: (options, _harness, next) => next({ ...options, extraArgs: ['--no-extensions'] }),
+  } });
+  await assert.rejects(untrusted.run(input), /RPC permission bridge/);
+  await assert.rejects(missing.run(input), /RPC permission bridge/);
+  await assert.rejects(trusted.run({ ...input, fromDriver: true }), /RPC permission bridge/);
+  await assert.rejects(trusted.run({ ...input, sandbox: 'danger-full-access' }), /RPC permission bridge/);
+  await assert.rejects(pooled.run(input), /RPC permission bridge/);
+  assert.equal(started.length, 0);
+
+  drivers.pi = fakeDriver(started, () => [{ type: 'text', text: 'replacement' }]);
+  assert.equal(trusted.supportsSubagentApproval('pi', 'plan'), false);
+  await assert.rejects(trusted.run(input), /RPC permission bridge/);
+  assert.equal((await trusted.run({ ...input, requireSubagentApproval: false })).output, 'replacement');
+  assert.equal((await missing.run({ ...input, requireSubagentApproval: false })).output, 'raw');
 });

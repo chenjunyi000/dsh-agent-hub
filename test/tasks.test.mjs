@@ -332,7 +332,7 @@ test('automatic PR association is discarded after manual re-link, checkout chang
   const manual = { ...pull, number: 42, url: 'https://github.com/local/board/pull/42' };
   let lookup = Promise.withResolvers();
   let calls = 0;
-  const { tasks, state } = fixture({ github: {
+  const { tasks, store, state } = fixture({ github: {
     checkout: task => task.cwd,
     detect: () => { calls += 1; return lookup.promise; },
   } });
@@ -349,11 +349,11 @@ test('automatic PR association is discarded after manual re-link, checkout chang
   lookup = Promise.withResolvers();
   await tasks.followup(task.id, 'Try again');
   assert.equal(calls, 2);
-  tasks.update(task.id, { cwd: other });
+  store.setSection('tasks', store.getSection('tasks').map(row => ({ ...row, cwd: other })));
   lookup.resolve(pull);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(tasks.get(task.id).githubPullRequest, undefined);
-  await tasks.followup(task.id, 'Worker still runs in its original checkout');
+  await assert.rejects(tasks.followup(task.id, 'Stale checkout'), /original checkout/);
   assert.equal(calls, 2);
 
   tasks.update(task.id, { cwd: repo });
@@ -721,6 +721,67 @@ test('board steering retains a durable claim until the existing worker confirms 
   await tasks.drainQueuedReplies();
   assert.deepEqual(calls.followup, []);
   assert.equal(tasks.removeQueuedReply(task.id, queued.id).queueHold, 'restart');
+});
+
+test('a task can select a worktree before starting and keeps that checkout for its conversation', async () => {
+  const repo = path.resolve('project');
+  const first = path.resolve('checkout-a');
+  const second = path.resolve('checkout-b');
+  const worktrees = { get: id => ({ repo, path: id === 'a' ? first : second, status: 'active' }) };
+  const { tasks, calls, state } = fixture({ worktrees });
+  const task = tasks.create({ title: 'Worktree queue', description: 'First turn', cwd: repo, worktreeId: 'b' });
+  assert.equal(tasks.update(task.id, { worktreeId: 'a' }).worktreeId, 'a');
+  const launch = Promise.withResolvers();
+  state.gate = launch.promise;
+  const starting = tasks.start(task.id);
+  assert.throws(() => tasks.update(task.id, { worktreeId: 'b' }), /original checkout/);
+  launch.resolve();
+  await starting;
+  state.gate = null;
+  const [entry] = tasks.queueReply(task.id, 'The next step').queue;
+
+  assert.throws(() => tasks.update(task.id, { worktreeId: 'b' }), /original checkout/);
+  assert.throws(() => tasks.update(task.id, { cwd: path.resolve('other-project') }), /original checkout/);
+  assert.equal(tasks.update(task.id, { cwd: repo + path.sep, title: 'Updated title' }).worktreeId, 'a');
+  await tasks.sendQueuedReply(task.id, entry.id, { wait: true });
+  assert.equal(calls.start[0].cwd, first);
+  assert.equal(calls.followup[0].prompt, entry.prompt);
+  assert.equal(tasks.get(task.id).runs.length, 2);
+});
+
+test('a stale worktree binding holds its replies across dispatch, steering and restart', async () => {
+  const repo = path.resolve('project');
+  const first = path.resolve('checkout-a');
+  const second = path.resolve('checkout-b');
+  const worktrees = { get: id => ({ repo, path: id === 'a' ? first : second, status: 'active' }) };
+  const { tasks, workers, store, calls, state } = fixture({ worktrees });
+  const task = tasks.create({ title: 'Old checkout', description: 'First turn', cwd: repo, worktreeId: 'a' });
+  const started = await tasks.start(task.id, { wait: false });
+  const [entry] = tasks.queueReply(task.id, 'Keep this reply').queue;
+  store.setSection('tasks', store.getSection('tasks').map(row => ({ ...row, worktreeId: 'b' })));
+  workers.steerReply = () => assert.fail('the old worker must not receive live input');
+  assert.equal(tasks.steerReply(task.id, { entryId: entry.id }).delivery, 'retained');
+  assert.equal((await tasks.sendQueuedNow(task.id, entry.id)).delivery, 'retained');
+  assert.deepEqual(calls.cancel, []);
+
+  state.records.get(started.workerId).status = 'idle';
+  await tasks.drainQueuedReplies();
+  assert.equal(tasks.get(task.id).queueHold, 'unavailable');
+  assert.deepEqual(calls.followup, []);
+  assert.deepEqual(tasks.get(task.id).queue, [entry]);
+  assert.equal(tasks.get(task.id).runs.length, 1);
+
+  const reopened = createTasks({ store, workers, worktrees });
+  await assert.rejects(reopened.sendQueuedReply(task.id, entry.id), /original checkout/);
+  assert.equal((await reopened.resumeQueue(task.id)).queueHold, 'unavailable');
+  assert.deepEqual(reopened.get(task.id).queue, [entry]);
+  assert.deepEqual(calls.followup, []);
+  assert.equal(reopened.update(task.id, { worktreeId: 'a' }).workerId, started.workerId);
+  await reopened.resumeQueue(task.id);
+  assert.equal(calls.followup.length, 1);
+  assert.equal(calls.followup[0].prompt, entry.prompt);
+  assert.deepEqual(reopened.get(task.id).queue, []);
+  assert.equal(reopened.get(task.id).runs.length, 2);
 });
 
 test('stop, failure and restart hold queued replies until resume, while uncertain delivery is never replayed', async () => {

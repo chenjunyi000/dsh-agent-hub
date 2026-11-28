@@ -25,6 +25,7 @@ export const GITHUB_PULL_TASK_ACTIONS = Object.freeze(['thread', 'review', 'chec
 export const TASK_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 const RUN_STATUSES = ['running', 'done', 'failed', 'cancelled'];
+const workerBusy = (worker) => ['queued', 'running', 'parked'].includes(worker?.status);
 
 const MAX_TASKS = 200;
 const MAX_RUNS = 20;
@@ -249,6 +250,10 @@ export function taskProjectPathKey(value) {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function checkoutKey(value) {
+  return typeof value === 'string' && value ? taskProjectPathKey(path.resolve(value)) : '';
+}
+
 export function canRefreshGithubIssue(task) {
   return Boolean(task?.githubIssue && !task.githubIssueDraft && task.stage === 'pending'
     && !task.workerId && !task.startedAt && !task.runs?.length);
@@ -425,6 +430,19 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     return record.path;
   }
 
+  function workerMatchesCheckout(worker, cwd) {
+    return !cwd || checkoutKey(worker?.cwd) === checkoutKey(cwd);
+  }
+
+  function workerMatchesTaskCheckout(task, worker, requireExplicit = false) {
+    try {
+      const cwd = cwdFor(task);
+      return (!requireExplicit || Boolean(cwd)) && workerMatchesCheckout(worker, cwd);
+    } catch {
+      return false;
+    }
+  }
+
   function create(input) {
     if (!isObject(input)) throw fail('task must be an object');
     rejectUnknownFields(input, 'create');
@@ -593,7 +611,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     const task = list[index];
     if (Object.hasOwn(patch, 'title') || Object.hasOwn(patch, 'description')) {
       const worker = readWorker(task.workerId);
-      if (inflight.has(task.id) || task.runs?.at?.(-1)?.status === 'running' || ['running', 'parked'].includes(worker?.status)) {
+      if (inflight.has(task.id) || task.runs?.at?.(-1)?.status === 'running' || workerBusy(worker)) {
         throw fail('Stop the agent before editing its task details.');
       }
     }
@@ -608,6 +626,17 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     }
     const fields = resolveFields(merged, defaults);
     const next = { ...task, ...fields, updatedAt: clock() };
+    const checkoutChanged = next.worktreeId !== task.worktreeId || checkoutKey(next.cwd) !== checkoutKey(task.cwd);
+    if (checkoutChanged && (Number.isFinite(task.startedAt) || task.workerId || runList(task).length || queuedReplies(task).length)) {
+      const worker = readWorker(task.workerId);
+      // Older versions allowed an edit to separate the task from its worker.
+      // Allow an idle task to restore its original checkout without a replay.
+      const canRestore = worker?.cwd && !workerBusy(worker) && !workers.hasRunningTurn?.(worker)
+        && !inflight.has(id) && !priorityStops.has(id) && !task.queuePriority && !task.queueClaim
+        && task.runs?.at?.(-1)?.status !== 'running'
+        && !workerMatchesTaskCheckout(task, worker) && workerMatchesTaskCheckout(next, worker, true);
+      if (!canRestore) throw fail('A started task stays in its original checkout. Create a new task to use another checkout.');
+    }
     list[index] = next;
     writeAll(list);
     return clone(next);
@@ -668,7 +697,8 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
       const queue = queuedReplies(task);
       if (queue.length >= MAX_QUEUED_REPLIES) throw fail(`At most ${MAX_QUEUED_REPLIES} replies can be queued.`);
       return { ...task, queue: [...queue, { id: randomUUID(), prompt: value }],
-        queueHold: task.queueHold ?? (requiresFullApproval(task, worker) ? 'approval' : null) };
+        queueHold: task.queueHold ?? (worker && !workerMatchesTaskCheckout(task, worker) ? 'unavailable'
+          : requiresFullApproval(task, worker) ? 'approval' : null) };
     });
   }
 
@@ -736,7 +766,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     if (queued && task.queueEditing === entry.id) throw fail('Finish editing this queued reply first.');
     const worker = readWorker(task.workerId);
     if (task.queueClaim || task.queuePriority || task.stage !== 'in_progress' || task.runs?.at?.(-1)?.status !== 'running'
-      || worker?.status !== 'running' || typeof workers?.steerReply !== 'function') {
+      || worker?.status !== 'running' || !workerMatchesTaskCheckout(task, worker) || typeof workers?.steerReply !== 'function') {
       return queued ? { task, delivery: 'retained' } : { task: queueReply(id, entry.prompt), delivery: 'queued' };
     }
     if (!queued && queue.length >= MAX_QUEUED_REPLIES) throw fail(`At most ${MAX_QUEUED_REPLIES} replies can be queued.`);
@@ -782,6 +812,9 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
       return { task, delivery: 'retained' };
     }
     const worker = readWorker(task.workerId);
+    if (worker && !workerMatchesTaskCheckout(task, worker)) {
+      return { task: holdQueue(id, 'unavailable'), delivery: 'retained' };
+    }
     const options = { id: entryId, workerId: worker?.id, sessionId: worker?.sessionId ?? null, approved, hold: task.queueHold ?? null };
     if (worker?.status === 'running') {
       let returned = false;
@@ -807,8 +840,10 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
       return { task, delivery: 'retained' };
     }
     const worker = readWorker(task.workerId);
-    if (!worker || (priority.sessionId && priority.sessionId !== worker.sessionId)) return { task, delivery: 'retained' };
-    const working = ['running', 'parked'].includes(worker.status);
+    if (!worker || (priority.sessionId && priority.sessionId !== worker.sessionId) || !workerMatchesTaskCheckout(task, worker)) {
+      return { task: holdQueue(id, 'unavailable'), delivery: 'retained' };
+    }
+    const working = workerBusy(worker);
     if (working && (task.stage !== 'in_progress' || task.runs?.at?.(-1)?.status !== 'running')) {
       return { task, delivery: 'retained' };
     }
@@ -848,7 +883,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     if (!task) return false;
     if (inflight.has(task.id)) throw fail('task has a running worker');
     const worker = readWorker(task.workerId);
-    if (worker && ['running', 'parked'].includes(worker.status)) throw fail('task has a running worker');
+    if (workerBusy(worker)) throw fail('task has a running worker');
     const list = readAll();
     const index = indexOf(list, id);
     if (index < 0) return false;
@@ -975,7 +1010,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     if (priority?.sessionId && priority.sessionId !== linked?.sessionId) {
       throw fail('The worker session changed before the priority reply could be sent.');
     }
-    if (linked && ['running', 'parked'].includes(linked.status)) throw fail('task is already running');
+    if (workerBusy(linked)) throw fail('task is already running');
     const queue = queuedReplies(task);
     const isReply = reply !== null || Boolean(queued);
     const resumable = Boolean(task.workerId && hasResumableWorker(linked) && (isReply || linked.status === 'idle'));
@@ -1000,6 +1035,9 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
       throw fail(`${agentEntry?.name ?? task.agent} does not support approval mode "${task.approval}"; use ask or a Claude Code/Codex worker`);
     }
     const cwd = cwdFor(task);
+    if (resumable && !workerMatchesCheckout(linked, cwd)) {
+      throw fail('The worker belongs to the task’s original checkout. Restore that checkout before continuing.');
+    }
 
     const at = clock();
     const prompt = reply ?? promptOf(task);
@@ -1109,12 +1147,13 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
       if (current.queuePriority) throw fail('A priority reply is pending.');
       if (current.queueClaim || current.queueHold === 'uncertain') throw fail('Resolve the uncertain delivery before sending more replies.');
       const worker = readWorker(current.workerId);
-      const queueHold = requiresFullApproval(current, worker) ? 'approval' : null;
+      const queueHold = worker && !workerMatchesTaskCheckout(current, worker) ? 'unavailable'
+        : requiresFullApproval(current, worker) ? 'approval' : null;
       return current.queueHold === queueHold ? current : { ...current, queueHold };
     });
     if (!queuedReplies(task).length || task.queueHold || inflight.has(id) || queuedReplies(task)[0]?.id === task.queueEditing) return task;
     const worker = readWorker(task.workerId);
-    if (['running', 'parked'].includes(worker?.status)) return task;
+    if (workerBusy(worker)) return task;
     if (!hasResumableWorker(worker)) return holdQueue(id, 'unavailable');
     if (task.runs?.at?.(-1)?.status === 'running') return task;
     return dispatchQueuedReply(task);
@@ -1159,13 +1198,18 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
       if (!task || !queuedReplies(task).length || task.queueClaim) continue;
       const worker = readWorker(task.workerId);
       if (task.queuePriority) {
-        if (['running', 'parked'].includes(worker?.status) || task.runs?.at?.(-1)?.status === 'running') continue;
+        if (workerBusy(worker) || task.runs?.at?.(-1)?.status === 'running') continue;
+        if (!workerMatchesTaskCheckout(task, worker)) {
+          expirePriorityStop(task.id, task.queuePriority.id);
+          continue;
+        }
         try { await dispatchPriorityReply(task.id); } catch { /* Keep the queue held for the user. */ }
         continue;
       }
       if (task.queueHold || queuedReplies(task)[0]?.id === task.queueEditing) continue;
-      if (requiresFullApproval(task, worker)) holdQueue(task.id, 'approval');
-      else if (['running', 'parked'].includes(worker?.status)) continue;
+      if (worker && !workerMatchesTaskCheckout(task, worker)) holdQueue(task.id, 'unavailable');
+      else if (requiresFullApproval(task, worker)) holdQueue(task.id, 'approval');
+      else if (workerBusy(worker)) continue;
       else if (!hasResumableWorker(worker)) holdQueue(task.id, 'unavailable');
       else if (task.runs?.at?.(-1)?.status === 'running') continue;
       else if (worker.status !== 'idle') holdQueue(task.id, 'failed');

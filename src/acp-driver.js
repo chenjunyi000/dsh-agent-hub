@@ -1583,7 +1583,15 @@ export function startAcpTurn(options = {}) {
     const modes = Array.isArray(session?.modes?.availableModes) ? session.modes.availableModes : [];
     const selected = modes.find((entry) => field(entry, 'id') === wanted);
     if (selected === undefined) throw new Error(`This Kimi version does not advertise the required ${wanted} permission mode`);
-    await send('session/set_mode', { sessionId: protocol.sessionId, modeId: selected.id }, 'mode selection');
+    const modeRequest = client.request('session/set_mode', { sessionId: protocol.sessionId, modeId: selected.id });
+    await exchange(modeRequest.catch((error) => {
+      // On resume Kimi 2.7.3 can report default despite restoring Plan. Its
+      // reply to this exact request confirms Plan on the original session.
+      if (method === 'session/resume' && protocol.sessionId === params.sessionId && selected.id === 'plan'
+          && error instanceof RpcError && error.code === -32603 && error.message === 'Internal error'
+          && error.data?.details === 'Already in plan mode') return;
+      throw error;
+    }), 'mode selection');
     // Result 4, `kimi_model`: the model is switched without asking whether it is advertised.
     if (model !== '' && model !== 'default') {
       protocol.thinking = [];

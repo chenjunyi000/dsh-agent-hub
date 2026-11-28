@@ -408,6 +408,7 @@ async function runCliExchange(spawnProcess, command, args, {
   signal,
   canCancel,
   expectedReply = 'a catalog',
+  pendingPhase,
 }) {
   const cancelled = { error: `${label} was cancelled` };
   if (signal?.aborted) return cancelled;
@@ -439,7 +440,8 @@ async function runCliExchange(spawnProcess, command, args, {
     const abort = () => {
       if (canCancel?.() !== false) finish(cancelled);
     };
-    let timer = setTimeout(() => finish({ error: `${label} timed out` }), timeoutMs);
+    const phaseDetail = () => pendingPhase ? ` (ACP ${pendingPhase()})` : '';
+    let timer = setTimeout(() => finish({ error: `${label} timed out${phaseDetail()}` }), timeoutMs);
     timer.unref?.();
     let lingerTimer = null;
 
@@ -447,7 +449,7 @@ async function runCliExchange(spawnProcess, command, args, {
     child.stdin?.on?.('error', () => finish({ error: `${label} stopped reading its input` }));
     // A process that leaves on its own ended the exchange, unless it had already ended well.
     child.on?.('exit', () => finish(lingering === null
-      ? { error: `${label} exited before returning ${expectedReply}` }
+      ? { error: `${label} exited before returning ${expectedReply}${phaseDetail()}` }
       : lingering.result));
 
     signal?.addEventListener('abort', abort, { once: true });
@@ -1581,7 +1583,7 @@ export function createModelDiscovery(options = {}) {
     return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(readGoal || request.method === 'thread/fork' ? ['--enable', 'goals'] : [])], {
       label,
       timeoutMs: CODEX_TIMEOUT_MS,
-      ...(control ? { signal: control.signal, canCancel: () => !requested, expectedReply: 'a response' } : {}),
+      ...(control ? { signal: control.signal, canCancel: control.canCancel ?? (() => !requested), expectedReply: 'a response' } : {}),
       ...(readSkills ? { maxBytes: LARGE_CATALOG_BYTES } : {}),
       ...(cwd || env ? { spawnOptions: { cwd, env } } : {}),
       start: (handle) => {
@@ -1604,6 +1606,8 @@ export function createModelDiscovery(options = {}) {
           if (frame.error) return { error: readGoal ? 'Codex refused the goal refresh' : readSkills ? 'Codex refused skill discovery' : 'Codex refused model discovery' };
           serverInfo = frame.result;
           if (!handle.write(jsonLine({ method: 'initialized', params: {} })) || control?.signal?.aborted) return undefined;
+          const refusal = control?.beforeRequest?.();
+          if (refusal) return refusal;
           // Once a native mutation was sent, return its bounded reply even if the UI closed.
           requested = true;
           handle.write(jsonLine({ id: 2, ...request }));
@@ -1673,6 +1677,132 @@ export function createModelDiscovery(options = {}) {
     return codexFastTier(exchange.entry) ? { ok: true } : {
       ok: false, error: 'Fast mode is not available for this model in the installed Codex catalog.',
     };
+  }
+
+  const codexPersonalityOptions = [
+    { value: 'none', label: 'Default' },
+    { value: 'friendly', label: 'Friendly' },
+    { value: 'pragmatic', label: 'Pragmatic' },
+  ];
+  const codexFeatureKey = value => typeof value === 'string' && /^[a-zA-Z0-9_]{1,128}$/.test(value);
+  const editableCodexFeature = row => codexFeatureKey(row?.name) && ['beta', 'stable'].includes(row.stage)
+    && typeof row.enabled === 'boolean';
+  const codexPersonality = value => codexPersonalityOptions.some(option => option.value === value);
+  const codexPreferenceCwd = cwd => typeof cwd === 'string' && path.isAbsolute(cwd)
+    && !cwd.includes('\0') && Buffer.byteLength(cwd) <= 4096;
+  const featureRequest = cursor => ({ method: 'experimentalFeature/list', params: { limit: 50, cursor } });
+
+  /** Collect the bounded native feature inventory before projecting fields or writing. */
+  function codexFeaturePages(complete) {
+    const features = [];
+    const cursors = new Set();
+    return (page, handle) => {
+      if (!Array.isArray(page?.data)) return { error: 'Codex returned an invalid feature list.' };
+      features.push(...page.data.slice(0, 200 - features.length));
+      const cursor = page.nextCursor;
+      if (features.length < 200 && typeof cursor === 'string' && cursor.length > 0
+        && Buffer.byteLength(cursor) <= 4096 && cursors.size < 3 && !cursors.has(cursor)) {
+        cursors.add(cursor);
+        handle.write(jsonLine({ id: 2, ...featureRequest(cursor) }));
+        return undefined;
+      }
+      return complete(features, handle);
+    };
+  }
+
+  function globalPreferenceLaunch(cwd, connection) {
+    const command = connection?.executable ?? pathOfProbe('codex') ?? 'codex';
+    return { command, args: connection?.args, cwd: externalPath(cwd), env: connection?.env };
+  }
+
+  async function readCodexGlobalPreferences({ cwd, connection, signal } = {}) {
+    if (!codexPreferenceCwd(cwd)) return { ok: false, error: 'Invalid Codex project directory.' };
+    const launch = globalPreferenceLaunch(cwd, connection);
+    return probing.run({ harness: 'codex', executable: launch.command }, async () => {
+      const config = await exchangeCodex(
+        { method: 'config/read', params: { cwd: launch.cwd, includeLayers: false } },
+        result => result?.config && typeof result.config === 'object' && !Array.isArray(result.config)
+          ? { personality: codexPersonality(result.config.personality) ? result.config.personality : 'none' }
+          : { error: 'Codex returned invalid preference settings.' },
+        { ...launch, control: { label: 'Codex preference read', signal, canCancel: () => true } },
+      );
+      if (config.error) return { ok: false, error: config.error };
+      const inventory = await exchangeCodex(featureRequest(null), codexFeaturePages(features => ({ features })), {
+        ...launch, control: { label: 'Codex feature discovery', signal, canCancel: () => true },
+      });
+      if (signal?.aborted) return { ok: false, error: 'Codex preference read was cancelled' };
+      const fields = [{
+        id: 'personality', label: 'Personality', type: 'select', value: config.personality,
+        description: 'Default response style for new and resumed Codex tasks.',
+        options: codexPersonalityOptions.map(option => ({ ...option })),
+      }];
+      const notes = [];
+      const seen = new Set();
+      if (inventory.error) notes.push(inventory.error);
+      for (const row of inventory.features ?? []) {
+        if (!editableCodexFeature(row) || seen.has(row.name)) continue;
+        seen.add(row.name);
+        fields.push({
+          id: `feature:${row.name}`, type: 'toggle', value: row.enabled,
+          label: modelText(row.displayName, row.name, 160), description: modelText(row.description, '', 512),
+        });
+      }
+      return { ok: true, fields, notes };
+    });
+  }
+
+  async function writeCodexGlobalPreference(id, value, { cwd, connection, signal, assertCurrent } = {}) {
+    const personality = id === 'personality';
+    const feature = typeof id === 'string' && id.startsWith('feature:') ? id.slice(8) : '';
+    if (!(personality ? codexPersonality(value) : codexFeatureKey(feature) && typeof value === 'boolean')) {
+      return { ok: false, error: 'Choose a supported Codex preference and value.' };
+    }
+    if (!codexPreferenceCwd(cwd)) return { ok: false, error: 'Invalid Codex project directory.' };
+    const launch = globalPreferenceLaunch(cwd, connection);
+    const label = 'Codex preference write';
+    let mutationSent = false;
+    let staleError;
+    const guard = () => {
+      if (signal?.aborted) return { error: `${label} was cancelled` };
+      try {
+        if (assertCurrent?.() === false) return { error: 'The Codex settings changed. Refresh preferences and try again.' };
+      } catch (error) {
+        if (error?.code === 'AGENT_HUB_CONFLICT') staleError = error;
+        return { error: 'The Codex settings changed. Refresh preferences and try again.' };
+      }
+      return null;
+    };
+    const write = {
+      method: 'config/value/write',
+      params: { keyPath: personality ? id : `features.${feature}`, value, mergeStrategy: 'replace' },
+    };
+    const readStatus = response => ['ok', 'okOverridden'].includes(response?.status)
+      ? { status: response.status } : { error: 'Codex returned an invalid preference write result.' };
+    const control = { label, signal, canCancel: () => !mutationSent };
+    const exchange = await probing.run({ harness: 'codex', executable: launch.command }, () => personality
+      ? exchangeCodex(write, readStatus, {
+        ...launch, control: { ...control, beforeRequest() {
+          const refusal = guard();
+          if (!refusal) mutationSent = true;
+          return refusal;
+        } },
+      })
+      : exchangeCodex(featureRequest(null), codexFeaturePages((features, handle) => {
+        if (mutationSent) return undefined;
+        if (!features.some(row => row?.name === feature && editableCodexFeature(row))) {
+          return { error: 'This feature is no longer available. Refresh preferences.' };
+        }
+        const refusal = guard();
+        if (refusal) return refusal;
+        mutationSent = true;
+        handle.write(jsonLine({ id: 3, ...write }));
+        return undefined;
+      }), { ...launch, control: {
+        ...control,
+        onNextReply: frame => mutationSent ? (frame.error ? { error: `${label} was rejected` } : readStatus(frame.result)) : undefined,
+      } }));
+    if (staleError) throw staleError;
+    return exchange.error ? { ok: false, error: exchange.error } : { ok: true, status: exchange.status };
   }
 
   /** `command_operations.rs::read_goal`: this app-server only inspects an existing thread. */
@@ -2061,6 +2191,75 @@ export function createModelDiscovery(options = {}) {
     return exchange.commands ?? null;
   }
 
+  /** Hermes's gateway ACP loader can rebind a conversation's editor MCP while it is idle. */
+  async function rebindHermesConsoleMcp({ threadId, cwd, command, env, mcpServer, signal, assertCurrent } = {}) {
+    if (typeof threadId !== 'string' || !/^local-[a-f0-9]{64}$/.test(threadId)
+      || typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.length > 4096 || /\p{Cc}/u.test(cwd)
+      || typeof command !== 'string' || !command || command.length > 4096 || /\p{Cc}/u.test(command)) {
+      return { ok: false, error: 'Invalid Hermes console session binding' };
+    }
+    const listener = typeof mcpServer?.url === 'string' && mcpServer.url.match(/^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/mcp$/);
+    const header = Array.isArray(mcpServer?.headers) && mcpServer.headers.length === 1 ? mcpServer.headers[0] : null;
+    if (!listener || Number(listener[1]) > 65535 || mcpServer.name !== 'agent-hub' || mcpServer.type !== 'http'
+      || header?.name !== 'Authorization' || typeof header.value !== 'string' || !/^Bearer [a-f0-9]{48}$/.test(header.value)) {
+      return { ok: false, error: 'Invalid Hermes console MCP bridge' };
+    }
+    const params = { cwd: externalPath(cwd), sessionId: threadId, mcpServers: [{
+      name: mcpServer.name, type: mcpServer.type, url: mcpServer.url, headers: [{ name: header.name, value: header.value }],
+    }] };
+    const stem = command.split(/[\\/]/).at(-1).replace(/\.(exe|cmd|bat|ps1|com|mjs|cjs|js)$/i, '').toLowerCase();
+    let phase = 'initialize';
+    const answer = await runCliExchange(spawnProcess, command, stem === 'hermes-acp' ? [] : ['acp'], {
+      label: 'Hermes console MCP rebind',
+      timeoutMs: ACP_TIMEOUT_MS,
+      maxBytes: MAX_ACP_FRAME_BYTES,
+      maxFrame: MAX_ACP_FRAME_BYTES,
+      expectedReply: 'a session acknowledgement',
+      pendingPhase: () => phase,
+      spawnOptions: { cwd: params.cwd, env },
+      signal,
+      start(handle) {
+        handle.write(jsonLine({
+          jsonrpc: '2.0', id: 1, method: 'initialize',
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' } },
+        }));
+      },
+      onFrame(frame, handle) {
+        if (!frame || typeof frame !== 'object') return undefined;
+        if (frame.method !== undefined) {
+          if (frame.id !== undefined) handle.write(jsonLine({
+            jsonrpc: '2.0', id: frame.id, error: { code: -32601, message: 'Console preflight does not execute requests' },
+          }));
+          return undefined;
+        }
+        if (phase === 'initialize' && frame.id === 1) {
+          if (frame.error || frame.result?.protocolVersion !== 1 || frame.result.agentInfo?.name !== 'hermes-agent'
+            || frame.result.agentCapabilities?.loadSession !== true) {
+            return { error: 'Hermes did not confirm ACP session loading' };
+          }
+          try { assertCurrent?.(); }
+          catch { return { error: 'The Hermes session changed while its console was opening' }; }
+          if (signal?.aborted) return { error: 'Hermes console MCP rebind was cancelled' };
+          phase = 'session/load';
+          handle.write(jsonLine({ jsonrpc: '2.0', id: 2, method: 'session/load', params }));
+          return undefined;
+        }
+        if (phase === 'session/load' && frame.id === 2) {
+          const result = frame.result;
+          // ACP LoadSessionResponse may be empty. A server that sends an
+          // explicit session id must acknowledge the requested one.
+          if (frame.error || !result || typeof result !== 'object' || Array.isArray(result)
+            || (result.sessionId !== undefined && result.sessionId !== threadId)) {
+            return { error: 'Hermes did not rebind the requested ACP session' };
+          }
+          return { ok: true };
+        }
+        return undefined;
+      },
+    });
+    return answer.ok === true ? { ok: true } : { ok: false, error: answer.error };
+  }
+
   async function readMuseCommands({ cwd, connection, forCompletion = false }) {
     if (!cwd) return null;
     const executable = connection?.executable ?? pathOfProbe('muse') ?? 'muse';
@@ -2211,11 +2410,13 @@ export function createModelDiscovery(options = {}) {
       params: { cwd: commandCatalog || readiness ? spawnOptions.cwd : os.tmpdir(), mcpServers: [] },
     });
     let initialize = null;
+    let phase = 'initialize';
     let owner = null;
     const earlyCatalogs = new Map();
     let cleanupResult;
     const finishCatalog = (handle, result) => {
       if (!deleteAfterCatalog) return result;
+      phase = 'session/delete';
       cleanupResult = result;
       handle.onDeadline(DEVIN_CLEANUP_MS, () => result);
       handle.write(jsonLine({ jsonrpc: '2.0', id: 3, method: 'session/delete', params: { sessionId: owner } }));
@@ -2230,6 +2431,7 @@ export function createModelDiscovery(options = {}) {
     return runCliExchange(start, command, args, {
       label,
       timeoutMs,
+      pendingPhase: () => phase,
       // The cumulative byte budget also bounds any individual ACP frame.
       maxBytes: MAX_ACP_FRAME_BYTES,
       maxFrame: MAX_ACP_FRAME_BYTES,
@@ -2283,18 +2485,21 @@ export function createModelDiscovery(options = {}) {
           if (readiness) readiness.acpReady = true;
           const method = authenticate ? cachedAuthMethod(frame.result) : '';
           if (method.length > 0) {
+            phase = 'authenticate';
             handle.write(jsonLine({
               jsonrpc: '2.0', id: 7, method: 'authenticate', params: { methodId: method },
             }));
             return undefined;
           }
           if (!session) return { initialize };
+          phase = 'session/new';
           handle.write(sessionRequest);
           return undefined;
         }
         if (frame.id === 7) {
           if (frame.error) return { error: `${label} could not authenticate`, refusedBy: refusal(frame.error) };
           if (!session) return { initialize };
+          phase = 'session/new';
           handle.write(sessionRequest);
           return undefined;
         }
@@ -2314,6 +2519,7 @@ export function createModelDiscovery(options = {}) {
           startup?.finish(true);
           if (commandCatalog) {
             owner = sessionId;
+            phase = 'available_commands_update';
             if (earlyCatalogs.has(owner)) return finishCatalog(handle, { commands: earlyCatalogs.get(owner) });
             if (commandGraceMs !== null) handle.onDeadline(commandGraceMs, () => finishCatalog(handle, {
               error: `${label} did not publish a command catalog`,
@@ -2776,5 +2982,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexSkills, readSavedCodexGoal, forkSavedCodexThread, renameSavedCodexThread, setSavedCodexArchive, archiveForkedCodexThread, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexGlobalPreferences, writeCodexGlobalPreference, readCodexSkills, readSavedCodexGoal, forkSavedCodexThread, renameSavedCodexThread, setSavedCodexArchive, archiveForkedCodexThread, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands, rebindHermesConsoleMcp };
 }

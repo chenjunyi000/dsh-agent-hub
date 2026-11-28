@@ -1,3 +1,17 @@
+import { realpathSync } from 'node:fs';
+import { taskProjectPathKey } from './tasks.js';
+
+/** Match workers by their physical checkout when the directory is available. */
+export function workerCheckoutKey(directory) {
+  const key = taskProjectPathKey(directory);
+  if (!key) return directory;
+  try {
+    return taskProjectPathKey(realpathSync.native(directory)) || key;
+  } catch {
+    return key;
+  }
+}
+
 /** Path validation and reservation rules from PandaCode architect.rs. */
 export function filesOf(value = []) {
   if (!Array.isArray(value)) throw new Error('files must be an array of relative paths.');
