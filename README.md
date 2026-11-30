@@ -455,6 +455,19 @@ dsh plugin --profile web add https://github.com/chenjunyi000/dsh-agent-hub.git
 
 首次安装会拉取依赖（`@xterm/xterm`、`sharp` 等）。安装完成后重启该 profile 的 `dsh web`，浏览器刷新。
 
+### 在 DSH 界面里「添加插件」
+
+设置 → 插件 → 添加插件，输入框接受下面几种形式。**直接输入 `dsh-agent-deck` 会提示「未找到相关插件」**，因为该名字还不是 npm 上的包：
+
+| 输入 | 可用性 |
+| --- | --- |
+| `github:chenjunyi000/dsh-agent-hub` | ✅ 已实测安装到 `dsh-agent-deck@0.3.0` |
+| `https://github.com/chenjunyi000/dsh-agent-hub` | ✅ |
+| 本机仓库目录的绝对路径，或 `.tgz` 的绝对路径 | ✅ 本地安装 |
+| `dsh-agent-deck` | ❌ 仅在该包发布到 npm 后才可用 |
+
+界面里的「安装源」只影响 npm 包名这一种形式；GitHub 与本地路径不经过 npm。
+
 ### 桌面端（DSH Desktop）
 
 ```powershell
