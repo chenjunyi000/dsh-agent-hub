@@ -7,7 +7,9 @@
  * stylesheet is injected once with native DSH tokens.
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-agent-deck',
+  // The browser loader keys a bundle by its package name; the route prefix
+  // below stays on the stable plugin id so existing links and state keep working.
+  id: 'dsh-command-deck',
   factory: (require) => {
     const React = require('react');
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
@@ -18,6 +20,9 @@ window.__ModuleLoader__.load({
       ? useSyncExternalStore
       : (subscribe, getSnapshot) => getSnapshot();
 
+    // Stable plugin identity for the HTTP routes and the injected stylesheet.
+    // The loader key above is the package name and must stay in sync with
+    // package.json, not with this route id.
     const PLUGIN_ID = 'dsh-agent-deck';
     const API = `/plugin/${PLUGIN_ID}`;
     const STYLE_ID = PLUGIN_ID;
@@ -39,6 +44,9 @@ window.__ModuleLoader__.load({
    show. The host switches palettes with body[data-ds-dark-theme], the selector
    its own packages theme by; under it these are the dark values. */
 body[data-ds-dark-theme] .ah-root{--ah-faint:color-mix(in srgb,var(--ah-text) 55%,transparent);--ah-glass:rgb(34 34 34 / .82);--ah-glass-solid:#222;--ah-success:#3fba50;--ah-danger:#fa524a;--ah-warn:#f5a524;--ah-info:#15a0ec;--ah-full:#f5a524;--ah-shadow-card:0 1px 2px rgb(0 0 0 / .3),0 2px 6px rgb(0 0 0 / .25);--ah-shadow-raised:0 1px 2px rgb(0 0 0 / .45),0 1px 1px rgb(0 0 0 / .25);--ah-shadow-pop:0 10px 40px rgb(0 0 0 / .45);--ah-shadow-track:inset 0 1px 1px rgb(0 0 0 / .12);--ah-shadow-thumb:inset 0 1px 0 var(--ah-line-2),0 1px 2px rgb(0 0 0 / .4)}
+/* Team orchestrator's PandaCode surface ladder. Every token is local to the
+   panel, so the card scale cannot leak into the rest of the plugin. */
+.ah-team-orchestrator{--ah-bg:var(--dsw-alias-bg-layer-1,var(--ah-page));--ah-ds-card:color-mix(in srgb,var(--ah-text) 3%,transparent);--ah-ds-inner:color-mix(in srgb,var(--ah-bg) 92%,transparent);--ah-ds-border:color-mix(in srgb,var(--ah-text) 9%,transparent);--ah-ds-border-strong:color-mix(in srgb,var(--ah-text) 14%,transparent);--ah-ds-chip-border:color-mix(in srgb,var(--ah-text) 4%,transparent);--ah-ds-fill:color-mix(in srgb,var(--ah-text) 5%,transparent);--ah-ds-row-hover:color-mix(in srgb,var(--ah-text) 5%,transparent);--ah-ds-muted:var(--ah-muted);--ah-ds-faint:var(--ah-faint);--ah-ds-radius:16px;--ah-ds-radius-inner:10px;--ah-ds-radius-control:8px;--ah-ds-shadow:var(--ah-shadow-card);--ah-ds-shadow-raised:var(--ah-shadow-raised);--ah-ds-primary-bg:var(--ah-text);--ah-ds-primary-fg:var(--ah-bg)}
 .ah-root *{box-sizing:border-box}
 .ah-root button{font:inherit}
 .ah-root input,.ah-root select,.ah-root textarea{font:inherit;color:inherit}
@@ -474,49 +482,130 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-pop,.ah-modal,.ah-picker{background:var(--ah-glass);backdrop-filter:blur(26px) saturate(1.35);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),inset 1px 0 0 rgb(255 255 255 / .07),var(--ah-shadow-pop)}
 
 .ah-pop{position:fixed;z-index:1100;width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 32px);overflow:auto;padding:14px 16px 12px;border:1px solid var(--ah-line-2);border-radius:18px}
-.ah-team-orchestrator.ah-pop{display:flex;flex-direction:column;width:min(620px,calc(100vw - 28px));max-height:min(680px,calc(100dvh - 120px));padding:0;overflow:hidden;overscroll-behavior:contain;background:radial-gradient(ellipse at 8% 0,color-mix(in srgb,var(--ah-team) 10%,transparent),transparent 55%),var(--ah-glass);backdrop-filter:blur(26px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
-.ah-team-orchestrator>.ah-pop-head{flex:0 0 auto;margin:0;padding:12px 15px;border-bottom:1px solid var(--ah-line);background:var(--ah-glass)}
-.ah-team-orchestrator>.ah-pop-head strong{font-size:16px;font-weight:600}
-.ah-team-orchestrator .ah-pop-actions{gap:8px}
-.ah-team-body{min-height:0;overflow:auto;overscroll-behavior:contain;padding:12px 15px 8px}
+.ah-team-orchestrator.ah-pop{display:flex;flex-direction:column;box-sizing:border-box;width:min(620px,calc(100vw - 24px));max-height:min(680px,calc(100dvh - 120px));padding:0;overflow:hidden;overscroll-behavior:contain;border:1px solid var(--ah-ds-border-strong);border-radius:var(--ah-ds-radius);background:var(--ah-glass);backdrop-filter:blur(26px) saturate(145%);box-shadow:var(--ah-shadow-pop)}
+.ah-team-orchestrator>.ah-pop-head{flex:0 0 auto;min-height:56px;margin:0;padding:0 14px;border-bottom:1px solid var(--ah-ds-border);background:transparent}
+.ah-team-orchestrator>.ah-pop-head .ah-pop-title{display:flex;align-items:center;gap:8px;min-width:0}
+.ah-team-orchestrator>.ah-pop-head strong{font-size:16px;font-weight:600;letter-spacing:.01em;white-space:nowrap}
+.ah-team-orchestrator .ah-pop-actions{gap:8px;min-width:0}
+.ah-team-header-count{color:var(--ah-ds-muted);font-size:11.5px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.ah-team-header-chip,.ah-team-chip{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;min-height:24px;max-width:100%;padding:0 8px;border-radius:6px;background:var(--ah-ds-fill);box-shadow:inset 0 0 0 1px var(--ah-ds-chip-border);color:var(--ah-ds-muted);font-size:11.5px;font-weight:500;line-height:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-chip-dot{flex:none;width:6px;height:6px;border-radius:50%;background:currentColor}
+.ah-team-header-chip.is-running,.ah-team-snapshot-state.is-running{color:var(--ah-info)}
+.ah-team-header-chip.is-ok,.ah-team-snapshot-state.is-ok{color:var(--ah-success)}
+.ah-team-header-chip.is-warn,.ah-team-snapshot-state.is-warn{color:var(--ah-warn)}
+.ah-team-header-chip.is-danger,.ah-team-snapshot-state.is-danger{color:var(--ah-danger)}
+.ah-team-body{display:flex;flex-direction:column;gap:12px;min-height:0;overflow:auto;overscroll-behavior:contain;padding:12px 14px 14px}
+.ah-team-body>*{flex:0 0 auto}
 .ah-team-body::-webkit-scrollbar,.ah-status-list::-webkit-scrollbar,.ah-msg-list::-webkit-scrollbar,.ah-team-task-list::-webkit-scrollbar{width:6px}
-.ah-team-body::-webkit-scrollbar-thumb,.ah-status-list::-webkit-scrollbar-thumb,.ah-msg-list::-webkit-scrollbar-thumb,.ah-team-task-list::-webkit-scrollbar-thumb{background:var(--ah-line-2);border-radius:3px}
-.ah-team-session{display:flex;align-items:center;gap:8px;min-width:0;margin:0 0 8px;color:var(--ah-faint);font-size:11px}
-.ah-team-session code{min-width:0;padding:2px 6px;border:1px solid var(--ah-line);border-radius:6px;background:var(--ah-card-inner);color:var(--ah-muted);font:inherit;overflow-wrap:anywhere}
-.ah-team-snapshot{display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px;min-width:0;margin:0 0 8px;padding:6px 9px;border:1px solid var(--ah-line);border-radius:9px;background:var(--ah-card-inner);font-size:11px}
-.ah-team-snapshot-state{flex:0 0 auto;font-weight:600}
-.ah-team-snapshot-state.is-running{color:var(--ah-info)}
-.ah-team-snapshot-state.is-ok{color:var(--ah-success)}
-.ah-team-snapshot-state.is-warn{color:var(--ah-warn)}
-.ah-team-snapshot-state.is-danger{color:var(--ah-danger)}
-.ah-team-snapshot-meta{flex:0 0 auto;color:var(--ah-muted);font-variant-numeric:tabular-nums}
-.ah-team-snapshot-summary,.ah-team-snapshot-error{min-width:0;flex:1 1 160px;overflow:hidden;color:var(--ah-faint);text-overflow:ellipsis;white-space:nowrap}
+.ah-team-body::-webkit-scrollbar-thumb,.ah-status-list::-webkit-scrollbar-thumb,.ah-msg-list::-webkit-scrollbar-thumb,.ah-team-task-list::-webkit-scrollbar-thumb{background:var(--ah-ds-border-strong);border-radius:3px}
+.ah-team-overview-error{margin:10px 14px 0}
+.ah-team-card{min-width:0;padding:6px;border:1px solid var(--ah-ds-border);border-radius:var(--ah-ds-radius);background:var(--ah-ds-card);box-shadow:var(--ah-ds-shadow)}
+.ah-team-inner{display:flex;flex-direction:column;gap:2px;min-width:0;padding:2px;border:1px solid var(--ah-ds-border);border-radius:var(--ah-ds-radius-inner);background:var(--ah-ds-inner)}
+.ah-team-status-card .ah-team-inner{gap:0}
+.ah-team-status-row{display:flex;align-items:center;gap:10px;min-width:0;min-height:48px;padding:3px 10px;border-radius:8px}
+.ah-team-status-row:hover{background:var(--ah-ds-row-hover)}
+.ah-team-status-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--ah-ds-faint);color:var(--ah-ds-faint);box-shadow:0 0 0 3px color-mix(in srgb,currentColor 12%,transparent)}
+.ah-team-status-dot.is-running{background:var(--ah-info);color:var(--ah-info)}
+.ah-team-status-dot.is-ok{background:var(--ah-success);color:var(--ah-success)}
+.ah-team-status-dot.is-warn{background:var(--ah-warn);color:var(--ah-warn)}
+.ah-team-status-dot.is-danger{background:var(--ah-danger);color:var(--ah-danger)}
+.ah-team-status-main{display:flex;flex-direction:column;gap:1px;flex:1;min-width:0}
+.ah-team-snapshot-state{min-width:0;font-size:14.5px;font-weight:500;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-snapshot-meta{min-width:0;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.3;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-snapshot-controls{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:4px;flex:0 1 auto;min-width:0;margin-left:auto}
+.ah-team-snapshot-controls .ah-btn{min-height:28px;padding:0 10px;border:0;border-radius:8px;background:transparent;box-shadow:none;color:var(--ah-ds-muted);font-size:12.5px;line-height:1}
+.ah-team-snapshot-controls .ah-btn:hover{background:var(--ah-ds-row-hover);color:var(--ah-text)}
+.ah-team-snapshot-controls .ah-btn:disabled{opacity:.45;cursor:default}
+.ah-team-snapshot-control-error{flex:1 1 100%;max-width:100%;color:var(--ah-danger);font-size:11.5px;line-height:1.4;overflow-wrap:anywhere}
+.ah-team-snapshot-summary,.ah-team-snapshot-error{display:block;min-width:0;padding:0 10px 7px 28px;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ah-team-snapshot-error{color:var(--ah-danger)}
-.ah-team-snapshot-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-left:auto}
-.ah-team-snapshot-controls .ah-btn{min-height:22px;padding:0 8px;font-size:11px;line-height:1}
-.ah-team-snapshot-control-error{max-width:100%;color:var(--ah-danger);font-size:11px;overflow-wrap:anywhere}
-.ah-team-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 9px}
-.ah-team-actions .ah-btn{min-height:30px;font-size:12px}
-.ah-team-tabs{display:flex;align-items:center;gap:4px;margin:0 0 9px;padding:3px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
-.ah-team-tabs button{flex:1;min-width:0;min-height:29px;padding:3px 8px;border:0;border-radius:7px;background:transparent;color:var(--ah-muted);font-size:12px;cursor:pointer}
-.ah-team-tabs button[aria-pressed=true]{background:var(--ah-raised);box-shadow:inset 0 0 0 1px var(--ah-line-2);color:var(--ah-text)}
-.ah-team-tabs button:focus-visible{outline:2px solid var(--ah-accent);outline-offset:1px}
-.ah-team-work-section{margin:10px 0 0}
-.ah-team-section-head{display:flex;align-items:baseline;gap:8px;margin:0 2px 5px}
-.ah-team-section-head h3{margin:0;color:var(--ah-text);font-size:12px;font-weight:600}
-.ah-team-section-head span{color:var(--ah-faint);font-size:11px}
-.ah-team-section-head .ah-team-section-count{margin-left:auto;font-variant-numeric:tabular-nums}
-.ah-team-empty{padding:9px 8px;border:1px dashed var(--ah-line-2);border-radius:8px;color:var(--ah-faint);font-size:12px}
-.ah-team-task-list{display:flex;flex-direction:column;gap:5px;max-height:min(34vh,260px);overflow:auto;overscroll-behavior:contain;margin-top:9px}
-.ah-team-task{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 8px;padding:7px 9px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card-inner)}
-.ah-team-task strong{min-width:0;color:var(--ah-text);font-size:12px;font-weight:500;overflow-wrap:anywhere}
-.ah-team-task small{color:var(--ah-faint);font-size:10px;overflow-wrap:anywhere}
-.ah-team-task-state{grid-column:2;grid-row:1/3;align-self:center;color:var(--ah-muted);font-size:11px;white-space:nowrap}
-.ah-team-task-state[data-stage=running],.ah-team-task-state[data-stage=review]{color:var(--ah-info)}
-.ah-team-task-state[data-stage=completed]{color:var(--ah-success)}
-.ah-team-task-state[data-stage=failed]{color:var(--ah-danger)}
-@media(max-width:560px){.ah-team-orchestrator.ah-pop{right:12px!important;bottom:12px!important;width:calc(100vw - 24px);max-height:calc(100dvh - 24px)}.ah-team-orchestrator>.ah-pop-head,.ah-team-body{padding-inline:11px}.ah-team-actions .ah-btn{flex:1 1 auto}.ah-team-section-head{flex-wrap:wrap}}
+.ah-team-session{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;min-height:44px;margin:0;padding:3px 10px;border-radius:8px;color:var(--ah-ds-muted);font-size:12.5px}
+.ah-team-session code{min-width:0;max-width:64%;padding:2px 6px;border:1px solid var(--ah-ds-border);border-radius:6px;background:var(--ah-ds-card);color:var(--ah-ds-muted);font:11.5px ui-monospace,SFMono-Regular,Consolas,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-height:50px;margin:0;padding:3px 10px;border-top:1px solid var(--ah-ds-border);border-radius:0 0 8px 8px}
+.ah-team-actions .ah-btn{min-height:34px;padding:0 12px;border-radius:8px;font-size:13px}
+.ah-team-actions .ah-btn-primary{background:var(--ah-ds-primary-bg);border-color:transparent;color:var(--ah-ds-primary-fg);box-shadow:none;font-weight:550}
+.ah-team-actions .ah-btn-primary:hover{background:color-mix(in srgb,var(--ah-text) 86%,var(--ah-bg));color:var(--ah-ds-primary-fg)}
+.ah-team-actions .ah-btn-ghost{background:transparent;border-color:transparent;box-shadow:none;color:var(--ah-ds-muted)}
+.ah-team-actions .ah-btn-ghost:hover{background:var(--ah-ds-row-hover);color:var(--ah-text)}
+.ah-team-config-section,.ah-team-section,.ah-team-work-section{display:grid;gap:8px;min-width:0}
+.ah-team-section-head{display:flex;align-items:center;gap:8px;min-width:0;min-height:32px;margin:0;padding:0 10px;color:var(--ah-ds-muted);font-size:13px;font-weight:400;letter-spacing:.02em;line-height:1.3}
+.ah-team-section-head h3{flex:1;min-width:0;margin:0;color:inherit;font:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-section-head .ah-team-section-count{margin-left:auto;color:var(--ah-ds-faint);font-size:11.5px;font-variant-numeric:tabular-nums}
+.ah-team-config-row{display:flex;align-items:center;gap:10px;min-width:0;min-height:48px;padding:3px 10px;border-radius:8px}
+.ah-team-config-row:hover{background:var(--ah-ds-row-hover)}
+.ah-team-config-main{display:flex;flex-direction:column;gap:1px;flex:1;min-width:0}
+.ah-team-config-main strong{min-width:0;font-size:14.5px;font-weight:500;line-height:1.3;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-config-main small{min-width:0;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-chip.is-ok{color:var(--ah-success)}
+.ah-team-chip.is-muted{color:var(--ah-ds-muted)}
+.ah-team-config-details{margin:0;padding:0 10px 2px;color:var(--ah-ds-muted);font-size:12.5px}
+.ah-team-config-details summary{display:flex;align-items:center;gap:8px;min-height:36px;color:var(--ah-ds-muted);font-size:12.5px;list-style:none;cursor:pointer}
+.ah-team-config-details summary::-webkit-details-marker{display:none}
+.ah-team-config-details summary:hover{color:var(--ah-text)}
+.ah-team-chevron{display:inline-flex;flex:none;width:14px;height:14px;margin-left:auto;color:var(--ah-ds-faint);transition:transform .16s ease-out}
+.ah-team-chevron svg{width:14px;height:14px}
+.ah-team-config-details[open] .ah-team-chevron{transform:rotate(90deg)}
+.ah-team-context-members{display:flex;flex-direction:column;gap:2px;max-height:160px;overflow:auto;margin:0 0 4px;padding:0;list-style:none;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.4}
+.ah-team-context-members li{display:flex;align-items:center;gap:8px;min-height:36px;padding:3px 8px;border-radius:8px;background:var(--ah-ds-card)}
+.ah-team-context-members li:hover{background:var(--ah-ds-row-hover)}
+.ah-team-context-members strong{min-width:0;color:var(--ah-text);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-context-members span{min-width:0;color:var(--ah-ds-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ah-team-config-note{margin:0;padding:2px 10px 8px;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.45}
+.ah-team-tabs{position:relative;isolation:isolate;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;width:100%;height:38px;margin:0;padding:3px;border:1px solid var(--ah-ds-border);border-radius:var(--ah-ds-radius-inner);background:var(--ah-ds-card);box-shadow:inset 0 1px 1px rgb(0 0 0 / .03);overflow:hidden}
+.ah-team-tabs-thumb{position:absolute;z-index:0;top:3px;left:3px;width:calc((100% - 6px) / 3);height:calc(100% - 6px);border-radius:8px;background:var(--ah-raised);box-shadow:inset 0 0 0 1px var(--ah-ds-border-strong),var(--ah-ds-shadow-raised);translate:calc(var(--ah-team-tab-index,0) * 100%) 0;pointer-events:none;transition:translate .16s ease-out}
+.ah-team-tabs button{position:relative;z-index:1;min-width:0;height:30px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--ah-ds-muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer;transition:color .16s ease-out}
+.ah-team-tabs button:hover{color:var(--ah-text)}
+.ah-team-tabs button[aria-pressed=true]{color:var(--ah-text);font-weight:500}
+.ah-team-tabs button:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+.ah-team-work-view,.ah-team-task-view,.ah-team-message-view{display:flex;flex-direction:column;gap:12px;min-width:0}
+.ah-team-orchestrator .ah-status-list{display:flex;flex-direction:column;gap:2px;max-height:min(34vh,280px);overflow:auto;overscroll-behavior:contain;margin:0}
+.ah-team-orchestrator .ah-status-row,.ah-team-orchestrator .ah-team-task,.ah-team-orchestrator .ah-msg-line{flex:0 0 auto}
+.ah-team-orchestrator .ah-status-row{display:flex;flex-direction:column;align-items:stretch;gap:0;min-height:48px;padding:3px 10px;border:0;border-radius:8px;background:transparent;text-align:start;cursor:default}
+.ah-team-orchestrator .ah-status-row.is-openable{cursor:pointer}
+.ah-team-orchestrator .ah-status-row:hover{background:var(--ah-ds-row-hover)}
+.ah-team-orchestrator .ah-status-core{display:flex;align-items:center;gap:10px;min-width:0;width:100%;flex:0 0 auto;min-height:42px}
+.ah-team-orchestrator .ah-status-open,.ah-team-orchestrator .ah-status-static{display:flex;align-items:center;gap:10px;min-width:0;width:auto;flex:1;text-align:start}
+.ah-team-orchestrator .ah-status-open{padding:0;border:0;background:transparent;color:inherit;cursor:pointer}
+.ah-team-orchestrator .ah-status-open:hover .ah-status-main>strong{text-decoration:none}
+.ah-team-orchestrator .ah-status-glyph{position:relative;display:inline-grid;place-items:center;flex:none;width:24px;height:24px}
+.ah-team-orchestrator .ah-status-glyph .ah-avatar{width:24px;height:24px;border-radius:7px;font-size:11px}
+.ah-team-orchestrator .ah-status-dot{position:absolute;right:-2px;bottom:-2px;width:8px;height:8px;border-radius:50%;background:var(--ah-ds-faint);box-shadow:0 0 0 2px var(--ah-ds-inner)}
+.ah-team-orchestrator .ah-status-dot.is-running{background:var(--ah-info)}
+.ah-team-orchestrator .ah-status-dot.is-done{background:var(--ah-success)}
+.ah-team-orchestrator .ah-status-dot.is-warn{background:var(--ah-warn)}
+.ah-team-orchestrator .ah-status-main{display:flex;flex-direction:column;gap:1px;flex:1;min-width:0}
+.ah-team-orchestrator .ah-status-main strong{font-size:14.5px;font-weight:500;line-height:1.3;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-orchestrator .ah-status-main small{min-width:0;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-orchestrator .ah-status-main .ah-status-recovery{margin-top:1px;color:var(--ah-ds-muted);font-size:11.5px;line-height:1.35}
+.ah-team-orchestrator .ah-status-state{display:inline-flex;align-items:center;flex:0 0 auto;min-height:24px;padding:0 8px;border-radius:6px;background:var(--ah-ds-fill);box-shadow:inset 0 0 0 1px var(--ah-ds-chip-border);color:var(--ah-ds-muted);font-size:11.5px;font-weight:500;line-height:1;white-space:nowrap}
+.ah-team-orchestrator .ah-status-state.is-running{color:var(--ah-info)}
+.ah-team-orchestrator .ah-status-state.is-done{color:var(--ah-success)}
+.ah-team-orchestrator .ah-status-state.is-warn{color:var(--ah-warn)}
+.ah-team-orchestrator .ah-status-chevron{display:inline-flex;flex:none;width:14px;height:14px;color:var(--ah-ds-faint)}
+.ah-team-orchestrator .ah-status-chevron svg{width:14px;height:14px}
+.ah-team-orchestrator .ah-status-details{margin:0;padding:0 0 3px 34px;color:var(--ah-ds-muted);font-size:12.5px}
+.ah-team-orchestrator .ah-status-details summary{display:inline-flex;align-items:center;min-height:26px;color:var(--ah-ds-muted);font-size:11.5px;cursor:pointer}
+.ah-team-orchestrator .ah-status-details summary:hover{color:var(--ah-text)}
+.ah-team-orchestrator .ah-status-details p{margin:0 0 5px;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-team-orchestrator .ah-team-task-list{display:flex;flex-direction:column;gap:2px;max-height:min(34vh,280px);overflow:auto;overscroll-behavior:contain;margin:0}
+.ah-team-orchestrator .ah-team-task{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;min-height:48px;margin:0;padding:6px 10px;border:0;border-radius:8px;background:transparent}
+.ah-team-orchestrator .ah-team-task:hover{background:var(--ah-ds-row-hover)}
+.ah-team-orchestrator .ah-team-task strong{min-width:0;color:var(--ah-text);font-size:14.5px;font-weight:500;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-orchestrator .ah-team-task small{min-width:0;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-orchestrator .ah-team-task-state{grid-column:2;grid-row:1/3;align-self:center;display:inline-flex;align-items:center;min-height:24px;padding:0 8px;border-radius:6px;background:var(--ah-ds-fill);box-shadow:inset 0 0 0 1px var(--ah-ds-chip-border);color:var(--ah-ds-muted);font-size:11.5px;font-weight:500;white-space:nowrap}
+.ah-team-orchestrator .ah-msg-list{display:flex;flex-direction:column;gap:2px;max-height:min(48vh,360px);overflow:auto;overscroll-behavior:contain;margin:0;padding:0}
+.ah-team-orchestrator .ah-msg-line{min-width:0;margin:0;padding:8px 10px;border:0;border-radius:8px;background:transparent}
+.ah-team-orchestrator .ah-msg-line:hover{background:var(--ah-ds-row-hover)}
+.ah-team-orchestrator .ah-msg-line.is-unread{background:transparent;box-shadow:inset 2px 0 0 var(--ah-info)}
+.ah-team-orchestrator .ah-msg-line-head{display:flex;align-items:center;gap:6px;margin-bottom:3px;color:var(--ah-ds-faint);font-size:11.5px;line-height:1.35}
+.ah-team-orchestrator .ah-msg-line-head b{color:var(--ah-ds-muted);font-size:11.5px;font-weight:500}
+.ah-team-orchestrator .ah-msg-line p{margin:0;color:var(--ah-text);font-size:13px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-team-orchestrator .ah-team-empty{display:flex;align-items:center;min-height:48px;margin:0;padding:0 12px;border:0;border-radius:8px;background:transparent;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.45}
+.ah-team-orchestrator .ah-work-summary{margin:0;gap:6px}
+@media(max-width:560px){.ah-team-orchestrator.ah-pop{right:12px!important;bottom:12px!important;width:calc(100vw - 24px);max-height:calc(100dvh - 24px)}.ah-team-orchestrator>.ah-pop-head{padding-inline:12px}.ah-team-body{padding:10px 12px 12px}.ah-team-status-row{flex-wrap:wrap}.ah-team-snapshot-controls{flex:1 1 100%;justify-content:flex-start;padding-left:18px;margin-left:0}.ah-team-snapshot-summary,.ah-team-snapshot-error{padding-left:18px}.ah-team-actions .ah-btn{flex:1 1 auto}.ah-team-tabs button{font-size:12.5px}}
+@media(max-width:400px){.ah-team-header-count{display:none}}
 @media(prefers-reduced-transparency:reduce){.ah-team-orchestrator.ah-pop,.ah-team-orchestrator>.ah-pop-head{background:var(--ah-glass-solid);backdrop-filter:none}}
+@media(prefers-reduced-motion:reduce){.ah-team-orchestrator *{transition:none!important;animation:none!important}}
 .ah-pop *{box-sizing:border-box}
 .ah-pop-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .ah-btw{top:68px;right:18px;width:min(432px,calc(100vw - 36px));max-height:calc(100vh - 86px);display:flex;flex-direction:column;gap:12px}
@@ -1153,13 +1242,6 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-status-state.is-running{color:var(--ah-info)}
 .ah-status-state.is-done{color:var(--ah-success)}
 .ah-status-state.is-warn{color:var(--ah-warn)}
-.ah-team-orchestrator .ah-status-list{max-height:min(30vh,230px);overflow:auto;overscroll-behavior:contain}
-.ah-team-orchestrator .ah-status-row{display:flex;flex-direction:column;align-items:stretch;min-height:0;padding:7px;border:1px solid var(--ah-line);background:var(--ah-card-inner);cursor:default}
-.ah-team-orchestrator .ah-status-row,.ah-team-orchestrator .ah-team-task,.ah-team-orchestrator .ah-msg-line{flex:0 0 auto}
-.ah-team-orchestrator .ah-status-row.is-active{border-inline-start:3px solid var(--ah-info)}
-.ah-team-orchestrator .ah-status-row.is-settled{border-inline-start:3px solid var(--ah-line-2)}
-.ah-status-core{display:flex;align-items:flex-start;gap:8px;min-width:0;width:100%;flex:1}
-.ah-team-orchestrator .ah-status-core{flex:0 0 auto}
 .ah-status-open,.ah-status-static{display:flex;align-items:flex-start;gap:8px;min-width:0;width:100%}
 .ah-status-open{padding:0;border:0;background:transparent;color:inherit;text-align:start;cursor:pointer}
 .ah-status-open:hover .ah-status-main>strong{text-decoration:underline;text-underline-offset:2px}
@@ -1169,7 +1251,6 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-status-details summary{width:max-content;max-width:100%;color:var(--ah-accent);cursor:pointer}
 .ah-status-details p{margin:4px 0 0;color:var(--ah-muted);font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
 .ah-team-context-details summary{color:var(--ah-accent);font-size:11px;cursor:pointer}
-.ah-team-orchestrator .ah-msg-list{max-height:min(52vh,400px);overflow:auto;overscroll-behavior:contain}
 .ah-status-empty{display:flex;align-items:center;gap:8px;padding:10px 6px 12px;color:var(--ah-muted);font-size:13px}
 .ah-status-empty .ah-btn{margin-left:auto;min-height:30px;font-size:13px}
 .ah-team-btn{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:2px 7px;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);font-size:12px;cursor:pointer}
@@ -17706,25 +17787,36 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const statusText = isSessionWorker ? (sessionStatus?.text ?? '状态未知') : workerStatusText(worker);
         const statusClass = isSessionWorker ? (sessionStatus?.className ?? 'is-warn') : workerStatusClass(worker);
         const rowClass = isActiveWorker(worker) ? 'is-active' : 'is-settled';
+        const avatarAgent = entry ?? (isSessionWorker && worker.source === 'codex' ? { id: 'codex', name: 'Codex' } : null);
+        const glyph = h('span', { className: 'ah-status-glyph', 'aria-hidden': 'true' },
+          agentAvatar(avatarAgent, 'is-sm'),
+          h('span', { className: `ah-status-dot ${statusClass}` }));
         const identity = h('div', { className: 'ah-status-main' },
           h('strong', null, worker.name || '工作智能体'),
-          h('small', { className: 'ah-status-id' }, `#${worker.id}`),
-          h('small', { className: 'ah-status-source' }, source),
+          h('small', { className: 'ah-status-id' }, `#${worker.id} · ${source}`),
           sessionSummary ? h('small', { className: 'ah-status-recovery' }, oneLineClip(sessionSummary, 180)) : null);
-        return h('article', { className: `ah-status-row ${rowClass}`, key: worker.id, 'data-worker-id': worker.id },
+        const onClickRow = canOpen ? (event) => {
+          // The main button and the inline summary keep their own behaviour; the
+          // rest of the row is one large target, as in PandaCode's worker rows.
+          if (event?.target?.closest?.('button,summary,details,a,input,select,textarea')) return;
+          openWorker(worker, isSessionWorker);
+        } : undefined;
+        return h('article', { className: `ah-status-row ${rowClass}${canOpen ? ' is-openable' : ''}`, key: worker.id, 'data-worker-id': worker.id, onClick: onClickRow },
           h('div', { className: 'ah-status-core' },
             canOpen
               ? h('button', { type: 'button', className: 'ah-status-open', 'aria-label': `${isSessionWorker ? '打开回传会话' : '打开工作智能体详情'} ${worker.name || worker.id}`,
-                onClick: () => openWorker(worker, isSessionWorker) },
-                agentAvatar(entry ?? (isSessionWorker && worker.source === 'codex' ? { id: 'codex', name: 'Codex' } : null), 'is-sm'), identity)
-              : h('div', { className: 'ah-status-static' },
-                agentAvatar(entry ?? (isSessionWorker && worker.source === 'codex' ? { id: 'codex', name: 'Codex' } : null), 'is-sm'), identity),
-            h('span', { className: `ah-status-state ${statusClass}`, 'aria-label': `状态：${statusText}` }, statusText)),
+                onClick: () => openWorker(worker, isSessionWorker) }, glyph, identity)
+              : h('div', { className: 'ah-status-static' }, glyph, identity),
+            h('span', { className: `ah-status-state ${statusClass}`, 'aria-label': `状态：${statusText}` }, statusText),
+            h('span', { className: 'ah-status-chevron', 'aria-hidden': 'true' }, icons.chevron)),
           sessionSummary || recovery ? h('details', { className: 'ah-status-details' },
-            h('summary', null, recovery ? '展开工作详情' : '查看完整摘要'),
+            h('summary', { onClick: (event) => event.stopPropagation() }, recovery ? '展开工作详情' : '查看完整摘要'),
             sessionSummary ? h('p', null, sessionSummary) : null,
             recovery ? h('p', null, recovery) : null) : null);
       };
+      const emptyTeamCard = (text) => h('div', { className: 'ah-team-card' },
+        h('div', { className: 'ah-team-inner' },
+          h('div', { className: 'ah-team-empty' }, text)));
 
       useEffect(() => {
         if (!open) return undefined;
@@ -17768,86 +17860,102 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         },
         h('div', { className: 'ah-pop-head' },
           h('div', { className: 'ah-pop-title' },
-            h('strong', null, '团队编排')),
+            h('strong', null, '团队编排'),
+            team ? h('span', { className: `ah-team-header-chip ${teamSnapshotStatus.className}`, title: `团队状态：${teamSnapshotStatus.text}` },
+              h('span', { className: 'ah-team-chip-dot', 'aria-hidden': 'true' }), teamSnapshotStatus.text) : null),
           h('div', { className: 'ah-pop-actions' },
-            heading ? h('span', null, heading) : null,
+            heading ? h('span', { className: 'ah-team-header-count' }, heading) : null,
             h('button', { type: 'button', className: 'ah-icon-btn', onClick: () => setOpen(false), 'aria-label': '关闭' }, icons.close))),
-        overview.error ? h('p', { className: 'ah-error', role: 'alert' }, overview.error) : null,
+        overview.error ? h('p', { className: 'ah-error ah-team-overview-error', role: 'alert' }, overview.error) : null,
         h('div', { className: 'ah-team-body' },
-        team ? h('div', {
-          className: 'ah-team-snapshot',
-          role: 'status',
+        team ? h('section', {
+          className: 'ah-team-card ah-team-status-card ah-team-snapshot',
           'data-team-status': typeof team.status === 'string' ? team.status : '',
           'data-round': String(teamRound),
           'data-dispatch-revision': String(teamDispatchRevision),
           'aria-label': `团队状态：${teamSnapshotStatus.text}`,
         },
-        h('span', { className: `ah-team-snapshot-state ${teamSnapshotStatus.className}` }, teamSnapshotStatus.text),
-        h('span', { className: 'ah-team-snapshot-meta' }, `第 ${teamRound} 轮 · 派发 ${teamDispatchRevision}`),
-        teamSummary ? h('span', { className: 'ah-team-snapshot-summary', title: teamSummary }, `摘要：${oneLineClip(teamSummary, 160)}`) : null,
-        teamError ? h('span', { className: 'ah-team-snapshot-error', title: teamError }, `错误：${oneLineClip(teamError, 160)}`) : null,
-        teamControlButtons.length > 0 || teamControlError ? h('div', {
-          className: 'ah-team-snapshot-controls',
-          role: 'group',
-          'aria-label': '团队控制',
-        },
-        teamControlButtons.map(([action, label]) => h('button', {
-          type: 'button',
-          key: action,
-          className: 'ah-btn ah-btn-ghost',
-          'data-team-action': action,
-          disabled: teamControlBusy !== '',
-          onClick: () => void controlTeam(action),
-        }, teamControlBusy === action ? `${label}…` : label)),
-        teamControlError ? h('span', { className: 'ah-team-snapshot-control-error', role: 'alert' }, teamControlError) : null) : null) : null,
-        h('div', { className: 'ah-team-session' },
-          h('span', null, sessionId ? '当前会话' : '全局团队视图'),
-          h('code', null, sessionId || '所有会话')),
-        h('div', { className: 'ah-team-actions', role: 'group', 'aria-label': '编排操作' },
-          h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: () => { setOpen(false); setTeamOpen(true); } }, '架构师与工作智能体'),
-          h('button', { type: 'button', className: 'ah-btn', onClick: () => { setOpen(false); setBoardOpen(true); } }, icons.board, '任务看板'),
-          h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', onClick: () => { void overview.reload(); } }, icons.refresh, '刷新')),
-        data ? h('section', { className: 'ah-team-context', 'aria-label': '当前团队配置' },
-          h('div', { className: 'ah-team-context-head' },
-            h('strong', null, currentTeam?.name ?? (sessionId ? '单智能体 / 未选团队' : (configuredProfile ? '单智能体模式' : '未配置团队'))),
-            h('span', null, currentTeam ? '已启用' : '未启用')),
-          leadRoute ? h('p', null, `已配置主导 CLI / model · ${leadRoute}`) : null,
-          currentTeam ? h('div', null,
-            h('p', null, `已配置 ${configuredMembers.length} 位工作成员`),
-            configuredMembers.length
-              ? h('details', { className: 'ah-team-context-details' },
-                h('summary', null, '查看团队成员'),
-                h('ul', { className: 'ah-team-context-members' }, configuredMembers.map((member, index) => {
-                const provider = agents.find((item) => item.id === member.provider);
-                const providerName = provider?.name ?? member.provider ?? '';
-                const route = [providerName, member.model].filter(Boolean).join(' · ');
-                return h('li', { key: member.id ?? `${member.provider}:${member.model}:${index}` },
-                  h('strong', null, member.name || providerName || `成员 ${index + 1}`),
-                  route && route !== member.name ? h('span', null, ` · ${route}`) : null);
-              })))
-              : h('p', null, '当前配置没有工作成员')) : null)
+        h('div', { className: 'ah-team-inner' },
+          h('div', { className: 'ah-team-status-row' },
+            h('span', { className: `ah-team-status-dot ${teamSnapshotStatus.className}`, 'aria-hidden': 'true' }),
+            h('div', { className: 'ah-team-status-main', role: 'status', 'aria-live': 'polite' },
+              h('span', { className: `ah-team-snapshot-state ${teamSnapshotStatus.className}` }, teamSnapshotStatus.text),
+              h('span', { className: 'ah-team-snapshot-meta' }, `第 ${teamRound} 轮 · 派发 ${teamDispatchRevision}`)),
+            teamControlButtons.length > 0 || teamControlError ? h('div', {
+              className: 'ah-team-snapshot-controls',
+              role: 'group',
+              'aria-label': '团队控制',
+            },
+            teamControlButtons.map(([action, label]) => h('button', {
+              type: 'button',
+              key: action,
+              className: 'ah-btn ah-btn-ghost ah-team-control',
+              'data-team-action': action,
+              disabled: teamControlBusy !== '',
+              onClick: () => void controlTeam(action),
+            }, teamControlBusy === action ? `${label}…` : label)),
+            teamControlError ? h('span', { className: 'ah-team-snapshot-control-error', role: 'alert' }, teamControlError) : null) : null),
+          teamSummary ? h('span', { className: 'ah-team-snapshot-summary', title: teamSummary }, `摘要：${oneLineClip(teamSummary, 160)}`) : null,
+          teamError ? h('span', { className: 'ah-team-snapshot-error', title: teamError }, `错误：${oneLineClip(teamError, 160)}`) : null)
+        ) : null,
+        h('section', { className: 'ah-team-card ah-team-session-card', 'aria-label': '会话与操作' },
+          h('div', { className: 'ah-team-inner' },
+            h('div', { className: 'ah-team-session' },
+              h('span', null, sessionId ? '当前会话' : '全局团队视图'),
+              h('code', null, sessionId || '所有会话')),
+            h('div', { className: 'ah-team-actions', role: 'group', 'aria-label': '编排操作' },
+              h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: () => { setOpen(false); setTeamOpen(true); } }, '架构师与工作智能体'),
+              h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', onClick: () => { setOpen(false); setBoardOpen(true); } }, icons.board, '任务看板'),
+              h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', onClick: () => { void overview.reload(); } }, icons.refresh, '刷新')))),
+        data ? h('section', { className: 'ah-team-config-section', 'aria-label': '当前团队配置' },
+          h('div', { className: 'ah-team-section-head' },
+            h('h3', null, '团队配置'),
+            h('span', { className: 'ah-team-section-count' }, currentTeam ? `${configuredMembers.length} 位成员` : '未启用')),
+          h('div', { className: 'ah-team-card' },
+            h('div', { className: 'ah-team-inner' },
+              h('div', { className: 'ah-team-config-row' },
+                h('div', { className: 'ah-team-config-main' },
+                  h('strong', null, currentTeam?.name ?? (sessionId ? '单智能体 / 未选团队' : (configuredProfile ? '单智能体模式' : '未配置团队'))),
+                  leadRoute
+                    ? h('small', null, `已配置主导 CLI / model · ${leadRoute}`)
+                    : (currentTeam ? h('small', null, `已配置 ${configuredMembers.length} 位工作成员`) : null)),
+                h('span', { className: `ah-team-chip ${currentTeam ? 'is-ok' : 'is-muted'}` }, currentTeam ? '已启用' : '未启用')),
+              currentTeam && configuredMembers.length
+                ? h('details', { className: 'ah-team-config-details' },
+                  h('summary', null, h('span', null, '查看团队成员'), h('span', { className: 'ah-team-chevron', 'aria-hidden': 'true' }, icons.chevron)),
+                  h('ul', { className: 'ah-team-context-members' }, configuredMembers.map((member, index) => {
+                  const provider = agents.find((item) => item.id === member.provider);
+                  const providerName = provider?.name ?? member.provider ?? '';
+                  const route = [providerName, member.model].filter(Boolean).join(' · ');
+                  return h('li', { key: member.id ?? `${member.provider}:${member.model}:${index}` },
+                    h('strong', null, member.name || providerName || `成员 ${index + 1}`),
+                    route && route !== member.name ? h('span', null, ` · ${route}`) : null);
+                })))
+                : currentTeam ? h('p', { className: 'ah-team-config-note' }, '当前配置没有工作成员') : null)))
           : null,
-        h('div', { className: 'ah-team-tabs', role: 'group', 'aria-label': '团队工作视图' },
-          h('button', { type: 'button', 'aria-pressed': activeTab === 'work', onClick: () => setActiveTab('work') }, `工作 ${activeStatusRows.length + settledStatusRows.length}`),
-          h('button', { type: 'button', 'aria-pressed': activeTab === 'tasks', onClick: () => setActiveTab('tasks') }, `任务 ${tasks.length}`),
-          h('button', { type: 'button', 'aria-pressed': activeTab === 'messages', onClick: () => setActiveTab('messages') },
+        h('div', { className: 'ah-team-tabs', role: 'group', 'aria-label': '团队工作视图', style: { '--ah-team-tab-index': activeTab === 'work' ? 0 : activeTab === 'tasks' ? 1 : 2 } },
+          h('span', { className: 'ah-team-tabs-thumb', 'aria-hidden': 'true' }),
+          h('button', { type: 'button', className: 'ah-team-tab', 'aria-pressed': activeTab === 'work', onClick: () => setActiveTab('work') }, `工作 ${activeStatusRows.length + settledStatusRows.length}`),
+          h('button', { type: 'button', className: 'ah-team-tab', 'aria-pressed': activeTab === 'tasks', onClick: () => setActiveTab('tasks') }, `任务 ${tasks.length}`),
+          h('button', { type: 'button', className: 'ah-team-tab', 'aria-pressed': activeTab === 'messages', onClick: () => setActiveTab('messages') },
             unread > 0 ? `消息 ${unread}/${messages.length}` : `消息 ${messages.length}`)),
         activeTab === 'work' ? h('section', { className: 'ah-team-work-view', 'aria-label': '进行中的工作和结算回传' },
           h('section', { className: 'ah-team-work-section', 'aria-label': '进行中的工作' },
-            h('div', { className: 'ah-team-section-head' }, h('h3', null, '进行中的工作'), h('span', null, '正在运行、排队或等待'), h('span', { className: 'ah-team-section-count' }, String(activeStatusRows.length))),
+            h('div', { className: 'ah-team-section-head' }, h('h3', null, '进行中的工作'), h('span', { className: 'ah-team-section-count' }, String(activeStatusRows.length))),
             activeStatusRows.length
-              ? h('div', { className: 'ah-status-list', 'aria-label': '进行中的工作' }, activeStatusRows.map(renderStatusRow))
-              : h('div', { className: 'ah-team-empty' }, '当前没有进行中的工作。')),
+              ? h('div', { className: 'ah-team-card' }, h('div', { className: 'ah-team-inner ah-status-list', 'aria-label': '进行中的工作' }, activeStatusRows.map(renderStatusRow)))
+              : emptyTeamCard('当前没有进行中的工作。')),
           h('section', { className: 'ah-team-work-section', 'aria-label': '结算回传' },
-            h('div', { className: 'ah-team-section-head' }, h('h3', null, '结算回传'), h('span', null, '可展开摘要；可打开的会话可直接进入'), h('span', { className: 'ah-team-section-count' }, String(settledStatusRows.length))),
+            h('div', { className: 'ah-team-section-head' }, h('h3', null, '结算回传'), h('span', { className: 'ah-team-section-count' }, String(settledStatusRows.length))),
             settledStatusRows.length
-              ? h('div', { className: 'ah-status-list', 'aria-label': '结算回传' }, settledStatusRows.map(renderStatusRow))
-              : h('div', { className: 'ah-team-empty' }, '还没有结算回传。')))
+              ? h('div', { className: 'ah-team-card' }, h('div', { className: 'ah-team-inner ah-status-list', 'aria-label': '结算回传' }, settledStatusRows.map(renderStatusRow)))
+              : emptyTeamCard('还没有结算回传。')))
           : null,
         activeTab === 'tasks' ? h('section', { className: 'ah-team-task-view', 'aria-label': '任务状态' },
+          h('div', { className: 'ah-team-section-head' }, h('h3', null, '任务'), h('span', { className: 'ah-team-section-count' }, String(tasks.length))),
           data ? h(TeamWorkSummary, { data, sessionId }) : null,
           tasks.length
-            ? h('div', { className: 'ah-team-task-list', 'aria-label': '任务列表' }, tasks.map((task, index) => {
+            ? h('div', { className: 'ah-team-card' }, h('div', { className: 'ah-team-inner ah-team-task-list', 'aria-label': '任务列表' }, tasks.map((task, index) => {
               const stageLabel = TASK_STAGES.find((stage) => stage.id === task.stage)?.label ?? task.stage ?? '未知状态';
               const status = taskWorkStatus(task, workers.find((worker) => worker.id === task.workerId), data?.approvals ?? []);
               const stateLabel = status?.label ?? stageLabel;
@@ -17856,17 +17964,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 h('strong', null, task.title || task.name || '未命名任务'),
                 h('small', null, `#${task.id ?? `task-${index + 1}`}${summary ? ` · ${oneLineClip(summary, 160)}` : ''}`),
                 h('span', { className: 'ah-team-task-state', 'data-stage': task.stage || 'unknown' }, stateLabel));
-            }))
-            : h('div', { className: 'ah-team-empty' }, '当前会话没有任务。'))
+            })))
+            : emptyTeamCard('当前会话没有任务。'))
           : null,
         activeTab === 'messages' ? h('section', { className: 'ah-team-message-view', 'aria-label': '团队消息' },
+          h('div', { className: 'ah-team-section-head' }, h('h3', null, '团队消息'), h('span', { className: 'ah-team-section-count' }, String(messages.length))),
           messages.length === 0
-            ? h('div', { className: 'ah-team-empty' }, '还没有团队消息。')
-            : h('div', { className: 'ah-msg-list', 'aria-label': '全部团队消息' }, messages.map((message) => h('div', { className: `ah-msg-line${unread > 0 ? ' is-unread' : ''}`, key: message.id },
+            ? emptyTeamCard('还没有团队消息。')
+            : h('div', { className: 'ah-team-card' }, h('div', { className: 'ah-team-inner ah-msg-list', 'aria-label': '全部团队消息' }, messages.map((message) => h('div', { className: `ah-msg-line${unread > 0 ? ' is-unread' : ''}`, key: message.id },
               h('div', { className: 'ah-msg-line-head' },
                 h('b', null, clip(message.from || '未知', 20)), h('span', null, '→'), h('b', null, clip(message.to || 'all', 20)),
                 message.at ? h('span', { style: { marginLeft: 'auto' } }, relativeTime(message.at)) : null),
-                h('p', null, clip(message.text, 240))))))
+                h('p', null, clip(message.text, 240)))))))
           : null)) : null,
         teamOpen ? h(TeamModal, {
           overview: data,
@@ -18991,6 +19100,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }
     }
 
-    return { name: PLUGIN_ID, inject, apply };
+    // The factory's name is the package name the host mounts this bundle as.
+    return { name: 'dsh-command-deck', inject, apply };
   },
 });

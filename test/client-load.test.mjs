@@ -96,14 +96,14 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
 
   assert.equal(modules.length, 1, 'exactly one ModuleLoader registration');
   const config = modules[0];
-  assert.equal(config.id, 'dsh-agent-deck');
+  assert.equal(config.id, 'dsh-command-deck');
   assert.equal(typeof config.factory, 'function');
 
   const api = config.factory((name) => {
     assert.equal(name, 'react');
     return fakeReact();
   });
-  assert.equal(api.name, 'dsh-agent-deck');
+  assert.equal(api.name, 'dsh-command-deck');
   assert.equal(api.inject.join(','), 'slots');
   assert.equal(typeof api.apply, 'function');
 
@@ -1054,7 +1054,7 @@ test('p6 parity: Project board is a full-page overlay with stages, cards, detail
 test('p6 parity: Project board renders its stages, cards and detail markup', () => {
   // The components are private to the factory; expose them for a render smoke
   // test (the source itself is unchanged on disk).
-  const marker = 'return { name: PLUGIN_ID, inject, apply };';
+  const marker = "return { name: 'dsh-command-deck', inject, apply };";
   assert.ok(source.includes(marker), 'factory return');
   const probe = source.replace(marker, 'window.__probe = { ProjectBoard, BoardCard, BoardDetail, BoardDialog }; ' + marker);
 
@@ -1417,7 +1417,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
 /* ---------------------------------------------------- stage 3B: board panels */
 
 function loadClientProbe() {
-  const marker = 'return { name: PLUGIN_ID, inject, apply };';
+  const marker = "return { name: 'dsh-command-deck', inject, apply };";
   assert.ok(source.includes(marker), 'factory return');
   const probe = source.replace(marker, 'window.__probe = { ProjectBoard, BoardDrawer, WorkersPanel, teamCounts, teamCountNode }; ' + marker);
   const modules = [];
@@ -1803,7 +1803,7 @@ test('Codex goal summaries show native status, optional budget and elapsed time'
 });
 
 function probeClient(react, { respond } = {}) {
-  const marker = 'return { name: PLUGIN_ID, inject, apply };';
+  const marker = "return { name: 'dsh-command-deck', inject, apply };";
   assert.ok(source.includes(marker), 'factory return marker');
   const probeSource = source
     .replace(
@@ -2155,6 +2155,129 @@ test('team orchestrator lists preserve intrinsic row heights and scroll within t
   ]) {
     assert.match(rule, /max-height:[^;]+;overflow:auto/, `${label} owns bounded scrolling`);
   }
+});
+
+test('team orchestrator uses the PandaCode card ladder, status chips and segmented tabs', async () => {
+  const css = cssSource();
+  const card = source.slice(source.indexOf('function TeamAction('), source.indexOf('function ComposerControls('));
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
+  };
+
+  // The surface ladder is scoped to this panel and derived from the host ink.
+  const tokens = rule('.ah-team-orchestrator');
+  assert.match(tokens, /--ah-ds-card:color-mix\(in srgb,var\(--ah-text\) 3%,transparent\)/);
+  assert.match(tokens, /--ah-ds-inner:color-mix\(in srgb,var\(--ah-bg\) 92%,transparent\)/);
+  assert.match(tokens, /--ah-ds-border:color-mix\(in srgb,var\(--ah-text\) 9%,transparent\)/);
+  assert.match(tokens, /--ah-ds-border-strong:color-mix\(in srgb,var\(--ah-text\) 14%,transparent\)/);
+  assert.match(tokens, /--ah-ds-radius:16px/);
+  assert.match(tokens, /--ah-ds-radius-inner:10px/);
+  assert.match(tokens, /--ah-ds-row-hover:color-mix\(in srgb,var\(--ah-text\) 5%,transparent\)/);
+  assert.match(tokens, /--ah-ds-muted:var\(--ah-muted\)/);
+  assert.match(tokens, /--ah-ds-shadow:var\(--ah-shadow-card\)/);
+  assert.doesNotMatch(rule('.ah-team-orchestrator.ah-pop'), /gradient/, 'the panel keeps a flat PandaCode surface');
+
+  // Outer card → inner card → row.
+  const cardRule = rule('.ah-team-card');
+  assert.match(cardRule, /border:1px solid var\(--ah-ds-border\)/);
+  assert.match(cardRule, /border-radius:var\(--ah-ds-radius\)/);
+  assert.match(cardRule, /background:var\(--ah-ds-card\)/);
+  assert.match(cardRule, /box-shadow:var\(--ah-ds-shadow\)/);
+  const innerRule = rule('.ah-team-inner');
+  assert.match(innerRule, /padding:2px/);
+  assert.match(innerRule, /border-radius:var\(--ah-ds-radius-inner\)/);
+  assert.match(innerRule, /background:var\(--ah-ds-inner\)/);
+  const rowRule = rule('.ah-team-orchestrator .ah-status-row');
+  assert.match(rowRule, /min-height:48px/);
+  assert.match(rowRule, /padding:3px 10px/);
+  assert.match(rowRule, /border-radius:8px/);
+  assert.match(rule('.ah-team-orchestrator .ah-status-row:hover'), /var\(--ah-ds-row-hover\)/);
+  assert.match(rule('.ah-team-section-head'), /min-height:32px/);
+  assert.match(rule('.ah-team-section-head'), /font-size:13px/);
+  assert.match(rule('.ah-team-orchestrator .ah-status-main strong'), /font-size:14\.5px/);
+  assert.match(rule('.ah-team-orchestrator .ah-status-main small'), /font-size:12\.5px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-empty'), /min-height:48px/);
+
+  // Segmented track with a sliding thumb, plus the 390px-safe rules.
+  assert.match(rule('.ah-team-tabs'), /grid-template-columns:repeat\(3,minmax\(0,1fr\)\)/);
+  assert.match(rule('.ah-team-tabs'), /height:38px/);
+  assert.match(rule('.ah-team-tabs-thumb'), /width:calc\(\(100% - 6px\) \/ 3\)/);
+  assert.match(rule('.ah-team-tabs-thumb'), /translate:calc\(var\(--ah-team-tab-index,0\) \* 100%\) 0/);
+  const mediaStart = css.indexOf('@media(max-width:560px)');
+  const media = css.slice(mediaStart, css.indexOf('@media(max-width:400px)', mediaStart));
+  assert.ok(mediaStart > 0, 'mobile breakpoint exists');
+  assert.match(media, /width:calc\(100vw - 24px\)/);
+  assert.match(media, /max-height:calc\(100dvh - 24px\)/);
+  assert.match(media, /\.ah-team-status-row\{flex-wrap:wrap\}/);
+  assert.match(media, /\.ah-team-snapshot-controls\{flex:1 1 100%/);
+
+  for (const className of [
+    'ah-team-header-chip', 'ah-team-status-card', 'ah-team-status-dot', 'ah-team-tabs-thumb',
+    'ah-status-glyph', 'ah-status-main', 'ah-status-state', 'ah-status-chevron',
+  ]) {
+    assert.ok(card.includes(className), `TeamAction uses ${className}`);
+  }
+  assert.ok(card.includes("emptyTeamCard('当前没有进行中的工作。')"), 'the work view empty state uses the card helper');
+  assert.ok(card.includes('data-team-status') && card.includes('data-round') && card.includes('data-dispatch-revision'));
+  assert.ok(card.includes("'aria-label': `团队状态：${teamSnapshotStatus.text}`"));
+  assert.ok(card.includes("'data-team-action': action"), 'control hooks stay intact');
+  assert.ok(card.includes("'aria-pressed': activeTab === 'work'"), 'tab pressed state stays intact');
+  assert.ok(card.includes("className: 'ah-btn ah-btn-primary'"), 'one primary action');
+  assert.ok(card.includes("className: 'ah-btn ah-btn-ghost'"), 'secondary actions stay ghost');
+
+  const runtime = hookRuntime();
+  const overview = {
+    ok: true,
+    profiles: [{
+      id: 'team-ui', name: 'UI team', architect: { agent: 'codex', model: 'gpt-5' },
+      workers: [{ id: 'member-a', name: 'Member', provider: 'codex', model: 'gpt-5' }],
+    }],
+    activeProfileId: 'team-ui', sessionTeamProfileId: 'team-ui', teamEnabled: true,
+    agents: [{ id: 'codex', name: 'Codex' }],
+    workers: [{ id: 'worker-running', name: 'Running worker', agent: 'codex', model: 'gpt-5', status: 'running' }],
+    tasks: [{ id: 'task-1', title: 'Check the card', stage: 'review' }],
+    coordination: { messages: [{ id: 'message-1', from: 'worker', to: 'architect', text: 'Ready.', at: 1 }], unread: 1 },
+    team: { scope: 'team:ui', status: 'running', round: 2, dispatchRevision: 5, summary: 'All good', error: null },
+    teamScope: 'team:ui', nativeTeam: { addresses: {} },
+  };
+  const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
+  runtime.mount(probe.TeamAction, { sessionId: 'session-ui' });
+  await flushAsync();
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const find = (className) => nodes().find((node) => classesOfNode(node).includes(className));
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+
+  const statusCard = find('ah-team-status-card');
+  assert.ok(statusCard, 'the status card is an outer card');
+  assert.equal(statusCard[1]['data-team-status'], 'running');
+  assert.equal(statusCard[1]['data-round'], '2');
+  assert.equal(statusCard[1]['data-dispatch-revision'], '5');
+  assert.equal(statusCard[1]['aria-label'], '团队状态：进行中');
+  assert.equal(textOfNode(find('ah-team-header-chip'), runtime.run), '进行中', 'the header chip states the same status');
+  assert.ok(find('ah-team-status-dot'), 'the status card starts with a state dot');
+  assert.ok(find('ah-team-tabs-thumb'), 'the segmented control has a thumb');
+
+  const activeRow = nodes().find((node) => classesOfNode(node).includes('ah-status-row')
+    && node[1]?.['data-worker-id'] === 'worker-running');
+  const rowNodes = walkTree(activeRow, runtime.run).nodes;
+  for (const className of ['ah-status-glyph', 'ah-status-main', 'ah-status-state', 'ah-status-chevron']) {
+    assert.ok(rowNodes.some((node) => classesOfNode(node).includes(className)), `the work row has ${className}`);
+  }
+  assert.match(textOfNode(activeRow, runtime.run), /Running worker/);
+  assert.match(textOfNode(activeRow, runtime.run), /工作中…/);
+  assert.ok(nodes().some((node) => node[1]?.['data-team-action'] === 'pause'), 'pause stays available');
+  assert.ok(nodes().some((node) => node[1]?.['data-team-action'] === 'stop'), 'stop stays available');
+  assert.ok(find('ah-team-empty'), 'the settled section keeps its card empty state');
+
+  const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
+  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [true, false, false]);
+  const tasksTab = tabs().find((node) => textOfNode(node, runtime.run).startsWith('任务'));
+  tasksTab[1].onClick();
+  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [false, true, false]);
+  const tabsNode = find('ah-team-tabs');
+  assert.equal(tabsNode[1].style['--ah-team-tab-index'], 1, 'the thumb follows the selected section');
+  runtime.unmount();
 });
 
 test('team orchestrator Escape closes and restores keyboard focus to its header trigger', async () => {
