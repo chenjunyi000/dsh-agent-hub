@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 preview_port="${DSH_AGENT_HUB_PREVIEW_PORT:-4173}"
-preview_state_dir="$(mktemp -d "${TMPDIR:-/tmp}/dsh-agent-hub-preview.XXXXXX")"
+preview_state_dir="$(mktemp -d "${TMPDIR:-/tmp}/dsh-agent-deck-preview.XXXXXX")"
 trap 'rmdir -- "$preview_state_dir"' EXIT
 export DSH_AGENT_HUB_PREVIEW_STATE="$preview_state_dir/no-profile-state.json"
 

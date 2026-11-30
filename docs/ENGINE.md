@@ -81,7 +81,7 @@
 | `src/images.js` | 原版 `providers/attachments.rs` 的 `load` 的移植：DSH 附件库里的图片按 harness 变成它收的图片块（Claude 这一支的 SDK 图片块——放在流式输入的 user 消息里、Codex 的 `localImage`、Cline 的文字引用、Muse 的内联图片、ACP 和 Pi / omp 的 image 块），上限照原版（4 张、每张 5 MB、共 12 MB）；`takesImages(harness)` 也决定路由是否声明图片输入。ZCode、Harbor 不收图 |
 | `src/index.js` | 组合根：`createHarnessDrivers` → `withDrivers(runner)` 给 worker / 架构师 / 引擎共用；`ctx.inject(['llm'], …)` 里 `engine.attach(scope)`、`engine.register(llm)`、`llmCtx.on('llm/stream', engine.stream)`；探测完调 `engine.warm()`。**引擎拿到的也是包过驱动的那个 runner**，和 `tools/e2e/engine-turn.mjs` 的接法一样（`test/harness-drivers.test.mjs` 有一条按这个接法写的测试） |
 
-路由：`GET /plugin/dsh-agent-hub/engine` → `engine.status()`；`overview` 里也带 `engine`。每家的设置：`GET /plugin/dsh-agent-hub/harness-settings` → `{ configuration }`，`PUT /harness-settings/executable`、`PUT|DELETE /harness-settings/environment`、`PUT|DELETE /harness-settings/global-environment`、`PUT /harness-settings/use-global`；设置页「提供方」下面的「CLI 程序与环境变量」就是它（`client/client.js` 的 `HarnessSettingsPanel`）。
+路由：`GET /plugin/dsh-agent-deck/engine` → `engine.status()`；`overview` 里也带 `engine`。每家的设置：`GET /plugin/dsh-agent-deck/harness-settings` → `{ configuration }`，`PUT /harness-settings/executable`、`PUT|DELETE /harness-settings/environment`、`PUT|DELETE /harness-settings/global-environment`、`PUT /harness-settings/use-global`；设置页「提供方」下面的「CLI 程序与环境变量」就是它（`client/client.js` 的 `HarnessSettingsPanel`）。
 
 「关闭智能体遥测」由同一设置面板的 `PUT /harness-settings/telemetry` 保存。依据原版 `providers/privacy.rs`，启用后新启动的 CLI 进程继承各厂商的退出变量。Codex 还会收到放在子命令前的配置覆盖，Muse 在 `serve` 后收到覆盖。适用入口包括 CLI 对话、worker、架构师、版本探测、模型发现和登录。只保存插件偏好，CLI 配置留在各自目录。
 
@@ -184,7 +184,7 @@ PandaCode 的可执行文件名（`providers.rs` `executable_name`）：glm 和 
 
 命名连接已应用到附有连接的 DSH 对话。模型发现和 PandaCode 的 `lib.rs::list_provider_models`、`main.ts` 一样按 harness 读取目录，连接选择在当前对话的模型弹层。Cline 的宿主工具通过临时 `CLINE_MCP_SETTINGS_PATH` 文件提供，文件在回合结束后清理。提供方级环境继续用于运行、探测和模型发现。
 
-`src/model-discovery.js` 里仍和原版有出入的地方：`clientInfo.name` 是 `dsh-agent-hub` 而不是 `pandacode`；Cline 的思考档位是给每个模型都加上 `cline --thinking` 的那一组（原版 `cline.rs` 的发现也是这样）。Cline 发现前的 `configure_environment`、DeepSeek / Command Code 发现时带的保存密钥、Devin 逐个模型读自己的思考档位，都已经照原版做了。
+`src/model-discovery.js` 里仍和原版有出入的地方：`clientInfo.name` 是 `dsh-agent-deck` 而不是 `pandacode`；Cline 的思考档位是给每个模型都加上 `cline --thinking` 的那一组（原版 `cline.rs` 的发现也是这样）。Cline 发现前的 `configure_environment`、DeepSeek / Command Code 发现时带的保存密钥、Devin 逐个模型读自己的思考档位，都已经照原版做了。
 
 GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs::ENDPOINT`；`open.bigmodel.cn` 在原版整个代码库里不存在，提供方行的默认值已照原版改正）。MiMo 必须先选集群：原版是设置里一项，我们用提供方行的接口地址，填四个集群 URL 之一（`https://token-plan-cn|sgp|ams.xiaomimimo.com/anthropic` 或 `https://api.xiaomimimo.com/anthropic`），没填就按原版的话报错。
 
@@ -260,7 +260,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 重启 `desktop` profile 后：
 
 1. DSH 的 `/model` 和插件的模型位里出现各 CLI 的分组（「Claude Code」「Codex」「OpenCode」「Pi」…），模型是该 CLI 报告的。
-2. 选 Claude Code 的一个模型 → 发一条消息 → 回复由 Claude Code 给出，思考过程和工具卡片显示在对话里；`GET /plugin/dsh-agent-hub/engine` 里 `sessions` 变成 1。
+2. 选 Claude Code 的一个模型 → 发一条消息 → 回复由 Claude Code 给出，思考过程和工具卡片显示在对话里；`GET /plugin/dsh-agent-deck/engine` 里 `sessions` 变成 1。
 3. 再发一条 → 不重发上一条（CLI 续接它自己的会话）；`engine-sessions.json` 里 `lastMessageId` 跟着走。
 4. 点停止 → 回合立刻停，CLI 进程结束，没跑完的工具卡片标成失败。
 5. 会话权限切到只读 → CLI 以只读 / 计划模式运行；切到完全访问 → 放开。
@@ -362,7 +362,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 
 正式 DSH Electron 已验收内嵌领队的后台审查恢复。新建测试会话中的真实 Claude Haiku 5.5 领队经宿主工具以 `wait:false` 向隔离目录派出两名真实 Claude worker。领队原回合已完成，快 worker 已完成，慢 worker 仍在运行。正式桌面完全退出后，宿主日志中的审查入队和消费计数均为零，批次仍在磁盘。重开应用后，无需手动发消息，原会话用同一个原生 CLI 会话接收一条审查，包含快 worker 的实际结果及慢 worker 的停止状态。再次退出、重开后，待恢复批次已清除。解压后的 DSH 持久会话日志显示同一消息 ID 仅入队一次、消费一次，审查回合仅有一条回复。追问复用同一个 Claude 会话并答出已完成 worker 的结果标记。另一个在退出前已审查的单 worker 批次也通过同样的入队与消费去重检查。独立架构师、直接 worker 的恢复证据见 §9。
 
-独立架构师的紧急消息恢复也已在隔离的正式安装版 DSH Desktop 0.2.1-rc.5 验证。真实 Claude Code 连接本地模拟模型，通过面板使用的 `POST /plugin/dsh-agent-hub/architect/start` 发起和恢复。这是早期的路由验收。后续正式桌面已点击「继续上次运行」，并验证按运行 ID 调用 `/architect/resume`，见 §9 的可视按钮记录。完整退出后重开，在原生会话中先确认一封紧急消息、再审查一次结算。重复发送与再次提交均未产生重复回执或审查。配置隔离和日志核对见 §9。
+独立架构师的紧急消息恢复也已在隔离的正式安装版 DSH Desktop 0.2.1-rc.5 验证。真实 Claude Code 连接本地模拟模型，通过面板使用的 `POST /plugin/dsh-agent-deck/architect/start` 发起和恢复。这是早期的路由验收。后续正式桌面已点击「继续上次运行」，并验证按运行 ID 调用 `/architect/resume`，见 §9 的可视按钮记录。完整退出后重开，在原生会话中先确认一封紧急消息、再审查一次结算。重复发送与再次提交均未产生重复回执或审查。配置隔离和日志核对见 §9。
 
 ## 9. 2026-11-26 本轮验证
 
@@ -418,7 +418,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - 编辑已发提示依据原版 `conversation_fork.rs::before_message`。安装版 Windows 桌面搭配真实 Codex CLI 和本地 Responses 端点，验证草稿预填时零模型请求、仅继承此前一个完成回合，以及首轮问答和改稿各送达新原生线程一次。原第二轮问答未送入新线程。首轮问答通过历史恢复发送，宿主生成的技能列表等记录不占历史配额。单测覆盖首次启动失败后重试，以及成功后仅发送新的续接提示。见 `dsh-rewind-desktop-OMwpot/report.json` 和 [1280 × 820 桌面截图](rewind-edited-reply.png)。
 - 按原版 `muse.rs::muse_user_input` 对齐多选约束。独立 DSH 桌面连接替身 Muse，验证选择不足时不能提交、达到上限时不能继续勾选、正确回传两个标签，以及 Esc 发送取消帧。
 - Hermes 的原生 ACP 初始化回包省略 MCP 能力字段。仅对报出 `hermes-agent` 身份的 Hermes 允许按原生会话支持注册 HTTP MCP，回归用例覆盖新会话、恢复会话和显式拒绝。
-- Muse Code 1.4.25 按 MSP SS1.4.1 验证客户端标识，拒绝连字符。探测和对话现在共用 `dsh_agent_hub`，显示名仍为 DSH Agent Hub。
+- Muse Code 1.4.25 按 MSP SS1.4.1 验证客户端标识，拒绝连字符。探测和对话现在共用 `dsh_agent_hub`，显示名仍为 DSH Agent Deck。
 - Antigravity 的官方 Windows CLI 在按会话启动工作进程时才声明 HTTP MCP。回归用例核对普通对话、需要宿主工具的对话、现有参数和独立 ACP 入口。
 - Muse 1.4.25 在 `initialize` 授予 `sessionMcp` 后仍默认暂缓接入。插件在需要宿主工具时启用原生接入选项，核对 `admittedSessionMcpServers`；回归测试覆盖新建、恢复和必需工具未接入的失败路径。
 - 按 PandaCode `providers.rs::executable`，worker 的每次启动优先使用已保存的 CLI 绝对路径。修复了检测缓存未完成或刚清空时回落到 PATH 的问题。
@@ -489,7 +489,7 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 - Windows 开始菜单 **DeepSeek Harness Recovery** 快捷方式使用隔离 DSH 数据目录启动，确认注册目标进程、窗口句柄及指定的独立 Electron 配置目录。该轮仅复核启动，既有会话的载入证据见上文。
 - **2026-11-28 Recovery 插话与排队补验**（`%TEMP%/dsh-recovery-shortcut-verification-d0d82bf2-1f37-4ecf-a7a3-215678dcb873/evidence.json`）。复制快捷方式使用正式 DSH 0.2.1-rc.5 的同一目标与工作目录，保留 `--user-data-dir` 启动选项并指向隔离目录，另加回环调试参数。读取副本的目标和参数后用 CreateProcess 启动，Explorer 双击未覆盖。DSH 数据、Electron、Claude 配置及工作目录均隔离。真实 Claude Code 2.1.325 使用合成回环 Anthropic Messages SSE，真实渲染器通过 CDP 键盘发送开场、Ctrl+Enter 插话及 Enter 排队。三条主对话输入在本地端点和宿主、原生日志各出现一次，宿主完成两轮，回复顺序为第 1 轮第 1、2 步及第 2 轮第 1 步。本地另有一次辅助开场请求。采集脚本因原生输入精确匹配过严退出 1，同一次运行的原始消息提取标记后复核通过。真实 Anthropic 服务未纳入。
 
-- **独立架构师紧急消息重启**（`dsh-urgent-restart-0ab2ca4c6d5e4f1fb6e429e14efed7ec/evidence.json`）。隔离安装版 DSH Desktop 0.2.1-rc.5 通过真实渲染器调用面板的 `POST /plugin/dsh-agent-hub/architect/start`。首次请求退出等待后，磁盘保留待审查批次和一封未读紧急消息。真实 Claude worker 用同一稳定键重发后，邮箱仍只有原消息。完全退出 Electron 后以同一隔离配置重开，恢复请求的 `sessionId` 和 `resumeId` 均与重启前保存的原生会话 ID 相同。原生 JSONL 在该会话内先记录一次回执（once-ack），再记录一次审查（once-review）。原邮件被标为已读，审查包含已完成 worker 的结果，待审查批次清空。再次提交只发出普通请求。DSH 数据、Electron 用户数据、Claude 配置和工作目录均位于临时目录，未改动用户设置。推理走本地模拟端点，面板可视按钮及 CSS 样式未纳入本项验收。
+- **独立架构师紧急消息重启**（`dsh-urgent-restart-0ab2ca4c6d5e4f1fb6e429e14efed7ec/evidence.json`）。隔离安装版 DSH Desktop 0.2.1-rc.5 通过真实渲染器调用面板的 `POST /plugin/dsh-agent-deck/architect/start`。首次请求退出等待后，磁盘保留待审查批次和一封未读紧急消息。真实 Claude worker 用同一稳定键重发后，邮箱仍只有原消息。完全退出 Electron 后以同一隔离配置重开，恢复请求的 `sessionId` 和 `resumeId` 均与重启前保存的原生会话 ID 相同。原生 JSONL 在该会话内先记录一次回执（once-ack），再记录一次审查（once-review）。原邮件被标为已读，审查包含已完成 worker 的结果，待审查批次清空。再次提交只发出普通请求。DSH 数据、Electron 用户数据、Claude 配置和工作目录均位于临时目录，未改动用户设置。推理走本地模拟端点，面板可视按钮及 CSS 样式未纳入本项验收。
 - **宿主选模与本地回合**（`dsh-remaining-picker-{cvek2r,q42Nsr,5Te29q,53mg4A,dX4wqa,3U3LzC}/report.json`）。隔离安装版 Electron 从真实宿主界面选择模型后，用真实 CLI 向本机模拟端点发送请求并收到回复。九个通过项均核对了所选模型、持久化绑定的模型和 CLI 原生会话 ID。Command Code、GLM 和 MiMo 还核对了同一 DSH 会话的 `model/selection` 记录。GLM 和 MiMo 都选 Default，由真实 Claude Code 分别向本机 `/v1/messages` 发送 `glm-5.3` 和 `mimo-v2.6-pro`。这是桌面选模交互及本地协议验收，CSS 外观和上游推理另计。
 
   | 报告目录后缀 | 通过的本地模型回合 | 其他结果 |
@@ -794,4 +794,4 @@ Token Saver 的三组纯提示包已支持。RTK 命令输出压缩提示也已�
 - **桌面与运行快照。** Windows 安装版 DeepSeek Harness Desktop 0.2.1-rc.5 使用 Electron 44.7.0 和 Chromium 152.0.7977.130。隔离环境使用独立的桌面配置、用户目录和两个 Git 工作区，并通过本地模型端点、Codex app-server 夹具和隔离代理观察网络。报告记录本机 Codex 版本为 0.169.1。载入的运行快照归档含 192 个文件，逐字节比对了其中 133 个运行文件，并记录了 13 个关键文件的 SHA-256。
 - **桌面界面。** 在「CLI 技能总览 → 规则」通过界面预览、取消并确认 Codex 项目规则。核对 Enter 和空格打开预览，Enter 取消及 Esc 都能恢复焦点，减少透明度时滤镜为 `none`。桌面视口为 1279 × 820，截图像素为 2558 × 1640。
 - **同一桌面渲染进程的真实插件接口。** 覆盖 Codex 项目 `AGENTS.md`、用户 `CODEX_HOME/AGENTS.md`、Claude Code 项目 `CLAUDE.md` 和用户 `CLAUDE_CONFIG_DIR/CLAUDE.md`。核对预览前后原文件、Git 排除和存储状态，验证过期更新返回 409、重新预览后更新保留相邻文字、正式退出重启后仍可读取、手改后停用返回 409，以及未修改的托管目标可停用。新建的项目 `CLAUDE.md` 由 `git check-ignore` 确认命中本地排除，停用后排除文件恢复原始 CRLF 字节，已有 `AGENTS.md` 与另一工作区均保持独立。
-- **证据与范围。** `%TEMP%/dsh-skill-rule-desktop-811y8X/report.json` 为 `verified`，记录 0 个本地模型请求和 0 次原生回合启动。命名连接的路径解析由自动化测试覆盖。真实 CLI 在模型回合中读取部署后的规则、外部登录及商业额度触发未纳入本轮桌面验证。最终 Windows 日志位于 `%TEMP%/dsh-agent-hub-integration-fd3929d7aac545098b845220003d855e/`。`npm test` 共 2,032 项、2,029 通过、0 失败、3 项 ONNX 跳过。`npm run check` 的 242 个文件语法检查及客户端 Hook 检查均通过，`git diff --check` 退出码为 0。
+- **证据与范围。** `%TEMP%/dsh-skill-rule-desktop-811y8X/report.json` 为 `verified`，记录 0 个本地模型请求和 0 次原生回合启动。命名连接的路径解析由自动化测试覆盖。真实 CLI 在模型回合中读取部署后的规则、外部登录及商业额度触发未纳入本轮桌面验证。最终 Windows 日志位于 `%TEMP%/dsh-agent-deck-integration-fd3929d7aac545098b845220003d855e/`。`npm test` 共 2,032 项、2,029 通过、0 失败、3 项 ONNX 跳过。`npm run check` 的 242 个文件语法检查及客户端 Hook 检查均通过，`git diff --check` 退出码为 0。

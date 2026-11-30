@@ -1,4 +1,4 @@
-# dsh-agent-hub module contracts
+# dsh-agent-deck module contracts
 
 This file is the interface contract for the host modules. Keep it in sync with
 `src/*.js`; it exists so the host core, routes, tools and tests can be written
@@ -290,7 +290,7 @@ Rules:
 ## Routes — `src/routes.js`
 
 ```js
-ROUTE_PREFIX = '/plugin/dsh-agent-hub'
+ROUTE_PREFIX = '/plugin/dsh-agent-deck'
 createRouteHandler({ store, detector, runner, secrets, accounts, workers, now? }) ->
   async (request: { method, pathname, query, body, headers }) => { status, body }
 serveHttp(req, res, handler) -> Promise<void>
@@ -452,7 +452,7 @@ Rules that the module enforces (all covered by `test/subagents.test.mjs`):
 - The store section is optional: a store that refuses `setSection('subagents')`
   leaves the roster in memory instead of throwing.
 
-Route contract (`src/routes.js`, prefix `/plugin/dsh-agent-hub`):
+Route contract (`src/routes.js`, prefix `/plugin/dsh-agent-deck`):
 
 | Method | Path | Body / query | Response |
 |---|---|---|---|
@@ -486,7 +486,7 @@ supports section disposal.
 ## Client — `client/client.js`
 
 Single browser bundle loaded through `window.__ModuleLoader__.load({ id:
-'dsh-agent-hub', factory })`. `factory(require)` may only require `react`.
+'dsh-agent-deck', factory })`. `factory(require)` may only require `react`.
 
 Registers three official slots:
 
@@ -497,6 +497,6 @@ Registers three official slots:
 - `conversation.input.right` id `agent-hub` → the composer Team button, which
   opens the same Architect & workers popover.
 
-Fetches `/plugin/dsh-agent-hub/*`; polls `/overview` every 8 s while mounted.
+Fetches `/plugin/dsh-agent-deck/*`; polls `/overview` every 8 s while mounted.
 All styling is inline `<style>` with `--dsw-*` / `--dsh-*` tokens and neutral
 fallbacks. No external assets, no build step, no CDN.

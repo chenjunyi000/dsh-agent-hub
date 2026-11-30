@@ -1,6 +1,6 @@
-# dsh-agent-hub
+# dsh-agent-deck
 
-面向 DeepSeek Harness（DSH）的 **CLI 智能体中枢**，把智能体框架、提供方、团队编排、任务看板和模型路由集中到一处：
+面向 DeepSeek Harness（DSH）的 **CLI 智能体指挥台**（Agent Deck），把智能体框架、提供方、团队编排、任务看板和模型路由集中到一处：
 
 1. **智能体框架**：默认智能体 / 默认模型 / 智能体更新 / 每轮结束后检查项目，以及可展开的已安装智能体列表。
 2. **提供方**：按 CLI 折叠的登录与密钥，管理 Base URL、API Key、账号和模型发现。
@@ -439,6 +439,8 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 本仓库的 `package.json` 声明了 `dsh.bundle`（指向仓库根的 `cordis.patch.yml`），因此可以直接从源码安装。需要 Node.js ≥ 22.19.0 和 pnpm。
 
+> 0.3.0 起插件包名由 `dsh-agent-hub` 改为 `dsh-agent-deck`，避免与同名项目冲突；插件行 id 仍是 `agent-hub`，状态目录仍是 `$DSH_HOME/agent-hub`。装过旧包的话，先移除旧包再安装新包。
+
 ### 从 GitHub 安装（Web / CLI profile）
 
 ```powershell
@@ -461,7 +463,7 @@ cd dsh-agent-hub
 npm pack
 ```
 
-得到 `dsh-agent-hub-0.2.0.tgz`，在 DSH 的 **插件管理 → 本地安装** 选择它，启用后重启 DSH。
+得到 `dsh-agent-deck-0.3.0.tgz`，在 DSH 的 **插件管理 → 本地安装** 选择它，启用后重启 DSH。
 
 > `desktop` profile 由 Electron 专用管理，不要用 `dsh plugin --profile desktop add` 修改。
 
@@ -471,16 +473,26 @@ npm pack
 # 直接链接工作副本
 dsh plugin --profile web add link:<仓库路径>
 # 或安装打包产物
-dsh plugin --profile web add <仓库路径>\dsh-agent-hub-0.2.0.tgz
+dsh plugin --profile web add <仓库路径>\dsh-agent-deck-0.3.0.tgz
 ```
 
 重启该 profile 的 `dsh web`，浏览器刷新。
+
+### 从插件市场安装（Discover）
+
+DSH 默认不带索引源。先打开 **插件 → 实验性插件 → Custom plugin indexes**，再到 **Discover → Add index source** 填入本仓库的索引地址：
+
+```text
+https://raw.githubusercontent.com/chenjunyi000/dsh-agent-hub/main/market/index.json
+```
+
+添加后搜索「Agent Deck」或「智能体指挥台」即可找到并安装 0.3.0 版本。
 
 ### 验证安装
 
 - 设置 → 左侧出现「智能体」。
 - 会话头部出现「CLI 团队」按钮。
-- HTTP：`GET http://127.0.0.1:<port>/plugin/dsh-agent-hub/health` 返回 `{ ok: true }`。
+- HTTP：`GET http://127.0.0.1:<port>/plugin/dsh-agent-deck/health` 返回 `{ ok: true }`。
 
 ---
 
@@ -527,13 +539,13 @@ dsh plugin --profile web add <仓库路径>\dsh-agent-hub-0.2.0.tgz
 | 设置页壳、slot、主题 token | 原生 `settings.section` + `--dsw-*` / `--dsh-*` |
 | 工具注册 | 原生 `ctx.tools.register` |
 | 系统提示 | 原生 `ctx.systemPrompt.section` |
-| 浏览器数据通道 | 原生 `ctx.webServer.register`（`/plugin/dsh-agent-hub/*`） |
+| 浏览器数据通道 | 原生 `ctx.webServer.register`（`/plugin/dsh-agent-deck/*`） |
 | 外部 CLI 执行 | 本插件（零运行时依赖，`node:child_process`） |
 
 ```
 Browser
   settings.section（四个页签 + 团队弹层）─┐
-  session.header.utilities（团队状态）    ─┼─ fetch /plugin/dsh-agent-hub/*
+  session.header.utilities（团队状态）    ─┼─ fetch /plugin/dsh-agent-deck/*
                                           │
 Host plugin                               ▼
   routes.js    overview / refresh / defaults / profiles / providers / providers/key /
@@ -585,7 +597,7 @@ Host plugin                               ▼
 
 - 状态文件：`$DSH_HOME/agent-hub/state.json`；可用 `DSH_AGENT_HUB_STATE` 覆盖。不会写入项目目录。分节：`defaults / profiles / providers / routing / accounts / activeAccounts / accountPools / workers / architectRuns / runs / tasks / worktrees / approvals / teamNotes / teamMessages / subagents / modelCatalog`。
 - Provider 密钥：`$DSH_HOME/agent-hub/secrets.json`（尽力 0600），只保存用户主动粘贴的值；API 只返回 `saved / env / none`，不返回明文。删除 Key 会立即从文件移除。模型发现只把 Key 用于一次请求，不写入结果或错误。
-- HTTP 路由只接受 `/plugin/dsh-agent-hub` 前缀；写请求校验 `Origin`/`Host`，跨站 403；body 上限 64 KiB；响应 `no-store`。
+- HTTP 路由只接受 `/plugin/dsh-agent-deck` 前缀；写请求校验 `Origin`/`Host`，跨站 403；body 上限 64 KiB；响应 `no-store`。
 - 账号导入只读取 `auth.json` 中的 email/plan/account id 元数据，**不读取、不复制 access/refresh token**；运行仍由 CLI 使用自己的登录文件。Provider 页只在用户配置 Base URL/Key 时向子进程注入对应环境变量。
 - 审批不是假的：`ask/auto/review/plan/full` 通过 Claude/Codex 原生参数生效；插件自己的危险动作（full 任务启动、强制移除 worktree）进入持久审批队列，必须批准且单次消费。没有已验证权限映射的 CLI 会明确标注，不会假装生效。
 - 工作树使用真实 `git worktree`，默认不强制；有未提交改动拒绝移除，分支默认保留。它不是文件系统沙箱，其他终端仍可修改文件。
@@ -597,7 +609,7 @@ Host plugin                               ▼
 
 ## 兼容性与限制
 
-- 已在 **DeepSeek Harness 桌面应用 0.2.1-rc.5**（`D:\Program Files\dah\DeepSeek Harness.exe`，`desktop` profile）中实际加载并点按：四个页签、Provider 密钥保存/移除、路由预览、Codex 账号导入均正常；会话头部「CLI 团队」按钮、输入框上方状态卡与 `/plugin/dsh-agent-hub/*` 路由正常。
+- 已在 **DeepSeek Harness 桌面应用 0.2.1-rc.5**（`D:\Program Files\dah\DeepSeek Harness.exe`，`desktop` profile）中实际加载并点按：四个页签、Provider 密钥保存/移除、路由预览、Codex 账号导入均正常；会话头部「CLI 团队」按钮、输入框上方状态卡与 `/plugin/dsh-agent-deck/*` 路由正常。
 - 全局 CLI `0.2.0-rc.2` 也用于离线/集成测试；目标范围 `0.2.x`。
 - Node `>=22.19.0`；Windows / macOS / Linux。Windows 的 npm 批处理 shim 直接启动包声明的入口。无法验证的批处理启动器会被拒绝；可在设置中指定实际可执行文件或 Node 入口。
 - 原版的 18 个 harness 都能当 worker、架构师和任务来派（Harbor 只有探测器）；续接、强度、图片这些能力各按自己的驱动或 argv 协商（见「能力矩阵」）。
@@ -633,7 +645,7 @@ node tools/preview/serve.mjs   # 本地预览，见下
 
 ```powershell
 $pluginPackage = (npm pack --silent | Select-Object -Last 1)
-$testDependencies = Join-Path ([IO.Path]::GetTempPath()) ('dsh-agent-hub-deps-' + [guid]::NewGuid())
+$testDependencies = Join-Path ([IO.Path]::GetTempPath()) ('dsh-agent-deck-deps-' + [guid]::NewGuid())
 npm install --prefix $testDependencies --no-package-lock (Join-Path (Get-Location) $pluginPackage)
 $env:NODE_PATH = Join-Path $testDependencies 'node_modules'
 ```
@@ -685,7 +697,7 @@ cd ../../..; node tools/preview/serve.mjs      # 默认 http://127.0.0.1:4173/
 真机冒烟（2026-11-22）：
 
 - 本机 Claude Code `2.1.325` 通过 `claude -p` 返回 `AGENT_HUB_OK`，耗时 9.4 秒。
-- 在 **DeepSeek Harness 桌面应用 0.2.1-rc.5** 中安装 `link:` 版本后，`dsh-app://app/` 页面加载插件：设置导航出现「智能体」，页面渲染 20 个 agent 行；头部「团队 0」按钮与状态浮层正常；`fetch('/plugin/dsh-agent-hub/overview')` 返回 200。
+- 在 **DeepSeek Harness 桌面应用 0.2.1-rc.5** 中安装 `link:` 版本后，`dsh-app://app/` 页面加载插件：设置导航出现「智能体」，页面渲染 20 个 agent 行；头部「团队 0」按钮与状态浮层正常；`fetch('/plugin/dsh-agent-deck/overview')` 返回 200。
 - 安装检测与 CLI 启动使用同一查找顺序。GLM/MiMo 配置别名通过 Claude Code 使用。
 
 P5 桌面验收（2026-11-23，同一个桌面应用）：
@@ -735,7 +747,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 | 现象 | 处理 |
 |---|---|
 | 设置页没有「智能体」 | 确认插件已启用并重启；确认组合里有 `settings.section` |
-| 状态卡一直「就绪 0」 | 打开 `/plugin/dsh-agent-hub/health`；确认 `webServer` 与同源 fetch 可用 |
+| 状态卡一直「就绪 0」 | 打开 `/plugin/dsh-agent-deck/health`；确认 `webServer` 与同源 fetch 可用 |
 | CLI 显示未安装但终端能用 | PATH 不一致；在终端 `where claude`，把绝对路径加入 PATH 或重开 DSH |
 | 已安装但版本未知 | `--version` 输出不是 semver；不影响派发，仍会显示已安装 |
 | 派发报 `no verified headless adapter` | 该 CLI 目前只做检测；换 Claude/Codex/OpenCode/Pi/ZCode/Grok/DeepSeek |
@@ -757,6 +769,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 - 2026-11-28 Windows 项目内搜索最终集成的 `npm test` 共 **2,048 项，2,045 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 242 个文件语法检查及客户端 Hook 检查均通过，`git diff --check` 日志为空。日志位于 `%TEMP%/dsh-search-final-PI273l/`。
 - 原生终端斜杠入口集成的 `npm test` 共 **2,140 项，2,137 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 245 个文件语法检查及客户端 Hook 检查均通过。
 - 0.2.0 发布前的全量 `npm test` 共 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 255 个文件语法检查、客户端 Hook 检查与 `git diff --check` 均通过。
-- `npm pack` → `dsh-agent-hub-0.2.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`docs/`、`tools/preview/vendor-deps/` 都不进包。
+- 0.3.0 改名为 `dsh-agent-deck` 后重跑全量 `npm test`，同样 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**；`npm run check` 与 `git diff --check` 通过。
+- `npm pack` → `dsh-agent-deck-0.3.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`docs/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

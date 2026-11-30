@@ -221,7 +221,7 @@ async function main(params, note) {
   }
 
   async function fetchOverview() {
-    const response = await fetch('/plugin/dsh-agent-hub/overview');
+    const response = await fetch('/plugin/dsh-agent-deck/overview');
     const data = await response.json();
     window.__overview = data;
     return { data, loading: false, error: response.ok ? '' : `HTTP ${response.status}`, reload: async () => {} };
@@ -315,7 +315,7 @@ function createSessionDirectory({ refuse = '', slow = 300, model = '' } = {}) {
  */
 function installPreviewApiFixture({ directory, sessionId }) {
   const originalFetch = window.fetch.bind(window);
-  const prefix = '/plugin/dsh-agent-hub/';
+  const prefix = '/plugin/dsh-agent-deck/';
   const returnMode = new URLSearchParams(location.search).get('returns');
   const fixtureNow = Date.UTC(2026, 10, 30, 8, 30);
   const codexModels = [{

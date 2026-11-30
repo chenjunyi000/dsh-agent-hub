@@ -1065,7 +1065,7 @@ test('a turn: the handshake, thread/start, the catalog, turn/start, its items, t
   assert.deepEqual(frames.map((frame) => frame.method), ['initialize', 'initialized', 'thread/start', 'model/list', 'turn/start']);
   // `Protocol::initial`: the handshake, with the experimental API the turn needs.
   assert.deepEqual(frames[0].params, {
-    clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.2.0' },
+    clientInfo: { name: 'dsh-agent-deck', title: 'DSH Agent Deck', version: '0.3.0' },
     capabilities: { experimentalApi: true, requestAttestation: false },
   });
   assert.deepEqual(frames[1], { jsonrpc: '2.0', method: 'initialized', params: {} });

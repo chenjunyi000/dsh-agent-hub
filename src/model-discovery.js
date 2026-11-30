@@ -1600,7 +1600,7 @@ export function createModelDiscovery(options = {}) {
           id: 1,
           method: 'initialize',
           params: {
-            clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.2.0' },
+            clientInfo: { name: 'dsh-agent-deck', title: 'DSH Agent Deck', version: '0.3.0' },
             ...(control ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
           },
         }));
@@ -2280,7 +2280,7 @@ export function createModelDiscovery(options = {}) {
       start(handle) {
         handle.write(jsonLine({
           jsonrpc: '2.0', id: 1, method: 'initialize',
-          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' } },
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: '0.3.0' } },
         }));
       },
       onFrame(frame, handle) {
@@ -2503,7 +2503,7 @@ export function createModelDiscovery(options = {}) {
           params: {
             protocolVersion: 1,
             clientCapabilities: {},
-            clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' },
+            clientInfo: { name: 'dsh-agent-deck', version: '0.3.0' },
           },
         }));
       },
@@ -2700,7 +2700,7 @@ export function createModelDiscovery(options = {}) {
       start: (handle) => {
         handle.write(jsonLine({
           jsonrpc: '2.0', id: 1, method: 'initialize',
-          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' } },
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: '0.3.0' } },
         }));
       },
       onFrame: (frame, handle) => {

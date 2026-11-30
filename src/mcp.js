@@ -20,7 +20,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const PROTOCOL_VERSION = '2024-11-05';
 const MAX_BODY = 2 * 1024 * 1024;
 
@@ -156,7 +156,7 @@ async function dispatch(message, tools, exclude, calls, allowed = null, context 
       result: {
         protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'dsh-agent-hub', version: VERSION },
+        serverInfo: { name: 'dsh-agent-deck', version: VERSION },
       },
     };
   }

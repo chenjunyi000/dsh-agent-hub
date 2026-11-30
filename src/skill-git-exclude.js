@@ -9,9 +9,9 @@ import { promisify } from 'node:util';
 const git = promisify(execFile);
 const MAX_EXCLUDE_BYTES = 1024 * 1024;
 const READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
-const MARKER = '# dsh-agent-hub skill exclude ';
-const LOCK_OWNER = 'dsh-agent-hub skill exclude lock';
-const markerPattern = /^# dsh-agent-hub skill exclude [a-f0-9]{64}$/;
+const MARKER = '# dsh-agent-deck skill exclude ';
+const LOCK_OWNER = 'dsh-agent-deck skill exclude lock';
+const markerPattern = /^# dsh-agent-deck skill exclude [a-f0-9]{64}$/;
 const samePath = (left, right) => path.relative(left, right) === '';
 const deploymentKey = value => process.platform === 'win32' ? value.toLowerCase() : value;
 

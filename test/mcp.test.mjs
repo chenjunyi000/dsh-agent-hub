@@ -57,7 +57,7 @@ test('MCP server authenticates, lists tools and calls them', async () => {
     jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' },
   });
   const initialized = await init.json();
-  assert.equal(initialized.result.serverInfo.name, 'dsh-agent-hub');
+  assert.equal(initialized.result.serverInfo.name, 'dsh-agent-deck');
 
   const listed = await (await rpc(info.url, info.token, { jsonrpc: '2.0', id: 2, method: 'tools/list' })).json();
   assert.deepEqual(listed.result.tools.map((tool) => tool.name), ['agent_hub_agents', 'agent_hub_fail']);

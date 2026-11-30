@@ -96,14 +96,14 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
 
   assert.equal(modules.length, 1, 'exactly one ModuleLoader registration');
   const config = modules[0];
-  assert.equal(config.id, 'dsh-agent-hub');
+  assert.equal(config.id, 'dsh-agent-deck');
   assert.equal(typeof config.factory, 'function');
 
   const api = config.factory((name) => {
     assert.equal(name, 'react');
     return fakeReact();
   });
-  assert.equal(api.name, 'dsh-agent-hub');
+  assert.equal(api.name, 'dsh-agent-deck');
   assert.equal(api.inject.join(','), 'slots');
   assert.equal(typeof api.apply, 'function');
 
@@ -135,7 +135,7 @@ test('client bundle loads as one ModuleLoader closure and registers its slots', 
     'sidebar.right.tab.files.actions',
   ].join(','));
   assert.equal(styles.length, 1, 'stylesheet injected once');
-  assert.equal(styles[0].dataset.pluginCss, 'dsh-agent-hub');
+  assert.equal(styles[0].dataset.pluginCss, 'dsh-agent-deck');
   assert.match(String(styles[0].textContent), /\.ah-settings/);
   assert.match(String(styles[0].textContent), /\.ah-modal/);
 });
@@ -1169,7 +1169,7 @@ test('p6 parity: Project board renders its stages, cards and detail markup', () 
   assert.ok(startButton, 'render a start button');
   assert.ok(startButton.includes('启动'), 'start button label');
   return Promise.resolve(startButton[1].onClick()).then(() => {
-    const post = calls.find((entry) => entry && entry.url === '/plugin/dsh-agent-hub/tasks/start');
+    const post = calls.find((entry) => entry && entry.url === '/plugin/dsh-agent-deck/tasks/start');
     assert.ok(post, 'start posts to the tasks endpoint');
     assert.equal(post.init.method, 'POST');
     assert.equal(post.init.body, '{"id":"task-1","wait":false}');
@@ -2806,7 +2806,7 @@ test('non-Codex native terminal menu follows the current harness binding', async
   ]) {
     const runtime = hookRuntime();
     const { probe } = probeClient(runtime.hooks, { respond(url) {
-      assert.equal(url, '/plugin/dsh-agent-hub/sessions/terminal-state?sessionId=bound%20%2F%201');
+      assert.equal(url, '/plugin/dsh-agent-deck/sessions/terminal-state?sessionId=bound%20%2F%201');
       return JSON.stringify({ ok: true, ...answer });
     } });
     const opened = [];
@@ -2892,7 +2892,7 @@ test('only Windows native terminals suppress duplicate color and focus reports w
 
 async function exerciseNativeConsole(harness, name, fresh, notice) {
   const runtime = hookRuntime();
-  const route = '/plugin/dsh-agent-hub/sessions/terminals';
+  const route = '/plugin/dsh-agent-deck/sessions/terminals';
   const sessionId = 'desktop / 1';
   const snapshotNotice = notice && `${notice} 已启动。`;
   let terminal = null;
@@ -3102,7 +3102,7 @@ test('the session limit dock reflects reset, team, and session state and submits
     assert.equal(props.key, sessionId, 'stale reads and writes belong to the previous keyed component');
     runtime.mount(component, props);
     await flushAsync();
-    assert.equal(calls[0].url, '/plugin/dsh-agent-hub/task-limit?sessionId=session%2Fa');
+    assert.equal(calls[0].url, '/plugin/dsh-agent-deck/task-limit?sessionId=session%2Fa');
     return { runtime, posts, view: () => walkTree(runtime.tree, runtime.run) };
   }
   const first = await mount();
@@ -4383,7 +4383,7 @@ test('p11 子智能体: the popover renders the roster, digest and its actions',
 
   // GET /subagents?parent_id=<the current profile>
   const read = calls.find((call) => String(call?.url).includes('/subagents?'));
-  assert.equal(read.url, '/plugin/dsh-agent-hub/subagents?parent_id=team-1');
+  assert.equal(read.url, '/plugin/dsh-agent-deck/subagents?parent_id=team-1');
   assert.equal(read.init?.method, undefined, 'a read stays a GET');
 
   const view = snapshot();
@@ -5637,7 +5637,7 @@ test('p15 model seat: the trigger shows what answers the composer, and the panel
   const { runtime } = seat;
 
   // One read of the CLI catalog when the seat mounts, and no poll.
-  assert.deepEqual(seat.calls.map((call) => String(call.url)), ['/plugin/dsh-agent-hub/overview']);
+  assert.deepEqual(seat.calls.map((call) => String(call.url)), ['/plugin/dsh-agent-deck/overview']);
   await flushAsync();
   assert.equal(seat.calls.length, 1, 'no polling');
   let view = seat.snapshotOf();

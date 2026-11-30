@@ -1,5 +1,5 @@
 /** Stable plugin identity. The route prefix and the client closure id both use it. */
-export const PLUGIN_ID = 'dsh-agent-hub';
+export const PLUGIN_ID = 'dsh-agent-deck';
 export const ROUTE_PREFIX = `/plugin/${PLUGIN_ID}`;
 
 /** State lives in `$DSH_HOME/agent-hub/state.json`; nothing is written into the workspace. */

@@ -1,5 +1,5 @@
 /**
- * dsh-agent-hub browser half.
+ * dsh-agent-deck browser half.
  *
  * One zero-build ModuleLoader closure: settings.section (agent catalog and
  * defaults) plus the official conversation.session.header.corner (team card).
@@ -7,7 +7,7 @@
  * stylesheet is injected once with native DSH tokens.
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-agent-hub',
+  id: 'dsh-agent-deck',
   factory: (require) => {
     const React = require('react');
     const { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
@@ -18,7 +18,7 @@ window.__ModuleLoader__.load({
       ? useSyncExternalStore
       : (subscribe, getSnapshot) => getSnapshot();
 
-    const PLUGIN_ID = 'dsh-agent-hub';
+    const PLUGIN_ID = 'dsh-agent-deck';
     const API = `/plugin/${PLUGIN_ID}`;
     const STYLE_ID = PLUGIN_ID;
     const POLL_MS = 4000;
@@ -14919,21 +14919,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         unmount();
         clearTimeout(expiryTimer);
         clearTimeout(revealTimer);
-      }, 'dsh-agent-hub: comparison navigation');
+      }, 'dsh-agent-deck: comparison navigation');
       scope.effect?.(() => sidebarRightTabs.register({
         id: COMPARISON_KIND, kind: COMPARISON_KIND, title: () => COMPARISON_TITLE,
         guide: [{ id: COMPARISON_KIND, order: 36, title: () => COMPARISON_TITLE,
           description: () => '并排阅读多个会话', icon: () => icons.compare }],
-      }), 'dsh-agent-hub: comparison tab type');
+      }), 'dsh-agent-deck: comparison tab type');
       const watchSession = (id, onTurns, onError) => watchComparisonSession(scope, id, onTurns, onError);
       scope.effect?.(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
         name: 'sidebar.right.pane.tab', key: COMPARISON_KIND,
         inject: () => ({ currentSession, selection, sessionList, workspaceList, watchSession, openSession }),
-      }, SessionComparison)), 'dsh-agent-hub: comparison tab');
+      }, SessionComparison)), 'dsh-agent-deck: comparison tab');
       scope.effect?.(() => ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register({
         name: 'sidebar.workspaces.session.menu.item', id: COMPARISON_KIND, order: 350,
         inject: () => ({ selection, sessionList, workspaceList, addSession }),
-      }, ComparisonMenuItem)), 'dsh-agent-hub: comparison session menu');
+      }, ComparisonMenuItem)), 'dsh-agent-deck: comparison session menu');
     }
 
     const activeSessionGroups = [
@@ -16073,7 +16073,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       scope.effect(() => ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
         name: 'sidebar.right.tab.files.actions', id: 'agent-hub-local-services', order: 23, label: '本地服务',
         inject: sessionId => sidebarRightTabs.get('browser') ? { sessionId, key: sessionId, openBrowser } : null,
-      }, LocalServicesAction)), 'dsh-agent-hub: local services toolbar');
+      }, LocalServicesAction)), 'dsh-agent-deck: local services toolbar');
     }
 
     const DESIGN_REVIEW_KIND = 'agent-hub-design-review';
@@ -16238,11 +16238,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       if (typeof sidebarRight?.openTab !== 'function' || typeof sidebarRightTabs?.register !== 'function') return;
       scope.effect(() => sidebarRightTabs.register({
         id: DESIGN_REVIEW_KIND, kind: DESIGN_REVIEW_KIND, title: () => DESIGN_REVIEW_TITLE,
-      }), 'dsh-agent-hub: design review tab type');
+      }), 'dsh-agent-deck: design review tab type');
       scope.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
         name: 'sidebar.right.pane.tab', key: DESIGN_REVIEW_KIND,
         inject: sessionId => ({ sessionId, key: sessionId }),
-      }, DesignReviewTab)), 'dsh-agent-hub: design review tab');
+      }, DesignReviewTab)), 'dsh-agent-deck: design review tab');
       scope.effect(() => ctx.slots.inject('sidebar.right.tab.files.actions', () => ctx.slots.register({
         name: 'sidebar.right.tab.files.actions', id: DESIGN_REVIEW_KIND, order: 22, label: DESIGN_REVIEW_TITLE,
         inject: sessionId => ({ open: () => {
@@ -16250,7 +16250,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         } }),
       }, ({ open }) => h('button', { type: 'button', className: 'ah-root ah-design-review-trigger',
         'aria-label': DESIGN_REVIEW_TITLE, title: DESIGN_REVIEW_TITLE, onClick: open }, icons.designReview))),
-      'dsh-agent-hub: design review toolbar');
+      'dsh-agent-deck: design review toolbar');
     }
 
     const cliHandoffNames = {
@@ -18567,7 +18567,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         scope.effect(() => {
           consoleCommandRpc = (sessionId, line) => remote.execute(sessionId, line, []);
           return () => { consoleCommandRpc = undefined; };
-        }, 'dsh-agent-hub: console command dispatch');
+        }, 'dsh-agent-deck: console command dispatch');
       });
       ctx.inject?.(['inputTriggers'], scope => {
         if (typeof scope.inputTriggers?.registerSource !== 'function') return;
@@ -18623,7 +18623,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               return { kind: 'success' };
             } } };
           },
-        }), 'dsh-agent-hub: CLI slash suggestions');
+        }), 'dsh-agent-deck: CLI slash suggestions');
       });
       ctx.inject?.(['shortcuts', 'sessions', 'layout'], scope => {
         const key = { code: 'KeyF', modifiers: ['primary'] };
@@ -18641,7 +18641,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             return targets.length === 1 ? { status: 'handled', run: targets[0].run } : { status: 'pass' };
           },
         });
-        scope.effect?.(() => dispose, 'dsh-agent-hub: search shortcut');
+        scope.effect?.(() => dispose, 'dsh-agent-deck: search shortcut');
       });
       ctx.inject?.(['sidebarRight'], scope => {
         if (typeof scope.sidebarRight?.openResource !== 'function') return;
@@ -18655,7 +18655,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             name: 'sidebar.right.tab.files.actions', id: 'agent-hub-project-content-search', order: 20,
             label: '项目内搜索', inject: sessionId => ({ sessionId, key: sessionId, openFile }),
           }, ProjectContentSearchAction));
-          scope.effect?.(() => dispose, 'dsh-agent-hub: project content search');
+          scope.effect?.(() => dispose, 'dsh-agent-deck: project content search');
         } catch { /* A host without the Files toolbar still has normal conversation search. */ }
       });
       ctx.inject?.(['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
@@ -18673,7 +18673,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             id: 'agent-hub-cli-handoff',
             inject: sessionId => ({ handoffs: cliHandoffSource(scope.sessions.binding(sessionId)?.eventSource) }),
           }, CliHandoffTail));
-          scope.effect?.(() => dispose, 'dsh-agent-hub: CLI handoff in the conversation');
+          scope.effect?.(() => dispose, 'dsh-agent-deck: CLI handoff in the conversation');
         } catch { /* Older hosts can omit the per-turn slot. */ }
       });
       try {
@@ -18681,7 +18681,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           name: 'sidebar.right.tab.files.actions', id: 'agent-hub-skill-inventory', order: 21,
           label: 'CLI 技能总览', inject: sessionId => ({ sessionId, key: sessionId }),
         }, SkillInventoryAction));
-        ctx.effect?.(() => dispose, 'dsh-agent-hub: CLI skill inventory');
+        ctx.effect?.(() => dispose, 'dsh-agent-deck: CLI skill inventory');
       } catch { /* Older shells do not have the Files toolbar. */ }
       try {
         const dispose = ctx.slots.inject('settings.section', () => ctx.slots.register({
@@ -18691,7 +18691,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           label: '智能体',
           inject: () => ({}),
         }, SettingsPage));
-        ctx.effect?.(() => dispose, 'dsh-agent-hub: settings section');
+        ctx.effect?.(() => dispose, 'dsh-agent-deck: settings section');
       } catch {
         // Older client shells without this slot keep the host tools working.
       }
@@ -18705,7 +18705,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           label: '团队',
           inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, TeamAction));
-        ctx.effect?.(() => dispose, 'dsh-agent-hub: team status action');
+        ctx.effect?.(() => dispose, 'dsh-agent-deck: team status action');
       } catch {
         // A header without an actions seat is a valid composition; tools still work.
       }
@@ -18717,7 +18717,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           label: '旁路提问',
           inject: (sessionId) => ({ sessionId, key: sessionId, eventSource: hostServices.eventSourceFor?.(sessionId) }),
         }, BtwAction));
-        ctx.effect?.(() => dispose, 'dsh-agent-hub: side conversation');
+        ctx.effect?.(() => dispose, 'dsh-agent-deck: side conversation');
         ctx.inject?.(['uiWorkspace'], (scope) => {
           if (typeof scope.uiWorkspace?.openSession !== 'function') return;
           hostServices.openSession = (id) => scope.uiWorkspace.openSession(id);
@@ -18726,7 +18726,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               name: 'shell.overlay', id: 'agent-hub-active-sessions', order: 20, label: ACTIVE_SESSIONS_TITLE,
               inject: () => ({ openSession: hostServices.openSession }),
             }, ActiveSessionsAction));
-            scope.effect?.(() => dispose, 'dsh-agent-hub: active sessions');
+            scope.effect?.(() => dispose, 'dsh-agent-deck: active sessions');
           } catch { /* Shells without the overlay slot keep their native session list. */ }
         });
         ctx.inject?.(['workspaces'], (scope) => {
@@ -18772,42 +18772,42 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           name: 'conversation.session.header.utilities', id: 'agent-hub-token-saver', order: -4,
           label: 'Token Saver', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, TokenSaverAction));
-        ctx.effect?.(() => disposeTokenSaver, 'dsh-agent-hub: token saver');
+        ctx.effect?.(() => disposeTokenSaver, 'dsh-agent-deck: token saver');
         const disposeMoodboards = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-moodboards', order: -5,
           label: '参考图板', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, MoodboardsAction));
-        ctx.effect?.(() => disposeMoodboards, 'dsh-agent-hub: project moodboards');
+        ctx.effect?.(() => disposeMoodboards, 'dsh-agent-deck: project moodboards');
         const disposeProgress = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-visual-progress', order: -9,
           label: '进度快照', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, VisualProgressAction));
-        ctx.effect?.(() => disposeProgress, 'dsh-agent-hub: visual progress snapshots');
+        ctx.effect?.(() => disposeProgress, 'dsh-agent-deck: visual progress snapshots');
         const disposeChanges = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-turn-changes', order: -6,
           label: '团队改动', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, TurnChangesAction));
-        ctx.effect?.(() => disposeChanges, 'dsh-agent-hub: turn changes');
+        ctx.effect?.(() => disposeChanges, 'dsh-agent-deck: turn changes');
         const disposeRecipes = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-recipes', order: -7,
           label: '任务流程', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, RecipeAction));
-        ctx.effect?.(() => disposeRecipes, 'dsh-agent-hub: recipe editor');
+        ctx.effect?.(() => disposeRecipes, 'dsh-agent-deck: recipe editor');
         const disposeExport = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-session-export', order: -2,
           label: '导出会话', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, SessionExportAction));
-        ctx.effect?.(() => disposeExport, 'dsh-agent-hub: conversation export');
+        ctx.effect?.(() => disposeExport, 'dsh-agent-deck: conversation export');
         const disposeImport = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-session-import', order: -1,
           label: '导入会话', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, SessionImportAction));
-        ctx.effect?.(() => disposeImport, 'dsh-agent-hub: conversation import');
+        ctx.effect?.(() => disposeImport, 'dsh-agent-deck: conversation import');
         const disposeThreadFind = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities', id: 'agent-hub-thread-find', order: -3,
           label: '在当前会话中查找', inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, ThreadFindAction));
-        ctx.effect?.(() => disposeThreadFind, 'dsh-agent-hub: conversation search');
+        ctx.effect?.(() => disposeThreadFind, 'dsh-agent-deck: conversation search');
         const disposeRewind = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
           name: 'conversation.session.header.utilities',
           id: 'agent-hub-rewind',
@@ -18815,7 +18815,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           label: '编辑已发送的提示',
           inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, RewindAction));
-        ctx.effect?.(() => disposeRewind, 'dsh-agent-hub: edit sent prompt');
+        ctx.effect?.(() => disposeRewind, 'dsh-agent-deck: edit sent prompt');
       } catch { /* The slash command remains available without the panel. */ }
       try {
         const dispose = ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
@@ -18825,7 +18825,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           label: '团队与默认 CLI',
           inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, ComposerControls));
-        ctx.effect?.(() => dispose, 'dsh-agent-hub: composer CLI and team controls');
+        ctx.effect?.(() => dispose, 'dsh-agent-deck: composer CLI and team controls');
       } catch {
         // Composers without a right-side input slot simply get no button.
       }
@@ -18834,7 +18834,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           name: 'conversation.input.dock', id: 'agent-hub-task-limit', order: 20,
           label: '会话用量上限', inject: (sessionId) => ({ sessionId }),
         }, TaskLimitDock));
-        ctx.effect?.(() => dispose, 'dsh-agent-hub: session limit recovery');
+        ctx.effect?.(() => dispose, 'dsh-agent-deck: session limit recovery');
       } catch { /* Older clients may lack the full-width composer dock. */ }
       // The composer's model seat. `priority: -10` shadows the host's own
       // occupant of that `single` slot (the lowest priority renders, ui-slots

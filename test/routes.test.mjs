@@ -1158,7 +1158,7 @@ test('overview returns the catalog, defaults, profiles and runs', async () => {
   const answer = await handler(request('GET', '/overview'));
   assert.equal(answer.status, 200);
   assert.equal(answer.body.ok, true);
-  assert.equal(answer.body.plugin.id, 'dsh-agent-hub');
+  assert.equal(answer.body.plugin.id, 'dsh-agent-deck');
   assert.equal(answer.body.host.cwd, process.cwd(), 'the board defaults a task cwd from the host');
   assert.equal(answer.body.host.platform, process.platform);
   assert.equal(answer.body.host.node, process.version);

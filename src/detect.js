@@ -603,7 +603,7 @@ export function createDetector(options = {}) {
     timer.unref?.();
     try {
       const response = await fetchImpl(url, {
-        headers: { accept: 'application/json', 'user-agent': 'dsh-agent-hub' },
+        headers: { accept: 'application/json', 'user-agent': 'dsh-agent-deck' },
         signal: controller?.signal,
       });
       if (!response || response.ok === false) return null;

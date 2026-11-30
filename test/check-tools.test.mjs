@@ -43,7 +43,7 @@ test('check tools: check-syntax parses every JavaScript file and passes on the r
 });
 
 test('check tools: check-syntax reports a file that does not parse', () => {
-  withTempDir('dsh-agent-hub-check-', (dir) => {
+  withTempDir('dsh-agent-deck-check-', (dir) => {
     fs.mkdirSync(path.join(dir, 'src'));
     fs.mkdirSync(path.join(dir, 'tools'));
     fs.writeFileSync(path.join(dir, 'src', 'broken.js'), 'function broken( {\n');
@@ -62,7 +62,7 @@ test('check tools: check-syntax reports a file that does not parse', () => {
 test('check tools: check-hooks passes on the client and fails on a hook after an early return', () => {
   assert.equal(run('check-hooks.mjs').status, 0, 'the client has no hook after an early return');
 
-  withTempDir('dsh-agent-hub-hooks-', (dir) => {
+  withTempDir('dsh-agent-deck-hooks-', (dir) => {
     const client = ( componentName, body) => [
       'window.__ModuleLoader__.load({',
       '  factory: () => {',

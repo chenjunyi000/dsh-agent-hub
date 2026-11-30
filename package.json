@@ -1,7 +1,8 @@
 {
-  "name": "dsh-agent-hub",
-  "version": "0.2.0",
-  "description": "CLI agent hub for DeepSeek Harness: harnesses, providers, agent teams, model routing and a team status card.",
+  "name": "dsh-agent-deck",
+  "version": "0.3.0",
+  "description": "CLI agent control deck for DeepSeek Harness: harnesses, providers, agent teams, model routing and a team status card.",
+  "author": "Agent Deck contributors",
   "type": "module",
   "license": "MIT",
   "repository": {

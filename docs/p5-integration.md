@@ -97,7 +97,7 @@ Pass `{ tasks, worktrees, approvals, models, coordination }` to
 
 ## 4. Routes (`src/routes.js`)
 
-All paths are relative to `/plugin/dsh-agent-hub`. Keep the existing Origin,
+All paths are relative to `/plugin/dsh-agent-deck`. Keep the existing Origin,
 body-size and error handling.
 
 ### Overview additions

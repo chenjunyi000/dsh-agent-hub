@@ -1,5 +1,5 @@
 /**
- * Local preview of dsh-agent-hub outside DSH.
+ * Local preview of dsh-agent-deck outside DSH.
  *
  * Serves the real client (client/client.js), the real backend (src/index.js on
  * a private copy of the hub state), the host's real theme tokens and a browser
@@ -114,7 +114,7 @@ function sanitize(state) {
 async function startBackend(log) {
   const source = process.env.DSH_AGENT_HUB_PREVIEW_STATE
     || path.join(os.homedir(), '.dsh', 'agent-hub', 'state.json');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agent-hub-preview-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agent-deck-preview-'));
   const stateFile = path.join(dir, 'state.json');
   if (fs.existsSync(source)) {
     fs.writeFileSync(stateFile, JSON.stringify(sanitize(JSON.parse(read(source)))));

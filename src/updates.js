@@ -433,7 +433,7 @@ export function createUpdates({
     timer.unref?.();
     try {
       const response = await fetch(url, {
-        headers: { accept: 'application/json', 'user-agent': 'dsh-agent-hub' },
+        headers: { accept: 'application/json', 'user-agent': 'dsh-agent-deck' },
         signal: controller?.signal,
         redirect: 'error',
       });

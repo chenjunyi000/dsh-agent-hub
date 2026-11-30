@@ -1000,7 +1000,7 @@ test('codex: the JSON-RPC handshake order and payloads are exact', async () => {
   assert.equal(writes.length, 1);
   assert.equal(writes[0].id, 1);
   assert.equal(writes[0].method, 'initialize');
-  assert.equal(writes[0].params.clientInfo.name, 'dsh-agent-hub');
+  assert.equal(writes[0].params.clientInfo.name, 'dsh-agent-deck');
 });
 
 test('codex global preferences project only supported settings and follow bounded feature pages', async () => {

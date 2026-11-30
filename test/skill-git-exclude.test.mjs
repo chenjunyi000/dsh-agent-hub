@@ -33,7 +33,7 @@ test('skill excludes quote a literal directory and preserve manual rules and CRL
   await fs.writeFile(exclude, unmarked);
   assert.equal(await syncSkillGitExclude(skill, 'add'), 'owned');
   const withRule = await fs.readFile(exclude, 'utf8');
-  assert.match(withRule, /\r\n# dsh-agent-hub skill exclude [0-9a-f]{64}\r\n\/\.claude\/skills\/release\\\[notes\\\] 项目\/$/);
+  assert.match(withRule, /\r\n# dsh-agent-deck skill exclude [0-9a-f]{64}\r\n\/\.claude\/skills\/release\\\[notes\\\] 项目\/$/);
   assert.equal(git(checkout, '-c', 'core.quotePath=false', 'check-ignore', '--', '.claude/skills/release[notes] 项目/SKILL.md'), '.claude/skills/release[notes] 项目/SKILL.md');
   assert.throws(() => git(checkout, 'check-ignore', '--', '.claude/skills/releasen 项目/SKILL.md'), { status: 1 });
   assert.equal(await syncSkillGitExclude(skill, 'add'), 'owned');

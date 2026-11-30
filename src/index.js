@@ -1,8 +1,8 @@
 /**
- * dsh-agent-hub host plugin.
+ * dsh-agent-deck host plugin.
  *
  * Composition root: one JSON store, one detector, one runner, five tools, one
- * prompt section, and the /plugin/dsh-agent-hub routes. The browser half lives
+ * prompt section, and the /plugin/dsh-agent-deck routes. The browser half lives
  * in client/client.js and only consumes these routes.
  */
 import fs from 'node:fs';
