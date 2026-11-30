@@ -122,13 +122,20 @@ const CAPABILITY_ROWS = Object.freeze({
     // `providers.rs:2367-2384`: resume follows the advertised
     // `agentCapabilities.sessionCapabilities.resume`; without it the run fails.
     resume: null,
+    // `Protocol::kimi` `wanted`: Full access is Kimi's `auto` engine mode
+    // (unattended execution including sensitive operations). The driver
+    // refuses the run when the session does not advertise it.
+    fullAccess: true,
   }),
   minimax: Object.freeze({
-    // `mcode acp` advertises ACP Plan beside Default, `sessionCapabilities.resume`,
-    // and `promptCapabilities.image: false` (verified against 0.5.8).
+    // `mcode acp` advertises ACP Plan beside Default and supports native resume.
+    // Image input is negotiated by the driver for the installed CLI version.
     resume: true,
     planModeNative: true,
-    images: false,
+    // Full access is the `permissionMode` config option at
+    // `bypassPermissions`; the driver fails the run when mcode does not
+    // advertise that option or value instead of leaving the CLI's own config.
+    fullAccess: true,
   }),
   opencode: Object.freeze({
     // `providers/acp.rs:119-146` writes the mode policy and `agent.plan` into
@@ -146,7 +153,11 @@ const CAPABILITY_ROWS = Object.freeze({
     review: true,
     systemInstructions: true,
   }),
-  antigravity: Object.freeze({}),
+  antigravity: Object.freeze({
+    // Antigravity exposes generic ACP session modes, but none is verified as
+    // a native permission-bypass mode. Keep fullAccess unknown rather than
+    // claiming native Full access.
+  }),
   grok: Object.freeze({
     // `providers/acp.rs:29-31` names Grok Build among the harnesses with no
     // read-only session mode: plan mode is the prompt prefix plus declines.
@@ -177,10 +188,18 @@ const CAPABILITY_ROWS = Object.freeze({
     planModeNative: false,
     fullAccess: true, // `providers/deepseek.rs:36` — `danger-full-access`.
   }),
-  commandcode: Object.freeze({}),
+  commandcode: Object.freeze({
+    // `commandcode.rs::mode_id`: Full access is its `bypass` ACP mode. The
+    // mode is the approval policy, so a build that does not advertise it
+    // fails the run instead of widening access.
+    fullAccess: true,
+  }),
   cline: Object.freeze({
     // `providers/acp.rs:693-695`: Cline has Plan and Act.
     planModeNative: true,
+    // `cline.rs::configure`: Full access launches with `--auto-approve true`;
+    // every other mode launches with `false`, so approvals stay on the wire.
+    fullAccess: true,
   }),
   kilo: Object.freeze({
     // `providers/kilo.rs:7-9` maps Plan to its `plan` mode.
@@ -195,14 +214,24 @@ const CAPABILITY_ROWS = Object.freeze({
     fullAccess: true, // `providers/pi.rs:60-62` — `--approval-mode yolo`.
     systemInstructions: true,
   }),
-  'github-copilot': Object.freeze({}),
+  'github-copilot': Object.freeze({
+    // Full access is the `#agent` session mode plus its Allow All setting at
+    // `on` (`acp_copilot_permissions`); both are required and a missing one
+    // fails the run.
+    fullAccess: true,
+  }),
   muse: Object.freeze({
     // `providers/muse.rs:345-366` always sends `session/resume` for a saved id.
     resume: true,
     planModeNative: true,
     fullAccess: true, // `docs/providers.md:1162-1163` — allowAll, --disable-sandbox.
   }),
-  devin: Object.freeze({}),
+  devin: Object.freeze({
+    // `devin.rs::mode_id`: Full access is Devin's `bypass` mode. The mode is
+    // the approval policy, so a missing one fails the run (`/bypass` stays a
+    // hidden command: the transcript must not widen approvals).
+    fullAccess: true,
+  }),
   zcode: Object.freeze({
     // `providers/zcode.rs:318-319` always sends `session/resume`.
     resume: true,
@@ -216,6 +245,11 @@ const CAPABILITY_ROWS = Object.freeze({
   hermes: Object.freeze({
     // `providers/acp.rs:29-31` — plan mode is the read-only policy.
     planModeNative: false,
+    // `hermes.rs::configure`: Full access launches with `HERMES_YOLO_MODE=1`,
+    // and the driver asks for its `dont_ask` session mode; the environment
+    // variable carries the enforcement even when modes are not re-advertised
+    // on a resumed session.
+    fullAccess: true,
   }),
   // Harbor Agent is a catalog-only row this plugin detects: PandaCode's
   // `providers.rs:100-119` roster does not contain it, so the source states

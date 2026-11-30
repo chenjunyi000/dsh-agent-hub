@@ -3,15 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createStore } from '../src/store.js';
-import { registerTools } from '../src/tools.js';
+import { createStore, defaultProfile } from '../src/store.js';
+import { registerTools, routedChoice } from '../src/tools.js';
 import { createSubagents } from '../src/subagents.js';
+import { createTasks } from '../src/tasks.js';
+import { routeTask } from '../src/router.js';
 import { createHarnessDrivers } from '../src/harness-drivers.js';
 import { withDrivers } from '../src/runner-drivers.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeFixture({ useDrivers = false, executableOverride, drivers, get, health, runSubagentTurn } = {}) {
+function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-tools-'));
   const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
   const tools = [];
@@ -65,11 +67,12 @@ function makeFixture({ useDrivers = false, executableOverride, drivers, get, hea
     set(name, value) { secretValues.set(name, value); },
     remove(name) { return secretValues.delete(name); },
   };
-  const routedRunner = drivers ? withDrivers(runner, { drivers })
+  const routedRunner = drivers ? withDrivers(runner, { drivers, trustedPiRpc })
     : useDrivers ? withDrivers(runner, createHarnessDrivers({ store, secrets })) : runner;
-  const subagents = runSubagentTurn && createSubagents({ store, now: () => 5000, runTurn: runSubagentTurn });
-  registerTools(ctx, { store, detector, runner: routedRunner, executableOverride, secrets, health, subagents, now: () => 5000 });
-  return { store, tools, calls, runner, detector, secrets, get peak() { return peak; } };
+  const subagents = runSubagentTurn && createSubagents({ store, now: () => 5000, runTurn: runSubagentTurn, routeAssignment });
+  const taskBoard = makeTaskBoard?.(store);
+  registerTools(ctx, { store, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, now: () => 5000 });
+  return { store, tools, calls, runner, detector, secrets, taskBoard, get peak() { return peak; } };
 }
 
 function tool(fixture, name) {
@@ -81,6 +84,245 @@ function tool(fixture, name) {
 function exec(cwd = 'C:\\work') {
   return { signal: new AbortController().signal, agent: { session: { header: { cwd } } } };
 }
+
+function rosterProfile(base, id, provider, model) {
+  return {
+    ...base,
+    id,
+    name: id,
+    rosterOnly: true,
+    workers: [{ id: `${id}-worker`, name: provider, provider, model, enabled: true }],
+  };
+}
+
+function addProviderRoster(fixture, { secondProviderId = 'team-claude' } = {}) {
+  const defaultBaseUrl = secondProviderId === null ? 'https://claude-default.example' : '';
+  const defaultKeyEnv = secondProviderId === null ? 'DEFAULT_ANTHROPIC_KEY' : 'ANTHROPIC_API_KEY';
+  const providers = fixture.store.get().providers.map((provider) => provider.id === 'claude'
+    ? { ...provider, baseUrl: defaultBaseUrl, keyEnv: defaultKeyEnv }
+    : provider);
+  providers.push({
+    id: 'disabled-claude', agent: 'claude', name: 'Disabled Claude', protocol: 'anthropic',
+    baseUrl: 'https://disabled-claude.example', keyEnv: 'DISABLED_ANTHROPIC_KEY', models: ['opus'], enabled: false,
+  });
+  if (secondProviderId) providers.push({
+    id: secondProviderId, agent: 'claude', name: 'Team Claude', protocol: 'anthropic',
+    baseUrl: 'https://team-claude.example', keyEnv: 'TEAM_ANTHROPIC_KEY', models: ['opus'], enabled: true,
+  });
+  fixture.store.saveProviders(providers);
+  const profile = {
+    ...defaultProfile(1000),
+    id: 'provider-team',
+    name: 'Provider team',
+    rosterOnly: true,
+    workers: [
+      { id: 'disabled-first', name: 'Disabled endpoint', provider: 'claude', providerId: 'disabled-claude', model: 'opus', enabled: true },
+      { id: 'enabled-second', name: 'Enabled endpoint', provider: 'claude', providerId: secondProviderId, model: 'opus', enabled: true },
+    ],
+  };
+  fixture.store.saveProfiles([profile], profile.id);
+  fixture.store.saveRouting({ enabled: true });
+  return profile;
+}
+
+test('subagent tools use the trusted DSH team binding instead of the globally active profile', async () => {
+  const fixture = makeFixture({ runSubagentTurn: async () => null });
+  const base = defaultProfile(1000);
+  fixture.store.saveProfiles([
+    rosterProfile(base, 'codex-only', 'codex', 'gpt-luna'),
+    rosterProfile(base, 'pi-team', 'pi', 'pi-model'),
+  ], 'pi-team');
+  const spawn = tool(fixture, 'agent_hub_subagents');
+
+  const refused = JSON.parse(await spawn.execute({
+    action: 'spawn', name: 'Pi child', agent: 'pi', model: 'pi-model',
+  }, { ...exec(), teamProfileId: 'codex-only' }));
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /This team can only orchestrate its own models/);
+
+  const allowed = JSON.parse(await spawn.execute({
+    action: 'spawn', name: 'Codex child', agent: 'codex', model: 'gpt-luna',
+  }, { ...exec(), teamProfileId: 'codex-only' }));
+  assert.equal(allowed.ok, true, allowed.error);
+  assert.equal(allowed.subagent.teamProfileId, 'codex-only');
+});
+
+test('task creation and a later start preserve the original trusted team binding', async () => {
+  const launches = [];
+  const fixture = makeFixture({
+    makeTaskBoard: (store) => createTasks({ store, workers: {
+      async start(options) {
+        launches.push(options);
+        return { id: 'worker-task-1', status: 'idle', sessionId: 'native-1', lastOutput: 'done', cwd: options.cwd };
+      },
+    } }),
+  });
+  fixture.store.saveProfiles([rosterProfile(defaultProfile(1000), 'codex-only', 'codex', 'gpt-luna')], 'codex-only');
+  const tasks = tool(fixture, 'agent_hub_tasks');
+  const created = JSON.parse(await tasks.execute({
+    action: 'create', title: 'Bound task', description: 'do the work', approval: 'ask',
+  }, { ...exec(), teamProfileId: 'codex-only' }));
+  assert.equal(created.task.teamProfileId, 'codex-only');
+  assert.equal(created.task.agent, 'codex');
+  assert.equal(created.task.model, 'gpt-luna');
+
+  const started = JSON.parse(await tasks.execute({ action: 'start', id: created.task.id, wait: true }, {
+    ...exec(), teamProfileId: null,
+  }));
+  assert.equal(started.ok, true, started.error);
+  assert.equal(launches[0].exec.teamProfileId, 'codex-only');
+});
+
+test('cold named routing uses the snapshot result for preview and direct dispatch', async () => {
+  const fixture = makeFixture();
+  fixture.store.saveProfiles([rosterProfile(defaultProfile(1000), 'cold-codex', 'codex', 'gpt-6-luna')], 'cold-codex');
+  fixture.store.saveRouting({ enabled: true });
+
+  const preview = JSON.parse(await tool(fixture, 'agent_hub_route_models').execute({
+    tasks: [{ text: 'fix a typo' }],
+  }, exec()));
+  assert.equal(preview.ok, true, preview.error);
+  assert.equal(preview.routes[0].pick.agent, 'codex');
+
+  const answer = JSON.parse(await tool(fixture, 'agent_hub_run').execute({
+    prompt: 'fix a typo',
+    model: 'auto',
+  }, exec()));
+  assert.equal(answer.ok, true, answer.error);
+  assert.equal(answer.agent, 'codex');
+  assert.equal(answer.routing.pick.agent, 'codex');
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(fixture.calls[0].entry.id, 'codex');
+  assert.equal(fixture.calls[0].entry.command, 'C:\\tools\\codex.cmd');
+});
+
+test('a saved executable override stays routable when detection says unavailable', async () => {
+  const executable = 'C:\\configured\\claude.cmd';
+  const fixture = makeFixture({ executableOverride: (id) => id === 'claude' ? executable : null });
+  addProviderRoster(fixture);
+  fixture.detector.get = (id) => id === 'claude' ? { installed: false, path: null } : undefined;
+  fixture.detector.snapshot = async () => ({ claude: { installed: false, path: null } });
+
+  const preview = JSON.parse(await tool(fixture, 'agent_hub_route_models').execute({
+    tasks: [{ text: 'fix a typo' }],
+  }, exec()));
+  assert.equal(preview.ok, true, preview.error);
+  assert.equal(preview.routes[0].pick.agent, 'claude');
+
+  const answer = JSON.parse(await tool(fixture, 'agent_hub_run').execute({
+    prompt: 'fix a typo',
+    model: 'auto',
+  }, exec()));
+  assert.equal(answer.ok, true, answer.error);
+  assert.equal(answer.agent, 'claude');
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(fixture.calls[0].entry.command, executable);
+});
+
+test('named-team route preview and dispatch preserve the exact eligible provider row', async () => {
+  const fixture = makeFixture();
+  addProviderRoster(fixture);
+  fixture.secrets.set('TEAM_ANTHROPIC_KEY', 'sk-team-provider-test');
+  const preview = JSON.parse(await tool(fixture, 'agent_hub_route_models').execute({
+    tasks: [{ text: 'refactor the authentication code and fix the bug' }],
+  }, exec()));
+  assert.equal(preview.ok, true, preview.error);
+  assert.ok(preview.routes[0].pick);
+  assert.equal(preview.routes[0].pick.providerId, 'claude', 'legacy providerId remains the CLI id');
+  assert.equal(preview.routes[0].pick.rosterProviderId, 'team-claude');
+
+  const answer = JSON.parse(await tool(fixture, 'agent_hub_run').execute({
+    prompt: 'refactor the authentication code and fix the bug',
+    model: 'auto',
+  }, exec()));
+  assert.equal(answer.ok, true, answer.error);
+  assert.equal(answer.providerId, 'team-claude');
+  assert.equal(answer.provider, 'team-claude');
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(fixture.calls[0].env.ANTHROPIC_BASE_URL, 'https://team-claude.example');
+  assert.equal(fixture.calls[0].env.TEAM_ANTHROPIC_KEY, 'sk-team-provider-test');
+  assert.equal(fixture.calls[0].env.ANTHROPIC_AUTH_TOKEN, 'sk-team-provider-test');
+  assert.equal(Object.hasOwn(fixture.calls[0].env, 'DISABLED_ANTHROPIC_KEY'), false);
+  assert.equal(JSON.stringify(answer).includes('sk-team-provider-test'), false);
+});
+
+test('named-team route keeps null as the exact default-provider choice', async () => {
+  const fixture = makeFixture();
+  addProviderRoster(fixture, { secondProviderId: null });
+  fixture.secrets.set('DEFAULT_ANTHROPIC_KEY', 'sk-default-provider-test');
+  const preview = JSON.parse(await tool(fixture, 'agent_hub_route_models').execute({
+    tasks: [{ text: 'refactor the authentication code and fix the bug' }],
+  }, exec()));
+  assert.equal(preview.ok, true, preview.error);
+  assert.equal(preview.routes[0].pick.rosterProviderId, null);
+
+  const answer = JSON.parse(await tool(fixture, 'agent_hub_run').execute({
+    prompt: 'refactor the authentication code and fix the bug',
+    model: 'auto',
+  }, exec()));
+  assert.equal(answer.ok, true, answer.error);
+  assert.equal(answer.providerId, null);
+  assert.equal(answer.provider, 'claude');
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(fixture.calls[0].env.ANTHROPIC_BASE_URL, 'https://claude-default.example');
+  assert.equal(fixture.calls[0].env.DEFAULT_ANTHROPIC_KEY, 'sk-default-provider-test');
+});
+
+test('a provider invalidated after route selection is refused before runner start', async () => {
+  let fixture;
+  let claudeOverrides = 0;
+  fixture = makeFixture({ executableOverride: (id) => {
+    if (id !== 'claude') return null;
+    claudeOverrides += 1;
+    if (claudeOverrides === 3) {
+      fixture.store.saveProviders(fixture.store.get().providers.map((provider) => provider.id === 'team-claude'
+        ? { ...provider, enabled: false }
+        : provider));
+    }
+    return 'C:\\tools\\claude.cmd';
+  } });
+  addProviderRoster(fixture);
+  fixture.detector.get = (id) => {
+    return id === 'claude' ? { installed: false } : undefined;
+  };
+  fixture.detector.snapshot = async () => ({ claude: { installed: false, version: null, path: null } });
+
+  const answer = JSON.parse(await tool(fixture, 'agent_hub_run').execute({
+    prompt: 'refactor the authentication code and fix the bug',
+    model: 'auto',
+  }, exec()));
+  assert.equal(answer.ok, false);
+  assert.match(answer.error, /unavailable or disabled for this team worker/);
+  assert.equal(fixture.calls.length, 0);
+  assert.equal(claudeOverrides, 3, 'the provider is disabled only after route selection, at launch resolution');
+});
+
+test('subagent route assignment stores the exact roster provider row', async () => {
+  let fixture;
+  fixture = makeFixture({
+    runSubagentTurn: async () => null,
+    routeAssignment: (assignment) => {
+      const route = routeTask({
+        state: fixture.store.get(),
+        text: assignment.task,
+        detection: assignment.detection,
+        secrets: fixture.secrets,
+      });
+      return route.pick ? routedChoice(route) : null;
+    },
+  });
+  addProviderRoster(fixture);
+  fixture.detector.get = () => undefined;
+  const answer = JSON.parse(await tool(fixture, 'agent_hub_subagents').execute({
+    action: 'dispatch',
+    assignments: [{ key: 'exact-provider', name: 'Exact provider', prompt: 'review authentication', files: [] }],
+  }, { ...exec(), teamProfileId: 'provider-team' }));
+  assert.equal(answer.ok, true, answer.error);
+  assert.equal(answer.workers[0].provider, 'claude');
+  assert.equal(answer.workers[0].model, 'opus');
+  assert.equal(answer.workers[0].providerId, 'team-claude');
+  assert.equal(fixture.calls.length, 0, 'the architect queues this subagent; it is not started here');
+});
 
 test('registerTools registers the documented tools with string output', () => {
   const fixture = makeFixture();
@@ -173,6 +415,39 @@ test('single dispatch forwards explicit permissions and honors the live parent s
   assert.equal(parentBatch.ok, true);
   assert.deepEqual(parentBatch.results.map(({ readOnly }) => readOnly), [true, true]);
   assert.deepEqual(fixture.calls.slice(-2).map(({ approval }) => approval), ['plan', 'plan']);
+});
+
+test('direct Pi Full refuses untrusted runners and selects the trusted bridge when available', async () => {
+  const untrusted = makeFixture();
+  const refused = JSON.parse(await tool(untrusted, 'agent_hub_run').execute({
+    agent: 'pi', prompt: 'do the work', approval: 'full',
+  }, exec()));
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /untrusted RPC runner/);
+  assert.equal(untrusted.calls.length, 0);
+  assert.equal(untrusted.store.listRuns(5).length, 0);
+
+  const launches = [];
+  const trusted = makeFixture({
+    executableOverride: (id) => id === 'pi' ? 'C:\\tools\\pi.cmd' : null,
+    drivers: { pi(options) {
+      launches.push({ harness: options.harness, approval: options.approval, sandbox: options.sandbox });
+      return {
+        events: (async function* () {
+          yield { type: 'text', text: 'done' };
+          return { result: { ok: true, sessionId: 'trusted-pi-session' } };
+        })(),
+        cancel() {},
+      };
+    } },
+    trustedPiRpc: ['pi'],
+  });
+  const answer = JSON.parse(await tool(trusted, 'agent_hub_run').execute({
+    agent: 'pi', prompt: 'do the work', approval: 'full',
+  }, exec()));
+  assert.equal(answer.ok, true, answer.error);
+  assert.equal(trusted.calls.length, 0, 'the trusted driver owns this turn');
+  assert.deepEqual(launches, [{ harness: 'pi', approval: 'full', sandbox: 'danger-full-access' }]);
 });
 
 test('read-only host sessions can inspect subagents but cannot change or run their roster', async () => {
@@ -477,6 +752,28 @@ test('model auto with nothing rated uses the lead\'s model and says why', async 
   assert.equal(answer.routing.note, `not routed (no rated model fits), using ${fixture.store.get().defaults.model} · claude`);
   assert.equal(fixture.calls[0].entry.id, 'claude');
   assert.equal(fixture.calls[0].model, fixture.store.get().defaults.model);
+});
+
+test('routing preview and dispatch distinguish Harbor from a misspelled CLI without a version claim', async () => {
+  const fixture = makeFixture();
+  fixture.store.setSection('modelCatalog', RATED);
+  for (const [agent, expected] of [
+    ['harbor', /Harbor.*detected only/i],
+    ['minmax', /unknown (?:harness|agent).*minmax/i],
+  ]) {
+    const preview = JSON.parse(await tool(fixture, 'agent_hub_route_models').execute({
+      tasks: [{ text: 'fix a typo', failed: [{ provider: agent, model: 'x' }] }],
+    }, exec()));
+    const dispatch = JSON.parse(await tool(fixture, 'agent_hub_run').execute({
+      agent, model: 'x', prompt: 'fix a typo',
+    }, exec()));
+    for (const refusal of [preview, dispatch]) {
+      assert.equal(refusal.ok, false);
+      assert.match(refusal.error, expected);
+      assert.doesNotMatch(refusal.error, /update|reload/i);
+    }
+  }
+  assert.equal(fixture.calls.length, 0);
 });
 
 test('a routed replacement steps past the model whose result failed the lead\'s check', async () => {

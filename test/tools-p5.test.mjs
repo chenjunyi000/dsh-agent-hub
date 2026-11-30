@@ -289,7 +289,7 @@ function makeEffortFixture({ defaults = { agent: 'claude', model: 'default', eff
     defaults: { ...defaults },
     profiles: [],
     activeProfileId: null,
-    routing: {},
+    routing: { enabled: false },
     providers: [],
     accountPools: {},
     taskRecords: [],
@@ -324,7 +324,7 @@ function makeEffortFixture({ defaults = { agent: 'claude', model: 'default', eff
       return clone(run);
     },
   };
-  const detector = { async snapshot() { return {}; }, get() { return undefined; } };
+  const detector = { get(id) { return { installed: true, path: `/fake/bin/${id}` }; } };
   const runnerCalls = [];
   const runner = {
     async run(input) {
@@ -1326,7 +1326,7 @@ function makeDispatchFixture({ sections = true } = {}) {
     store.getSection = (name) => (sectionMap.has(name) ? clone(sectionMap.get(name)) : undefined);
     store.setSection = (name, value) => { sectionMap.set(name, clone(value)); return clone(value); };
   }
-  const detector = { async snapshot() { return {}; }, get() { return undefined; } };
+  const detector = { get(id) { return { installed: true, path: `/fake/bin/${id}` }; } };
   const events = [];
   const runnerCalls = [];
   let active = 0;

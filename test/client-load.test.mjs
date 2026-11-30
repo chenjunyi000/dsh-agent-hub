@@ -51,7 +51,7 @@ const withoutMasks = (css) => css.replace(/(?:-webkit-)?mask-image:linear-gradie
 function fakeReact() {
   return {
     createElement: (...args) => args,
-    useState: (value) => [value, () => {}],
+    useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
     useEffect: () => {},
     useMemo: (factory) => factory(),
     useCallback: (factory) => factory,
@@ -586,8 +586,65 @@ test('Codex slash suggestions use the exact session and only insert into the dra
   assert.equal(calls[0].init.signal, signal);
   assert.deepEqual(plain(rows), [{ name: 'project-note', description: 'Write a note', section: 'Codex 技能' }]);
   assert.deepEqual(plain(source.onPick({ candidate: rows[0] })), { text: '/project-note ' });
-  assert.equal(source.matchEnter, undefined);
+  assert.equal(await source.matchEnter({ sessionId: 'exact / session' }, '/project-note notes', signal, { attachments: 0 }), undefined);
   assert.equal(calls.length, 1);
+});
+
+test('terminal slash suggestions stay editable and direct submission revalidates the receiving CLI', async () => {
+  let harness = 'kimi';
+  const commands = [
+    { name: '?', description: 'Open interactive help', terminalOnly: true },
+    { name: 'status', description: 'Show current status' },
+    { name: 'update-config', description: 'Validate the editor configuration' },
+    { name: 'editor', description: 'Set the external editor', terminalOnly: true },
+  ];
+  const { api, calls } = probeClient(fakeReact(), { respond: () => JSON.stringify({ harness, commands }) });
+  const rpc = [];
+  let source;
+  api.apply({ inject(deps, setup) {
+    if (deps[0] === 'inputTriggers') {
+      setup({ effect: start => start(), inputTriggers: { registerSource(value) { source = value; } } });
+    } else if (deps.includes('remote.commands')) {
+      setup({ effect: start => start(), remote: { commands: { async execute(...args) {
+        rpc.push(args);
+        return { ok: true, value: { result: { kind: 'success', text: args[1].slice('/console '.length) } } };
+      } } } });
+    }
+  } });
+  const session = { sessionId: 'terminal / session' };
+  const { signal } = new AbortController();
+  const rows = await source.candidates(session, { query: '', position: 'leading', signal });
+  assert.deepEqual(plain(rows), [
+    { name: '?', description: 'Open interactive help', value: 'console', section: 'Kimi Code 终端' },
+    { name: 'status', description: 'Show current status', section: 'Kimi Code 命令' },
+    { name: 'update-config', description: 'Validate the editor configuration', section: 'Kimi Code 命令' },
+    { name: 'editor', description: 'Set the external editor', value: 'console', section: 'Kimi Code 终端' },
+  ]);
+  const ranked = await source.candidates(session, { query: 'editor', position: 'leading', signal });
+  assert.deepEqual(plain(ranked.map(row => row.name)), ['editor', 'update-config']);
+  assert.deepEqual(plain(source.onPick({ candidate: rows[0] })), { text: '/console /? ' });
+  assert.deepEqual(plain(source.onPick({ candidate: rows[1] })), { text: '/status ' });
+  assert.deepEqual(rpc, [], 'picking only edits the draft');
+
+  assert.equal(await source.matchEnter(session, '/status', signal, { attachments: 0 }), undefined);
+  await assert.rejects(source.matchEnter(session, '/? exact  args', signal, { attachments: 1 }), /移除附件/);
+  assert.deepEqual(rpc, [], 'a terminal command with attachments cannot submit');
+  const { claim } = await source.matchEnter(session, '/? exact  args', signal, { attachments: 0 });
+  assert.equal(claim.name, '?');
+  assert.equal(claim.token, '/? ');
+  assert.ok(calls.at(-1).url.endsWith('/slash-completions?sessionId=terminal%20%2F%20session&terminal=1'));
+  assert.equal(calls.at(-1).init.signal, signal);
+  assert.deepEqual(rpc, [], 'claiming only prepares the submit transaction');
+  assert.deepEqual(plain(await claim.submit('exact  args')), { kind: 'success' });
+  assert.deepEqual(plain(rpc), [['terminal / session', '/console /? exact  args', []]]);
+
+  harness = 'claude';
+  await assert.doesNotReject(async () => {
+    const outcome = await claim.submit('stale');
+    assert.equal(outcome.kind, 'error');
+    assert.match(outcome.text, /已更改/);
+  });
+  assert.equal(rpc.length, 1, 'a stale claim cannot open another CLI');
 });
 
 test('client bundle contains no static imports or CDN references', () => {
@@ -886,25 +943,27 @@ test('p6 parity: status card mirrors 待审查 and the team messages fold', () =
   assert.ok(start > 0 && end > start, 'TeamAction slice');
   const card = source.slice(start, end);
 
-  for (const label of ['待审查', '团队工作中…', '团队消息', '没有活动中的工作智能体', '架构师与工作智能体', '刷新', '工作中…', '完成', '需要关注', '失败', '个任务', '条未读']) {
+  for (const label of ['待审查', '进行中 ', '团队消息', '当前没有进行中的工作', '架构师与工作智能体', '刷新', '工作中…', '完成', '需要关注', '失败', '任务 ', '消息 ']) {
     assert.ok(source.includes(label), `missing label ${label}`);
   }
   assert.ok(!source.includes("'CLI 团队'"), 'old CLI 团队 trigger label removed');
-  assert.ok(card.includes('workers.slice(0, 6)'), 'six worker rows');
+  assert.ok(card.includes('activeStatusRows.map(renderStatusRow)'), 'active worker rows render without a count cap');
+  assert.ok(card.includes('settledStatusRows.map(renderStatusRow)'), 'settled return rows render without a count cap');
+  assert.ok(card.includes('messages.map((message)'), 'all coordination messages stay browsable');
   assert.ok(card.includes('coordination.messages'), 'team messages come from coordination');
   assert.ok(card.includes('overview.reload()'), 'refresh reloads the overview');
   // One shared rule drives both team badges (p14): the status card heading and
   // the composer badge read the same counts, so the two numbers cannot disagree.
-  const countRule = source.slice(source.indexOf('function teamCounts(data)'), source.indexOf('function teamCountNode('));
+  const countRule = source.slice(source.indexOf('function teamCounts('), source.indexOf('function teamCountNode('));
   assert.ok(countRule.includes("task.stage === 'review'"), 'review stage drives the heading');
-  assert.ok(card.includes('counts.reviewTasks > 0'), 'the heading reads the shared review count');
+  assert.ok(card.includes('待审查 ${counts.reviewTasks} 项'), 'the heading displays the shared review count');
   assert.ok(card.includes("teamCountNode(counts, 'ah-trigger-count')"), 'the header badge is the shared count node');
   assert.ok(card.includes('setTeamOpen(true)'), 'opens the 架构师与工作智能体 popover');
   assert.ok(card.includes("title: '团队'"), 'trigger tooltip');
   assert.ok(card.includes('icons.team'), 'people icon trigger');
   assert.ok(card.includes('relativeTime(message.at)'), 'messages are timestamped');
 
-  for (const className of ['ah-status-list', 'ah-status-row', 'ah-status-state', 'ah-status-empty', 'ah-team-btn']) {
+  for (const className of ['ah-status-list', 'ah-status-row', 'ah-status-state', 'ah-team-empty', 'ah-team-btn']) {
     assert.ok(css.includes(`.${className}{`), `missing css .${className}`);
     assert.match(source, new RegExp("className: [(`'\"][^`'\"\\n]*\\b" + className + "\\b"), `missing class usage ${className}`);
   }
@@ -945,7 +1004,7 @@ test('p6 parity: Project board is a full-page overlay with stages, cards, detail
   assert.match(boardCss, /\.ah-board-col::before\{content:"";position:absolute;inset:6px[^}]*border-radius:10px/);
   assert.match(boardCss, /\.ah-board-card\{[^}]*border:1px solid var\(--ah-line\)[^}]*box-shadow:var\(--ah-shadow-card\)/);
   assert.match(boardCss, /\.ah-board-detail\{[^}]*flex:0 0 400px;width:400px/);
-  assert.match(boardCss, /\.ah-board-card-desc\{[^}]*-webkit-line-clamp:2/);
+  assert.match(boardCss, /\.ah-board-card-desc\{[^}]*white-space:pre-wrap[^}]*overflow-wrap:anywhere/);
   // A mask that fades the picker rail's bottom edge is the reference's own (`model-menu-rail.has-more`): not a colour gradient.
   assert.doesNotMatch(withoutMasks(boardCss), /gradient/, 'no colour gradients on the board');
 
@@ -971,7 +1030,7 @@ test('p6 parity: Project board is a full-page overlay with stages, cards, detail
   assert.ok(board.includes('method: \'DELETE\''), 'delete removes the task');
   assert.ok(board.includes('pendingApproval'), 'full tasks surface their approval inline');
   assert.ok(board.includes('data?.host?.cwd'), 'workspace name comes from overview.host.cwd');
-  assert.ok(parts.includes('workers.find((item) => item.id === selected.workerId)'), 'detail shows the persistent worker');
+  assert.ok(parts.includes('workersById.get(selected.workerId)'), 'detail shows the persistent worker');
   assert.ok(parts.includes('slice(-10)'), 'last ten transcript turns');
   assert.ok(parts.includes('liveOutput'), 'live worker output');
   // One shared poll: the board never starts its own timer.
@@ -1001,16 +1060,26 @@ test('p6 parity: Project board renders its stages, cards and detail markup', () 
 
   const modules = [];
   const calls = [];
+  const failureReason = 'The worker connection changed while the task was waiting for a native session. ' +
+    'The previous run could not be resumed, so review the partial workspace changes before retrying. '.repeat(3);
   const overview = {
     data: {
       host: { cwd: 'C:\\work\\orbit' },
       pendingApprovals: 2,
       tasks: [
         { id: 'task-1', title: 'Refine the navigation', description: 'Tighten the board header', stage: 'pending', agent: 'codex', model: 'gpt-5', approval: 'ask', cwd: '', worktreeId: null, workerId: null, error: null, updatedAt: 3, runs: [] },
-        { id: 'task-2', title: 'Offline sync', description: 'Pull the reading list', stage: 'in_progress', agent: 'codex', model: 'gpt-5', approval: 'full', cwd: 'C:\\work\\orbit', worktreeId: 'wt-1', workerId: 'worker-1', error: 'stopped', updatedAt: 2, runs: [{ status: 'done', startedAt: 1, outputPreview: 'ok' }] },
+        { id: 'task-2', title: 'Offline sync', description: 'Pull the reading list', stage: 'in_progress', agent: 'codex', model: 'gpt-5', approval: 'full', cwd: 'C:\\work\\orbit', worktreeId: 'wt-1', workerId: 'worker-1', error: failureReason, updatedAt: 2, runs: [{ status: 'done', startedAt: 1, outputPreview: 'ok' }] },
+        { id: 'task-3', title: 'Old run should not look live', description: '', stage: 'completed', agent: 'codex', model: 'gpt-5', approval: 'ask', cwd: 'C:\\work\\orbit', worktreeId: null, workerId: null, error: null, updatedAt: 1, runs: [{ status: 'running', startedAt: 0 }] },
+        { id: 'task-4', title: 'Current worker stays live', description: '', stage: 'in_progress', agent: 'codex', model: 'gpt-5', approval: 'ask', cwd: 'C:\\work\\orbit', worktreeId: null, workerId: 'worker-2', error: null, updatedAt: 0, runs: [{ status: 'done', startedAt: 0 }] },
       ],
-      agents: [{ id: 'codex', name: 'Codex', team: true, installed: true, color: '#333333', letter: 'C', models: ['gpt-5'] }],
-      workers: [{ id: 'worker-1', name: 'Worker 1', model: 'gpt-5', status: 'idle', turns: 1, liveOutput: 'streaming…', transcript: [{ role: 'user', text: 'go', at: 1 }, { role: 'assistant', text: 'done', at: 2 }] }],
+      agents: [
+        { id: 'codex', name: 'Codex', team: true, installed: true, color: '#333333', letter: 'C', models: ['gpt-5'] },
+        { id: 'claude', name: 'Claude Code', team: true, installed: true, color: '#444444', letter: 'A', models: ['sonnet-5'] },
+      ],
+      workers: [
+        { id: 'worker-1', name: 'Worker 1', agent: 'claude', model: 'sonnet-5', status: 'idle', turns: 1, liveOutput: 'streaming…', transcript: [{ role: 'user', text: 'go', at: 1 }, { role: 'assistant', text: 'done', at: 2 }] },
+        { id: 'worker-2', name: 'Worker 2', agent: 'codex', model: 'gpt-5', status: 'running', turns: 1, transcript: [] },
+      ],
       worktrees: [{ id: 'wt-1', branch: 'task/offline-sync', status: 'active' }],
     },
     reload: async () => { calls.push('reload'); },
@@ -1077,19 +1146,23 @@ test('p6 parity: Project board renders its stages, cards and detail markup', () 
   const classes = classesOf();
   const countClass = (value) => classes.filter((item) => item.split(' ').includes(value)).length;
   assert.equal(countClass('ah-board-col'), 4, 'four stage columns');
-  assert.equal(countClass('ah-board-card'), 2, 'two task cards');
-  assert.equal(countClass('ah-board-empty'), 2, 'empty columns get a placeholder');
+  assert.equal(countClass('ah-board-card'), 4, 'four task cards');
+  assert.equal(countClass('ah-board-empty'), 1, 'the empty review column gets a placeholder');
+  assert.equal(countClass('ah-board-running'), 1, 'a completed task does not inherit its old running turn, while a linked running worker stays live');
   const text = texts.join(' | ');
   for (const label of ['任务看板', '全部项目', '待处理', '进行中', '待审查', '已结算', '添加任务']) {
     assert.ok(text.includes(label), `rendered label ${label}`);
   }
-  // The two empty columns carry their placeholders.
-  for (const empty of ['等你反馈', '已结算完成']) {
+  // The empty review column carries its placeholder.
+  for (const empty of ['等你反馈']) {
     assert.ok(text.includes(empty), `rendered empty ${empty}`);
   }
   assert.ok(text.includes('Refine the navigation'), 'task title');
   assert.ok(text.includes('orbit'), 'workspace basename from host.cwd');
-  assert.ok(text.includes('stopped'), 'error line');
+  assert.ok(text.includes(failureReason), 'the board card keeps the complete failure reason');
+  assert.ok(text.includes('Old run should not look live'), 'completed task fixture');
+  assert.ok(text.includes('Current worker stays live'), 'live worker fixture');
+  assert.ok(text.includes('Claude Code · sonnet-5'), 'the card shows the runtime CLI/model after failover');
 
   // The card's start button posts wait:false and reloads through the shared hook.
   const startButton = nodes.find((node) => String(node[1]?.className ?? '').split(' ').includes('ah-board-card-start'));
@@ -1103,10 +1176,12 @@ test('p6 parity: Project board renders its stages, cards and detail markup', () 
     assert.ok(calls.includes('reload'), 'the board reloads the shared overview');
 
     // Detail panel: stage toolbar, primary action, runs, worker transcript.
+    nodes.length = 0;
     texts.length = 0;
     walk(BoardDetail({
       task: overview.data.tasks[1],
       agent: overview.data.agents[0],
+      agents: overview.data.agents,
       worker: overview.data.workers[0],
       worktree: overview.data.worktrees[0],
       workspace: 'orbit',
@@ -1120,21 +1195,53 @@ test('p6 parity: Project board renders its stages, cards and detail markup', () 
       onReopen: () => {},
       onDelete: () => {},
     }));
-    for (const className of ['ah-board-detail', 'ah-board-detail-toolbar', 'ah-board-detail-title', 'ah-board-detail-meta', 'ah-board-detail-actions', 'ah-board-detail-notice']) {
+    for (const className of ['ah-board-detail', 'ah-board-detail-toolbar', 'ah-board-detail-title', 'ah-board-detail-meta', 'ah-board-detail-actions', 'ah-board-detail-error', 'ah-board-detail-notice']) {
       assert.ok(hasClass(className), `detail renders ${className}`);
     }
     const detailText = texts.join(' | ');
-    for (const label of ['进行中', 'Offline sync', 'task/offline-sync', '重试任务', '删除', '运行记录', '工作智能体对话', '需要审批', 'streaming…', 'done']) {
+    for (const label of ['进行中', 'Offline sync', 'task/offline-sync', 'Claude Code', 'sonnet-5', '重试任务', failureReason, '删除', '运行记录', '工作智能体对话', '需要审批', 'streaming…', 'done']) {
       assert.ok(detailText.includes(label), `detail shows ${label}`);
     }
     assert.ok(!detailText.includes('停止'), 'a finished run offers no stop');
+    const detailError = nodes.find((node) => String(node[1]?.className ?? '').split(' ').includes('ah-board-detail-error'));
+    assert.ok(detailError, 'task error is rendered in the detail panel');
+    assert.equal(detailError[2], failureReason, 'the detail preserves the full, selectable error text');
+    assert.equal(detailError[1]['aria-label'], '失败原因');
+    const actionsIndex = nodes.findIndex((node) => String(node[1]?.className ?? '').split(' ').includes('ah-board-detail-actions'));
+    const noticeIndex = nodes.findIndex((node) => String(node[1]?.className ?? '').split(' ').includes('ah-board-detail-notice'));
+    assert.ok(actionsIndex < nodes.indexOf(detailError) && nodes.indexOf(detailError) < noticeIndex,
+      'failure reason sits between the retry controls and the remaining task details');
+    const detailErrorRule = cssSource().match(/\.ah-board-detail-error\{[^}]+\}/)?.[0] ?? '';
+    for (const style of ['white-space:pre-wrap', 'overflow-wrap:anywhere', 'user-select:text']) {
+      assert.ok(detailErrorRule.includes(style), `detail error CSS includes ${style}`);
+    }
 
-    // A live run swaps the primary action for the working state and adds Stop.
+    // A linked worker's failure is shown when the task itself has no reason.
+    nodes.length = 0;
+    texts.length = 0;
+    const workerFailure = 'Native session closed before the task finished.';
+    walk(BoardDetail({
+      task: { ...overview.data.tasks[1], error: null },
+      agent: overview.data.agents[0],
+      agents: overview.data.agents,
+      worker: { ...overview.data.workers[0], status: 'interrupted', error: workerFailure },
+      worktree: overview.data.worktrees[0],
+      workspace: 'orbit',
+      busy: false,
+      confirmDelete: false,
+      notice: null,
+    }));
+    assert.equal(nodes.find((node) => String(node[1]?.className ?? '').split(' ').includes('ah-board-detail-error'))?.[2], workerFailure,
+      'the current interrupted worker error fills an empty task error');
+
+    // A matching running worker swaps the primary action for the working state and adds Stop.
+    nodes.length = 0;
     texts.length = 0;
     walk(BoardDetail({
       task: { ...overview.data.tasks[1], worktreeId: null, runs: [{ status: 'running', startedAt: 1 }] },
       agent: overview.data.agents[0],
-      worker: overview.data.workers[0],
+      agents: overview.data.agents,
+      worker: { ...overview.data.workers[0], status: 'running' },
       worktree: null,
       workspace: 'orbit',
       busy: false,
@@ -1263,7 +1370,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   const end = source.indexOf('/* --------------------------------------------------------------- plugin */');
   assert.ok(start > 0 && end > start, 'ComposerControls slice');
   const controls = source.slice(start, end);
-  assert.ok(controls.includes('useOverview()'), 'shares the overview hook');
+  assert.ok(controls.includes('useOverview({ sessionId })'), 'scopes the shared overview hook to the composer session');
   assert.ok(!controls.includes('setInterval('), 'no second poll timer');
   assert.ok(controls.includes('ah-composer-controls'), 'one compact group');
   assert.ok(controls.includes("className: 'ah-root ah-composer-controls'"), 'ah-root token scope');
@@ -1282,7 +1389,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(controls.includes('runnableOnly: true'), 'only runnable harnesses');
   assert.ok(controls.includes('postDefaults(defaults, catalog, selection)'), 'posts the selection');
   assert.ok(controls.includes('overview.reload()'), 'reloads after saving');
-  assert.ok(controls.includes('teamCounts(data)'), 'the badge uses the shared count rule');
+  assert.ok(controls.includes('teamCounts(data, sessionId)'), 'the badge uses the shared count rule');
   assert.ok(controls.includes("teamCountNode(counts, 'ah-team-count')"), 'the badge is the shared count node');
   // One save for the fallback button and the seat's picker: the whole default
   // triple on top of the saved defaults.
@@ -1291,7 +1398,7 @@ test('p6/p8 parity: composer controls use the official input-right slot', () => 
   assert.ok(save.includes('...defaults'), 'preserves the other defaults fields');
   assert.ok(save.includes('providerIdForSend(catalog, selection.agent, selection.providerId)'), 'drops a mismatched provider');
   assert.ok(save.includes('effort: selection.effort ?? null'), 'sends the effort');
-  const countRule = source.slice(source.indexOf('function teamCounts(data)'), source.indexOf('function teamCountNode('));
+  const countRule = source.slice(source.indexOf('function teamCounts('), source.indexOf('function teamCountNode('));
   assert.ok(countRule.includes("worker.status === 'running'"), 'counts running workers');
   assert.ok(countRule.includes("task.stage === 'in_progress'"), 'counts active tasks');
 
@@ -1701,13 +1808,13 @@ function probeClient(react, { respond } = {}) {
   const probeSource = source
     .replace(
       `function ComposerControls({ sessionId = null }) {
-      const overview = useOverview();`,
+      const overview = useOverview({ sessionId });`,
       `function ComposerControls({ sessionId = null }) {
-      const overview = window.__composerOverview ?? useOverview();`,
+      const overview = window.__composerOverview ?? useOverview({ sessionId });`,
     )
     .replace(
       marker,
-      'window.__probe = { AccountPanel, SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, CodexGlobalPreferences, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardDialog, BoardTerminalPane, WorkerChildQueue, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, CodexTaskActivity, NativeConsole, NativeConsoleMenu, CodexJobsPanel, codexJobsActions, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
+      'window.__probe = { TeamAction, api, routeDiagnosticOf, teamRoutingRecoveryAvailable, boardTeamSettingsTarget, AccountPanel, SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, CodexGlobalPreferences, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardCard, BoardDetail, taskWorkStatus, teamQueueCounts, TeamWorkSummary, BoardDialog, BoardTerminalPane, WorkerChildQueue, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, SessionGoalPanel, CodexTaskActivity, NativeConsole, NativeConsoleMenu, CodexJobsPanel, codexJobsActions, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, composerSettingsMaxHeight, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -1736,6 +1843,7 @@ function probeClient(react, { respond } = {}) {
     window,
     document,
     AbortController,
+    TextEncoder,
     URL,
     URLSearchParams,
     navigator: { clipboard: { writeText: async () => {} } },
@@ -1831,7 +1939,7 @@ function hookRuntime() {
     useState(initial) {
       const owner = current;
       const index = cursor++;
-      const slot = slotAt(owner, index, () => ({ value: initial }));
+      const slot = slotAt(owner, index, () => ({ value: typeof initial === 'function' ? initial() : initial }));
       return [slot.value, (next) => {
         slot.value = typeof next === 'function' ? next(slot.value) : next;
         if (rootComponent) render();
@@ -1894,6 +2002,780 @@ async function flushAsync() {
   for (let index = 0; index < 8; index += 1) await Promise.resolve();
 }
 
+test('the team card requests its own session and opens the native child address', async () => {
+  const runtime = hookRuntime();
+  const address = { parentSessionId: 'conversation-a', childSessionId: 'native-child-a', mode: 'one-shot' };
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (!url.endsWith('?teamSessionId=conversation-a')) return JSON.stringify({ ok: true, workers: [] });
+    return JSON.stringify({ ok: true, workers: [{ id: 'worker-a', name: 'Worker A', status: 'running' }],
+      nativeTeam: { addresses: { 'worker-a': address }, changedParents: ['conversation-a'] } });
+  } });
+  const opened = [];
+  const refreshed = [];
+  probe.hostServices.openSession = value => opened.push(value);
+  probe.hostServices.refreshSessionProjections = id => refreshed.push(id);
+  const get = name => walkTree(runtime.tree, runtime.run).nodes.find(node => classesOfNode(node).includes(name));
+  runtime.mount(probe.TeamAction, { sessionId: 'conversation-a' });
+  await flushAsync();
+  get('ah-trigger')[1].onClick();
+  get('ah-status-open')[1].onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(opened)), [address]);
+  assert.deepEqual(refreshed, ['conversation-a']);
+  runtime.unmount();
+  runtime.mount(probe.TeamAction, { sessionId: 'conversation-b' });
+  await flushAsync();
+  get('ah-trigger')[1].onClick();
+  assert.equal(get('ah-status-row'), undefined);
+  assert.ok(get('ah-team-empty'));
+  assert.deepEqual(calls.map(({ url }) => new URL(url, 'http://localhost').searchParams.get('teamSessionId')),
+    ['conversation-a', 'conversation-b']);
+});
+
+test('the team card renders current-session worker returns without changing task or message counts', async () => {
+  const runtime = hookRuntime();
+  const hostAddress = { parentSessionId: 'session-current', childSessionId: 'child-return', mode: 'one-shot' };
+  const longSummary = 'Settled parent-session work with a readable result. '.repeat(6);
+  const overview = {
+    ok: true,
+    agents: [{ id: 'codex', name: 'Codex' }],
+    tasks: [
+      { id: 'task-current-a', title: 'Review latest return', stage: 'review', summary: 'Task summary for the current session.' },
+      { id: 'task-current-b', title: 'Prepare follow-up', stage: 'pending' },
+    ],
+    workers: [{ id: 'worker-shared', name: 'Persistent worker row', agent: 'codex', model: 'persistent-model', status: 'running' }],
+    sessionWorkers: [
+      { id: 'worker-shared', name: 'Duplicate report', source: 'host', status: 'completed', summary: 'Unique backend summary from the matching projection.' },
+      { id: 'host-return', name: 'Host return', source: 'host', status: 'completed', summary: longSummary, address: hostAddress },
+      { id: 'codex-return', name: 'Codex report', source: 'codex', status: 'running', summary: 'Codex is still working.', address: 'not-a-host-address' },
+      { id: 'subagent-return', name: 'Subagent report', source: 'subagent', status: 'waiting', summary: 'Waiting for a child result.', address: 'also-not-host-openable' },
+      { id: 'invalid-host-address', name: 'Unopenable host report', source: 'host', status: 'failed', summary: 'The report stays readable.', address: { path: 'not a session address' } },
+      { id: 'settled-return-five', name: 'Settled return five', source: 'host', status: 'completed', summary: 'Another settled result.' },
+      { id: 'settled-return-six', name: 'Settled return six', source: 'host', status: 'completed', summary: 'One more settled result.' },
+      { id: 'settled-return-seven', name: 'Settled return seven', source: 'subagent', status: 'completed', summary: 'A further settled result.' },
+    ],
+    coordination: { messages: Array.from({ length: 10 }, (_, index) => ({ id: `message-${index + 1}`, from: 'worker', to: 'architect', text: `Coordination update ${index + 1}` })), unread: 2 },
+    nativeTeam: { addresses: {} },
+  };
+  const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
+  const opened = [];
+  probe.hostServices.openSession = address => opened.push(address);
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const rows = () => nodes().filter(node => classesOfNode(node).includes('ah-status-row'));
+  const row = id => rows().find(node => node[1].key === id);
+  const rowButton = id => walkTree(row(id), runtime.run).nodes.find(node => classesOfNode(node).includes('ah-status-open'));
+  const text = () => textOfNode(runtime.tree, runtime.run);
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-current' });
+  await flushAsync();
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+
+  assert.match(text(), /团队编排/);
+  assert.match(text(), /当前会话/);
+  assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-trigger-count')), runtime.run), '3',
+    'the badge includes native running and waiting workers without counting the shared ID twice');
+  assert.equal(nodes().some(node => node[1]?.['data-task-state']), false, 'task summaries stay in the secondary task view');
+  assert.equal(rows().filter(node => node[1]['data-worker-id'] === 'worker-shared').length, 1, 'existing worker id is not duplicated');
+  assert.equal(row('worker-shared')[0], 'article', 'the existing worker row remains intact');
+  assert.equal(textOfNode(row('worker-shared'), runtime.run).includes('Duplicate report'), false);
+  assert.match(textOfNode(row('worker-shared'), runtime.run), /Persistent worker row/);
+  assert.match(textOfNode(row('worker-shared'), runtime.run), /persistent-model/);
+  assert.match(textOfNode(row('worker-shared'), runtime.run), /Unique backend summary from the matching projection\./);
+  assert.equal(text().split('Unique backend summary from the matching projection.').length - 1, 2,
+    'the matching projection has a short preview and an expandable full copy');
+  assert.ok(classesOfNode(walkTree(row('worker-shared'), runtime.run).nodes.find(node =>
+    classesOfNode(node).includes('ah-status-state'))).includes('is-running'), 'the original worker status is preserved');
+  assert.equal(rows().length, 8, 'every current-session return is browsable beyond the former six-row limit');
+  assert.ok(row('settled-return-five'));
+  assert.ok(row('settled-return-six'));
+  assert.ok(row('settled-return-seven'));
+  assert.match(textOfNode(row('host-return'), runtime.run), /当前会话 · Host/);
+  assert.match(textOfNode(row('host-return'), runtime.run), /已完成/);
+  assert.match(textOfNode(row('codex-return'), runtime.run), /当前会话 · Codex/);
+  assert.match(textOfNode(row('codex-return'), runtime.run), /工作中…/);
+  assert.match(textOfNode(row('subagent-return'), runtime.run), /等待中/);
+  assert.equal(rowButton('codex-return'), undefined, 'non-host addresses are readable but not navigable');
+  assert.equal(rowButton('subagent-return'), undefined, 'subagent return is not opened as a host session');
+  assert.equal(rowButton('invalid-host-address'), undefined, 'malformed host addresses are not opened');
+  assert.match(textOfNode(row('host-return'), runtime.run), /#host-return/);
+  assert.match(textOfNode(row('host-return'), runtime.run), /查看完整摘要/);
+  const hostSummary = walkTree(row('host-return'), runtime.run).nodes.find(node => node[0] === 'small'
+    && classesOfNode(node).includes('ah-status-recovery'));
+  assert.equal(textOfNode(hostSummary, runtime.run).length, 181, 'summary is collapsed and clipped to 180 characters plus ellipsis');
+
+  nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
+    && textOfNode(node, runtime.run).startsWith('任务'))[1].onClick();
+  assert.equal(nodes().find(node => node[1]?.['data-task-state'] === 'running')[1]['aria-label'], '运行中 2');
+  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-team-task')).length, 2);
+  nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
+    && textOfNode(node, runtime.run).startsWith('工作'))[1].onClick();
+
+  rowButton('host-return')[1].onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(opened)), [hostAddress]);
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  rowButton('worker-shared')[1].onClick();
+  assert.ok(nodes().some(node => node?.[1]?.role === 'dialog'),
+    'the persistent worker still opens its worker details');
+  runtime.unmount();
+
+  runtime.mount(probe.TeamAction, {});
+  await flushAsync();
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.equal(row('host-return'), undefined, 'session-only returns stay out of the global panel');
+  assert.equal(rowButton('worker-shared')[0], 'button', 'the global persistent worker list is unchanged');
+  runtime.unmount();
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-current' });
+  await flushAsync();
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  const tab = label => nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
+    && textOfNode(node, runtime.run).startsWith(label));
+  tab('消息')[1].onClick();
+  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-msg-line')).length, 10,
+    'all messages are available in the secondary view');
+  assert.match(text(), /Coordination update 10/);
+  tab('任务')[1].onClick();
+  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-team-task')).length, 2,
+    'the task tab retains the scoped task list');
+  assert.match(text(), /task-current-a/);
+  assert.match(text(), /Review latest return/);
+  runtime.unmount();
+});
+
+test('team orchestrator lists preserve intrinsic row heights and scroll within their bounds', () => {
+  const css = cssSource();
+  const rowRule = css.match(/\.ah-team-orchestrator \.ah-status-row,\.ah-team-orchestrator \.ah-team-task,\.ah-team-orchestrator \.ah-msg-line\{([^}]+)\}/)?.[1] ?? '';
+  const coreRule = css.match(/\.ah-team-orchestrator \.ah-status-core\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(rowRule, /flex:0 0 auto/, 'status, task, and message rows keep their intrinsic height');
+  assert.match(coreRule, /flex:0 0 auto/, 'the status row core cannot compress its contents');
+
+  for (const [rule, label] of [
+    [css.match(/\.ah-team-orchestrator \.ah-status-list\{([^}]+)\}/)?.[1] ?? '', 'status list'],
+    [css.match(/\.ah-team-task-list\{([^}]+)\}/)?.[1] ?? '', 'task list'],
+    [css.match(/\.ah-team-orchestrator \.ah-msg-list\{([^}]+)\}/)?.[1] ?? '', 'message list'],
+  ]) {
+    assert.match(rule, /max-height:[^;]+;overflow:auto/, `${label} owns bounded scrolling`);
+  }
+});
+
+test('team orchestrator Escape closes and restores keyboard focus to its header trigger', async () => {
+  const runtime = hookRuntime();
+  const { probe, document } = probeClient(runtime.hooks, { respond: () => JSON.stringify({ ok: true }) });
+  const listeners = new Map();
+  document.addEventListener = (type, handler) => listeners.set(type, handler);
+  document.removeEventListener = (type, handler) => {
+    if (listeners.get(type) === handler) listeners.delete(type);
+  };
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const trigger = () => nodes().find(node => classesOfNode(node).includes('ah-trigger'));
+  const focusOptions = [];
+
+  runtime.mount(probe.TeamAction, {});
+  await flushAsync();
+  trigger()[1].ref.current = { focus: options => focusOptions.push(options) };
+  trigger()[1].onClick();
+  runtime.flushEffects();
+
+  const onKey = listeners.get('keydown');
+  assert.equal(typeof onKey, 'function', 'the open orchestrator listens for Escape');
+  onKey({ key: 'Escape' });
+  assert.equal(trigger()[1]['aria-expanded'], false, 'Escape closes the orchestrator');
+  assert.equal(focusOptions.length, 1);
+  assert.equal(focusOptions[0].preventScroll, true, 'focus returns without scrolling the page');
+  runtime.unmount();
+});
+
+test('team status uses task and approval fields, shows the configured team and preserves long runtime details per session', async () => {
+  const runtime = hookRuntime();
+  const longModel = 'model-with-a-long-provider-specific-name-and-revision-2026';
+  const team = {
+    id: 'team-a', name: 'Review team', architect: { agent: 'codex', model: 'gpt-6.2-astra' },
+    workers: [{ id: 'member-a', name: 'Review specialist', provider: 'claude', model: 'sonnet' }],
+  };
+  const first = {
+    ok: true, profiles: [team], activeProfileId: team.id, teamEnabled: true, sessionTeamProfileId: team.id,
+    agents: [{ id: 'codex', name: 'Codex' }, { id: 'claude', name: 'Claude Code' }],
+    tasks: [
+      { id: 'task-approval', title: 'Needs approval', stage: 'pending', workerId: 'worker-approval' },
+      { id: 'task-dispatch', title: 'Waiting dispatch', stage: 'in_progress', workerId: 'worker-dispatch' },
+      { id: 'task-running', title: 'Running task', stage: 'in_progress', workerId: 'worker-running' },
+      { id: 'task-failed', title: 'Failed task', stage: 'in_progress', workerId: 'worker-failed', error: 'Full task failure explanation' },
+      { id: 'task-review', title: 'Review task', stage: 'review' },
+    ],
+    workers: [
+      { id: 'worker-approval', name: 'Approval worker', agent: 'codex', model: 'gpt-6.2-sol', status: 'queued', taskId: 'task-approval' },
+      { id: 'worker-dispatch', name: 'Dispatch worker', agent: 'claude', model: 'sonnet', status: 'queued', taskId: 'task-dispatch' },
+      { id: 'worker-running', name: 'Running worker', agent: 'codex', model: longModel, status: 'running', taskId: 'task-running',
+        failovers: 1, failover: 'Failover: previous model failed; retried on Codex with the current model.' },
+      { id: 'worker-failed', name: 'Failed worker', agent: 'claude', model: 'sonnet', status: 'failed', taskId: 'task-failed', error: 'Full worker failure explanation' },
+    ],
+    approvals: [
+      { id: 'approval-a', kind: 'task.full', status: 'pending', summary: 'Needs approval', meta: { taskId: 'task-approval' } },
+      { id: 'approval-private', kind: 'worktree.remove', status: 'pending', summary: 'Unrelated approval', meta: { taskId: 'another-session-task' } },
+    ],
+    pendingApprovals: 0, coordination: { messages: [], unread: 0 }, nativeTeam: { addresses: {} },
+  };
+  const second = {
+    ok: true, profiles: [{ id: 'team-b', name: 'Second team', architect: { agent: 'claude', model: 'sonnet' }, workers: [] }],
+    activeProfileId: 'team-b', teamEnabled: true, sessionTeamProfileId: null, agents: [{ id: 'claude', name: 'Claude Code' }],
+    tasks: [{ id: 'task-b', title: 'Second session review', stage: 'review' }], workers: [], approvals: [], pendingApprovals: 0,
+    coordination: { messages: [], unread: 0 }, nativeTeam: { addresses: {} },
+  };
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    return JSON.stringify(url.endsWith('session-a') ? first : second);
+  } });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const text = () => textOfNode(runtime.tree, runtime.run);
+  runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
+  await flushAsync();
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.match(text(), /model-with-a-long-provider-specific-name-and-revision-2026/);
+  assert.match(text(), /Failover: previous model failed; retried on Codex with the current model\./);
+  const tasksTab = nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
+    && textOfNode(node, runtime.run).startsWith('任务'));
+  tasksTab[1].onClick();
+  const summary = () => nodes().filter(node => classesOfNode(node).includes('ah-work-summary-item'));
+  assert.deepEqual(Object.fromEntries(summary().map(node => [node[1]['data-task-state'], node[1]['aria-label'].split(' ').at(-1)])), {
+    approval: '1', dispatch: '1', running: '1', waiting: '0', attention: '0', failed: '1', review: '1',
+  });
+  assert.match(text(), /Review team/);
+  assert.match(text(), /Review specialist/);
+  assert.doesNotMatch(text(), /Unrelated approval/);
+  const settings = nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run).includes('架构师与工作智能体'));
+  assert.ok(settings, 'the existing team settings entry stays available');
+  settings[1].onClick();
+  assert.ok(nodes().some(node => node[1]?.role === 'dialog' && node[1]?.['aria-label'] === '架构师与工作智能体'));
+
+  runtime.unmount();
+  runtime.mount(probe.TeamAction, { sessionId: 'session-b' });
+  await flushAsync();
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
+    && textOfNode(node, runtime.run).startsWith('任务'))[1].onClick();
+  assert.match(text(), /单智能体 \/ 未选团队/);
+  assert.doesNotMatch(text(), /Review team|Review specialist|model-with-a-long-provider-specific-name/);
+  assert.equal(summary().find(node => node[1]['data-task-state'] === 'approval')[1]['aria-label'], '等待审批 0');
+  assert.deepEqual(calls.map(({ url }) => new URL(url, 'http://localhost').searchParams.get('teamSessionId')), ['session-a', 'session-b']);
+});
+
+test('session team selection binds and unbinds the current DSH session without writing global profiles', async () => {
+  const runtime = hookRuntime();
+  const longTeamName = `Incident review and recovery team ${'for extended operations '.repeat(5)}`;
+  const team = {
+    id: 'team-session', name: longTeamName,
+    architect: { mode: 'session', agent: 'codex', providerId: 'codex', model: 'default', effort: null },
+    workers: [{ id: 'member-session', name: 'Long-running review specialist', provider: 'claude', model: 'sonnet-5' }],
+    maxParallel: 0,
+  };
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (url.endsWith('/session-team')) {
+      const body = JSON.parse(init.body);
+      return JSON.stringify({ ok: true, sessionTeamProfileId: body.profileId });
+    }
+    return JSON.stringify({ ok: true });
+  } });
+  let saved = 0;
+  const data = { ...pickerFixture(), profiles: [team], activeProfileId: team.id, teamEnabled: true, sessionTeamProfileId: null };
+  runtime.mount(probe.TeamModal, { overview: data, sessionId: 'session-choice', onClose: () => {}, onSaved: () => { saved++; } });
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const teamSelect = () => view().nodes.find(node => node[0] === 'select' && node[1]?.['aria-label'] === '\u5f53\u524d\u4f1a\u8bdd\u56e2\u961f');
+  assert.equal(teamSelect()[1].value, '');
+  assert.ok(view().nodes.some(node => node[0] === 'option' && textOfNode(node, runtime.run) === longTeamName), 'long profile names stay available in the picker');
+
+  teamSelect()[1].onChange({ target: { value: team.id } });
+  await flushAsync();
+  assert.equal(teamSelect()[1].value, team.id);
+  assert.deepEqual(calls.filter(call => String(call.url).endsWith('/session-team')).map(call => ({
+    method: call.init.method,
+    body: JSON.parse(call.init.body),
+  })), [{ method: 'PUT', body: { sessionId: 'session-choice', profileId: team.id } }]);
+  assert.equal(saved, 1);
+  assert.equal(calls.filter(call => String(call.url).endsWith('/profiles')).length, 0, 'selection leaves global settings alone');
+
+  teamSelect()[1].onChange({ target: { value: '' } });
+  await flushAsync();
+  assert.equal(teamSelect()[1].value, '');
+  assert.deepEqual(calls.filter(call => String(call.url).endsWith('/session-team')).map(call => JSON.parse(call.init.body)), [
+    { sessionId: 'session-choice', profileId: team.id },
+    { sessionId: 'session-choice', profileId: null },
+  ]);
+  assert.equal(saved, 2);
+  assert.equal(calls.filter(call => String(call.url).endsWith('/profiles')).length, 0);
+});
+
+test('a late session team response does not refresh or select a team in the next session', async () => {
+  const runtime = hookRuntime();
+  const team = {
+    id: 'team-a', name: 'Session A team',
+    architect: { mode: 'session', agent: 'codex', providerId: 'codex', model: 'default', effort: null },
+    workers: [], maxParallel: 0,
+  };
+  let releaseBinding;
+  const bindingResponse = new Promise(resolve => { releaseBinding = resolve; });
+  const data = { ...pickerFixture(), profiles: [team], activeProfileId: team.id, teamEnabled: true, sessionTeamProfileId: null };
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    if (url.endsWith('/session-team')) {
+      return { ok: true, status: 200, text: () => bindingResponse };
+    }
+    return JSON.stringify({ ok: true });
+  } });
+  let activeSession = 'session-a';
+  let saved = 0;
+  runtime.mount(() => probe.TeamModal({
+    overview: data, sessionId: activeSession, onClose: () => {}, onSaved: () => { saved++; },
+  }), {});
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const teamSelect = () => nodes().find(node => node[0] === 'select' && node[1]?.['aria-label'] === '\u5f53\u524d\u4f1a\u8bdd\u56e2\u961f');
+  teamSelect()[1].onChange({ target: { value: team.id } });
+  await flushAsync();
+  assert.deepEqual(JSON.parse(calls.find(call => String(call.url).endsWith('/session-team')).init.body), {
+    sessionId: 'session-a', profileId: team.id,
+  });
+
+  activeSession = 'session-b';
+  runtime.rerender();
+  assert.equal(teamSelect()[1].value, '', 'the new session starts unbound');
+  releaseBinding(JSON.stringify({ ok: true, sessionTeamProfileId: team.id }));
+  await flushAsync();
+  assert.equal(saved, 0, 'the old response does not trigger an overview refresh');
+  assert.equal(teamSelect()[1].value, '', 'the old response does not select a team in session B');
+  assert.equal(calls.filter(call => String(call.url).endsWith('/session-team')).length, 1);
+});
+
+test('task cards map approval, dispatch, running, failure and review from their real fields', () => {
+  const runtime = hookRuntime();
+  const { probe } = probeClient(runtime.hooks);
+  const approval = [{ status: 'pending', meta: { taskId: 'approval-task' } }];
+  const rosterRefusal = 'This team can only orchestrate its own models: Reviewer (claude/sonnet-5). Pick one by naming its agent and model.';
+  const rows = [
+    { task: { id: 'approval-task', stage: 'pending' }, worker: { status: 'queued' }, approvals: approval, expected: 'approval' },
+    { task: { id: 'dispatch-task', stage: 'pending' }, worker: { status: 'queued' }, approvals: [], expected: 'dispatch' },
+    { task: { id: 'running-task', stage: 'in_progress', runs: [{ status: 'running' }] }, worker: { status: 'running' }, approvals: [], expected: 'running' },
+    { task: { id: 'failed-task', stage: 'in_progress', runs: [{ status: 'failed' }], error: rosterRefusal }, worker: { status: 'failed' }, approvals: [], expected: 'failed' },
+    { task: { id: 'review-task', stage: 'review' }, worker: { status: 'idle' }, approvals: [], expected: 'review' },
+  ];
+  const cards = rows.map((row) => probe.BoardCard({
+    task: row.task, worker: row.worker, workStatus: probe.taskWorkStatus(row.task, row.worker, row.approvals),
+    agent: null, worktree: null, workspace: '', selected: false, busy: false,
+    onSelect() {}, onStart() {},
+  }));
+  runtime.mount(() => runtime.hooks.createElement('div', null, cards), {});
+  const chips = walkTree(runtime.tree, runtime.run).nodes.filter(node => classesOfNode(node).includes('ah-board-task-state'));
+  assert.deepEqual(chips.map(node => node[1]['data-task-state']), rows.map(row => row.expected));
+  assert.ok(textOfNode(runtime.tree, runtime.run).includes(rosterRefusal), 'the full named-team roster refusal stays visible');
+  const cardNodes = walkTree(runtime.tree, runtime.run).nodes;
+  assert.ok(cardNodes.some(node => classesOfNode(node).includes('ah-board-card-error')
+    && textOfNode(node, runtime.run) === rosterRefusal), 'the complete card error stays visible');
+  assert.ok(cardNodes.some(node => node[1]?.['aria-label'] === '重试任务：failed-task'),
+    'the failed card keeps its retry action');
+  const failedCardStartCss = source.match(/\.ah-board-card:has\(>\.ah-board-card-error\)>\.ah-board-card-start\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(failedCardStartCss, /position:static/,
+    'the retry button flows after the error so it cannot cover the last line');
+  assert.match(failedCardStartCss, /align-self:flex-end/,
+    'the retry button remains aligned on the right');
+});
+
+test('Board status trusts linked worker activity, separates child waits and attention, and keeps runtime identity', () => {
+  const runtime = hookRuntime();
+  const { probe } = probeClient(runtime.hooks);
+  const approval = [{ status: 'pending', meta: { taskId: 'running-task' } }];
+  const rows = [
+    { task: { id: 'running-task', workerId: 'running-worker', stage: 'in_progress', queueHold: 'approval', runs: [{ status: 'running' }] },
+      worker: { id: 'running-worker', status: 'running' }, approvals: approval, expected: 'running' },
+    { task: { id: 'parked-task', workerId: 'parked-worker', stage: 'in_progress', runs: [{ status: 'running' }] },
+      worker: { id: 'parked-worker', status: 'parked' }, approvals: [], expected: 'waiting' },
+    { task: { id: 'idle-task', workerId: 'idle-worker', stage: 'in_progress', runs: [{ status: 'running' }] },
+      worker: { id: 'idle-worker', status: 'idle' }, approvals: [], expected: 'attention' },
+    { task: { id: 'interrupted-task', workerId: 'interrupted-worker', stage: 'in_progress', runs: [{ status: 'running' }] },
+      worker: { id: 'interrupted-worker', status: 'interrupted' }, approvals: [], expected: 'attention' },
+    { task: { id: 'cancelled-task', workerId: 'cancelled-worker', stage: 'in_progress', runs: [{ status: 'running' }] },
+      worker: { id: 'cancelled-worker', status: 'cancelled' }, approvals: [], expected: 'attention' },
+    { task: { id: 'cold-run-task', stage: 'in_progress', runs: [{ status: 'running' }] },
+      worker: null, approvals: [], expected: 'running' },
+  ];
+  for (const row of rows) {
+    assert.equal(probe.taskWorkStatus(row.task, row.worker, row.approvals)?.id, row.expected, row.task.id);
+  }
+  assert.equal(probe.taskWorkStatus({ id: 'completed-task', stage: 'completed', runs: [{ status: 'running' }] }, null), null,
+    'run history alone cannot reopen a terminal task state');
+
+  const staleTask = { id: 'retry-task', title: 'Retry after an interrupted turn', stage: 'in_progress',
+    agent: 'claude', model: 'sonnet-configured', workerId: 'runtime-worker', error: 'stopped',
+    runs: [{ status: 'running' }] };
+  const runtimeWorker = { id: 'runtime-worker', agent: 'codex', model: 'gpt-6.2-sol', status: 'idle' };
+  const staleCard = probe.BoardCard({ task: staleTask, worker: runtimeWorker,
+    workStatus: probe.taskWorkStatus(staleTask, runtimeWorker), agent: { id: 'codex', name: 'Codex CLI' },
+    worktree: null, workspace: '', selected: false, busy: false, onSelect() {}, onStart() {} });
+  runtime.mount(() => runtime.hooks.createElement('div', null, staleCard), {});
+  let nodes = walkTree(runtime.tree, runtime.run).nodes;
+  assert.equal(nodes.some(node => classesOfNode(node).includes('ah-board-running')), false,
+    'an idle linked worker overrides the stale in-progress run');
+  assert.ok(nodes.some(node => node[0] === 'button' && textOfNode(node, runtime.run).includes('重试')),
+    'an idle linked worker restores retry affordance');
+  assert.match(textOfNode(runtime.tree, runtime.run), /Codex CLI · gpt-6\.2-sol/,
+    'the card uses the runtime CLI and model after failover');
+  assert.ok(nodes.some(node => node[1]?.['data-task-state'] === 'attention'));
+  assert.match(textOfNode(runtime.tree, runtime.run), /stopped/, 'the original task error remains visible');
+
+  const detailTask = { ...staleTask, id: 'parked-detail', workerId: 'parked-detail-worker', queueHold: null };
+  const parkedWorker = { id: 'parked-detail-worker', agent: 'codex', model: 'gpt-6.2-sol', status: 'parked',
+    transcript: [], liveOutput: '' };
+  runtime.mount(() => runtime.hooks.createElement(probe.BoardDetail, {
+    task: detailTask, agent: { id: 'claude', name: 'Claude Code' },
+    agents: [{ id: 'claude', name: 'Claude Code' }, { id: 'codex', name: 'Codex CLI' }],
+    worker: parkedWorker, worktree: null, workspace: '', busy: false, onClose() {}, onStart() {},
+    onStop() {}, onSettle() {}, onReopen() {}, onDelete() {},
+  }), {});
+  nodes = walkTree(runtime.tree, runtime.run).nodes;
+  const text = textOfNode(runtime.tree, runtime.run);
+  assert.match(text, /等待子任务/);
+  assert.match(text, /Codex CLI/);
+  assert.match(text, /gpt-6\.2-sol/);
+  assert.ok(nodes.some(node => node[0] === 'button' && textOfNode(node, runtime.run) === '停止'),
+    'parked work remains cancellable');
+  assert.equal(nodes.some(node => node[0] === 'button' && textOfNode(node, runtime.run).includes('插话')), false,
+    'a waiting parent is not shown as a steerable active turn');
+});
+
+test('team routing refusals keep their diagnostic and expose only the matching team settings', async () => {
+  const runtime = hookRuntime();
+  const routeMessage = 'No eligible team worker for routing. Check CLI installation, provider availability and routing exclusions in team settings.';
+  const diagnostic = { code: 'TEAM_ROUTE_NO_CANDIDATE', evidence: { eligibleCandidates: 0 } };
+  const { probe, document } = probeClient(runtime.hooks, { respond: () => ({
+    ok: false, status: 400, text: async () => JSON.stringify({ ok: false, error: routeMessage, diagnostic }),
+  }) });
+
+  await assert.rejects(probe.api('/tasks/start', { method: 'POST', body: { id: 'route-task' } }), failure => {
+    assert.equal(failure.message, routeMessage);
+    assert.deepEqual(plain(failure.routeDiagnostic), diagnostic);
+    return true;
+  });
+  assert.equal(probe.routeDiagnosticOf({ code: 'TEAM_ROUTE_NO_CANDIDATE', evidence: {} }).code, 'TEAM_ROUTE_NO_CANDIDATE');
+  assert.equal(probe.teamRoutingRecoveryAvailable('Request failed', diagnostic), true,
+    'structured diagnostics can identify a refusal even if its user-facing text changes');
+  assert.equal(probe.teamRoutingRecoveryAvailable('Request failed', { code: 'UNRELATED', evidence: {} }), false);
+  assert.equal(probe.teamRoutingRecoveryAvailable('No eligible team worker for routing (provider-filter). Check the roster and routing settings, or choose an enabled member explicitly.'), true,
+    'older persisted errors match only the known router message pattern');
+  assert.equal(probe.teamRoutingRecoveryAvailable('A connection to the provider failed'), false,
+    'generic connection failures do not imply roster settings can fix them');
+
+  const profiles = [
+    { id: 'bound-team', name: 'Bound team' },
+    { id: 'current-team', name: 'Current team' },
+  ];
+  const scopedTask = { id: 'route-task', sessionId: 'conversation-current', teamProfileId: 'bound-team' };
+  const mismatchedSession = { profiles, sessionTeamProfileId: 'current-team' };
+  const target = probe.boardTeamSettingsTarget(scopedTask, mismatchedSession, 'conversation-current');
+  assert.deepEqual(plain(target), {
+    profileId: 'bound-team', sessionId: null, label: '打开任务绑定团队配置',
+  }, 'a historical task opens its own bound profile without suggesting the current session will change');
+  assert.equal(probe.boardTeamSettingsTarget({ id: 'unbound-task' }, mismatchedSession, 'conversation-current'), null,
+    'an unbound global board task has no safe team target');
+  assert.equal(probe.boardTeamSettingsTarget({ id: 'explicitly-unbound', sessionId: 'conversation-current', teamProfileId: null },
+    mismatchedSession, 'conversation-current'), null,
+  'an explicit standalone binding does not inherit the current session team');
+  assert.equal(probe.boardTeamSettingsTarget({ id: scopedTask.id, sessionId: scopedTask.sessionId },
+    { profiles, sessionTeamProfileId: 'current-team' }, 'conversation-current')?.profileId, 'current-team',
+  'a task without an explicit profile can use the saved team for its matching current session');
+  assert.equal(probe.boardTeamSettingsTarget(scopedTask, { profiles: [profiles[1]], sessionTeamProfileId: 'current-team' }, 'conversation-current'), null,
+    'a missing saved task profile does not fall back to an unrelated active profile');
+
+  const data = {
+    ...pickerFixture(),
+    host: { cwd: 'D:\\routing-project', platform: 'win32' },
+    tasks: [{ ...scopedTask, title: 'Recover the routed task', cwd: 'D:\\routing-project', stage: 'pending',
+      agent: 'codex', model: 'default', error: routeMessage }],
+    workers: [], worktrees: [], profiles: [
+      { id: 'bound-team', name: 'Bound team', architect: { agent: 'codex', model: 'default' }, workers: [] },
+      { id: 'current-team', name: 'Current team', architect: { agent: 'claude', model: 'sonnet' }, workers: [] },
+    ],
+    activeProfileId: 'current-team', teamEnabled: true, sessionTeamProfileId: 'current-team',
+  };
+  const boardRuntime = hookRuntime();
+  const board = probeClient(boardRuntime.hooks);
+  boardRuntime.mount(board.probe.ProjectBoard, { overview: { data, reload: async () => {} }, sessionId: 'conversation-current' });
+  const snapshot = () => walkTree(boardRuntime.tree, boardRuntime.run);
+  let view = snapshot();
+  view.nodes.find(node => classesOfNode(node).includes('ah-board-card-open'))[1].onClick();
+  view = snapshot();
+  const errorNode = view.nodes.find(node => classesOfNode(node).includes('ah-board-detail-error'));
+  assert.equal(textOfNode(errorNode, boardRuntime.run), routeMessage, 'the full persisted error remains visible');
+  assert.equal(errorNode[1]['aria-label'], '失败原因');
+  const retry = view.nodes.find(node => node[0] === 'button' && textOfNode(node, boardRuntime.run) === '启动任务');
+  assert.ok(retry, 'the retry/start control remains available beside the recovery action');
+  const recovery = view.nodes.find(node => node[0] === 'button' && textOfNode(node, boardRuntime.run) === '打开任务绑定团队配置');
+  assert.ok(recovery);
+  assert.equal(view.nodes.some(node => node[0] === 'button' && textOfNode(node, boardRuntime.run) === '打开当前会话团队配置'), false);
+  const triggerRef = recovery[1].ref;
+  let focused = 0;
+  triggerRef.current = { focus: () => { focused++; } };
+  recovery[1].onClick();
+  view = snapshot();
+  assert.equal(view.nodes.some(node => node[0] === 'form' && node[1].role === 'dialog'), true,
+    'the action opens the existing TeamModal');
+  const profileSelect = view.nodes.find(node => node[0] === 'select' && node[1]['aria-label'] === '团队配置');
+  assert.equal(profileSelect[1].value, 'bound-team', 'TeamModal opens on the task-bound profile');
+  assert.equal(view.nodes.some(node => node[0] === 'select' && node[1]['aria-label'] === '当前会话团队'), false,
+    'a different current-session binding is not presented as the task recovery target');
+  boardRuntime.flushEffects();
+  const closeModal = snapshot().nodes.find(node => node[0] === 'button' && node[1]['aria-label'] === '关闭');
+  closeModal[1].onClick();
+  boardRuntime.flushEffects();
+  view = snapshot();
+  assert.equal(focused, 1, 'closing the drawer restores focus to the recovery button');
+  assert.equal(view.nodes.some(node => node[0] === 'form' && node[1].role === 'dialog'), false);
+  assert.equal(view.nodes.some(node => node[0] === 'button' && textOfNode(node, boardRuntime.run) === '打开任务绑定团队配置'), true,
+    'closing settings leaves the selected task detail open');
+
+  const transientRuntime = hookRuntime();
+  const transient = probeClient(transientRuntime.hooks, { respond(url, init) {
+    if (String(url).endsWith('/tasks/start') && init?.method === 'POST') return {
+      ok: false, status: 400, text: async () => JSON.stringify({ ok: false, error: routeMessage, diagnostic }),
+    };
+    return '{"ok":true}';
+  } });
+  const transientData = { ...data, tasks: [{ ...data.tasks[0], error: undefined }] };
+  transientRuntime.mount(transient.probe.ProjectBoard, {
+    overview: { data: transientData, reload: async () => {} }, sessionId: 'conversation-current',
+  });
+  let transientView = walkTree(transientRuntime.tree, transientRuntime.run);
+  transientView.nodes.find(node => classesOfNode(node).includes('ah-board-card-open'))[1].onClick();
+  transientView = walkTree(transientRuntime.tree, transientRuntime.run);
+  transientView.nodes.find(node => node[0] === 'button' && textOfNode(node, transientRuntime.run) === '启动任务')[1].onClick();
+  await flushAsync();
+  transientView = walkTree(transientRuntime.tree, transientRuntime.run);
+  assert.equal(textOfNode(transientView.nodes.find(node => classesOfNode(node).includes('ah-board-detail-error')), transientRuntime.run), routeMessage,
+    'the current retry refusal replaces any stale task error');
+  assert.ok(transientView.nodes.some(node => node[0] === 'button'
+    && textOfNode(node, transientRuntime.run) === '打开任务绑定团队配置'),
+  'the allowlisted API diagnostic creates the same recovery action for the current failure');
+
+  const boardSource = source.slice(source.indexOf('function ProjectBoard('), source.indexOf('function ApprovalsSection('));
+  const modalSource = source.slice(source.indexOf('function TeamModal('), source.indexOf('function TeamAction('));
+  assert.match(boardSource, /if \(teamSettingsOpen\) return/, 'the board leaves Escape to TeamModal');
+  assert.match(modalSource, /if \(event\.key === 'Escape' && !picker\) onClose\?\.\(\)/,
+    'TeamModal retains its existing Escape handling');
+  const errorCss = source.match(/\.ah-board-detail-error\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(errorCss, /white-space:pre-wrap/);
+  assert.match(errorCss, /overflow-wrap:anywhere/);
+  assert.match(errorCss, /user-select:text/);
+});
+
+test('Board work summary counts waiting and approvals per scoped overview without hiding a running turn', () => {
+  const runtime = hookRuntime();
+  const { probe } = probeClient(runtime.hooks);
+  const approvals = [
+    { status: 'pending', meta: { taskId: 'session-a-running' } },
+    { status: 'pending', meta: { taskId: 'session-b-private' } },
+  ];
+  const sessionA = {
+    pendingApprovals: 9,
+    tasks: [
+      { id: 'session-a-running', workerId: 'a-running', stage: 'in_progress', queueHold: 'approval' },
+      { id: 'session-a-parked', workerId: 'a-parked', stage: 'in_progress' },
+      { id: 'session-a-idle', workerId: 'a-idle', stage: 'in_progress', runs: [{ status: 'running' }] },
+    ],
+    workers: [
+      { id: 'a-running', status: 'running' },
+      { id: 'a-parked', status: 'parked' },
+      { id: 'a-idle', status: 'idle' },
+      { id: 'a-interrupted', status: 'interrupted' },
+    ],
+    approvals,
+  };
+  const counts = probe.teamQueueCounts(sessionA, 'session-a');
+  assert.deepEqual(JSON.parse(JSON.stringify(counts)), {
+    approval: 1, dispatch: 0, running: 1, waiting: 1, attention: 2, failed: 0, review: 0,
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(probe.teamQueueCounts({
+    tasks: [{ id: 'session-b-private', stage: 'pending' }], workers: [], approvals, pendingApprovals: 9,
+  }, 'session-b'))), {
+    approval: 1, dispatch: 0, running: 0, waiting: 0, attention: 0, failed: 0, review: 0,
+  });
+  runtime.mount(() => runtime.hooks.createElement(probe.TeamWorkSummary, { data: sessionA, sessionId: 'session-a' }), {});
+  const summaryNodes = walkTree(runtime.tree, runtime.run).nodes.filter(node => classesOfNode(node).includes('ah-work-summary-item'));
+  assert.deepEqual(Object.fromEntries(summaryNodes.map(node => [node[1]['data-task-state'], node[1]['aria-label']])), {
+    approval: '等待审批 1', dispatch: '等待派工 0', running: '运行中 1', waiting: '等待子任务 1',
+    attention: '需要关注 2', failed: '失败 0', review: '等待复核 0',
+  });
+});
+
+test('session goal panel scopes the selected CLI and keeps an unsupported CLI legacy target readable', async () => {
+  const runtime = hookRuntime();
+  const longLegacyObjective = `Review the migration plan and retain its decision log.\n${'Detailed follow-up requirements. '.repeat(24)}`;
+  const legacyEvent = { id: 'legacy-event-a', goalId: 'goal-a', revision: 4, round: 2, objective: longLegacyObjective };
+  const calls = [];
+  const { probe } = probeClient(runtime.hooks, { respond(url, init) {
+    calls.push({ url, init });
+    const sessionId = new URL(url, 'http://localhost').searchParams.get('sessionId');
+    return JSON.stringify({ ok: true, supported: false, harness: 'claude', agentId: 'provider:claude',
+      nativeSessionBound: false, goal: null,
+      legacyGoal: sessionId === 'session-old' ? legacyEvent : null,
+      legacyEvents: sessionId === 'session-old' ? [legacyEvent] : [],
+      migration: { status: 'none', legacyAvailable: false, requiresConfirmation: false },
+      capability: { protocol: null, version: null,
+        actions: { read: false, create: false, pause: false, resume: false, clear: false, events: false, budget: false },
+        events: { source: 'dsh-session-history', completeHistory: true } },
+    });
+  } });
+  const text = () => textOfNode(runtime.tree, runtime.run);
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+
+  runtime.mount(probe.SessionGoalPanel, {
+    sessionId: 'session-old', harness: 'claude', cliName: 'Claude Code', model: 'sonnet-5',
+  });
+  await flushAsync();
+  assert.match(text(), /Claude Code/);
+  assert.match(text(), /sonnet-5/);
+  assert.match(text(), /provider:claude/);
+  assert.match(text(), /未绑定原生会话/);
+  assert.match(text(), /旧目标仅可读/);
+  assert.match(text(), new RegExp(longLegacyObjective.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(text(), /legacy-event-a/);
+  const objectiveBodyRegion = nodes().find(node => classesOfNode(node).includes('ah-session-goal-body-bounded'));
+  assert.ok(objectiveBodyRegion);
+  assert.equal(objectiveBodyRegion[1].role, 'region');
+  assert.equal(objectiveBodyRegion[1]['aria-label'], '目标详情');
+  assert.equal(objectiveBodyRegion[1].tabIndex, 0);
+  const scrollFixture = { clientHeight: 144, scrollHeight: 575, scrollTop: 0 };
+  let pageDownPrevented = false;
+  objectiveBodyRegion[1].onKeyDown({ key: 'PageDown', target: scrollFixture, currentTarget: scrollFixture,
+    preventDefault: () => { pageDownPrevented = true; } });
+  assert.equal(scrollFixture.scrollTop, 112);
+  assert.equal(pageDownPrevented, true);
+  let childKeyPrevented = false;
+  objectiveBodyRegion[1].onKeyDown({ key: 'PageDown', target: {}, currentTarget: scrollFixture,
+    preventDefault: () => { childKeyPrevented = true; } });
+  assert.equal(childKeyPrevented, false, 'keys from controls inside the region keep their own behavior');
+  const boundedBodyCss = source.match(/\.ah-session-goal-body-bounded\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(boundedBodyCss, /max-block-size:min\(18vh,144px\)/);
+  assert.match(boundedBodyCss, /overflow-y:auto/);
+  assert.match(boundedBodyCss, /overscroll-behavior:contain/);
+  const objectiveCopyCss = source.match(/\.ah-session-goal-copy\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(objectiveCopyCss, /white-space:pre-wrap/);
+  assert.match(objectiveCopyCss, /overflow-wrap:anywhere/);
+  assert.ok(nodes().some(node => classesOfNode(node).includes('ah-session-goal-actions')
+    && textOfNode(node, runtime.run).includes('刷新目标')));
+  assert.equal(nodes().some(node => node[0] === 'textarea' && node[1]['aria-label'] === '新目标正文'), false);
+  assert.equal(nodes().some(node => node[0] === 'button' && textOfNode(node, runtime.run).includes('迁移旧目标')), false);
+  assert.equal(new URL(calls[0].url, 'http://localhost').searchParams.get('sessionId'), 'session-old');
+
+  runtime.unmount();
+  runtime.mount(probe.SessionGoalPanel, {
+    sessionId: 'session-clean', harness: 'claude', cliName: 'Claude Code', model: 'haiku',
+  });
+  await flushAsync();
+  assert.match(text(), /haiku/);
+  assert.doesNotMatch(text(), /Review the migration plan|legacy-event-a|sonnet-5/);
+  assert.equal(new URL(calls.at(-1).url, 'http://localhost').searchParams.get('sessionId'), 'session-clean');
+});
+
+test('session goal migration requires explicit confirmation and preserves the saved objective', async () => {
+  const runtime = hookRuntime();
+  const objective = `Keep the saved review objective intact.\n${'Long-form requirement. '.repeat(20)}`;
+  const legacyGoal = { id: 'legacy-a', goalId: 'legacy-goal-a', revision: 7, round: 3, objective };
+  let migrationToken = 'a'.repeat(64);
+  const writes = [];
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (String(url).includes('/session-goal') && init?.method === 'POST') {
+      const body = JSON.parse(init.body);
+      writes.push(body);
+      return JSON.stringify({ ok: true, supported: true, harness: 'codex', agentId: 'provider:codex',
+        nativeSessionBound: true, goal: { threadId: 'thread-a', objective: body.objective, status: 'active',
+          tokensUsed: 23, timeUsedSeconds: 61, tokenBudget: null },
+        legacyGoal, legacyEvents: [legacyGoal], migration: { status: 'migrated', legacyAvailable: true, requiresConfirmation: true },
+        capability: { protocol: 'codex-app-server/thread-goal', version: 1,
+          actions: { read: true, create: true, pause: true, resume: true, clear: true, events: true, budget: true },
+          events: { source: 'engine-sidecar-observed-updates', completeHistory: false } },
+      });
+    }
+    return JSON.stringify({ ok: true, supported: true, harness: 'codex', agentId: 'provider:codex',
+      nativeSessionBound: true, goal: null, legacyGoal, legacyEvents: [legacyGoal],
+      migration: { status: 'available', legacyAvailable: true, requiresConfirmation: true, token: migrationToken },
+      capability: { protocol: 'codex-app-server/thread-goal', version: 1,
+        actions: { read: true, create: true, pause: true, resume: true, clear: true, events: true, budget: true },
+        events: { source: 'engine-sidecar-observed-updates', completeHistory: false } },
+    });
+  } });
+  const text = () => textOfNode(runtime.tree, runtime.run);
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  runtime.mount(probe.SessionGoalPanel, {
+    sessionId: 'session-codex', harness: 'codex', cliName: 'Codex CLI', model: 'gpt-6.2-sol',
+  });
+  await flushAsync();
+  const byText = label => nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run).includes(label));
+  const migration = byText('确认迁移旧目标');
+  assert.ok(migration);
+  assert.equal(migration[1].disabled, true, 'confirmation is required before migration');
+  assert.match(text(), /Codex CLI/);
+  assert.match(text(), /gpt-6.2-sol/);
+  assert.match(text(), /codex-app-server\/thread-goal/);
+  assert.match(text(), new RegExp(objective.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  const confirm = () => nodes().find(node => node[0] === 'input' && node[1]['aria-label'] === '确认迁移旧目标');
+  confirm()[1].onChange({ target: { checked: true } });
+  assert.equal(byText('确认迁移旧目标')[1].disabled, false);
+  migrationToken = 'b'.repeat(64);
+  byText('刷新目标')[1].onClick();
+  await flushAsync();
+  assert.equal(confirm()[1].checked, false);
+  assert.equal(byText('确认迁移旧目标')[1].disabled, true);
+  assert.equal(writes.length, 0);
+  confirm()[1].onChange({ target: { checked: true } });
+  byText('确认迁移旧目标')[1].onClick();
+  await flushAsync();
+
+  assert.equal(writes.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[0])), {
+    sessionId: 'session-codex', action: 'create', objective, confirmMigration: true, migrationToken,
+  });
+  assert.equal(calls.some(({ url }) => String(url).includes('/codex-goal')), false);
+  assert.match(text(), /正在执行目标/);
+  assert.match(text(), new RegExp(objective.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+});
+
+test('a legacy goal stays readable without a migration action when a native Codex goal exists', async () => {
+  const runtime = hookRuntime();
+  const legacyGoal = { id: 'legacy-readonly', goalId: 'old-goal', revision: 2, round: 1, objective: 'Old objective remains readable' };
+  const nativeGoal = { threadId: 'thread-current', objective: 'Current native objective', status: 'active',
+    tokensUsed: 12, timeUsedSeconds: 30, tokenBudget: null };
+  const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify({
+    ok: true, supported: true, harness: 'codex', agentId: 'provider:codex', nativeSessionBound: true,
+    goal: nativeGoal, legacyGoal, legacyEvents: [legacyGoal],
+    migration: { status: 'native-exists', legacyAvailable: true, requiresConfirmation: true },
+    capability: { protocol: 'codex-app-server/thread-goal', version: 1,
+      actions: { read: true, create: true, pause: true, resume: true, clear: true, events: true, budget: true },
+      events: { source: 'engine-sidecar-observed-updates', completeHistory: false } },
+  }) });
+  runtime.mount(probe.SessionGoalPanel, {
+    sessionId: 'session-current', harness: 'codex', cliName: 'Codex CLI', model: 'gpt-6.2-sol',
+  });
+  await flushAsync();
+  const text = textOfNode(runtime.tree, runtime.run);
+  const nodes = walkTree(runtime.tree, runtime.run).nodes;
+  assert.match(text, /Current native objective/);
+  assert.match(text, /Old objective remains readable/);
+  assert.match(text, /旧目标仅可读/);
+  const objectiveRegions = nodes.filter(node => classesOfNode(node).includes('ah-session-goal-copy'));
+  assert.equal(objectiveRegions.length, 2);
+  assert.ok(objectiveRegions.every(node => node[0] === 'p'), 'current and legacy objectives remain selectable paragraph text');
+  const detailRegion = nodes.find(node => classesOfNode(node).includes('ah-session-goal-body-bounded'));
+  assert.equal(detailRegion?.[1].role, 'region');
+  assert.equal(detailRegion?.[1]['aria-label'], '目标详情');
+  assert.equal(detailRegion?.[1].tabIndex, 0);
+  assert.equal(nodes.some(node => node[0] === 'input' && node[1]['aria-label'] === '确认迁移旧目标'), false);
+  assert.equal(nodes.some(node => node[0] === 'button' && textOfNode(node, runtime.run).includes('迁移旧目标')), false);
+});
+
+test('Codex target editor is unified in the selected-session CLI panel', () => {
+  const start = source.indexOf('function ModelPicker(');
+  const end = source.indexOf('function ComposerControls(', start);
+  const composer = source.slice(start, end);
+  const activityStart = source.indexOf('function CodexTaskActivity(');
+  const activityEnd = source.indexOf('function EnvVars(', activityStart);
+  const activity = source.slice(activityStart, activityEnd);
+  assert.ok(composer.includes('h(SessionGoalPanel'), 'target panel is mounted with the selected CLI and session');
+  assert.doesNotMatch(activity, /\/codex-goal|ah-codex-goal-form/, 'Codex target editing has one unified surface');
+});
+
 test('the Codex model controls offer a native terminal only for a resumable session', async () => {
   for (const [consoleAvailable, consoleActive] of [[false, false], [true, false], [true, true]]) {
     const runtime = hookRuntime();
@@ -1952,6 +2834,9 @@ test('only Windows native terminals suppress duplicate color and focus reports w
     const handlers = new Map();
     const rendered = [];
     let input;
+    const commandInput = { current: null };
+    const readiness = [];
+    let focused = 0;
     const { probe, document, window, calls } = probeClient(runtime.hooks, { respond(_url, init) {
       return init.method === 'POST' ? '{"ok":true}' : JSON.stringify({
         terminal: { id: 'cli', status: 'running' }, cursor: output.length, output,
@@ -1964,9 +2849,12 @@ test('only Windows native terminals suppress duplicate color and focus reports w
       constructor(options) {
         this.parser = { registerOscHandler: (code, handler) => handlers.set(code, handler) };
         this.options = options;
+        this.rows = 1;
+        this.buffer = { active: { viewportY: 0, getLine: () => ({ translateToString: () => rendered[0] }) } };
       }
       loadAddon() {}
       open() {}
+      focus() { focused++; }
       write(data, done) { rendered.push(data); done(); }
       onData(send) { input = send; }
       onResize() {}
@@ -1975,7 +2863,7 @@ test('only Windows native terminals suppress duplicate color and focus reports w
     const view = runtime.run(probe.BoardTerminalPane, {
       route: '/sessions/terminals', scope: { sessionId: 'main' },
       terminal: { id: 'cli', platform, replayUntil: history.length }, active: true,
-      focusOnActivate: false, onUpdate() {},
+      focusOnActivate: false, onUpdate() {}, commandInput, onInputReady: (...args) => readiness.push(args),
     });
     view[2][1].ref.current = { clientWidth: 0, clientHeight: 0 };
     runtime.flushEffects();
@@ -1988,6 +2876,13 @@ test('only Windows native terminals suppress duplicate color and focus reports w
     assert.deepEqual(rendered, platform === 'win32'
       ? ['welcome', '\x1b[?1000;2004h\x1b[?1004l\u009b?1006h\x1b[1004h\n']
       : [history, live]);
+    assert.deepEqual(readiness, [['cli', true]]);
+    assert.equal(calls.filter(({ url }) => url.endsWith('/input')).length, 0);
+    const command = '/status ' + '状'.repeat(1500);
+    await commandInput.current(command);
+    assert.deepEqual(JSON.parse(calls.at(-1).init.body), { sessionId: 'main', terminalId: 'cli', data: `\x1b[200~${command}\x1b[201~` });
+    assert.equal(calls.filter(({ url }) => url.endsWith('/input')).length, 1);
+    assert.equal(focused, 1);
     const literal = ']10;rgb:abba/3223/deed\\\x1b[I';
     input(literal);
     await flushAsync();
@@ -3816,7 +4711,7 @@ test('p12 updates: a refused install renders the backend error verbatim', async 
 
 const LOGO_IDS = [
   'antigravity', 'claude', 'cline', 'codex', 'commandcode', 'deepseek', 'devin', 'github-copilot',
-  'glm', 'grok', 'hermes', 'kilo', 'kimi', 'mimo', 'muse', 'omp', 'opencode', 'pi', 'zcode',
+  'glm', 'grok', 'hermes', 'kilo', 'kimi', 'mimo', 'minimax', 'muse', 'omp', 'opencode', 'pi', 'zcode',
 ];
 
 test('p13 parity: the generated brand marks are complete, parseable and bounded', () => {
@@ -3857,6 +4752,10 @@ test('p13 parity: the generated brand marks are complete, parseable and bounded'
   const deepseek = decodeURIComponent(logos.deepseek.value.slice('data:image/svg+xml;utf8,'.length));
   assert.ok(deepseek.includes('viewBox="0 0 24 24"'), 'deepseek uses the LobeHub viewBox');
   assert.ok(deepseek.includes('fill="#4D6BFE"'), 'deepseek keeps the LobeHub blue');
+  assert.equal(logos.minimax.kind, 'svg-data');
+  const minimax = decodeURIComponent(logos.minimax.value.slice('data:image/svg+xml;utf8,'.length));
+  assert.match(minimax, /<linearGradient id="minimax-gradient"[^>]*>.*#E2167E.*#FE603C.*<\/linearGradient>/);
+  assert.match(minimax, /fill="url\(#minimax-gradient\)"/);
   for (const id of ['codex', 'github-copilot', 'cline', 'devin', 'kilo', 'zcode']) {
     assert.equal(logos[id].kind, 'svg-inline', `${id} is a monochrome inline mark`);
   }
@@ -3947,13 +4846,13 @@ test('p13 parity: the logo generator is idempotent and inert without upstream as
     fs.writeFileSync(target, source);
 
     const first = run(['--assets', assets, '--target', target]);
-    assert.match(first, /2\/19 marks/, 'the literal DeepSeek mark and one asset');
+    assert.match(first, /3\/20 marks/, 'the literal marks and one asset');
     assert.match(first, /skipped \(no upstream file\): .*claude\.svg/, 'the missing files are reported');
     const once = fs.readFileSync(target, 'utf8');
     assert.notEqual(once, source, 'the block is rewritten');
     const emitted = once.slice(once.indexOf(LOGO_OPEN) + LOGO_OPEN.length, once.indexOf(LOGO_CLOSE));
     const entry = vm.runInNewContext(`${emitted}\nPROVIDER_LOGOS`, {});
-    assert.deepEqual(Object.keys(entry), ['deepseek', 'devin'], 'the literal mark and the present asset');
+    assert.deepEqual(Object.keys(entry), ['deepseek', 'devin', 'minimax'], 'the literal marks and the present asset');
     assert.equal(entry.deepseek.kind, 'svg-data');
     assert.ok(decodeURIComponent(entry.deepseek.value.slice('data:image/svg+xml;utf8,'.length)).includes('fill="#4D6BFE"'));
     assert.equal(entry.devin.kind, 'svg-inline');
@@ -4049,7 +4948,7 @@ test('p14 counts: the team badge counts running workers + in_progress tasks once
   for (const mount of ["teamCountNode(counts, 'ah-trigger-count')", "teamCountNode(counts, 'ah-team-count')"]) {
     assert.ok(source.includes(mount), `badge mount ${mount}`);
   }
-  const rule = source.slice(source.indexOf('function teamCounts(data)'), source.indexOf('function teamCountNode('));
+  const rule = source.slice(source.indexOf('function teamCounts('), source.indexOf('function teamCountNode('));
   assert.ok(rule.includes("worker.status === 'running'") && rule.includes("task.stage === 'in_progress'"), 'the counted sets');
   assert.ok(rule.includes('task.workerId'), 'the overlap is read from task.workerId');
 });
@@ -4178,7 +5077,9 @@ test('p16 architect row: in session mode the architect is the conversation, and 
 
   // Its picker lists the conversation's models, and nothing else.
   row[1].onClick();
-  let panels = byClass('ah-picker');
+  let panels = byClass('ah-picker'); // walk the newly mounted child before flushing its effects
+  runtime.flushEffects();
+  panels = byClass('ah-picker');
   assert.equal(panels[0][1]['aria-label'], '选择当前对话的模型');
   assert.equal(byClass('ah-picker-harness').length, 0, 'no CLI harness rows');
   assert.equal(
@@ -4187,7 +5088,7 @@ test('p16 architect row: in session mode the architect is the conversation, and 
     'no recent or teams entries beside 当前对话',
   );
   const rows = byClass('ah-picker-conversation-model');
-  assert.equal(rows.length, 3, 'every model the host provides for this session');
+  assert.equal(rows.length, 2, 'the current provider branch starts expanded');
   const search = view().nodes.find((node) => node[0] === 'input' && classesOfNode(node).includes('ah-picker-search-input'));
   assert.equal(search[1].placeholder, '搜索 3 个模型…');
   // Its search covers those models only: no CLI model, and no custom CLI id either.
@@ -4196,6 +5097,7 @@ test('p16 architect row: in session mode the architect is the conversation, and 
   assert.equal(byClass('ah-picker-custom').length, 0);
   assert.ok(view().texts.join(' ').includes('没有匹配“claude”的模型。'));
   search[1].onChange({ target: { value: '' } });
+  byClass('ah-architect-tree-toggle').find((node) => node[1]['data-architect-tree-provider'] === 'deepseek-account')[1].onClick();
   assert.equal(byClass('ah-picker-conversation-model').length, 3);
 
   // Choosing one applies it to the session at once, through the host's verb.
@@ -4399,6 +5301,39 @@ test('the Codex model seat passes the fresh session identity from the menu to th
   runtime.unmount();
 });
 
+test('the host console command opens the matching visible session and passes the newest offer', async () => {
+  const runtime = hookRuntime();
+  const seat = seatClient(runtime, {
+    snapshot: directorySnapshot({ current: { provider: 'agent-hub:codex', model: 'default' } }),
+    face: { sessionId: 'blank' },
+    answer(url) {
+      if (url.endsWith('/sessions/terminal-state?sessionId=blank')) {
+        return JSON.stringify({ ok: true, harness: 'codex', available: true, fresh: true });
+      }
+    },
+  });
+  const trigger = seat.trigger(seat.snapshotOf());
+  trigger[1].ref.current = { getClientRects: () => [{}] };
+  let executed;
+  seat.api.apply({ slots: { inject() {} }, on(event, listener) { if (event === 'command/executed') executed = listener; } });
+  executed('background', 'console', { kind: 'success', text: '/status' });
+  executed('blank', 'console', { kind: 'error', text: '/status' });
+  executed('blank', 'console', { kind: 'success', text: '/status\r/exit' });
+  assert.equal(seat.calls.filter(({ url }) => url.includes('/terminal-state')).length, 0);
+  executed('blank', 'console', { kind: 'success', text: '/status' });
+  executed('blank', 'console', { kind: 'success', text: '/help' });
+  await flushAsync();
+  let consoleProps;
+  walkTree(runtime.tree, (component, props) => {
+    if (component === seat.probe.NativeConsole) consoleProps = props;
+    return runtime.run(component, props);
+  });
+  assert.equal(consoleProps?.fresh, true);
+  assert.equal(consoleProps?.offer.text, '/help');
+  assert.equal(seat.calls.filter(({ url }) => url.endsWith('/input')).length, 0);
+  runtime.unmount();
+});
+
 test('the model seat passes the Copilot route identity and approval notice to the native terminal', async () => {
   const runtime = hookRuntime();
   const catalog = pickerFixture();
@@ -4513,6 +5448,144 @@ test('p15 model seat: the anchored panel takes the room above its trigger (model
   assert.deepEqual(plain(probe.pickerPlacement({ left: 100, top: 300 }, 400, 300)), { width: 376, height: 276, left: 12, top: 12 });
   // A very short window never goes under 120px: the panel overlaps the composer instead of leaving it.
   assert.deepEqual(plain(probe.pickerPlacement({ left: 20, top: 150 }, 360, 140)), { width: 336, height: 120, left: 12, top: 12 });
+});
+
+test('p15 model seat: composer tools open in an accessible overlay without taking space from models', async () => {
+  const runtime = hookRuntime();
+  const sessionId = 'composer-settings';
+  const snapshot = directorySnapshot({
+    current: { provider: 'agent-hub:codex', model: 'gpt-6.2-sol', reasoningEffort: 'high' },
+    groups: [...directorySnapshot().groups, {
+      id: 'agent-hub:codex', name: 'Codex',
+      models: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', reasoning: { efforts: [{ id: 'high', name: 'High' }] } }],
+    }],
+  });
+  const seat = seatClient(runtime, {
+    snapshot,
+    face: { sessionId },
+    answer(url) {
+      if (url.endsWith('/connections')) return JSON.stringify({
+        ok: true, tasks: { [sessionId]: 'codex-named' },
+        connections: [
+          { id: 'codex-named', name: '工作连接', provider: 'codex' },
+          { id: 'codex-alt', name: '备用连接', provider: 'codex' },
+        ],
+      });
+      if (url.endsWith('/connections/assignment')) return JSON.stringify({
+        ok: true, tasks: { [sessionId]: 'codex-alt' },
+        connections: [
+          { id: 'codex-named', name: '工作连接', provider: 'codex' },
+          { id: 'codex-alt', name: '备用连接', provider: 'codex' },
+        ],
+      });
+      if (url.startsWith('/codex-settings?')) return JSON.stringify({ settings: { plan: false, fast: false } });
+      if (url.startsWith('/codex-task-state?')) return JSON.stringify({ ok: true, running: false, consoleAvailable: false });
+      if (url.startsWith('/session-goal?')) return JSON.stringify({ supported: false, nativeSessionBound: false, actions: {} });
+      if (url.startsWith('/codex-jobs?')) return JSON.stringify({ supported: true, active: false, jobs: [] });
+    },
+  });
+
+  let view = await seat.open();
+  runtime.flushEffects();
+  await flushAsync();
+  view = seat.snapshotOf();
+  const toggle = () => seat.snapshotOf().nodes.find((node) => node[1]?.className === 'ah-picker-composer-settings-toggle');
+  const settings = () => seat.snapshotOf().nodes.find((node) => node[1]?.role === 'region' && node[1]?.['aria-label'] === '会话设置');
+  const settingsAnchor = () => seat.snapshotOf().nodes.find((node) => node[1]?.className === 'ah-picker-composer-tools');
+  const models = () => seat.byClass(seat.snapshotOf(), 'ah-picker-conversation-model');
+  const search = () => seat.snapshotOf().nodes.find((node) => node[0] === 'input' && classesOfNode(node).includes('ah-picker-search-input'));
+  const connection = view.nodes.find((node) => node[0] === 'select' && node[1]?.['aria-label'] === '当前对话的连接');
+  assert.ok(connection, 'the compact connection selector stays beside 会话设置');
+  assert.equal(connection[1].value, 'codex-named');
+  connection[1].onChange({ target: { value: 'codex-alt' } });
+  await flushAsync();
+  const assignment = seat.calls.find((call) => String(call.url).endsWith('/connections/assignment'));
+  assert.ok(assignment, 'the existing connection assignment route stays wired');
+  assert.equal(assignment.init.method, 'PUT');
+  assert.deepEqual(JSON.parse(assignment.init.body), { sessionId, connectionId: 'codex-alt' });
+  assert.equal(toggle()[1]['aria-expanded'], false, 'secondary controls start collapsed');
+  assert.equal(settings()[1].hidden, true);
+  assert.equal(settingsAnchor()[3]?.[1]?.className, 'ah-picker-composer-settings-panel', 'the panel is positioned from the toolbar wrapper');
+  assert.equal(models().length, 4, 'all current model rows remain mounted');
+
+  const focusCalls = [];
+  toggle()[1].ref.current = { focus: (options) => focusCalls.push(plain(options)) };
+  search()[1].onChange({ target: { value: 'GPT' } });
+  view = seat.snapshotOf();
+  const rowsBeforeDisclosure = models().length;
+  toggle()[1].onClick();
+  view = seat.snapshotOf();
+  assert.equal(toggle()[1]['aria-expanded'], true);
+  assert.equal(toggle()[1]['aria-controls'], settings()[1].id);
+  assert.equal(settings()[1].hidden, false);
+  assert.equal(models().length, rowsBeforeDisclosure, 'opening tools does not unmount or shrink the model list');
+
+  const escape = {
+    key: 'Escape',
+    preventDefault() {},
+    stopPropagation() {},
+  };
+  seat.picker(view)[1].onKeyDown(escape);
+  view = seat.snapshotOf();
+  assert.equal(toggle()[1]['aria-expanded'], false, 'Escape closes settings first');
+  assert.equal(settings()[1].hidden, true);
+  assert.equal(search()[1].value, 'GPT', 'the search remains intact when settings close');
+  assert.deepEqual(focusCalls, [{ preventScroll: true }], 'focus returns to the disclosure');
+
+  const css = cssSource();
+  assert.match(css, /\.ah-picker\.is-anchored \.ah-picker-composer-tools\{[^}]*position:relative;z-index:13/);
+  assert.match(css, /\.ah-picker\.is-anchored \.ah-picker-composer-settings-panel\{[^}]*position:absolute;z-index:12;inset-block-start:calc\(100% \+ 4px\)/);
+  assert.match(css, /\.ah-picker-composer-settings-scroll\{[^}]*overflow:auto/);
+  assert.match(source, /window\.addEventListener\('resize', updateSettingsBounds\)/);
+  assert.match(source, /window\.addEventListener\('scroll', updateSettingsBounds, true\)/);
+});
+
+test('p15 model seat: session settings height stays within the picker and a short viewport', () => {
+  const { probe } = probeClient(fakeReact());
+  const maxHeight = probe.composerSettingsMaxHeight;
+  assert.equal(maxHeight(420, 747, 820), 323, 'the toolbar anchors the panel within the picker');
+  assert.equal(maxHeight(100, 388, 400), 284, 'short viewport space is available below the toolbar');
+  assert.equal(maxHeight(320, 388, 400), 64, 'the shorter picker edge is respected');
+  assert.equal(maxHeight(390, 388, 400), 0, 'the panel never extends past the picker or viewport');
+});
+
+test('p15 model seat: a programmatic Codex jobs open reveals the collapsed session settings', async () => {
+  const runtime = hookRuntime();
+  const sessionId = 'composer-jobs';
+  const seat = seatClient(runtime, {
+    snapshot: directorySnapshot({
+      current: { provider: 'agent-hub:codex', model: 'gpt-6.2-sol' },
+      groups: [...directorySnapshot().groups, {
+        id: 'agent-hub:codex', name: 'Codex',
+        models: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', reasoning: { efforts: [] } }],
+      }],
+    }),
+    face: { sessionId },
+    answer(url) {
+      if (url.endsWith('/connections')) return JSON.stringify({ ok: true, tasks: {}, connections: [] });
+      if (url.startsWith('/codex-settings?')) return JSON.stringify({ settings: { plan: false, fast: false } });
+      if (url.startsWith('/codex-task-state?')) return JSON.stringify({ ok: true, running: false, consoleAvailable: false });
+      if (url.startsWith('/session-goal?')) return JSON.stringify({ supported: false, nativeSessionBound: false, actions: {} });
+      if (url.startsWith('/codex-jobs?')) return JSON.stringify({ supported: true, active: false, jobs: [] });
+    },
+  });
+  await seat.open();
+  runtime.flushEffects();
+  await flushAsync();
+  const toggle = () => seat.snapshotOf().nodes.find((node) => node[1]?.className === 'ah-picker-composer-settings-toggle');
+  assert.equal(toggle()[1]['aria-expanded'], false);
+  const action = [...seat.probe.codexJobsActions].find((item) => item.sessionId === sessionId);
+  assert.ok(action, 'the session job command retains its programmatic opener');
+  action.open();
+  await flushAsync();
+  seat.snapshotOf();
+  runtime.flushEffects();
+  await flushAsync();
+  const view = seat.snapshotOf();
+  assert.equal(toggle()[1]['aria-expanded'], true, 'programmatic job opening reveals the settings overlay');
+  const jobsButton = seat.byClass(view, 'ah-codex-jobs-trigger')
+    .find((node) => textOfNode(node, runtime.run).includes('后台任务'));
+  assert.ok(jobsButton);
 });
 
 test('p15 model seat: the injected face mirrors ui-model-selection for one session', async () => {
@@ -5344,7 +6417,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   assert.equal(seat.options.priority, -10);
   assert.equal(seat.component, taken.probe.ComposerModelSeat);
   assert.deepEqual(plain(taken.scopes), [
-    ['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['sidebarRight'],
+    ['remote', 'remote.commands'], ['inputTriggers'], ['shortcuts', 'sessions', 'layout'], ['sidebarRight'],
     ['sidebarRight', 'sidebarRightTabs', 'uiWorkspace', 'uiConversation', 'sessions', 'workspaces'],
     ['sidebarRight', 'sidebarRightTabs'],
     ['sessions'],
@@ -5363,7 +6436,7 @@ test('p15 model seat: apply shadows the host model seat at a lower priority, onl
   );
   for (const name of ['conversation.session.header.utilities', 'conversation.input.right']) {
     const entry = taken.registered.find((item) => item.options.name === name);
-    assert.deepEqual(plain(entry.options.inject('sess-9')), { sessionId: 'sess-9' }, `${name} is given its session`);
+    assert.deepEqual(plain(entry.options.inject('sess-9')), { sessionId: 'sess-9', key: 'sess-9' }, `${name} is keyed to its session`);
   }
   const search = taken.registered.find((item) => item.options.id === 'agent-hub-thread-find');
   assert.equal(search.component, taken.probe.ThreadFindAction);
@@ -5734,18 +6807,36 @@ test('p17 engine routes: in session mode the 架构师 row picks a harness route
   const byClass = (name) => view().nodes.filter((node) => classesOfNode(node).includes(name));
   const architectTile = () => byClass('ah-architect')[0].slice(2).find((child) => classesOfNode(child).includes('ah-avatar'));
   const opusRow = () => byClass('ah-picker-conversation-model').find((node) => textOfNode(node, runtime.run).includes('Claude Opus 5'));
+  const treeBranch = (id) => byClass('ah-architect-tree-toggle')
+    .find((node) => node[1]['data-architect-tree-provider'] === id);
 
   // The row wears the mark of what answers now: the agent's while the relay model is in use.
   assert.equal(architectTile()[2][1]['data-provider'], 'deepseek');
   byClass('ah-architect')[0][1].onClick();
-  assert.equal(byClass('ah-picker-conversation-model').length, 5, 'the host models and the route models');
+  view(); // walk the newly mounted child before flushing its effects
+  runtime.flushEffects();
+  assert.equal(byClass('ah-picker-side').length, 0, 'the architect picker keeps its conversation-only surface');
+  assert.equal(treeBranch('relay')[1]['aria-expanded'], true, 'the active host route starts expanded');
+  assert.equal(treeBranch('deepseek-account')[1]['aria-expanded'], false);
+  assert.equal(treeBranch('agent-hub:claude')[1]['aria-expanded'], false);
+  assert.equal(byClass('ah-picker-conversation-model').length, 2, 'only the active directory branch is open');
   assert.equal(byClass('ah-picker-harness').length, 0, 'still no CLI harness rows: the route is a conversation model');
+  treeBranch('deepseek-account')[1].onClick();
+  treeBranch('agent-hub:claude')[1].onClick();
+  assert.equal(byClass('ah-picker-conversation-model').length, 5, 'branches expand to their host-listed models');
+  treeBranch('deepseek-account')[1].onClick();
+  assert.equal(treeBranch('deepseek-account')[1]['aria-expanded'], false);
+  assert.equal(byClass('ah-picker-conversation-model').some((node) => textOfNode(node, runtime.run).includes('DeepSeek V4.1 Pro')), false,
+    'collapsed models leave the visible option list');
+  treeBranch('deepseek-account')[1].onClick();
   const search = view().nodes.find((node) => node[0] === 'input' && classesOfNode(node).includes('ah-picker-search-input'));
   assert.equal(search[1].placeholder, '搜索 5 个模型…');
   assert.equal(leadingMark(opusRow())[2][1]['data-provider'], 'claude', 'the route row wears its CLI mark');
-  // Search finds it by the CLI's name and by its model id...
+  // Search finds the route branch by its CLI name without including unrelated providers.
   search[1].onChange({ target: { value: 'Claude Code' } });
-  assert.equal(byClass('ah-picker-conversation-model').length, 5);
+  assert.equal(byClass('ah-architect-tree-search-group').length, 1);
+  assert.equal(textOfNode(byClass('ah-architect-tree-search-group')[0], runtime.run), 'Claude Code 2 个');
+  assert.equal(byClass('ah-picker-conversation-model').length, 2);
   search[1].onChange({ target: { value: 'sonnet' } });
   assert.equal(byClass('ah-picker-conversation-model').length, 1);
   // ...and a query that matches nothing is still never a custom CLI id, though

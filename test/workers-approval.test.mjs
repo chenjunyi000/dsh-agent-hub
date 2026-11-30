@@ -249,7 +249,7 @@ test('start refuses a non-ask mode for a harness with no permission mapping', as
   assert.equal(calls.length, 0, 'no worker turn may start under a mode we cannot enforce');
 });
 
-test('only roster starts can use a trusted Pi or OMP driver for plan or full', async () => {
+test('plan stays roster-only on trusted Pi/OMP while full also runs standalone on the verified trusted runner', async () => {
   const started = [];
   const start = (options) => {
     started.push(options);
@@ -268,10 +268,23 @@ test('only roster starts can use a trusted Pi or OMP driver for plan or full', a
   assert.equal(workers.supportsSubagentApproval('opencode', 'ask'), true);
   assert.equal(workers.supportsSubagentApproval('opencode', 'plan'), false);
   assert.equal(workers.supportsSubagentApproval('claude', 'plan'), true);
-  for (const [agent, approval, sandbox] of [['pi', 'plan', 'read-only'], ['oh-my-pi', 'full', 'danger-full-access']]) {
+  for (const [agent, approval, sandbox, standalone] of [
+    ['pi', 'plan', 'read-only', true],
+    ['oh-my-pi', 'full', 'danger-full-access', false],
+  ]) {
     assert.equal(workers.supportsSubagentApproval(agent, approval), true);
     assert.equal(workers.supportsSubagentApproval(agent, 'auto'), false);
-    await assert.rejects(workers.start({ agent, prompt: 'direct', cwd, approval, taskId }), /does not support approval mode/);
+    if (standalone) {
+      // Plan stays roster-only: a standalone start cannot enforce it.
+      await assert.rejects(workers.start({ agent, prompt: 'direct', cwd, approval, taskId }), /does not support approval mode/);
+    } else {
+      // Full rides the verified trusted runner's own bridge policy, so a
+      // standalone start is admitted (an untrusted runner still refuses:
+      // see the raw-runner test below).
+      const direct = await workers.start({ agent, prompt: 'direct', cwd, approval });
+      assert.equal(direct.status, 'idle');
+      assert.equal(started.at(-1).sandbox, sandbox);
+    }
     const worker = await workers.start({ agent, prompt: 'roster', cwd, approval, taskId, requireSubagentApproval: true });
     assert.equal(worker.status, 'idle');
     assert.equal(started.at(-1).sandbox, sandbox);
@@ -281,7 +294,7 @@ test('only roster starts can use a trusted Pi or OMP driver for plan or full', a
     delete drivers[worker.agent];
     await assert.rejects(workers.followup({ id: worker.id, prompt: 'continue' }), /subagent runner/);
   }
-  assert.equal(started.length, 4);
+  assert.equal(started.length, 5);
   assert.equal(calls.length, 0);
 });
 
@@ -296,4 +309,31 @@ test('a raw runner still accepts Pi ask and refuses guarded plan or full before 
   assert.equal(calls.length, 0);
   assert.equal((await workers.start({ ...input, approval: 'ask' })).status, 'idle');
   assert.equal(calls.length, 1);
+});
+
+test('a persisted Pi/OMP Full followup refuses after its trusted driver is replaced', async () => {
+  for (const harness of ['pi', 'omp']) {
+    const started = [];
+    const drivers = {
+      [harness](options) {
+        started.push(options);
+        return {
+          events: (async function* () {
+            yield { type: 'text', text: 'Done' };
+            return { result: { ok: true, sessionId: `${harness}-session` } };
+          })(),
+        };
+      },
+    };
+    const { workers, calls, store } = fixture({ driverOptions: { drivers, trustedPiRpc: [harness] } });
+    const worker = await workers.start({ agent: harness, prompt: 'first turn', approval: 'full', cwd: process.cwd() });
+    assert.equal(worker.status, 'idle');
+    assert.equal(started.length, 1);
+    drivers[harness] = () => ({ events: (async function* () { return { result: { ok: true } }; })() });
+
+    await assert.rejects(() => workers.followup({ id: worker.id, prompt: 'continue' }), /does not support approval mode/);
+    assert.equal(store.getWorker(worker.id).status, 'idle', 'the refusal precedes the status transition');
+    assert.equal(started.length, 1);
+    assert.equal(calls.length, 0, 'the raw runner never receives an untrusted Full followup');
+  }
 });

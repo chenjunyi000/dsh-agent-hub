@@ -14,12 +14,15 @@ import { activeStep } from './engine.js';
 import { reportFiles, trackingTool } from './turn-file-tools.js';
 import { randomUUID } from 'node:crypto';
 import { normalizeConfiguredEffort, normalizeEffort } from './adapters.js';
-import { CATALOG, getAgent, publicAgent } from './catalog.js';
+import { CATALOG, getAgent, normalizeAgentId, publicAgent } from './catalog.js';
+import { approvalModeSupported } from './approvals.js';
 import { providerEnv, providerRows, resolveProviderId } from './providers.js';
-import { repoLanguages, routeTask, routingByDefault, routingPool } from './router.js';
+import { assertRouteTeamRosterEnabled, repoLanguages, routeDetectionCached, routeDetectionSnapshot, routeTask, routingByDefault, routingPool } from './router.js';
+import { attachRouteDiagnostic, namedTeamSelectionDiagnostic, routeDiagnosticFields, routeError } from './route-diagnostics.js';
 import { sameModelAlternatives } from './model-health.js';
 import { resolveCard } from './keyword-router.js';
-import { activeProfileOf, namedTeamOf, ownModelOf, staffNamedTeam, teamEnabledOf, teamOf } from './store.js';
+import { PI_RPC_HARNESSES } from './harness-drivers.js';
+import { activeProfileOf, assertTeamRosterEnabled, namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam, teamEnabledOf, teamOf } from './store.js';
 import { TASK_APPROVALS, TASK_EFFORTS, TASK_STAGES } from './tasks.js';
 import { coordinationOwner } from './coordination.js';
 import {
@@ -74,10 +77,11 @@ function cwdOf(value, exec) {
 
 function resolveAgent(state, requested, explicit) {
   const explicitAgent = requested !== undefined && requested !== null;
-  const id = explicitAgent ? requested : state.defaults.agent;
-  const entry = getAgent(id);
-  if (!entry) throw new Error(`unknown agent ${JSON.stringify(id)}`);
-  if (!entry.adapter) throw new Error(`${entry.name} has no verified headless adapter yet`);
+  const rawId = explicitAgent ? requested : state.defaults.agent;
+  const id = explicitAgent ? normalizeAgentId(rawId) : normalizeAgentId(state.defaults.agent);
+  const entry = id ? getAgent(id) : undefined;
+  if (!entry) throw new Error(`unknown agent ${JSON.stringify(rawId)}`);
+  if (!entry.adapter) throw new Error(`${entry.name} is detected only and has no verified headless adapter.`);
   const sameAsDefault = entry.id === state.defaults.agent;
   const fallbackModel = sameAsDefault
     ? (state.defaults.model || 'default')
@@ -96,15 +100,6 @@ function publicProfile(state) {
 
 function preview(text) {
   return typeof text === 'string' ? text.replace(/\s+/g, ' ').trim().slice(0, 240) : '';
-}
-
-function detectionMap(detector) {
-  const map = {};
-  for (const entry of CATALOG) {
-    const value = detector.get(entry.id);
-    if (value) map[entry.id] = value;
-  }
-  return map;
 }
 
 /** Task fields a tool may write; everything else on a task is internal. */
@@ -196,14 +191,20 @@ function effortOf(harness, value) {
 
 /** Tool args use `provider_id`; in-process callers may pass `providerId`. */
 function providerIdOf(source) {
-  if (typeof source?.provider_id === 'string') return source.provider_id;
-  if (typeof source?.providerId === 'string') return source.providerId;
+  if (source?.provider_id !== undefined && source.provider_id !== null) {
+    if (typeof source.provider_id !== 'string') throw new Error('provider_id must be a string');
+    return source.provider_id.trim().toLowerCase() || undefined;
+  }
+  if (source?.providerId !== undefined && source.providerId !== null) {
+    if (typeof source.providerId !== 'string') throw new Error('providerId must be a string');
+    return source.providerId.trim().toLowerCase() || undefined;
+  }
   return undefined;
 }
 
 /** The lead's own effort: the setup's architect names it, else the task default (`routing::staff`, the lead's `reasoning_effort`). */
-function leadEffortOf(state) {
-  const lead = activeProfileOf(state)?.architect;
+function leadEffortOf(state, profile = activeProfileOf(state)) {
+  const lead = profile?.architect;
   return typeof lead?.agent === 'string' && lead.agent.trim().length > 0
     ? normalizeConfiguredEffort(lead.agent, lead.effort) : null;
 }
@@ -216,6 +217,47 @@ function openerOf(route) {
 }
 
 const money = (usd) => (usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`);
+
+function requireRunCapability(entry, approval, runner) {
+  if (approval === undefined || approval === 'ask') return;
+  if (PI_RPC_HARNESSES.includes(entry.id)) {
+    if (runner?.supportsSubagentApproval?.(entry, approval) === true) return;
+    throw new Error(`${entry.name} does not support approval mode "${approval}" on an untrusted RPC runner`);
+  }
+  if (approval === 'full' && approvalModeSupported(entry.adapter, approval)) return;
+  if (approval === 'full') {
+    throw new Error(`${entry.name} does not support approval mode "${approval}"; use ask or a Claude Code/Codex worker`);
+  }
+}
+
+/** Resolve a real executable before recording or starting a run; never fall back to the catalog command. */
+async function launchTarget(entry, detector, executableOverride, routeDetection = null) {
+  const executableAgent = entry.aliasOf ?? entry.id;
+  let command = executableOverride?.(executableAgent);
+  let detection = routeDetection?.[executableAgent] ?? routeDetection?.[entry.id] ?? null;
+  if (!detection) {
+    try { detection = detector?.get?.(executableAgent) ?? null; } catch { detection = null; }
+  }
+  if (typeof command !== 'string' || command.trim().length === 0) {
+    command = null;
+    if (!detection || detection.installed !== true) {
+      let snapshot;
+      try { snapshot = await detector?.snapshot?.(); } catch (error) {
+        throw new Error(`Could not verify ${entry.name} installation: ${messageOf(error)}`);
+      }
+      try { detection = detector?.get?.(executableAgent) ?? snapshot?.[executableAgent] ?? detection; } catch {
+        detection = snapshot?.[executableAgent] ?? detection;
+      }
+    }
+    if (detection?.installed === false) throw new Error(`${entry.name} is not installed.`);
+    if (detection?.installed !== true) throw new Error(`${entry.name} installation is unavailable; refresh the agent list and retry.`);
+    if (typeof detection.path !== 'string' || detection.path.trim().length === 0) {
+      throw new Error(`${entry.name} installation path is unavailable; refresh the agent list and retry.`);
+    }
+    command = detection.path;
+  }
+  return { entry: { ...entry, command }, executableAgent, detection };
+}
 
 /** `architect.rs::PAGE_BYTES`: a tool page fits in this many bytes. */
 const PAGE_BYTES = 24 * 1024;
@@ -295,7 +337,13 @@ export function routedChoice(route) {
   if (route.decidedBy.startsWith('escalation')) {
     note += `, ${route.decidedBy} past ${route.failed.map((model) => `${model.name} · ${model.provider}`).join(', ')}`;
   }
-  return { agent: pick.agent, model: pick.model, providerId: pick.providerId, note };
+  return {
+    agent: pick.agent,
+    model: pick.model,
+    providerId: pick.providerId,
+    ...(Object.hasOwn(pick, 'rosterProviderId') ? { rosterProviderId: pick.rosterProviderId } : {}),
+    note,
+  };
 }
 
 /**
@@ -306,21 +354,33 @@ export function routedChoice(route) {
  */
 async function executeTask(task, deps, { staff = true, failed = [], approval } = {}) {
   const { store, detector, runner, executableOverride, secrets, accounts, pooled, now, exec } = deps;
-  const state = store.get();
+  // A DSH turn's trusted profile binding wins over whichever profile is
+  // globally active when the tool happens to execute. `null` is an explicit
+  // standalone turn; only an omitted binding keeps the legacy active-profile
+  // behavior.
+  const scope = resolveTeamScope(store.get(), exec?.teamProfileId);
+  const state = scope.state;
   const prompt = promptOf(task.prompt);
   let requestedAgent = task.agent;
   let requestedModel = task.model;
   let providerId = providerIdOf(task);
-  const detection = detectionMap(detector);
+  let detection = routeDetectionCached(detector, executableOverride);
+  let routeInstallation = null;
   const named = staff ? namedTeamOf(state) : null;
+  if (staff) assertRouteTeamRosterEnabled(scope, detection);
   // `routing.rs::routes`: an unchosen worker assignment uses the router when
   // enabled and a rated, healthy model is available. Explicit choices still win.
   const autoAsked = task.model === 'auto' || task.route === true
     || (staff && task.agent == null && task.model == null && providerId == null
-      && routingByDefault({ state, detection, secrets }));
+      && (named || routingByDefault({ state, detection, secrets })));
   const cwd = cwdOf(task.cwd, exec);
   let route = null;
   if (autoAsked) {
+    if (named && (requestedAgent != null || providerId != null)) {
+      throw new Error('For automatic team routing, omit agent and provider_id. To select a team member, name its agent and model.');
+    }
+    detection = await routeDetectionSnapshot(detector, executableOverride);
+    routeInstallation = detection;
     // The checkout's languages, as a team dispatch reads them (`team_context`).
     const languages = typeof deps.repoLanguages === 'function'
       ? await deps.repoLanguages(cwd)
@@ -336,10 +396,11 @@ async function executeTask(task, deps, { staff = true, failed = [], approval } =
       mode: task.route_mode,
     });
     // `routing.rs::staff`: routing that is off is a reason to fall back, never an error.
-    if (route.off) route = null;
-    else if (!route.ok) throw new Error(route.error);
+    if (route.off && !named) route = null;
+    else if (!route.ok) throw route.diagnostic ? routeError(route.error, route.diagnostic) : new Error(route.error);
   }
   const routed = route !== null && route.pick !== null;
+  const hasRequestedRosterProvider = Object.hasOwn(task, 'rosterProviderId');
   const own = ownModelOf(state, named ?? activeProfileOf(state));
   // What routing decided: the model and effort of a routed run, or the fallback of an unrouted one.
   let choice = null;
@@ -360,27 +421,55 @@ async function executeTask(task, deps, { staff = true, failed = [], approval } =
    * `staff` -> `staff_from_roster`, 1628-1642). A routed pick is one of its entries:
    * the entry's effort and provider row apply unless the assignment names an effort.
    */
-  const pick = named
-    ? staffNamedTeam(named, routed
-      ? { agent: choice.agent, model: choice.model, effort: task.effort, own, outside: 'Panda Router picked a model outside this team.' }
-      : { agent: requestedAgent, model: requestedModel, effort: task.effort, own, anyUsable: autoAsked })
-    : null;
+  let pick = null;
+  if (named) {
+    const assignment = routed
+      ? {
+        agent: choice.agent,
+        model: choice.model,
+        ...(Object.hasOwn(choice, 'rosterProviderId')
+          ? { providerId: choice.rosterProviderId, exactProvider: true }
+          : {}),
+        effort: task.effort,
+        own,
+        outside: 'Panda Router picked a model outside this team.',
+      }
+      : {
+        agent: requestedAgent,
+        model: requestedModel,
+        ...(hasRequestedRosterProvider
+          ? { providerId: task.rosterProviderId, exactProvider: true }
+          : { providerId }),
+        effort: task.effort,
+        own,
+        anyUsable: autoAsked,
+      };
+    try {
+      pick = staffNamedTeam(named, assignment);
+    } catch (error) {
+      throw attachRouteDiagnostic(error, namedTeamSelectionDiagnostic({
+        state,
+        team: named,
+        agent: assignment.agent,
+        model: assignment.model,
+        providerId: assignment.providerId,
+      }));
+    }
+  }
   if (pick && autoAsked && !routed) {
     note = `not routed (${route === null ? 'routing is off' : 'no rated model fits'}), using ${pick.name} · ${pick.provider}`;
   }
   const { entry, model } = resolveAgent(state, pick?.provider ?? choice?.agent ?? requestedAgent, pick?.model ?? choice?.model ?? requestedModel);
+  requireRunCapability(entry, approval, runner);
   const defaultEffort = state.defaults.agent === entry.id ? state.defaults.effort : normalizeEffort(state.defaults.effort);
   const effort = effortOf(entry.id, task.effort)
     ?? normalizeConfiguredEffort(entry.id, pick ? pick.effort : choice ? choice.effort : defaultEffort);
   const timeoutMs = timeoutOf(task.timeout_seconds);
-  const executableAgent = entry.aliasOf ?? entry.id;
-  const entryDetection = detector.get(executableAgent);
-  const command = executableOverride?.(executableAgent) ?? (entryDetection?.installed ? entryDetection.path : null);
-  const target = command ? { ...entry, command } : entry;
+  const { entry: target } = await launchTarget(entry, detector, executableOverride, routeInstallation);
   // Explicit provider row, else the saved default; only while it belongs to the
   // resolved agent (a mismatched or unknown id becomes null, never an error).
   const chosenProviderId = resolveProviderId(state, entry.id, pick ? pick.providerId : (providerId ?? state.defaults.providerId));
-  const provider = providerEnv(state, secrets, entry.id, chosenProviderId);
+  const teamProfileId = named?.id;
   const id = `run-${randomUUID().slice(0, 12)}`;
   const managed = pooled?.manages(entry.id, id);
   let account = managed ? null : accountFor(accounts, entry);
@@ -399,10 +488,20 @@ async function executeTask(task, deps, { staff = true, failed = [], approval } =
   });
 
   let result;
+  let appliedProviderId = null;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const runEnv = account ? { ...provider.env, ...accounts.envFor(account) } : provider.env;
-    if (account) accounts.touch(account);
     try {
+      const latestState = pick ? resolveTeamScope(store.get(), teamProfileId).state : state;
+      if (pick) staffNamedTeam(namedTeamOf(latestState), {
+        agent: entry.id,
+        model,
+        providerId: chosenProviderId,
+        exactProvider: true,
+      });
+      const provider = providerEnv(latestState, secrets, entry.id, chosenProviderId, { roster: Boolean(pick) });
+      const runEnv = account ? { ...provider.env, ...accounts.envFor(account) } : provider.env;
+      if (account) accounts.touch(account);
+      appliedProviderId = provider.provider?.id ?? null;
       result = await runner.run({
         id,
         entry: target,
@@ -411,6 +510,7 @@ async function executeTask(task, deps, { staff = true, failed = [], approval } =
         cwd,
         effort,
         ...(approval === undefined ? {} : { approval }),
+        ...(approval !== 'ask' && PI_RPC_HARNESSES.includes(entry.id) ? { requireSubagentApproval: true } : {}),
         timeoutMs,
         env: runEnv,
         signal: exec?.signal,
@@ -468,7 +568,7 @@ async function executeTask(task, deps, { staff = true, failed = [], approval } =
     // The choice that was applied (null = the agent's own provider row);
     // `provider` reports the row whose environment actually reached the CLI.
     providerId: chosenProviderId,
-    provider: provider.provider?.id ?? null,
+    provider: appliedProviderId,
     account: account ? { id: account.id, label: account.label, email: account.email, home: account.home } : null,
     // What the router decided for an `auto` run, with the line that says which model ran and why.
     routing: autoAsked
@@ -616,6 +716,7 @@ function checkReplacement(task, records) {
     attempts: attempts + 1,
     failed: failedChain(records, requested),
     approval: target.readOnly ? 'plan' : target.approval,
+    ...(Object.hasOwn(target, 'teamProfileId') ? { teamProfileId: target.teamProfileId } : {}),
   };
 }
 
@@ -642,7 +743,7 @@ function failedChain(records, id) {
  * slot per input item, so duplicates can answer with the earlier result.
  * Nothing runs here; every refusal is a thrown short error.
  */
-function planDispatch(tasks, ledger, parentReadOnly) {
+function planDispatch(tasks, ledger, parentReadOnly, teamProfileId) {
   const records = new Map();
   for (const record of ledger) {
     if (record && typeof record.key === 'string' && !records.has(record.key)) records.set(record.key, record);
@@ -679,6 +780,9 @@ function planDispatch(tasks, ledger, parentReadOnly) {
     const autoKey = dispatchKeyOf(task.key) === null;
     const known = autoKey ? undefined : records.get(key);
     if (known) {
+      if (known.teamProfileId !== teamProfileId) {
+        throw new Error(`key ${JSON.stringify(key)} belongs to a different team setup.`);
+      }
       // A key from an earlier call returns that worker: nothing new runs for it.
       const readOnly = known.readOnly === true;
       const unit = {
@@ -705,6 +809,7 @@ function planDispatch(tasks, ledger, parentReadOnly) {
         attempts: Number(known.attempts) || 1,
         root: known.root ?? key,
         replaces: null,
+        ...(Object.hasOwn(known, 'teamProfileId') ? { teamProfileId: known.teamProfileId } : {}),
       };
       units.push(unit);
       byKey.set(key, unit);
@@ -733,6 +838,8 @@ function planDispatch(tasks, ledger, parentReadOnly) {
       attempts: replacement ? replacement.attempts : 1,
       root: replacement ? replacement.root : key,
       replaces: replacement ? replacement.target : null,
+      teamProfileId: replacement && Object.hasOwn(replacement, 'teamProfileId')
+        ? replacement.teamProfileId : teamProfileId,
       // The models this replacement steps past when it is routed.
       failed: replacement ? replacement.failed : [],
     };
@@ -849,7 +956,7 @@ export function registerTools(ctx, {
     ctx.tools.register({ ...definition, output: textOutput });
   }
   /** What a run reads of its host: `health` records model health (`lib.rs:2417`), `repoLanguages` a checkout's languages. */
-  const runDeps = (exec) => ({ store, detector, runner, executableOverride, secrets, accounts, pooled, now, exec, health, repoLanguages });
+  const runDeps = (exec) => ({ store, detector, runner, workers, executableOverride, secrets, accounts, pooled, now, exec, health, repoLanguages });
   const parentIsReadOnly = (exec) => {
     // The turn MCP bridge puts the live agent on reviewAgent and uses a
     // cwd-only object for agent. Native tool calls already carry the live agent.
@@ -932,6 +1039,7 @@ export function registerTools(ctx, {
         root: unit.root,
         replaces: unit.replaces,
         replacedBy: null,
+        ...(unit.teamProfileId === undefined ? {} : { teamProfileId: unit.teamProfileId }),
         at: now(),
         result: unit.result
           ? {
@@ -1016,7 +1124,7 @@ export function registerTools(ctx, {
         const approval = requestedRunApproval(args, parentIsReadOnly(exec)) ?? 'full';
         return JSON.stringify(await executeTask(args, runDeps(exec), { approval }));
       } catch (error) {
-        return JSON.stringify({ ok: false, error: messageOf(error) });
+        return JSON.stringify({ ok: false, error: messageOf(error), ...routeDiagnosticFields(error) });
       }
     },
   });
@@ -1066,10 +1174,11 @@ export function registerTools(ctx, {
       try {
         if (!Array.isArray(args.tasks) || args.tasks.length === 0) throw new Error('tasks must be a non-empty array');
         if (args.tasks.length > 24) throw new Error('at most 24 tasks per batch');
-        const state = store.get();
+        const state = resolveTeamScope(store.get(), exec?.teamProfileId).state;
+        const teamProfileId = exec?.teamProfileId !== undefined ? exec.teamProfileId : namedTeamOf(state)?.id;
         const limit = concurrentLimit(args, state);
         const ledger = readDispatches();
-        const plan = planDispatch(args.tasks, ledger, parentIsReadOnly(exec));
+        const plan = planDispatch(args.tasks, ledger, parentIsReadOnly(exec), teamProfileId);
         const { units, slots } = plan;
         const conflict = scopeConflict(units);
         if (conflict) {
@@ -1095,23 +1204,32 @@ export function registerTools(ctx, {
         const failOverTarget = (unit, result) => {
           if (!health || result.ok !== false || result.cancelled === true || unit.attempts >= DISPATCH_MAX_ATTEMPTS) return null;
           if (typeof result.agent !== 'string' || typeof result.model !== 'string') return null;
-          const context = { state: store.get(), detection: detectionMap(detector), secrets };
-          const pool = routingPool(context);
+          const context = { state: resolveTeamScope(store.get(), unit.teamProfileId).state, detection: routeDetectionCached(detector, executableOverride), secrets };
+          const pool = routingPool({ ...context, teamProfileId: unit.teamProfileId, includeRosterSelection: true });
           const failed = pool.find((entry) => entry.provider === result.agent && entry.model === result.model)
             ?? { provider: result.agent, model: result.model, name: result.model };
           const next = sameModelAlternatives(store.getModelHealth(), failed, pool, { resolveCard })[0];
           return next ? { failed, next } : null;
         };
         await runDispatchWaves(units, records, limit, async (unit) => {
-          let result = await executeTask(unit.runTask, runDeps(exec), { failed: unit.failed, approval: unit.approval });
+          const unitExec = unit.teamProfileId === exec?.teamProfileId
+            ? exec
+            : { ...exec, teamProfileId: unit.teamProfileId };
+          let result = await executeTask(unit.runTask, runDeps(unitExec), { failed: unit.failed, approval: unit.approval });
           // `architect.rs::fail_over` (`:2665-2705`): a run that failed on its harness is restaffed
           // on another healthy harness of the pool that offers the same model, while attempts remain.
           const restaff = failOverTarget(unit, result);
           if (restaff) {
             unit.attempts += 1;
             const again = await executeTask(
-              { ...unit.runTask, agent: restaff.next.provider, model: restaff.next.model },
-              runDeps(exec),
+              {
+                ...unit.runTask,
+                agent: restaff.next.provider,
+                model: restaff.next.model,
+                ...(Object.hasOwn(restaff.next, 'rosterProviderId')
+                  ? { rosterProviderId: restaff.next.rosterProviderId } : {}),
+              },
+              runDeps(unitExec),
               { approval: unit.approval },
             );
             // The reference's note (`:2690`): what failed where and why, and where it was retried.
@@ -1135,6 +1253,7 @@ export function registerTools(ctx, {
             key: unit.key,
             id: unit.result?.id ?? null,
             error: unit.result ? unit.result.error ?? 'worker failed' : messageOf(unit.error),
+            ...routeDiagnosticFields(unit.error),
           }));
         const pending = units
           .filter((unit) => unit.status === 'pending')
@@ -1161,7 +1280,7 @@ export function registerTools(ctx, {
           pending,
         });
       } catch (error) {
-        return JSON.stringify({ ok: false, error: messageOf(error) });
+        return JSON.stringify({ ok: false, error: messageOf(error), ...routeDiagnosticFields(error) });
       }
     },
   });
@@ -1206,9 +1325,10 @@ export function registerTools(ctx, {
         // `routing.rs::route_request` (`:332-355`): the pool, the jobs and the mode of the call.
         if (!Array.isArray(args.tasks) || args.tasks.length === 0) throw new Error('Route at least one task.');
         if (args.tasks.length > 10) throw new Error('at most 10 tasks per preview');
-        const state = store.get();
-        await detector.snapshot();
-        const detection = detectionMap(detector);
+        const scope = resolveTeamScope(store.get(), exec?.teamProfileId);
+        assertRouteTeamRosterEnabled(scope);
+        const { state } = scope;
+        const detection = await routeDetectionSnapshot(detector, executableOverride);
         // Same context as a team dispatch, so the preview shows the pick a worker would get.
         const languages = typeof repoLanguages === 'function'
           ? await repoLanguages(cwdOf(undefined, exec)).catch(() => [])
@@ -1223,10 +1343,10 @@ export function registerTools(ctx, {
         const off = routes.find((route) => route.off);
         if (off) return JSON.stringify({ ok: false, off: true, error: `${off.error} Choose models yourself.` });
         const refused = routes.find((route) => !route.ok);
-        if (refused) return JSON.stringify({ ok: false, error: refused.error });
+        if (refused) return JSON.stringify({ ok: false, error: refused.error, ...routeDiagnosticFields(refused) });
         return JSON.stringify({ ok: true, mode: routes[0].mode, ...routeSummary(teamOf(state), routes), routes });
       } catch (error) {
-        return JSON.stringify({ ok: false, error: messageOf(error) });
+        return JSON.stringify({ ok: false, error: messageOf(error), ...routeDiagnosticFields(error) });
       }
     },
   });
@@ -1513,7 +1633,7 @@ export function registerTools(ctx, {
           return JSON.stringify({ ok: true, tasks: board.list(options) });
         }
         if (action === 'create') {
-          return JSON.stringify({ ok: true, task: board.create(taskFields(args)) });
+          return JSON.stringify({ ok: true, task: board.create(taskFields(args), { teamProfileId: exec?.teamProfileId }) });
         }
         if (action === 'update') {
           const task = board.update(requiredId(args), taskFields(args));
@@ -1524,7 +1644,12 @@ export function registerTools(ctx, {
           const id = requiredId(args);
           const task = board.get(id);
           if (!task) throw new Error('unknown task');
-          if (task.approval === 'full') {
+          // Reject unsupported effective modes before asking for (or consuming)
+          // a Full-access approval. A resumable task uses its linked worker's
+          // stored CLI and mode, which can differ from the task row.
+          board.preflightStart?.(id);
+          const linked = task.workerId ? store.getWorker?.(task.workerId) : null;
+          if (task.approval === 'full' || linked?.approval === 'full') {
             const queue = need(approvals, 'approvals');
             const dedupeKey = `task:${task.id}:full`;
             const approved = approvedFor(queue, dedupeKey);
@@ -1537,6 +1662,7 @@ export function registerTools(ctx, {
               });
               return JSON.stringify({ ok: true, task, pendingApproval });
             }
+            board.preflightStart?.(id);
             queue.consume(approved.id);
           }
           const options = { exec };
@@ -1889,19 +2015,34 @@ export function registerTools(ctx, {
           ? args.parent_id.trim()
           : null;
         const owner = exec?.worker?.id;
-        if (owner && requestedParent && owner !== requestedParent) throw new Error('This roster belongs to a different worker.');
-        const parent = owner ?? requestedParent ?? 'architect';
+        const { sessionId, architectScope, scope } = coordinationOwner(exec);
+        const teamProfileId = exec?.teamProfileId !== undefined
+          ? exec.teamProfileId
+          : exec?.worker && Object.hasOwn(exec.worker, 'teamProfileId') ? exec.worker.teamProfileId : undefined;
+        const actor = owner ?? (sessionId && !architectScope ? scope : null);
+        if (actor && requestedParent && actor !== requestedParent) throw new Error('This roster belongs to a different worker.');
+        const parent = actor ?? requestedParent ?? 'architect';
         if (action === 'roster') {
-          return JSON.stringify({ ok: true, subagents: owner || requestedParent ? roster.roster(parent) : roster.roster() });
+          return JSON.stringify({ ok: true, subagents: actor || requestedParent ? roster.roster(parent) : roster.roster() });
         }
         if (action === 'digest') return JSON.stringify({ ok: true, parentId: parent, digest: roster.digest(parent) });
         if (parentIsReadOnly(exec)) throw new Error('A read-only session can only view the sub-worker roster and digest.');
         if (action === 'dispatch') {
           if (!Array.isArray(args.assignments)) throw new Error('assignments must be an array.');
           const automatic = Boolean(owner && subagentScheduler);
-          const context = { state: store.get(), detection: detectionMap(detector), secrets };
+          const teamScope = resolveTeamScope(store.get(), teamProfileId);
+          const context = { state: teamScope.state, detection: routeDetectionCached(detector, executableOverride), secrets };
+          const named = namedTeamOf(teamScope.state);
+          if (named && args.assignments.some((item) => item?.model === 'auto' && (item?.agent || item?.provider_id))) {
+            throw new Error('For automatic team routing, omit agent and provider_id.');
+          }
           const auto = args.assignments.some((item) => item?.model === 'auto' || (!item?.agent && !item?.model && !item?.provider_id
-            && routingByDefault(context)));
+            && (named || routingByDefault(context))));
+          let routeDetection = context.detection;
+          if (auto) {
+            assertTeamRosterEnabled(teamScope);
+            routeDetection = await routeDetectionSnapshot(detector, executableOverride);
+          }
           const languages = auto ? await Promise.resolve(repoLanguages?.(cwdOf(undefined, exec)) ?? []).catch(() => []) : [];
           if (owner && exec.worker.runId && store.getWorker?.(owner)?.runId !== exec.worker.runId) throw new Error('This worker run is no longer active.');
           const result = roster.dispatch(parent, args.assignments.map((assignment) => ({
@@ -1910,7 +2051,7 @@ export function registerTools(ctx, {
             effort: assignment?.effort, providerId: assignment?.provider_id, dependsOn: assignment?.depends_on,
             approval: assignment?.approval,
             replaces: assignment?.replaces, replaceReason: assignment?.replace_reason,
-          })), { automatic, languages });
+          })), { automatic, languages, teamProfileId, detection: routeDetection });
           if (automatic) subagentScheduler.notify();
           return JSON.stringify({ ok: true, ...result, digest: roster.digest(parent) });
         }
@@ -1925,7 +2066,7 @@ export function registerTools(ctx, {
             files: args.files,
             readOnly: args.read_only,
             approval: args.approval,
-          });
+          }, { teamProfileId });
           return JSON.stringify({ ok: true, subagent, digest: roster.digest(parent) });
         }
         if (action === 'next') {
@@ -1944,8 +2085,8 @@ export function registerTools(ctx, {
           return JSON.stringify({ ok: true, subagent, worker: worker ?? null });
         }
         const id = requiredId(args);
-        const owned = roster.roster(owner ? parent : undefined).find((child) => child.id === id);
-        if (owner && !owned) throw new Error('Unknown sub-worker in your roster.');
+        const owned = roster.roster(actor ? parent : undefined).find((child) => child.id === id);
+        if (actor && !owned) throw new Error('Unknown sub-worker in your roster.');
         if (owned?.automatic && ['assign', 'complete'].includes(action)) throw new Error('The scheduler manages this assignment.');
         if (action === 'assign') return JSON.stringify({ ok: true, subagent: roster.assign(id, args.task) });
         if (action === 'checkpoint') {

@@ -7,8 +7,12 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { searchProjectContent } from '../src/project-content-search.js';
 import { createRouteHandler, isCrossSite, serveHttp, ROUTE_PREFIX } from '../src/routes.js';
-import { createStore } from '../src/store.js';
+import { createApprovals } from '../src/approvals.js';
+import { createStore, defaultProfile } from '../src/store.js';
+import { createTasks } from '../src/tasks.js';
+import { createWorkers } from '../src/workers.js';
 import { createSubagents } from '../src/subagents.js';
+import { createCoordination } from '../src/coordination.js';
 
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-routes-'));
@@ -83,6 +87,206 @@ const request = (method, pathname, body = {}, query = new URLSearchParams()) => 
   body,
   query,
   headers: {},
+});
+
+test('team overview scopes linked and pending tasks plus approvals to each host conversation', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const workers = { list: () => [
+    { id: 'mine', leadSessionId: 'conversation-a' },
+    { id: 'a-dispatch', leadSessionId: 'conversation-a', taskId: 'dispatch-a' },
+    { id: 'a-approval', leadSessionId: 'conversation-a', taskId: 'approval-a' },
+    { id: 'a-shared', leadSessionId: 'conversation-a', taskId: 'shared-unbound' },
+    { id: 'other', leadSessionId: 'conversation-b' },
+    { id: 'b-dispatch', leadSessionId: 'conversation-b', taskId: 'dispatch-b' },
+    { id: 'b-shared', leadSessionId: 'conversation-b', taskId: 'shared-unbound' },
+    { id: 'unbound', taskId: 'unresolved' },
+  ], listForSession(sessionId) { return this.list().filter(worker => worker.leadSessionId === sessionId); } };
+  const tasks = { list: () => [
+    { id: 'task-a', workerId: 'mine' },
+    { id: 'dispatch-a', stage: 'pending', workerId: null },
+    { id: 'approval-a', stage: 'pending', workerId: null },
+    { id: 'task-b', workerId: 'other' },
+    { id: 'dispatch-b', stage: 'pending', workerId: null },
+    { id: 'shared-unbound', stage: 'pending', workerId: null },
+    { id: 'unresolved', stage: 'pending', workerId: null },
+    { id: 'unlinked', stage: 'pending', workerId: null },
+  ] };
+  const approvals = createApprovals({ store, now: () => 1234 });
+  const approvalA = approvals.request({ kind: 'task.full', summary: 'A approval', meta: { taskId: 'approval-a' } });
+  const approvalB = approvals.request({ kind: 'task.full', summary: 'B approval', meta: { taskId: 'dispatch-b' } });
+  const approvalShared = approvals.request({ kind: 'task.full', summary: 'Shared approval', meta: { taskId: 'shared-unbound' } });
+  approvals.request({ kind: 'worktree.remove', summary: 'Unresolved approval', meta: { taskId: 'missing-task' } });
+  const coordination = createCoordination({ store });
+  for (const scope of ['session:conversation-a', 'session:conversation-b', undefined]) {
+    coordination.send({ to: 'architect', from: 'user', text: scope ?? 'global' }, { scope });
+  }
+  const subagents = createSubagents({ store });
+  subagents.spawn('session:conversation-a', { name: 'A' });
+  subagents.spawn('mine', { name: 'A nested' });
+  subagents.spawn('other', { name: 'B nested' });
+  const synced = [];
+  const handle = createRouteHandler({ store, detector, runner, workers, tasks, approvals, coordination, subagents,
+    syncTeamSessions(id, rows, roster) { synced.push([id, rows.map(row => row.id), roster.map(row => row.name)]); },
+  });
+  const scopedOverview = sessionId => handle(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: sessionId })));
+  const first = (await scopedOverview('conversation-a')).body;
+  assert.deepEqual(first.workers.map(row => row.id), ['mine', 'a-dispatch', 'a-approval', 'a-shared']);
+  assert.deepEqual(first.tasks.map(row => row.id), ['task-a', 'dispatch-a', 'approval-a']);
+  assert.deepEqual(first.approvals.map(row => row.id), [approvalA.id]);
+  assert.equal(first.tasks.some(row => row.id === 'shared-unbound'), false);
+  assert.equal(first.approvals.some(row => row.id === approvalShared.id), false);
+  assert.equal(first.pendingApprovals, 1);
+  assert.deepEqual(first.coordination.messages.map(row => row.text), ['session:conversation-a']);
+  assert.equal(first.coordination.unread.unread, 1);
+
+  const second = (await scopedOverview('conversation-b')).body;
+  assert.deepEqual(second.tasks.map(row => row.id), ['task-b', 'dispatch-b']);
+  assert.deepEqual(second.approvals.map(row => row.id), [approvalB.id]);
+  assert.equal(second.tasks.some(row => row.id === 'shared-unbound'), false);
+  assert.equal(second.approvals.some(row => row.id === approvalShared.id), false);
+  assert.equal(second.pendingApprovals, 1);
+  assert.deepEqual(synced, [
+    ['conversation-a', ['mine', 'a-dispatch', 'a-approval', 'a-shared'], ['A', 'A nested']],
+    ['conversation-b', ['other', 'b-dispatch', 'b-shared'], ['B nested']],
+  ]);
+
+  const global = (await handle(request('GET', '/overview'))).body;
+  assert.equal(global.tasks.length, 8);
+  assert.equal(global.approvals.length, 4);
+  assert.equal(global.pendingApprovals, 4);
+
+  const approved = await handle(request('POST', '/approvals/decide', { id: approvalA.id, decision: 'approved' }));
+  const denied = await handle(request('POST', '/approvals/decide', { id: approvalB.id, decision: 'denied' }));
+  assert.equal(approved.body.approval.status, 'approved');
+  assert.equal(denied.body.approval.status, 'denied');
+  const afterDecisionsA = (await scopedOverview('conversation-a')).body;
+  const afterDecisionsB = (await scopedOverview('conversation-b')).body;
+  assert.equal(afterDecisionsA.approvals[0].status, 'approved');
+  assert.equal(afterDecisionsA.pendingApprovals, 0);
+  assert.equal(afterDecisionsB.approvals[0].status, 'denied');
+  assert.equal(afterDecisionsB.pendingApprovals, 0);
+});
+
+test('scoped overview projects settled session workers with bounded reports and stable deduplication', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const summary = 'Completed worker report. '.repeat(30);
+  const records = [
+    { id: 'worker-current', name: 'Build worker', leadSessionId: 'conversation-a', taskId: 'sub-current', status: 'idle', lastOutput: summary },
+    { id: 'worker-active', name: 'Active worker', leadSessionId: 'conversation-a', status: 'running', transcript: [{ role: 'user', text: 'Run a check' }] },
+    { id: 'worker-architect', name: 'Architect-owned', leadSessionId: 'conversation-a', architectScope: 'session:conversation-a', status: 'idle', lastOutput: 'private' },
+    { id: 'worker-other', name: 'Other conversation', leadSessionId: 'conversation-b', status: 'idle', lastOutput: 'private' },
+  ];
+  const requestedSessions = [];
+  const workers = {
+    list(limit) { return limit === 60 ? records : [records.at(-1)]; }, // Ownership sees retained rows; the display page misses this session.
+    listForSession(sessionId, limit) {
+      requestedSessions.push([sessionId, limit]);
+      return records.filter(row => row.leadSessionId === sessionId).slice(-limit).reverse();
+    },
+  };
+  const subagents = { roster() { return [
+    { id: 'sub-current', parentId: 'session:conversation-a', name: 'Completed child', status: 'done', checkpoint: { summary: 'child checkpoint' } },
+    { id: 'sub-waiting', parentId: 'worker-active', name: 'Waiting child', status: 'blocked', reason: 'waiting for parent' },
+    { id: 'sub-other', parentId: 'session:conversation-b', name: 'Private child', status: 'done' },
+  ]; } };
+  const codexBySession = {
+    'conversation-a': [
+      { id: 'codex-a', name: 'Codex child', status: 'completed', parent: null },
+      { id: 'codex-a-grandchild', name: 'Codex grandchild', status: 'waiting', parent: 'codex-a' },
+    ],
+    'conversation-b': [{ id: 'codex-b', name: 'Other Codex', status: 'completed', parent: null }],
+  };
+  const codexResponses = new Map([
+    ['conversation-a/codex-a', 'Codex completed report'],
+    ['conversation-a/codex-a-grandchild', 'Grandchild is waiting'],
+    ['conversation-b/codex-b', 'Other session report'],
+  ]);
+  const engine = { codexTaskState(sessionId, childId) {
+    if (childId) return { response: codexResponses.get(`${sessionId}/${childId}`) };
+    return { childThreads: codexBySession[sessionId] ?? [] };
+  } };
+  const handle = createRouteHandler({ store, detector, runner, workers, subagents, engine,
+    syncTeamSessions() { return { addresses: {
+      'worker-current': { parentSessionId: 'conversation-a', childSessionId: 'native-worker', mode: 'one-shot' },
+      'sub-current': { parentSessionId: 'conversation-a', childSessionId: 'native-subagent', mode: 'one-shot' },
+      'codex:codex-a': { parentSessionId: 'conversation-a', childSessionId: 'native-codex', mode: 'one-shot' },
+    } }; },
+  });
+  const overview = sessionId => handle(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: sessionId })));
+
+  const current = (await overview('conversation-a')).body;
+  assert.deepEqual(current.workers.map(row => row.id), ['worker-active', 'worker-current']);
+  assert.deepEqual(current.sessionWorkers.map(row => row.id), [
+    'worker-active', 'worker-current', 'sub-waiting', 'codex:codex-a', 'codex:codex-a-grandchild',
+  ]);
+  const completed = current.sessionWorkers.find(row => row.id === 'worker-current');
+  assert.deepEqual([completed.source, completed.status, completed.address.childSessionId], ['worker', 'completed', 'native-worker']);
+  assert.ok(completed.summary.length <= 512);
+  assert.match(completed.summary, /^Completed worker report/);
+  assert.equal(current.sessionWorkers.filter(row => row.id === 'worker-current').length, 1);
+  assert.equal(current.sessionWorkers.some(row => row.id === 'sub-current'), false);
+  assert.deepEqual(current.sessionWorkers.find(row => row.id === 'sub-waiting').status, 'waiting');
+  assert.deepEqual(current.sessionWorkers.find(row => row.id === 'codex:codex-a').summary, 'Codex completed report');
+  assert.equal(current.sessionWorkers.some(row => /other|private|unbound/i.test(`${row.id} ${row.name} ${row.summary ?? ''}`)), false);
+
+  const other = (await overview('conversation-b')).body;
+  assert.deepEqual(other.workers.map(row => row.id), ['worker-other']);
+  assert.deepEqual(other.sessionWorkers.map(row => row.id), ['worker-other', 'sub-other', 'codex:codex-b']);
+  assert.deepEqual(requestedSessions, [['conversation-a', 60], ['conversation-b', 60]]);
+});
+
+test('scoped overview returns an empty worker projection when host services are unavailable', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const handler = createRouteHandler({ store, detector, runner,
+    workers: { listForSession: () => [], list: () => [] },
+  });
+  const answer = await handler(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: 'empty-session' })));
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.sessionWorkers, []);
+});
+
+test('worker session listing filters ownership before applying the global page limit', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  store.upsertWorker({ id: 'older-session-worker', name: 'Older', leadSessionId: 'conversation-a', status: 'idle' });
+  for (let index = 0; index < 40; index += 1) {
+    store.upsertWorker({ id: `other-${index}`, name: `Other ${index}`, leadSessionId: 'conversation-b', status: 'idle' });
+  }
+  const workers = createWorkers({ store, detector, runner });
+  assert.equal(workers.list(30).some(row => row.id === 'older-session-worker'), false);
+  assert.deepEqual(workers.listForSession('conversation-a', 60).map(row => row.id), ['older-session-worker']);
+});
+
+test('session team selection writes per-session state and scoped overview returns it', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const selected = new Map();
+  const engine = {
+    sessionTeamProfileId(sessionId) { return selected.get(sessionId) ?? null; },
+    setSessionTeamProfileId(sessionId, profileId) {
+      if (profileId === null) selected.delete(sessionId);
+      else selected.set(sessionId, profileId);
+      return this.sessionTeamProfileId(sessionId);
+    },
+  };
+  const handler = createRouteHandler({ store, detector, runner, engine,
+    teamSessionAllowed: sessionId => sessionId !== 'hidden-session' });
+  const overview = sessionId => handler(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: sessionId })));
+  const setTeam = (sessionId, profileId) => handler(request('PUT', '/session-team', { sessionId, profileId }));
+
+  assert.equal((await overview('conversation-a')).body.sessionTeamProfileId, null);
+  assert.deepEqual((await setTeam('conversation-a', 'review')).body, { ok: true, sessionTeamProfileId: 'review' });
+  assert.deepEqual((await setTeam('conversation-b', 'other')).body, { ok: true, sessionTeamProfileId: 'other' });
+  assert.equal((await overview('conversation-a')).body.sessionTeamProfileId, 'review');
+  assert.equal((await overview('conversation-b')).body.sessionTeamProfileId, 'other');
+  assert.equal(Object.hasOwn((await handler(request('GET', '/overview'))).body, 'sessionTeamProfileId'), false);
+  assert.equal((await setTeam('conversation-a', null)).body.sessionTeamProfileId, null);
+  assert.equal((await overview('conversation-a')).body.sessionTeamProfileId, null);
+  assert.equal((await setTeam('hidden-session', 'review')).status, 404);
+  assert.equal((await handler(request('PUT', '/session-team', { sessionId: 'bad', profileId: 'review', extra: true }))).status, 400);
 });
 
 test('task file mentions resolve project and task worktree scope on the server', async (t) => {
@@ -1188,7 +1392,7 @@ test('invalid profiles and bodies return 400 instead of 500', async () => {
 });
 
 test('providers, routing and route preview are exposed over the same handler', async () => {
-  const { handler, store } = fixture();
+  const { handler, store, detector } = fixture();
   const overview = await handler(request('GET', '/overview'));
   assert.equal(overview.body.providers.length, 11);
   assert.equal(overview.body.routing.mode, 'balanced');
@@ -1237,6 +1441,29 @@ test('providers, routing and route preview are exposed over the same handler', a
   assert.equal(route.body.pick.model, 'opus');
   assert.equal(route.body.decidedBy, 'policy:max_quality');
   assert.ok(Array.isArray(route.body.ladder) && Array.isArray(route.body.ranking) && Array.isArray(route.body.unrated));
+
+  const beforeMiniMaxCase = store.get();
+  const originalDetectorGet = detector.get;
+  const originalDetectorSnapshot = detector.snapshot;
+  const minimaxOnly = {
+    ...defaultProfile(1000),
+    id: 'minimax-only',
+    name: 'MiniMax only',
+    rosterOnly: true,
+    workers: [{ id: 'minimax', name: 'MiniMax', provider: 'minimax', model: 'minimax/minimax-m3.1-flash', enabled: true }],
+  };
+  store.saveProfiles([minimaxOnly], minimaxOnly.id);
+  const originalGet = detector.get.bind(detector);
+  detector.get = (id) => id === 'minimax' ? { installed: false, version: null, path: null } : originalGet(id);
+  detector.snapshot = async () => ({ minimax: { installed: false, version: null, path: null } });
+  const absentMiniMax = await handler(request('POST', '/route', { text: 'fix a typo' }));
+  assert.equal(absentMiniMax.status, 400);
+  assert.equal(absentMiniMax.body.error.code, 'INVALID_BODY', 'the existing HTTP error envelope stays intact');
+  assert.match(absentMiniMax.body.error.message, /every listed CLI is known to be unavailable/);
+  assert.equal(absentMiniMax.body.diagnostic.code, 'TEAM_CLI_UNAVAILABLE');
+  store.saveProfiles(beforeMiniMaxCase.profiles, beforeMiniMaxCase.activeProfileId, beforeMiniMaxCase.teamEnabled);
+  detector.get = originalDetectorGet;
+  detector.snapshot = originalDetectorSnapshot;
 
   // With nothing rated the preview still answers: the lead chooses (`routing.rs::staff`).
   store.setSection('modelCatalog', { updatedAt: 2, providers: {}, agents: {} });
@@ -2108,4 +2335,45 @@ test('POST /subagents validates the approval mode and forwards it to the roster'
   assert.equal(spawned.body.subagent.approval, 'full');
   assert.equal(store.getSection('subagents').length, 1);
   assert.equal(store.getSection('subagents')[0].approval, 'full');
+});
+
+test('HTTP task starts preflight trusted Pi/OMP Full before asking for approval or resuming', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const workers = createWorkers({ store, detector, runner, now: () => 1234 });
+  const tasks = createTasks({ store, workers, now: () => 1234 });
+  const approvals = createApprovals({ store, now: () => 1234 });
+  const handle = createRouteHandler({ store, detector, runner, tasks, approvals });
+
+  const fresh = tasks.create({ title: 'Pi Full', description: 'run', agent: 'pi', approval: 'full', cwd: process.cwd() });
+  const rejectedStart = await handle(request('POST', '/tasks/start', { id: fresh.id }));
+  assert.equal(rejectedStart.status, 400);
+  assert.match(rejectedStart.body.error.message, /does not support approval mode "full"/);
+  assert.equal(approvals.pendingCount(), 0, 'an unsupported mode must not request user approval');
+  assert.equal(tasks.get(fresh.id).stage, 'pending');
+  assert.equal(tasks.get(fresh.id).runs.length, 0);
+
+  const resumed = tasks.create({ title: 'Resume Pi Full', description: 'task row says ask', agent: 'pi', approval: 'ask', cwd: process.cwd() });
+  store.upsertWorker({
+    id: 'linked-pi-full', name: 'Pi', agent: 'pi', model: 'pi-model', providerId: null,
+    cwd: process.cwd(), status: 'idle', sessionId: 'native-pi-session', approval: 'full',
+  });
+  store.setSection('tasks', store.getSection('tasks').map((task) => task.id === resumed.id
+    ? { ...task, workerId: 'linked-pi-full' }
+    : task));
+  const rejectedFollowup = await handle(request('POST', '/tasks/followup', { id: resumed.id, prompt: 'continue' }));
+  assert.equal(rejectedFollowup.status, 400);
+  assert.match(rejectedFollowup.body.error.message, /does not support approval mode "full"/);
+  assert.equal(approvals.pendingCount(), 0, 'a linked Full worker also needs a trusted runner before approval');
+  assert.equal(tasks.get(resumed.id).runs.length, 0);
+  assert.equal(store.getWorker('linked-pi-full').status, 'idle');
+
+  const queued = tasks.queueReply(resumed.id, 'queued continuation');
+  const rejectedQueued = await handle(request('POST', '/tasks/queue/send', {
+    id: resumed.id, entryId: queued.queue[0].id,
+  }));
+  assert.equal(rejectedQueued.status, 400);
+  assert.equal(approvals.pendingCount(), 0);
+  assert.equal(tasks.get(resumed.id).queueClaim, null, 'unsupported Full is rejected before a queued reply claim');
+  assert.equal(tasks.get(resumed.id).runs.length, 0);
 });

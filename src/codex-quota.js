@@ -87,7 +87,7 @@ export function createCodexQuota({
     try {
       lifetime.throwIfAborted();
       rpc = openRpc({ command: executable, args: [...extraArgs, 'app-server'], env: launchEnv, signal: lifetime, timeoutMs });
-      await rpc.request('initialize', { clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' }, capabilities: { experimentalApi: true } });
+      await rpc.request('initialize', { clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' }, capabilities: { experimentalApi: true } });
       rpc.notify('initialized', {});
       const identity = await rpc.request('account/read', { refreshToken: false });
       if (!record(identity) || !Object.hasOwn(identity, 'account') || identity.account !== null && !record(identity.account)) {

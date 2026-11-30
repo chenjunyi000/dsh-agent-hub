@@ -73,6 +73,7 @@ const NPM_PACKAGES = Object.freeze({
   kilo: '@kilocode/cli',
   kilocode: '@kilocode/cli',
   kimi: '@moonshot-ai/kimi-code',
+  mcode: '@minimax-ai/code',
   netlify: 'netlify-cli',
   npx: 'npm',
 });

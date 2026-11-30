@@ -668,7 +668,7 @@ export function createUsage({
     }
     const request = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params });
     const stdin = [
-      request(1, 'initialize', { clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' } }),
+      request(1, 'initialize', { clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' } }),
       JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }),
       request(2, 'account/read', { refreshToken: false }),
       request(3, 'account/rateLimits/read', { excludeResetCreditDetails: true }),

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createStore } from '../src/store.js';
+import { createStore, defaultProfile } from '../src/store.js';
 import {
   acceptsExtraArgs,
   acceptsMcpConfig,
@@ -59,6 +59,49 @@ function fixture(options = {}) {
   const workers = createWorkers({ store, detector, runner, secrets, accounts, now: () => 2000, ...options });
   return { dir, store, workers, calls, cancelled, runner, detector };
 }
+
+function rosterProfile(id, provider, model) {
+  return {
+    ...defaultProfile(1000),
+    id,
+    name: id,
+    rosterOnly: true,
+    workers: [{ id: `${id}-worker`, name: provider, provider, model, enabled: true }],
+  };
+}
+
+test('a bound worker keeps its exact team and refuses a Pi outside the roster before launch', async () => {
+  const { store, workers, calls } = fixture();
+  store.saveProfiles([
+    rosterProfile('codex-only', 'codex', 'gpt-luna'),
+    rosterProfile('pi-team', 'pi', 'pi-model'),
+  ], 'pi-team');
+
+  await assert.rejects(
+    workers.start({ agent: 'pi', model: 'pi-model', prompt: 'Do not launch', exec: { teamProfileId: 'codex-only' } }),
+    /This team can only orchestrate its own models/,
+  );
+  assert.equal(calls.length, 0);
+});
+
+test('a linked worker persists its team binding and refuses followup after the DSH binding changes', async () => {
+  let selected = 'codex-only';
+  const { store, workers, calls } = fixture({ engine: { sessionTeamProfileId() { return selected; } } });
+  store.saveProfiles([rosterProfile('codex-only', 'codex', 'gpt-luna')], 'codex-only');
+
+  const worker = await workers.start({
+    agent: 'codex', model: 'gpt-luna', prompt: 'Start in the selected team', leadSessionId: 'dsh-lead',
+  });
+  assert.equal(worker.teamProfileId, 'codex-only');
+  assert.equal(store.getWorker(worker.id).teamProfileId, 'codex-only');
+
+  selected = null;
+  await assert.rejects(
+    workers.followup({ id: worker.id, prompt: 'Continue after the binding changed' }),
+    /team setup linked to this worker changed/,
+  );
+  assert.equal(calls.length, 1);
+});
 
 test('start runs a turn, keeps the native session and followup resumes it', async () => {
   const { workers, calls, store } = fixture();

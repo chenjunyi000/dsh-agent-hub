@@ -68,13 +68,9 @@ function isImage(data, mediaType) {
   return latin(data, 0, 4) === 'RIFF' && latin(data, 8, 12) === 'WEBP';
 }
 
-/** Harnesses that answer over ACP but refuse image prompt blocks. */
-const NO_IMAGE_HARNESSES = new Set(['minimax']);
-
 /** takesImages(harness) -> whether images are handed to the CLI that answers. */
 export function takesImages(harness) {
-  return !NO_IMAGE_HARNESSES.has(harness)
-    && (CLAUDE_HARNESSES.has(harness) || harness === 'codex' || harness === 'muse' || ACP_HARNESSES.has(harness) || RPC_HARNESSES.has(harness));
+  return CLAUDE_HARNESSES.has(harness) || harness === 'codex' || harness === 'muse' || ACP_HARNESSES.has(harness) || RPC_HARNESSES.has(harness);
 }
 
 /** The extension a private copy of a stored image is written with. */

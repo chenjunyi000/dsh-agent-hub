@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-hub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "CLI agent hub for DeepSeek Harness: harnesses, providers, agent teams, model routing and a team status card.",
   "type": "module",
   "license": "MIT",
@@ -26,8 +26,6 @@
     "client/**/*.js",
     "bin/**/*.mjs",
     "scripts/**/*.mjs",
-    "docs/**/*.md",
-    "docs/**/*.png",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"

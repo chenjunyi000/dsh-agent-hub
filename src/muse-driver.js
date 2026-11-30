@@ -58,7 +58,7 @@ export const SIGN_IN = 'Muse Code is not signed in. Run `muse login` in a termin
 /** `acp.rs::READ_ONLY_PLAN_PREFIX`: a plan task's prompt starts with it (`prompt_content`). */
 export const READ_ONLY_PLAN_PREFIX = 'Plan mode is on for this session: work read-only. Investigate with read-only tools, then reply with a concrete, step-by-step plan. Do not edit files or run commands that change state; requests to do so will be declined.';
 /** MSP validates the machine identifier against ^[a-z0-9_]+$ (SS1.4.1). */
-export const MUSE_CLIENT_INFO = Object.freeze({ name: 'dsh_agent_hub', title: 'DSH Agent Hub', version: '0.1.0' });
+export const MUSE_CLIENT_INFO = Object.freeze({ name: 'dsh_agent_hub', title: 'DSH Agent Hub', version: '0.2.0' });
 
 // Lifecycle request ids (`muse.rs`); commands take ids from FIRST_COMMAND.
 const INITIALIZE = 1;

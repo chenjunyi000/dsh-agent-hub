@@ -78,7 +78,11 @@ async function main(params, note) {
   }
 
   // ---- the host's session model directory (stand-in for ctx.modelDirectories) ----
-  const directory = createSessionDirectory({ refuse: params.get('refuse') ?? '', slow: Number(params.get('slow') ?? 300) });
+  const directory = createSessionDirectory({
+    refuse: params.get('refuse') ?? '',
+    slow: Number(params.get('slow') ?? 300),
+    model: params.get('model') ?? '',
+  });
   // What `apply` resolves once the host's services are there: any surface opened
   // inside a session reaches the conversation's models through this.
   probe.hostServices.conversationFor = (sessionId) => (sessionId === 'sess-preview'
@@ -86,6 +90,9 @@ async function main(params, note) {
     : { available: false, directory: { subscribe: () => () => {}, getSnapshot: () => null }, load: () => {}, select: async () => undefined });
   // The preview stands inside one session, the way the composer slots do.
   const sessionProps = { sessionId: 'sess-preview' };
+  if (params.has('model') || params.has('tree') || params.has('returns')) {
+    installPreviewApiFixture({ directory, sessionId: sessionProps.sessionId });
+  }
 
   // The conversation underneath the composer: only so the composer sits where it does in DSH.
   if (scene === 'settings') {
@@ -134,6 +141,7 @@ async function main(params, note) {
     createRoot(document.getElementById('host-composer-right')).render(h(probe.ComposerControls, sessionProps));
     // `conversation.input.model`: the seat, with the face apply() injects per session.
     createRoot(document.getElementById('host-composer-model')).render(h(probe.ComposerModelSeat, {
+      ...sessionProps,
       locked: params.has('locked'),
       available: !params.has('subagent'),
       directory: directory.store,
@@ -146,7 +154,30 @@ async function main(params, note) {
       setTimeout(() => document.querySelector('.ah-trigger')?.click(), 400);
     }
     if (scene === 'team') {
-      setTimeout(() => document.querySelector('.ah-team-btn')?.click(), 600);
+      setTimeout(() => {
+        document.querySelector('.ah-team-btn')?.click();
+        if (params.has('tree')) {
+          let attempts = 0;
+          const openTree = () => {
+            const architect = document.querySelector('.ah-architect');
+            if (architect && !architect.disabled) { architect.click(); return; }
+            if (attempts++ < 30) setTimeout(openTree, 100);
+          };
+          setTimeout(openTree, 100);
+        }
+      }, 600);
+    }
+    if (params.has('picker')) {
+      setTimeout(() => document.querySelector('#host-composer-model .ah-model-trigger')?.click(), 500);
+      if (params.has('settings')) {
+        let attempts = 0;
+        const openSettings = () => {
+          const button = document.querySelector('.ah-picker-composer-settings-toggle');
+          if (button) { button.click(); return; }
+          if (attempts++ < 40) setTimeout(openSettings, 100);
+        };
+        setTimeout(openSettings, 700);
+      }
     }
   }
 
@@ -200,9 +231,15 @@ async function main(params, note) {
 }
 
 /** The host's session model directory as ui-model-selection's store shows it. */
-function createSessionDirectory({ refuse = '', slow = 300 } = {}) {
+function createSessionDirectory({ refuse = '', slow = 300, model = '' } = {}) {
   const effort = (id, name, description = `${name} reasoning`) => ({ id, name, description });
   const levels = () => [effort('low', 'Low'), effort('high', 'High')];
+  const codexModels = [
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', reasoning: { efforts: [effort('low', 'Low'), effort('medium', 'Medium'), effort('high', 'High')], defaultEffort: 'high' } },
+  ];
+  const piModels = [
+    { id: 'local', name: 'Local Pi model', reasoning: { efforts: levels(), defaultEffort: 'high' } },
+  ];
   const groups = [
     { id: 'deepseek-account', name: 'deepseek-account', models: [
       { id: 'deepseek-v4.1-pro', name: 'DeepSeek V4.1 Pro', description: '旗舰', reasoning: { efforts: [...levels(), effort('max', 'Max')], defaultEffort: 'high' } },
@@ -224,9 +261,16 @@ function createSessionDirectory({ refuse = '', slow = 300 } = {}) {
       { id: 'opus', name: 'Claude Opus 5', description: 'Most capable', reasoning: { efforts: [effort('low', 'low'), effort('medium', 'medium'), effort('high', 'high')] } },
       { id: 'sonnet', name: 'Claude Sonnet 5', reasoning: { efforts: [effort('low', 'low'), effort('high', 'high')] } },
     ] },
+    { id: 'agent-hub:codex', name: 'Codex', models: codexModels },
+    { id: 'agent-hub:pi', name: 'Pi', models: piModels },
   ];
+  const current = model === 'codex'
+    ? { provider: 'agent-hub:codex', model: 'gpt-6.2-sol', reasoningEffort: 'high' }
+    : model === 'pi'
+      ? { provider: 'agent-hub:pi', model: 'local', reasoningEffort: 'high' }
+      : { provider: 'relay-9op', model: '9op-deepseek-v4.1-flash', reasoningEffort: 'high' };
   let snapshot = {
-    current: { provider: 'relay-9op', model: '9op-deepseek-v4.1-flash', reasoningEffort: 'high' },
+    current,
     routable: true,
     groups,
     failures: [],
@@ -261,5 +305,184 @@ function createSessionDirectory({ refuse = '', slow = 300 } = {}) {
       publish({ status: 'ready', pending: null, error: null, current: { ...selection } });
       return { ok: true };
     },
+  };
+}
+
+/**
+ * All plugin API traffic in the browser preview stays in this fixture. The
+ * project-content-search route is the sole pass-through: serve.mjs gives it a
+ * private temporary root and never starts the general backend for it.
+ */
+function installPreviewApiFixture({ directory, sessionId }) {
+  const originalFetch = window.fetch.bind(window);
+  const prefix = '/plugin/dsh-agent-hub/';
+  const returnMode = new URLSearchParams(location.search).get('returns');
+  const fixtureNow = Date.UTC(2026, 10, 30, 8, 30);
+  const codexModels = [{
+    id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol',
+    reasoningEfforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+    defaultReasoningEffort: 'high',
+  }];
+  const piModels = [{
+    id: 'local', name: 'Local Pi model',
+    reasoningEfforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+    defaultReasoningEffort: 'high',
+  }];
+  const modelResult = (models) => ({ ok: true, models, source: 'preview fixture', fetchedAt: 0, lastOkAt: 0 });
+  const agents = [
+    { id: 'claude', name: 'Claude Code', adapter: 'claude', team: true, installed: true, models: ['default'], color: '#D97757', letter: 'C' },
+    { id: 'codex', name: 'Codex', adapter: 'codex', team: true, installed: true, models: ['default'], color: '#10A37F', letter: 'X' },
+    { id: 'pi', name: 'Pi', adapter: 'pi', team: true, installed: true, models: ['default'], color: '#6B7280', letter: 'P' },
+  ];
+  const richProfile = {
+    id: 'preview-session-profile', name: '\u8f7b\u821f\u7814\u53d1\u7ec4', rosterOnly: false,
+    architect: { mode: 'session', agent: null, providerId: null, model: 'default', effort: null },
+    workers: [
+      { id: 'preview-member-codex', name: '\u754c\u9762\u5b9e\u73b0', provider: 'codex', providerId: null, model: 'gpt-6.2-sol', effort: 'high', enabled: true },
+      { id: 'preview-member-claude', name: '\u8d28\u91cf\u56de\u5f52', provider: 'claude', providerId: null, model: 'default', effort: 'medium', enabled: true },
+      { id: 'preview-member-pi', name: '\u53d1\u5e03\u68c0\u67e5', provider: 'pi', providerId: null, model: 'local', effort: 'high', enabled: true },
+    ],
+    maxParallel: 3, workspace: null, leadGuidance: '\u5148\u7a33\u5b9a\u9875\u9762\u72b6\u6001\uff0c\u518d\u8986\u76d6\u7a84\u5c4f\u4e0e\u952e\u76d8\u8def\u5f84\u3002',
+  };
+  const richWorkers = [
+    { id: 'worker-preview-active', name: '\u9996\u9875\u52a0\u8f7d\u9aa8\u67b6', agent: 'codex', model: 'gpt-6.2-sol', status: 'running', error: null },
+    { id: 'worker-preview-failed', name: '\u9884\u89c8\u56fe\u6807\u8865\u9f50', agent: 'claude', model: 'default', status: 'failed', error: '\u672c\u5730\u9884\u89c8\u6ca1\u6709\u627e\u5230\u6d4b\u8bd5\u56fe\u6807\u3002' },
+  ];
+  const richSessionWorkers = [
+    { id: 'preview-return-01', name: '\u767b\u5f55\u8868\u5355\u6821\u9a8c', source: 'codex', status: 'running', summary: '\u7a7a\u503c\u63d0\u793a\u5df2\u8865\uff0c\u6b63\u5728\u56de\u5f52\u952e\u76d8\u63d0\u4ea4\u3002' },
+    { id: 'preview-return-02', name: '\u7a84\u5c4f\u5bfc\u822a\u56de\u5f52', source: 'host', status: 'failed', summary: '\u5c0f\u5c4f\u83dc\u5355\u4f1a\u906e\u4f4f\u9875\u811a\uff0c\u95ee\u9898\u5df2\u8bb0\u5f55\u3002' },
+    { id: 'preview-return-03', name: '\u641c\u7d22\u7ed3\u679c\u6392\u5e8f', source: 'codex', status: 'completed', summary: '\u65f6\u95f4\u548c\u6807\u9898\u4e24\u79cd\u6392\u5e8f\u5747\u5df2\u9a8c\u8fc7\u3002' },
+    { id: 'preview-return-04', name: '\u65e0\u969c\u788d\u6807\u7b7e\u68c0\u67e5', source: 'worker', status: 'running', summary: '\u6b63\u5728\u68c0\u67e5\u6309\u94ae\u540d\u79f0\u548c\u7126\u70b9\u987a\u5e8f\u3002' },
+    { id: 'preview-return-05', name: '\u53d1\u5e03\u8bf4\u660e\u8349\u7a3f', source: 'host', status: 'completed', summary: '\u66f4\u65b0\u5185\u5bb9\u5df2\u6574\u7406\u6210\u4e09\u6761\u3002' },
+    { id: 'preview-return-06', name: '\u7a7a\u6001\u6587\u6848\u590d\u6838', source: 'subagent', status: 'failed', summary: '\u8fd8\u6709\u4e00\u5904\u7a7a\u72b6\u6001\u7528\u8bcd\u9700\u8981\u786e\u8ba4\u3002' },
+    { id: 'preview-return-07', name: '\u56fe\u7247\u52a0\u8f7d\u5ef6\u8fdf', source: 'codex', status: 'completed', summary: '\u9996\u5c4f\u56fe\u7247\u5df2\u542f\u7528\u5ef6\u8fdf\u52a0\u8f7d\u3002' },
+    { id: 'preview-return-08', name: '\u53cd\u9988\u5165\u53e3\u68c0\u67e5', source: 'worker', status: 'waiting', summary: '\u7b49\u5f85\u8bbe\u8ba1\u7a3f\u786e\u8ba4\u540e\u518d\u7ee7\u7eed\u3002' },
+  ];
+  const makeRichTask = (id, title, description, stage, extra = {}) => ({
+    id, title, description, stage, approval: 'review', effort: 'high', agent: 'codex', model: 'gpt-6.2-sol', providerId: null,
+    teamProfileId: richProfile.id, cwd: '/workspace/demo-ui', files: [], worktreeId: null, workerId: null, sessionId,
+    error: null, createdAt: fixtureNow - 3_600_000, updatedAt: fixtureNow - 600_000,
+    startedAt: stage === 'pending' ? null : fixtureNow - 2_400_000,
+    completedAt: stage === 'completed' ? fixtureNow - 300_000 : null,
+    runs: [], queue: [], queueHold: null, queueClaim: null, queueEditing: null, queuePriority: null,
+    ...extra,
+  });
+  const richTasks = [
+    makeRichTask('preview-task-01', '\u9996\u9875\u9aa8\u67b6\u4e0e\u52a0\u8f7d\u63d0\u793a', '\u8865\u4e0a\u9996\u5c4f\u5360\u4f4d\u548c\u56fe\u7247\u5ef6\u8fdf\u52a0\u8f7d\u3002', 'in_progress', { workerId: 'worker-preview-active' }),
+    makeRichTask('preview-task-02', '\u79fb\u52a8\u7aef\u83dc\u5355\u4fee\u590d', '\u5c0f\u5c4f\u4e0b\u83dc\u5355\u4e0d\u5e94\u906e\u6321\u4e3b\u8981\u5185\u5bb9\u3002', 'in_progress', { workerId: 'worker-preview-failed', error: '\u9884\u89c8\u622a\u56fe\u5df2\u5931\u8d25\u3002' }),
+    makeRichTask('preview-task-03', '\u767b\u5f55\u8868\u5355\u6821\u9a8c', '\u68c0\u67e5\u90ae\u7bb1\u683c\u5f0f\u3001\u5fc5\u586b\u9879\u548c\u9519\u8bef\u63d0\u793a\u3002', 'review'),
+    makeRichTask('preview-task-04', '\u641c\u7d22\u7ed3\u679c\u6392\u5e8f', '\u4f18\u5148\u663e\u793a\u6700\u65b0\u5185\u5bb9\uff0c\u5e76\u4fdd\u6301\u540c\u5206\u9879\u7a33\u5b9a\u3002', 'review'),
+    makeRichTask('preview-task-05', '\u952e\u76d8\u7126\u70b9\u987a\u5e8f', '\u8ba9\u5f39\u7a97\u548c\u5bfc\u822a\u53ef\u4ee5\u7528\u952e\u76d8\u5b8c\u6210\u64cd\u4f5c\u3002', 'pending'),
+    makeRichTask('preview-task-06', '\u56fe\u6807\u6587\u4ef6\u8865\u9f50', '\u786e\u8ba4\u9884\u89c8\u4f7f\u7528\u7684\u56fe\u6807\u90fd\u5728\u4ed3\u5e93\u4e2d\u3002', 'pending'),
+    makeRichTask('preview-task-07', '\u53d1\u5e03\u8bf4\u660e\u66f4\u65b0', '\u6574\u7406\u672c\u8f6e\u754c\u9762\u548c\u9519\u8bef\u5904\u7406\u6539\u52a8\u3002', 'completed'),
+    makeRichTask('preview-task-08', '\u7a7a\u6001\u6587\u6848\u6838\u5bf9', '\u7edf\u4e00\u5217\u8868\u4e3a\u7a7a\u65f6\u7684\u6309\u94ae\u548c\u8bf4\u660e\u3002', 'completed'),
+  ];
+  const richMessages = [
+    { id: 'preview-message-08', from: 'worker-preview-active', to: 'architect', text: '\u9996\u5c4f\u5360\u4f4d\u5df2\u8865\uff0c\u6b63\u5728\u63a5\u5165\u5ef6\u8fdf\u52a0\u8f7d\u3002', at: fixtureNow - 60_000, readBy: [], replyTo: null, scope: `session:${sessionId}` },
+    { id: 'preview-message-07', from: 'architect', to: 'all', text: '\u8bf7\u540c\u65f6\u56de\u5f52\u7a84\u5c4f\u5bfc\u822a\u548c\u952e\u76d8\u8def\u5f84\u3002', at: fixtureNow - 120_000, readBy: [], replyTo: null, scope: `session:${sessionId}` },
+    { id: 'preview-message-06', from: 'preview-return-03', to: 'architect', text: '\u767b\u5f55\u7a7a\u503c\u548c\u683c\u5f0f\u6821\u9a8c\u5df2\u901a\u8fc7\u3002', at: fixtureNow - 180_000, readBy: [], replyTo: null, scope: `session:${sessionId}` },
+    { id: 'preview-message-05', from: 'preview-return-04', to: 'all', text: '\u641c\u7d22\u7ed3\u679c\u7684\u65f6\u95f4\u6392\u5e8f\u8fd8\u6709\u4e24\u4e2a\u8fb9\u754c\u7528\u4f8b\u3002', at: fixtureNow - 240_000, readBy: [], replyTo: null, scope: `session:${sessionId}` },
+    { id: 'preview-message-04', from: 'preview-return-05', to: 'architect', text: '\u53d1\u5e03\u8bf4\u660e\u5df2\u6574\u7406\u6210\u7b80\u77ed\u5217\u8868\u3002', at: fixtureNow - 300_000, readBy: ['architect'], replyTo: null, scope: `session:${sessionId}` },
+    { id: 'preview-message-03', from: 'architect', to: 'worker-preview-failed', text: '\u8bf7\u6362\u4e00\u4e2a\u9884\u89c8\u56fe\u6807\u540e\u91cd\u8bd5\u3002', at: fixtureNow - 360_000, readBy: ['worker-preview-failed'], replyTo: null, scope: `session:${sessionId}` },
+    { id: 'preview-message-02', from: 'preview-return-06', to: 'all', text: '\u65e0\u969c\u788d\u6807\u7b7e\u5df2\u68c0\u67e5\uff0c\u7ed3\u679c\u653e\u5728\u4efb\u52a1\u8bf4\u660e\u4e2d\u3002', at: fixtureNow - 420_000, readBy: [], replyTo: null, scope: `session:${sessionId}` },
+    { id: 'preview-message-01', from: 'preview-return-07', to: 'architect', text: '\u56de\u5f52\u622a\u56fe\u5c11\u4e86\u79fb\u52a8\u5bbd\u5ea6\uff0c\u8865\u9f50\u540e\u518d\u53d1\u4e00\u7248\u3002', at: fixtureNow - 480_000, readBy: ['architect'], replyTo: null, scope: `session:${sessionId}` },
+  ];
+  const overview = {
+    agents,
+    providers: [],
+    models: { agents: { claude: modelResult([]), codex: modelResult(codexModels), pi: modelResult(piModels) }, providers: {} },
+    profiles: [{
+      id: 'preview-session-profile', name: 'Synthetic current session', rosterOnly: false,
+      architect: { mode: 'session', agent: null, providerId: null, model: 'default', effort: null },
+      workers: [], maxParallel: 2, workspace: null, leadGuidance: '',
+    }],
+    activeProfileId: 'preview-session-profile',
+    sessionTeamProfileId: null,
+    teamEnabled: false,
+    defaults: { agent: 'codex', providerId: null, model: 'gpt-6.2-sol', effort: 'high' },
+    architectRuns: [], workers: [], tasks: [], subagents: [], dispatches: [], runs: [], worktrees: [], approvals: [],
+    coordination: { messages: [], unread: 0 },
+    ...(new URLSearchParams(location.search).get('returns') === '1' ? {
+      workers: [{
+        id: 'worker-shared', name: 'Persistent plugin worker', agent: 'codex',
+        model: 'gpt-6.2-sol', status: 'running',
+      }],
+      sessionWorkers: [
+        {
+          id: 'host-return', name: 'Completed host return', source: 'host', status: 'completed',
+          summary: 'Trusted host child completed and returned its report.',
+          address: { parentSessionId: 'sess-preview', childSessionId: 'preview-host-child', mode: 'one-shot' },
+        },
+        {
+          id: 'codex:native-preview-return', name: 'Running native return', source: 'codex', status: 'running',
+          summary: 'Native Codex child is still working.',
+        },
+        {
+          id: 'worker-shared', name: 'Projection for persistent worker', source: 'worker', status: 'completed',
+          summary: 'This summary exists only in the sessionWorkers projection.',
+        },
+      ],
+    } : {}),
+    ...(returnMode === 'rich' ? {
+      profiles: [richProfile],
+      sessionTeamProfileId: richProfile.id,
+      workers: richWorkers,
+      sessionWorkers: richSessionWorkers,
+      tasks: richTasks,
+      architectRuns: [
+        { id: 'preview-architect-running', goal: '\u6838\u5bf9\u9996\u9875\u52a0\u8f7d\u548c\u9519\u8bef\u72b6\u6001', status: 'running', output: '', error: null, sessionId, profileId: richProfile.id, model: 'default', agent: null, startedAt: fixtureNow - 120_000, endedAt: null, durationMs: null, toolCalls: [] },
+        { id: 'preview-architect-failed', goal: '\u4fee\u590d\u9884\u89c8\u56fe\u6807\u52a0\u8f7d', status: 'failed', output: '', error: '\u9884\u89c8\u7f3a\u5c11\u6d4b\u8bd5\u56fe\u6807\u3002', sessionId, profileId: richProfile.id, model: 'default', agent: null, startedAt: fixtureNow - 600_000, endedAt: fixtureNow - 480_000, durationMs: 120_000, toolCalls: [] },
+        { id: 'preview-architect-done', goal: '\u8865\u9f50\u767b\u5f55\u8868\u5355\u6821\u9a8c', status: 'done', output: '\u7a7a\u503c\u548c\u683c\u5f0f\u7528\u4f8b\u5747\u5df2\u901a\u8fc7\u3002', error: null, sessionId, profileId: richProfile.id, model: 'default', agent: null, startedAt: fixtureNow - 900_000, endedAt: fixtureNow - 780_000, durationMs: 120_000, toolCalls: [] },
+      ],
+      coordination: { messages: richMessages, unread: { unread: 2, latest: richMessages[0] }, notes: [] },
+    } : {}),
+  };
+  let codexSettings = { plan: false, fast: false };
+  const json = (value, status = 200) => new Response(JSON.stringify(value), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+  const blocked = (method, route) => json({ ok: false, error: `isolated preview blocks ${method} /${route}` }, 403);
+
+  window.fetch = async (input, init = {}) => {
+    const requestUrl = input instanceof Request ? input.url : input;
+    const url = new URL(requestUrl, location.href);
+    if (url.origin !== location.origin || !url.pathname.startsWith(prefix)) return originalFetch(input, init);
+    const route = url.pathname.slice(prefix.length);
+    const method = String(init.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (route === 'project-content-search') return originalFetch(input, init);
+
+    let body = {};
+    if (typeof init.body === 'string') {
+      try { body = JSON.parse(init.body); } catch { return blocked(method, route); }
+    }
+    const requestedSession = url.searchParams.get('sessionId') ?? body.sessionId;
+    if (requestedSession && requestedSession !== sessionId) return blocked(method, route);
+
+    if (route === 'overview' && method === 'GET') return json(overview);
+    if (route === 'architect/drafts' && method === 'GET') return json({ ok: true, drafts: [] });
+    if (route === 'subagents' && method === 'GET') return json({
+      ok: true, subagents: [], digest: { total: 0, running: 0, ready: 0, blocked: 0, done: 0, failed: 0 },
+    });
+    if (route === 'models/session' && method === 'GET') return json({ ok: true, pi: modelResult(piModels) });
+    if (route === 'models/session' && method === 'PUT') {
+      if (body.provider !== 'agent-hub:pi' || !piModels.some((model) => model.id === body.model)) return blocked(method, route);
+      return directory.select({ provider: body.provider, model: body.model }).then((result) => json(result));
+    }
+    if (route === 'codex-settings' && method === 'GET') return json({ ok: true, settings: codexSettings });
+    if (route === 'codex-settings' && method === 'PUT') {
+      if (!['plan', 'fast'].includes(body.action) || typeof body.enabled !== 'boolean') return blocked(method, route);
+      codexSettings = { ...codexSettings, [body.action]: body.enabled };
+      return json({ ok: true, settings: codexSettings });
+    }
+    if (route === 'session-goal' && method === 'GET') return json({ ok: true, supported: false, nativeSessionBound: false, actions: {} });
+    if (route === 'codex-task-state' && method === 'GET') return json({ ok: true, running: false, forkAvailable: false, consoleActive: false });
+    if (route === 'codex-jobs' && method === 'GET') return json({ ok: true, supported: false, active: false, jobs: [] });
+    if (route === 'sessions/terminal-state' && method === 'GET') {
+      const provider = directory.store.getSnapshot()?.current?.provider;
+      return json({ ok: true, harness: provider?.startsWith('agent-hub:') ? provider.slice('agent-hub:'.length) : 'codex', available: false, active: false });
+    }
+    if (route === 'connections' && method === 'GET') return json({ ok: true, connections: [], tasks: {} });
+    return blocked(method, route);
   };
 }

@@ -891,6 +891,42 @@ const drain = async (driver) => {
 
 const tick = (ms = 10) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
+test('Codex app-server confirms goal continuation only after the bound resumed thread starts', async () => {
+  let current = { threadId: THREAD, objective: 'Continue the saved work', status: 'active', tokensUsed: 0,
+    timeUsedSeconds: 0, createdAt: 1, updatedAt: 1, tokenBudget: null };
+  const starts = [];
+  const spawnImpl = fakeCodex({
+    goal(_child, frame, reply) {
+      reply({ goal: current });
+    },
+    goalSet(child, frame, reply) {
+      current = { ...current, status: frame.params.status, updatedAt: current.updatedAt + 1 };
+      reply({ goal: current });
+      if (frame.params.status === 'active') {
+        queueMicrotask(() => {
+          child.say(turnStarted());
+          current = { ...current, status: 'complete', updatedAt: current.updatedAt + 1 };
+          child.say(turnCompleted());
+        });
+      }
+    },
+    turn(_child, _frame, ack) { ack(); },
+  });
+  const driver = start(spawnImpl, {
+    prompt: '/goal resume', resumeSessionId: THREAD,
+    onTurnStarted: turn => starts.push(turn),
+  });
+  const { final } = await drain(driver);
+  assert.equal(final.result.ok, true);
+  assert.deepEqual(starts, [{ threadId: THREAD, turnId: TURN }]);
+  const frames = spawnImpl.children.flatMap(child => child.frames());
+  const methods = frames.flatMap(frame => frame?.method ? [frame.method] : []);
+  assert.ok(methods.includes('thread/resume'));
+  assert.ok(!methods.includes('thread/start'), 'the existing thread is resumed without creating another');
+  assert.deepEqual(frames.filter(frame => frame.method === 'thread/goal/set')
+    .map(frame => frame.params.status), ['paused', 'active']);
+});
+
 test('Codex classifies terminal workspace credit refusals and reports how far the opening input got', async (t) => {
   const refusal = { message: WORKSPACE_CREDITS, codexErrorInfo: 'usageLimitExceeded' };
   const reject = (child, request) => child.say({ id: request.id, error: { code: -32000, ...refusal } });
@@ -1029,7 +1065,7 @@ test('a turn: the handshake, thread/start, the catalog, turn/start, its items, t
   assert.deepEqual(frames.map((frame) => frame.method), ['initialize', 'initialized', 'thread/start', 'model/list', 'turn/start']);
   // `Protocol::initial`: the handshake, with the experimental API the turn needs.
   assert.deepEqual(frames[0].params, {
-    clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.1.0' },
+    clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.2.0' },
     capabilities: { experimentalApi: true, requestAttestation: false },
   });
   assert.deepEqual(frames[1], { jsonrpc: '2.0', method: 'initialized', params: {} });

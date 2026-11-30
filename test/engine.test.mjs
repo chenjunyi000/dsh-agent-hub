@@ -236,9 +236,12 @@ test('named model selection previews a Pi connection without assigning it and co
   let assigned = null;
   let writerHeld = false;
   let refuse = false;
+  let refuseRollback = false;
   let failWrite = false;
   let invalidations = 0;
   let compact = null;
+  const hostGoal = { id: 'host-goal', revision: 3, objective: 'Finish validation', phase: 'active', activation: 'disarmed' };
+  const hostGoalDisarms = [];
   const pending = Promise.withResolvers();
   const validating = Promise.withResolvers();
   const agent = {
@@ -287,7 +290,10 @@ test('named model selection previews a Pi connection without assigning it and co
     models: { ...fakeModels(), async readPiAvailableModels({ connection }) {
       return connection ? catalog : { ok: true, models: [{ id: 'pi-model' }] };
     } },
-    services: { agents: { get: () => agent, list: () => [agent] }, sessionController: {
+    services: { agents: { get: () => agent, list: () => [agent] }, goals: {
+      get(candidate) { assert.equal(candidate, agent); return { ...hostGoal }; },
+      disarm(candidate) { assert.equal(candidate, agent); hostGoalDisarms.push(candidate.id); hostGoal.activation = 'disarmed'; return { ...hostGoal }; },
+    }, sessionController: {
       resolveAgent: async () => writerHeld
         ? { error: { code: 'session/writer-held', message: 'Another host owns the session.' } }
         : { agent },
@@ -299,6 +305,7 @@ test('named model selection previews a Pi connection without assigning it and co
           validating.resolve();
           await pending.promise;
         }
+        if (refuseRollback && request.provider === previous.provider) throw new Error('host rejected rollback');
         activeSelection = request;
         const event = session.append('model/selection', request);
         if (!engine.observeModelSelection(session, event)) taskLimits.event(session, event);
@@ -308,6 +315,8 @@ test('named model selection previews a Pi connection without assigning it and co
     } },
   });
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(engine.register({ registerAdapter() { return () => {}; } }), true);
+  hostGoal.activation = 'armed';
   taskLimits.record(session.id, 'codex', previous.model, null, null, Date.now() + 60_000, 0);
   const limit = taskLimits.get(session.id);
   await taskLimits.act(session.id, { id: limit.id, action: 'schedule', enabled: true });
@@ -330,6 +339,7 @@ test('named model selection previews a Pi connection without assigning it and co
   failWrite = true;
   const selected = engine.selectConnectionModel('sess-1', pick);
   await validating.promise;
+  assert.equal(hostGoal.activation, 'armed', 'the candidate route does not disarm during provisional host validation');
   assert.equal(assigned, null);
   await assert.rejects(engine.selectConnectionModel('sess-1', pick), /current operation/);
   assert.deepEqual((await engine.adapter.listModels(pick.provider)).map(({ id }) => id), ['pi-model']);
@@ -338,6 +348,7 @@ test('named model selection previews a Pi connection without assigning it and co
   assert.equal(assigned, null);
   assert.equal(activeSelection.provider, previous.provider);
   assert.equal(activeSelection.model, previous.model);
+  assert.equal(hostGoal.activation, 'armed', 'a failed selection leaves the host scheduler unchanged');
   assert.equal(invalidations, 0, 'provisional host selections leave the old Codex context alone');
   assert.equal(taskLimits.get(session.id).id, limit.id);
   assert.equal(taskLimits.get(session.id).resumeAtReset, true);
@@ -346,7 +357,145 @@ test('named model selection previews a Pi connection without assigning it and co
   assert.equal((await engine.selectConnectionModel('sess-1', pick)).connectionId, name);
   assert.equal(assigned, name);
   assert.equal(activeSelection.model, pick.model);
+  assert.equal(hostGoal.activation, 'disarmed', 'only the committed external selection hands off host goal continuation');
+  assert.deepEqual(hostGoalDisarms, ['sess-1']);
+  assert.deepEqual({ id: hostGoal.id, revision: hostGoal.revision, objective: hostGoal.objective, phase: hostGoal.phase }, {
+    id: 'host-goal', revision: 3, objective: 'Finish validation', phase: 'active',
+  });
   assert.equal(taskLimits.get(session.id), null);
+
+  hostGoal.activation = 'armed';
+  activeSelection = previous;
+  assigned = null;
+  failWrite = true;
+  refuseRollback = true;
+  taskLimits.record(session.id, 'codex', previous.model, null, null, Date.now() + 60_000, 0);
+  const retryLimit = taskLimits.get(session.id);
+  await taskLimits.act(session.id, { id: retryLimit.id, action: 'schedule', enabled: true });
+  await assert.rejects(engine.selectConnectionModel('sess-1', pick), /Could not finish changing the connection or restore the model/);
+  assert.equal(assigned, null);
+  assert.equal(activeSelection.provider, pick.provider, 'failed rollback leaves the external provider selected');
+  assert.equal(hostGoal.activation, 'disarmed', 'the effective external route is handed off even when persistence and rollback both fail');
+  assert.deepEqual(hostGoalDisarms, ['sess-1', 'sess-1']);
+});
+
+test('host goal continuation is disarmed only for a registered external route and exact live agent', async (t) => {
+  const agents = new Map();
+  const goals = new Map();
+  const disarms = [];
+  const cancelled = [];
+  const followups = [];
+  const open = (id, provider) => {
+    const session = Object.assign(fakeSession(), { id });
+    const pendingTurn = user(`${id}-pending`, 'Keep this ordinary user turn');
+    const pendingStep = user(`${id}-step`, 'Keep this ordinary user step');
+    const agent = {
+      id, session, options: { provider }, status: 'running',
+      inbox: { nextTurn: [pendingTurn], nextStep: [pendingStep] }, currentTurn: { id: `${id}-current` },
+      cancel: (...args) => cancelled.push([id, ...args]),
+      followup: message => followups.push([id, message]),
+    };
+    agents.set(id, agent);
+    goals.set(agent, {
+      id: `${id}-goal`, revision: 4, objective: `Complete ${id}`, phase: 'active', activation: 'armed',
+    });
+    return agent;
+  };
+  const first = open('session-one', 'deepseek');
+  const second = open('session-two', 'deepseek');
+  const preexisting = open('session-three', engineProviderId('opencode'));
+  const services = {
+    agents: { get: id => agents.get(id), list: () => [...agents.values()] },
+    goals: {
+      get(agent) {
+        assert.equal(agents.get(agent?.id), agent, 'goal reads use the exact live agent');
+        return goals.get(agent) ? { ...goals.get(agent) } : undefined;
+      },
+      disarm(agent) {
+        assert.equal(agents.get(agent?.id), agent, 'disarm uses the exact live agent');
+        disarms.push(agent.id);
+        const current = goals.get(agent);
+        current.activation = 'disarmed';
+        return { ...current };
+      },
+    },
+  };
+  const { engine, dir } = makeEngine({ services });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(engine.register({ registerAdapter: () => () => {} }), true);
+
+  assert.deepEqual(disarms, ['session-three'], 'startup catches an already selected external route');
+  assert.equal(goals.get(preexisting).activation, 'disarmed');
+  assert.equal(goals.get(first).activation, 'armed');
+  assert.equal(goals.get(second).activation, 'armed');
+
+  const inboxBefore = new Map([first, second, preexisting].map(agent => [agent, {
+    nextTurn: agent.inbox.nextTurn,
+    nextStep: agent.inbox.nextStep,
+    currentTurn: agent.currentTurn,
+    events: agent.session.log.length,
+  }]));
+  const external = engineProviderId('codex');
+  first.options.provider = external;
+  assert.equal(engine.observeModelSelection(first.session, { type: 'model/selection', data: { provider: external } }), false);
+  assert.equal(goals.get(first).activation, 'disarmed');
+  assert.equal(goals.get(second).activation, 'armed', 'a different session keeps its own host continuation');
+  assert.equal(engine.observeGoalChange({ agent: { ...first }, change: { operation: 'create' } }), false);
+  assert.deepEqual(disarms, ['session-three', 'session-one'], 'a stale same-id agent cannot disarm the live goal');
+
+  goals.set(first, { ...goals.get(first), id: 'session-one-next-goal', revision: 1, objective: 'New host goal', activation: 'armed' });
+  const staleSession = Object.assign(fakeSession(), { id: first.id });
+  const beforeStaleEvent = disarms.length;
+  assert.equal(engine.observeModelSelection(staleSession, { type: 'model/selection', data: { provider: external } }), false);
+  assert.equal(goals.get(first).activation, 'armed', 'a stale same-ID session event cannot disarm the replacement agent');
+  assert.equal(disarms.length, beforeStaleEvent);
+  assert.equal(engine.observeGoalChange({ agent: first, change: { operation: 'create' } }), true);
+  assert.equal(goals.get(first).activation, 'disarmed', 'a host goal created while an external route is selected is not host-scheduled');
+
+  const requested = await engine.trackModelRequest({ agent: second, signal: new AbortController().signal }, async () => ({
+    provider: engineProviderId('claude'), model: 'sonnet',
+  }));
+  assert.deepEqual(requested, { provider: engineProviderId('claude'), model: 'sonnet' });
+  assert.equal(goals.get(second).activation, 'disarmed', 'the resolved request route is a fallback handoff');
+
+  first.options.provider = 'deepseek';
+  const countBeforeBuiltin = disarms.length;
+  engine.observeModelSelection(first.session, { type: 'model/selection', data: { provider: 'deepseek' } });
+  assert.equal(goals.get(first).activation, 'disarmed', 'switching back does not silently rearm a host goal');
+  assert.equal(disarms.length, countBeforeBuiltin, 'a built-in route does not disarm');
+  assert.deepEqual(disarms, ['session-three', 'session-one', 'session-one', 'session-two']);
+
+  for (const agent of [first, second, preexisting]) {
+    const before = inboxBefore.get(agent);
+    assert.equal(agent.inbox.nextTurn, before.nextTurn);
+    assert.equal(agent.inbox.nextStep, before.nextStep);
+    assert.equal(agent.currentTurn, before.currentTurn);
+    assert.equal(agent.session.log.length, before.events, 'handoff leaves durable goal history untouched');
+  }
+  assert.deepEqual(cancelled, [], 'handoff does not cancel an in-flight user turn');
+  assert.deepEqual(followups, [], 'handoff does not enqueue or rewrite a user message');
+});
+
+test('host goal handoff tolerates an absent or failing optional goal service', async (t) => {
+  for (const mode of ['absent', 'read throws', 'disarm throws']) {
+    const session = Object.assign(fakeSession(), { id: `session-${mode}` });
+    const agent = { id: session.id, session, options: { provider: 'deepseek' } };
+    const services = { agents: { get: id => id === agent.id ? agent : undefined, list: () => [agent] } };
+    if (mode === 'read throws') services.goals = { get() { throw new Error('optional goal service unavailable'); } };
+    if (mode === 'disarm throws') services.goals = {
+      get() { return { phase: 'active', activation: 'armed' }; },
+      disarm() { throw new Error('optional goal service unavailable'); },
+    };
+    const { engine, dir } = makeEngine({ session, services });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    assert.equal(engine.register({ registerAdapter: () => () => {} }), true);
+    const result = engine.observeModelSelection(session, {
+      type: 'model/selection', data: { provider: engineProviderId('codex') },
+    });
+    assert.equal(result, false);
+    const request = await engine.trackModelRequest({ agent }, async () => ({ provider: engineProviderId('codex'), model: 'gpt' }));
+    assert.deepEqual(request, { provider: engineProviderId('codex'), model: 'gpt' });
+  }
 });
 
 async function collect(iterable) {
@@ -988,6 +1137,7 @@ test('Claude native slash turns keep team guidance outside the user text and rej
       };
     } },
   });
+  engine.setSessionTeamProfileId('sess-1', 'default');
   assert.deepEqual(await engine.slashCompletions('sess-1'), { harness: 'claude', commands: catalog });
   const run = message => collect(engine.stream({ provider: engineProviderId('claude'), model: 'default', sessionId: 'sess-1', messages: [message] }));
   const usage = user('usage', '/usage');
@@ -1041,6 +1191,46 @@ test('ACP slash commands use a single text request and enforce each CLI input co
       assert.equal(calls[0].prompt, '/project-brief ARG\nline  two');
     }
     assert.equal(calls[0].slashName, 'project-brief');
+  }
+});
+
+test('native terminal entries follow the current console scope, preserve ACP and host precedence, and never start a turn', async t => {
+  for (const harness of ['kimi', 'claude']) {
+    const session = fakeSession();
+    const messages = [];
+    session.deriveMessages = () => messages;
+    const provider = engineProviderId(harness);
+    const agent = { session, options: { provider, model: 'default' } };
+    const native = { name: 'status', description: 'Current status' };
+    const terminal = harness === 'kimi' ? 'editor' : 'terminal-brief';
+    const catalog = [native, { name: 'help', description: 'CLI help' }];
+    if (harness === 'claude') catalog.push({ name: terminal, description: 'Interactive only', terminalOnly: true });
+    let launches = 0;
+    let probes = 0;
+    const read = async options => {
+      probes++;
+      return options.forCompletion ? catalog : ['/status'];
+    };
+    const { engine, dir } = makeEngine({ session, installed: [harness], sandbox: 'workspace-write',
+      services: { agents: { get: () => agent }, commands: { list: () => [{ name: 'console' }, { name: 'help' }] } },
+      models: { ...fakeModels(), readAcpCommands: (_id, options) => read(options), readClaudeCommands: read },
+      drivers: { [harness]() { launches++; throw new Error('No native turn expected'); } },
+    });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const listed = (await engine.slashCompletions('sess-1')).commands;
+    assert.deepEqual(listed.filter(row => !row.terminalOnly), [native]);
+    assert.ok(listed.some(row => row.name === terminal && row.terminalOnly));
+    assert.equal(listed.some(row => row.name === 'help' || row.name === 'console'), false);
+    const onlyTerminal = { terminalOnly: true };
+    assert.deepEqual((await engine.slashCompletions('sess-1', null, onlyTerminal)).commands, listed.filter(row => row.terminalOnly));
+    assert.deepEqual(await engine.recipeSlashCommands('sess-1', harness), ['/status']);
+    const run = await collect(engine.stream({ provider, model: 'default', sessionId: 'sess-1', messages: [user('x', '/' + terminal)] }));
+    assert.match(finishOf(run).failure.message, new RegExp('/console /' + terminal));
+    assert.equal(launches, 0);
+    messages.push(user('prior', 'Unavailable history'));
+    const before = probes;
+    assert.deepEqual((await engine.slashCompletions('sess-1', null, onlyTerminal)).commands, []);
+    assert.equal(probes, before);
   }
 });
 
@@ -2322,6 +2512,758 @@ test('turnInput sends only what the CLI has not been given', () => {
   assert.deepEqual(turnInput('nope', null).fresh, []);
 });
 
+test('legacy DSH goal rounds never dispatch while an explicit Codex goal command still runs', async () => {
+  const calls = [];
+  const { engine } = makeEngine({
+    drivers: {
+      codex(options) {
+        calls.push(options);
+        return {
+          state: { decoded: 1, sessionId: 'native-goal-thread' },
+          events: { next: async () => ({ done: true, value: { result: { ok: true } } }) },
+          stdout: () => '',
+          cancel() {},
+        };
+      },
+    },
+  });
+  const run = (...messages) => collect(engine.stream({
+    provider: 'agent-hub:codex', model: 'gpt', sessionId: 'sess-1', messages,
+  }));
+  const goalRound = (id, revision, round, objective) => message(id, 'user', [{
+    type: 'text', text: `<goal_round>\nObjective: ${JSON.stringify(objective)}\nRound: ${round}/10\n</goal_round>`,
+  }], { kind: 'goal', goalId: 'goal-1', revision, round });
+
+  const initial = user('u1', 'Check the workspace.');
+  const reply = assistant('a1', 'Ready.');
+  const stale = goalRound('g1', 1, 1, 'Old objective');
+  const current = goalRound('g2', 2, 2, 'Verify the plugin build');
+  await run(stale, current);
+  assert.equal(calls.length, 0, 'legacy rounds without a native binding do not launch a driver');
+  await run(initial);
+  await run(initial, reply, stale, current);
+  const next = goalRound('g3', 2, 3, 'Verify the plugin build');
+  await run(initial, reply, stale, current, next);
+  assert.equal(calls.length, 1, 'round notifications do not dispatch after a native binding exists');
+  await run(initial, reply, stale, current, next);
+  assert.equal(calls.length, 1, 'replayed round notifications remain inert');
+
+  await run(initial, reply, stale, current, next, user('resume', '/goal resume'));
+  assert.equal(calls[1].resumeSessionId, 'native-goal-thread');
+  assert.equal(calls[1].prompt, '/goal resume');
+  assert.doesNotMatch(calls[1].prompt, /Verify the plugin build|Old objective/);
+
+  await run(initial, reply, stale, current, next, user('u2', 'Check a different issue.'));
+  assert.match(calls[2].prompt, /Check a different issue\./);
+  assert.doesNotMatch(calls[2].prompt, /Old objective|Verify the plugin build/);
+  assert.deepEqual(turnInput([initial, reply, stale, current], { lastMessageId: 'u1' }).fresh, []);
+  assert.doesNotMatch(turnInput([initial, reply, stale, current]).transcript, /Old objective/);
+});
+
+test('unsupported CLI goal rounds stop before invoking a driver', async () => {
+  const calls = [];
+  const { engine } = makeEngine({ installed: ['pi'], drivers: {
+    pi(options) {
+      calls.push(options);
+      return { state: { decoded: 1, sessionId: 'pi-thread' }, events: { next: async () => ({ done: true, value: { result: { ok: true } } }) }, stdout: () => '', cancel() {} };
+    },
+  } });
+  const round = message('goal-1', 'user', [{ type: 'text', text: '<goal_round>Objective: "check"\nRound: 1/5\n</goal_round>' }],
+    { kind: 'goal', goalId: 'legacy', revision: 1, round: 1 });
+  const events = await collect(engine.stream({ provider: 'agent-hub:pi', model: 'pi-model', sessionId: 'sess-1', messages: [round] }));
+  assert.equal(finishOf(events).kind, 'stop');
+  assert.equal(calls.length, 0);
+});
+
+test('confirmed legacy goal migration is serialized and remains one-time after reopening', async () => {
+  const session = fakeSession();
+  const legacyRounds = [];
+  session.deriveMessages = () => legacyRounds;
+  const nativeGoals = new Map([['native-goal-thread', null]]);
+  const writes = [];
+  const objective = 'Finish the saved build verification\nCheck output after restart.';
+  let hostGoal = { id: 'legacy-goal', revision: 2, phase: 'active', objective, roundsStarted: 0 };
+  let pauseCount = 0;
+  const pauseHistory = [];
+  let rejectCreate = true;
+  let onNativeRead;
+  let access = true;
+  const models = {
+    ...fakeModels(),
+    async readSavedCodexGoal(threadId) {
+      onNativeRead?.();
+      return { ok: true, goal: nativeGoals.get(threadId) ?? null };
+    },
+    async manageSavedCodexGoal(threadId, action, options) {
+      writes.push({ threadId, action, options });
+      if (action === 'create') {
+        assert.equal(hostGoal.phase, 'paused');
+        if (rejectCreate) return { ok: false, error: 'Native goal creation failed.' };
+      }
+      if (action === 'create' || action === 'budget' || action === 'pause' || action === 'resume') {
+        const old = nativeGoals.get(threadId);
+        const status = action === 'pause' ? 'paused' : action === 'resume' || action === 'create' ? 'active' : options.status;
+        const goal = { threadId, objective: options.objective ?? old?.objective, status, tokensUsed: 0,
+          timeUsedSeconds: 0, createdAt: 1, updatedAt: 2, tokenBudget: options.tokenBudget ?? null };
+        nativeGoals.set(threadId, goal);
+        return { ok: true, goal };
+      }
+      if (action === 'clear') nativeGoals.set(threadId, null);
+      return { ok: true, goal: nativeGoals.get(threadId) ?? null };
+    },
+  };
+  const firstUser = user('u1', 'Start Codex');
+  let engineRef;
+  const continuationRuns = [];
+  const agent = { session, status: 'idle', options: { provider: engineProviderId('codex'), model: 'gpt' },
+    followup(message) {
+      session.append('user/message', message);
+      const run = collect(engineRef.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [firstUser, message] }));
+      continuationRuns.push(run);
+      return run;
+    } };
+  const services = { agents: { get: id => id === 'sess-1' ? agent : null }, remoteAccess: { allows: () => access }, goals: {
+    get(owner) { assert.equal(owner, agent); return hostGoal; },
+    pause(owner, ref) {
+      assert.equal(owner, agent);
+      assert.deepEqual(ref, { id: hostGoal.id, revision: hostGoal.revision });
+      pauseCount++;
+      pauseHistory.push({ phase: hostGoal.phase, revision: hostGoal.revision });
+      return hostGoal = { ...hostGoal, phase: 'paused', revision: hostGoal.revision + 1 };
+    },
+  } };
+  const goalDriver = threadId => options => {
+    const resumedThread = options.resumeSessionId ?? threadId;
+    options.onTurnStarted?.({ threadId: resumedThread, turnId: 'goal-turn' });
+    return { state: { decoded: 1, sessionId: resumedThread, goal: nativeGoals.get(resumedThread) ?? null },
+      events: { next: async () => ({ done: true, value: { result: { ok: true } } }) }, stdout: () => '', cancel() {} };
+  };
+  const drivers = { codex: goalDriver('native-goal-thread') };
+  const { engine, dir, state } = makeEngine({ session, models, drivers, services });
+  engineRef = engine;
+  await collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [firstUser] }));
+  access = false;
+  await assert.rejects(engine.sessionGoalAction('sess-1', 'read'), { code: 'AGENT_HUB_NOT_FOUND' });
+  await assert.rejects(engine.codexGoalAction('sess-1', 'get'), { code: 'AGENT_HUB_NOT_FOUND' });
+  access = true;
+  const beforeFirstRound = await engine.sessionGoalAction('sess-1', 'read');
+  assert.equal(beforeFirstRound.legacyGoal.objective, objective);
+  assert.equal(beforeFirstRound.legacyGoal.round, 0);
+  assert.equal(beforeFirstRound.migration.status, 'available');
+  assert.deepEqual(beforeFirstRound.legacyEvents, []);
+  agent.options = { provider: engineProviderId('pi'), model: 'test' };
+  const unsupported = await engine.sessionGoalAction('sess-1', 'read');
+  assert.equal(unsupported.migration.status, 'read-only');
+  assert.equal(unsupported.legacyGoal.objective, objective);
+  agent.options = { provider: engineProviderId('codex'), model: 'gpt' };
+  hostGoal.roundsStarted = 3;
+  legacyRounds.push(message('legacy-round-1', 'user', [{ type: 'text', text:
+    `<goal_round>\nObjective: ${JSON.stringify(objective)}\nRound: 3/8\n\nContinue working toward the objective in this same session.\n</goal_round>` }],
+  { kind: 'goal', goalId: 'legacy-goal', revision: 2, round: 3 }));
+  const previewMigration = async () => ({ confirmMigration: true,
+    migrationToken: (await engine.sessionGoalAction('sess-1', 'read')).migration.token });
+  const confirmation = await previewMigration();
+  assert.match(confirmation.migrationToken, /^[a-f0-9]{64}$/);
+  const rebound = makeEngine({ session, models, services, drivers: { codex: goalDriver('different-native-thread') } });
+  await collect(rebound.engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [firstUser] }));
+  const differentThread = await rebound.engine.sessionGoalAction('sess-1', 'read');
+  assert.notEqual(differentThread.migration.token, confirmation.migrationToken);
+  assert.match((await rebound.engine.sessionGoalAction('sess-1', 'create', confirmation)).error, /preview expired/);
+  hostGoal.revision++;
+  assert.match((await engine.sessionGoalAction('sess-1', 'create', confirmation)).error, /preview expired/);
+  hostGoal.revision--;
+
+  agent.status = 'running';
+  assert.match((await engine.sessionGoalAction('sess-1', 'create', confirmation)).error, /session is idle/);
+  agent.status = 'idle';
+  onNativeRead = () => { hostGoal.revision++; };
+  assert.match((await engine.sessionGoalAction('sess-1', 'create', confirmation)).error, /DSH goal changed/);
+  onNativeRead = null;
+  hostGoal.revision--;
+  assert.equal(writes.length, 0);
+  assert.equal(pauseCount, 0);
+  const failed = await engine.sessionGoalAction('sess-1', 'create', confirmation);
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /DSH goal remains paused/);
+  assert.equal(pauseCount, 1, JSON.stringify(pauseHistory));
+  assert.equal(writes.length, 1);
+  assert.equal(continuationRuns.length, 0, 'a failed native RPC does not queue a resume turn');
+  rejectCreate = false;
+  assert.equal((await engine.sessionGoalAction('sess-1', 'read')).legacyEvents[0].objective, objective);
+  legacyRounds.length = 0;
+  const retry = await previewMigration();
+  assert.notEqual(retry.migrationToken, confirmation.migrationToken);
+
+  const [migrated, concurrent] = await Promise.all([
+    engine.sessionGoalAction('sess-1', 'create', retry),
+    engine.sessionGoalAction('sess-1', 'create', retry),
+  ]);
+  assert.equal(migrated.ok, true);
+  assert.equal(migrated.migrated, true);
+  assert.equal(migrated.goal.objective, objective);
+  assert.equal(migrated.harness, 'codex');
+  assert.equal(migrated.agentId, engineProviderId('codex'));
+  assert.equal(migrated.nativeSessionBound, true);
+  assert.equal(migrated.migration.status, 'migrated');
+  assert.equal(concurrent.ok, true, 'a repeated confirmed migration reuses the acknowledged continuation');
+  assert.equal(concurrent.migrated, true);
+  assert.equal(writes.filter(row => row.action === 'create').length, 2);
+  assert.equal(pauseCount, 1, JSON.stringify(pauseHistory));
+  assert.equal(continuationRuns.length, 1, 'the same native goal is resumed only once');
+  await Promise.all(continuationRuns);
+  assert.equal(writes[0].threadId, 'native-goal-thread');
+  assert.equal((await engine.sessionGoalAction('sess-1', 'events')).events.length, 1);
+
+  const reopened = createEngine({ store: state, detector: fakeDetector(), runner: fakeRunner(async () => []), models, drivers,
+    sessionFile: path.join(dir, 'engine-sessions.json') });
+  reopened.attach({ get: name => name === 'sessions' ? { get: id => id === 'sess-1' ? session : undefined } : services[name] });
+  const reconnected = await reopened.sessionGoalAction('sess-1', 'read');
+  assert.equal(reconnected.goal.threadId, 'native-goal-thread');
+  assert.equal(reconnected.migration.status, 'migrated');
+  await reopened.sessionGoalAction('sess-1', 'clear');
+  const repeated = await reopened.sessionGoalAction('sess-1', 'create', { confirmMigration: true });
+  assert.equal(repeated.ok, false);
+  assert.match(repeated.error, /already migrated once/);
+});
+
+test('a legacy goal is read-only when the current Codex thread already has a native goal', async () => {
+  const session = fakeSession();
+  const legacyRounds = [];
+  session.deriveMessages = () => legacyRounds;
+  const existing = {
+    threadId: 'native-goal-thread', objective: 'Old DSH objective', status: 'active',
+    tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 2, tokenBudget: null,
+  };
+  const writes = [];
+  const models = {
+    ...fakeModels(),
+    async readSavedCodexGoal() { return { ok: true, goal: existing }; },
+    async manageSavedCodexGoal(...args) { writes.push(args); return { ok: true, goal: existing }; },
+  };
+  const agent = { session, options: { provider: engineProviderId('codex'), model: 'gpt' } };
+  const services = { agents: { get: id => id === 'sess-1' ? agent : null } };
+  const drivers = { codex: () => ({ state: { decoded: 1, sessionId: 'native-goal-thread', goal: null },
+    events: { next: async () => ({ done: true, value: { result: { ok: true } } }) }, stdout: () => '', cancel() {} }) };
+  const { engine } = makeEngine({ session, models, drivers, services });
+  await collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [user('u1', 'Start Codex')] }));
+  legacyRounds.push(message('legacy-round-1', 'user', [{ type: 'text', text:
+    `<goal_round>\nObjective: ${JSON.stringify('Old DSH objective')}\nRound: 1/5\n</goal_round>` }],
+  { kind: 'goal', goalId: 'old-goal', revision: 1, round: 1 }));
+
+  const snapshot = await engine.sessionGoalAction('sess-1', 'read');
+  assert.equal(snapshot.goal.objective, 'Old DSH objective');
+  assert.equal(snapshot.legacyGoal.objective, 'Old DSH objective');
+  assert.equal(snapshot.migration.status, 'native-exists');
+  const migration = await engine.sessionGoalAction('sess-1', 'create', {
+    confirmMigration: true, migrationToken: snapshot.migration.token,
+  });
+  assert.equal(migration.ok, false);
+  assert.match(migration.error, /native Codex goal already exists/);
+  assert.equal(migration.migration.status, 'native-exists');
+  assert.equal(writes.length, 0, 'the existing native goal is never overwritten');
+});
+
+test('idle Codex goal create and resume wait for the bound turn; a pause still settling blocks resume', async () => {
+  const session = fakeSession();
+  const firstUser = user('u1', 'Start Codex');
+  const queued = [];
+  const queuedWaiters = [];
+  let goalStep = 1;
+  let engine;
+  const agent = { session, status: 'idle', options: { provider: engineProviderId('codex'), model: 'gpt' },
+    followup(message) {
+      session.append('step/end', { turn: goalStep, step: 1 });
+      session.append('turn/end', { turn: goalStep });
+      goalStep += 1;
+      session.append('turn/start', { turn: goalStep });
+      session.append('step/start', { turn: goalStep, step: 1 });
+      session.append('user/message', message);
+      queued.push(message);
+      queuedWaiters.shift()?.(message);
+    } };
+  const nextQueued = () => new Promise(resolve => queuedWaiters.push(resolve));
+  let nativeGoal = null;
+  const directCalls = [];
+  const liveCalls = [];
+  const driverOptions = [];
+  const firstTurnEntered = Promise.withResolvers();
+  const allowFirstStart = Promise.withResolvers();
+  const finishFirstTurn = Promise.withResolvers();
+  const secondTurnEntered = Promise.withResolvers();
+  const finishSecondTurn = Promise.withResolvers();
+  let activeState;
+  let continuationTurns = 0;
+  const models = { ...fakeModels(),
+    async readSavedCodexGoal(threadId, options) {
+      assert.equal(threadId, 'native-bound-thread');
+      assert.equal(options.cwd, session.header.cwd);
+      return { ok: true, goal: nativeGoal };
+    },
+    async manageSavedCodexGoal(threadId, action, options) {
+      directCalls.push({ threadId, action, options });
+      if (action === 'create' || action === 'resume') {
+        nativeGoal = { threadId, objective: options.objective ?? nativeGoal?.objective,
+          status: 'active', tokensUsed: 0, timeUsedSeconds: 0, createdAt: nativeGoal?.createdAt ?? 1,
+          updatedAt: (nativeGoal?.updatedAt ?? 1) + 1, tokenBudget: options.tokenBudget ?? nativeGoal?.tokenBudget ?? null };
+      } else if (action === 'pause') nativeGoal = { ...nativeGoal, status: 'paused', updatedAt: nativeGoal.updatedAt + 1 };
+      return { ok: true, goal: nativeGoal };
+    },
+  };
+  const { engine: createdEngine } = makeEngine({ session, models, services: {
+    agents: { get: id => id === 'sess-1' ? agent : null },
+  }, drivers: {
+    codex(options) {
+      driverOptions.push(options);
+      const threadId = options.resumeSessionId ?? 'native-bound-thread';
+      const state = { decoded: 1, sessionId: threadId, goal: nativeGoal };
+      activeState = state;
+      return {
+        state,
+        events: { async next() {
+          if (!options.onTurnStarted) return { done: true, value: { result: { ok: true } } };
+          continuationTurns += 1;
+          if (continuationTurns === 1) {
+            firstTurnEntered.resolve();
+            await allowFirstStart.promise;
+            options.onTurnStarted({ threadId, turnId: 'goal-turn-first' });
+            await finishFirstTurn.promise;
+          } else {
+            if (continuationTurns === 2) secondTurnEntered.resolve();
+            options.onTurnStarted({ threadId, turnId: `goal-turn-${continuationTurns}` });
+            if (continuationTurns === 2) await finishSecondTurn.promise;
+          }
+          return { done: true, value: { result: { ok: true } } };
+        } },
+        stdout: () => '', cancel() {},
+        async controlGoal(action) {
+          liveCalls.push(action);
+          if (action === 'pause') nativeGoal = { ...nativeGoal, status: 'paused', updatedAt: nativeGoal.updatedAt + 1 };
+          else if (action === 'resume') nativeGoal = { ...nativeGoal, status: 'active', updatedAt: nativeGoal.updatedAt + 1 };
+          if (activeState) activeState.goal = nativeGoal;
+          return { ok: true, goal: nativeGoal };
+        },
+      };
+    },
+  } });
+  engine = createdEngine;
+  const request = messages => ({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages });
+  await collect(engine.stream(request([firstUser])));
+
+  const firstQueued = nextQueued();
+  const create = engine.sessionGoalAction('sess-1', 'create', { objective: 'Finish the build' });
+  const createCommand = await firstQueued;
+  assert.equal(createCommand.content[0].text, '/goal resume');
+  const createTurn = collect(engine.stream(request([firstUser, createCommand])));
+  await firstTurnEntered.promise;
+  let createSettled = false;
+  create.then(() => { createSettled = true; });
+  await Promise.resolve();
+  assert.equal(createSettled, false, 'the panel does not acknowledge only the goal/set RPC');
+  assert.equal(engine.bindingOf('sess-1').goal, null, 'the goal snapshot is not committed before its same-thread turn starts');
+  allowFirstStart.resolve();
+  const created = await create;
+  assert.equal(created.ok, true);
+  assert.equal(created.goal.threadId, 'native-bound-thread');
+  assert.equal(driverOptions[1].resumeSessionId, 'native-bound-thread');
+  assert.equal(driverOptions[1].cwd, session.header.cwd);
+  assert.equal(driverOptions[1].prompt, '/goal resume');
+  assert.equal(engine.bindingOf('sess-1').goal.status, 'active');
+  assert.equal(engine.bindingOf('sess-1').legacyGoalMigration, undefined);
+  assert.equal(liveCalls.length, 0);
+
+  const paused = await engine.sessionGoalAction('sess-1', 'pause');
+  assert.equal(paused.ok, true);
+  assert.equal(engine.codexTaskState('sess-1').pauseSettling, true);
+  const blockedResume = await engine.sessionGoalAction('sess-1', 'resume');
+  assert.equal(blockedResume.ok, false);
+  assert.match(blockedResume.error, /paused Codex turn to finish/);
+  assert.equal(liveCalls.includes('resume'), false);
+  finishFirstTurn.resolve();
+  await createTurn;
+
+  const secondQueued = nextQueued();
+  const resume = engine.sessionGoalAction('sess-1', 'resume');
+  const resumeCommand = await secondQueued;
+  const resumeTurn = collect(engine.stream(request([firstUser, resumeCommand])));
+  const resumed = await resume;
+  assert.equal(resumed.ok, true);
+  await secondTurnEntered.promise;
+  const inFlightDuplicate = await engine.sessionGoalAction('sess-1', 'resume');
+  assert.equal(inFlightDuplicate.ok, true);
+  assert.equal(directCalls.length, 2, 'the exact active continuation is treated as the duplicate');
+  assert.equal(queued.length, 2);
+  finishSecondTurn.resolve();
+  await resumeTurn;
+  assert.deepEqual(directCalls.map(row => row.action), ['create', 'resume']);
+  assert.deepEqual(queued.map(message => message.content[0].text), ['/goal resume', '/goal resume']);
+  assert.deepEqual(liveCalls, ['read', 'pause', 'read', 'read']);
+  assert.deepEqual(engine.bindingOf('sess-1').cliSessionId, 'native-bound-thread');
+  assert.deepEqual(engine.bindingOf('sess-1').goal.status, 'active');
+  assert.equal(engine.codexTaskState('sess-1').running, false);
+
+  const retryQueued = nextQueued();
+  const retryResume = engine.sessionGoalAction('sess-1', 'resume');
+  const retryCommand = await retryQueued;
+  const retryTurn = collect(engine.stream(request([firstUser, retryCommand])));
+  assert.equal((await retryResume).ok, true);
+  await retryTurn;
+  assert.equal(directCalls.length, 3, 'an idle active goal gets a new continuation instead of being swallowed by an old receipt');
+  assert.equal(queued.length, 3);
+});
+
+test('a changed Codex connection cannot confirm migration; retry resumes the already written goal', async () => {
+  const session = fakeSession();
+  const firstUser = user('u1', 'Start Codex');
+  const objective = 'Finish the saved build';
+  const legacyRounds = [];
+  session.deriveMessages = () => legacyRounds;
+  let hostGoal = { id: 'legacy', revision: 1, phase: 'active', objective, roundsStarted: 0 };
+  let pauseCount = 0;
+  let assigned = { id: 'account-a', revision: 1 };
+  let epoch = 'epoch-a';
+  let nativeGoal = null;
+  const nativeCalls = [];
+  const queued = [];
+  const queuedWaiters = [];
+  let goalStep = 1;
+  const agent = { session, status: 'idle', options: { provider: engineProviderId('codex'), model: 'gpt' },
+    followup(message) {
+      session.append('step/end', { turn: goalStep, step: 1 });
+      session.append('turn/end', { turn: goalStep });
+      goalStep += 1;
+      session.append('turn/start', { turn: goalStep });
+      session.append('step/start', { turn: goalStep, step: 1 });
+      session.append('user/message', message);
+      queued.push(message);
+      queuedWaiters.shift()?.(message);
+    } };
+  const nextQueued = () => new Promise(resolve => queuedWaiters.push(resolve));
+  const models = { ...fakeModels(),
+    async readSavedCodexGoal(threadId, { connection }) {
+      assert.equal(threadId, 'native-migration-thread');
+      return { ok: true, goal: nativeGoal };
+    },
+    async manageSavedCodexGoal(threadId, action, { connection, objective: requested }) {
+      nativeCalls.push({ threadId, action, connection: connection?.id });
+      if (action === 'create' || action === 'resume') nativeGoal = {
+        threadId, objective: requested ?? nativeGoal?.objective, status: 'active', tokensUsed: 0, timeUsedSeconds: 0,
+        createdAt: nativeGoal?.createdAt ?? 1, updatedAt: (nativeGoal?.updatedAt ?? 1) + 1, tokenBudget: null,
+      };
+      return { ok: true, goal: nativeGoal };
+    },
+  };
+  const connections = {
+    find(_sessionId, harness) { return harness === 'codex' ? assigned : null; },
+    contextEpoch() { return epoch; },
+    launch(connection) { return connection ? { id: connection.id, executable: `codex-${connection.id}`, args: [], env: {} } : null; },
+  };
+  let engine;
+  const turnOptions = [];
+  const hostServices = { agents: { get: id => id === 'sess-1' ? agent : null }, goals: {
+    get(owner) { assert.equal(owner, agent); return hostGoal; },
+    pause(owner, ref) {
+      assert.equal(owner, agent);
+      assert.deepEqual(ref, { id: hostGoal.id, revision: hostGoal.revision });
+      pauseCount += 1;
+      return hostGoal = { ...hostGoal, phase: 'paused', revision: hostGoal.revision + 1 };
+    },
+  } };
+  const made = makeEngine({ session, models, connections, installed: ['codex'], services: hostServices, drivers: {
+    codex(options) {
+      turnOptions.push(options);
+      const threadId = options.resumeSessionId ?? 'native-migration-thread';
+      if (options.onTurnStarted) options.onTurnStarted({ threadId, turnId: `goal-turn-${turnOptions.length}` });
+      return { state: { decoded: 1, sessionId: threadId, goal: nativeGoal },
+        events: { next: async () => ({ done: true, value: { result: { ok: true } } }) }, stdout: () => '', cancel() {} };
+    },
+  } });
+  engine = made.engine;
+  const request = messages => ({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages });
+  await collect(engine.stream(request([firstUser])));
+  const confirmation = { confirmMigration: true, migrationToken: (await engine.sessionGoalAction('sess-1', 'read')).migration.token };
+
+  const firstQueued = nextQueued();
+  const firstAttempt = engine.sessionGoalAction('sess-1', 'create', confirmation);
+  const firstCommand = await firstQueued;
+  assigned = { id: 'account-b', revision: 1 };
+  epoch = 'epoch-b';
+  await collect(engine.stream(request([firstUser, firstCommand])));
+  const failed = await firstAttempt;
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /thread, connection, workspace, or permissions changed/);
+  assert.equal(engine.bindingOf('sess-1').legacyGoalMigration, undefined);
+  assert.equal(engine.bindingOf('sess-1').goal, null, 'the unconfirmed active RPC is not saved as a completed migration');
+  assert.equal(turnOptions.length, 1, 'the changed connection never starts an app-server turn');
+  assert.equal(pauseCount, 1);
+
+  assigned = { id: 'account-a', revision: 1 };
+  epoch = 'epoch-a';
+  const retryToken = (await engine.sessionGoalAction('sess-1', 'read')).migration.token;
+  const retryQueued = nextQueued();
+  const retry = engine.sessionGoalAction('sess-1', 'create', { confirmMigration: true, migrationToken: retryToken });
+  const retryCommand = await retryQueued;
+  const retryTurn = collect(engine.stream(request([firstUser, retryCommand])));
+  const migrated = await retry;
+  assert.equal(migrated.ok, true);
+  assert.equal(migrated.migrated, true);
+  assert.equal(migrated.goal.threadId, 'native-migration-thread');
+  assert.deepEqual(nativeCalls.map(({ action }) => action), ['create', 'resume']);
+  assert.equal(nativeCalls[1].connection, 'account-a');
+  assert.equal(pauseCount, 1, 'retry does not pause or rewrite the legacy goal twice');
+  assert.ok(engine.bindingOf('sess-1').legacyGoalMigration);
+  await retryTurn;
+});
+
+test('idle Codex goal operations pin cwd across a pending native read or write', async (t) => {
+  for (const pendingPhase of ['read', 'write', 'permission', 'session']) await t.test(`${pendingPhase} snapshot changes during native RPC`, async () => {
+    const session = fakeSession();
+    const originalCwd = session.header.cwd;
+    let permissionMode = 'workspace-write';
+    const firstUser = user('u1', 'Start Codex');
+    const agent = { session, status: 'idle', options: { provider: engineProviderId('codex'), model: 'gpt' } };
+    const readEntered = Promise.withResolvers();
+    const releaseRead = Promise.withResolvers();
+    const writeEntered = Promise.withResolvers();
+    const releaseWrite = Promise.withResolvers();
+    const readCwds = [];
+    const writeCwds = [];
+    const followups = [];
+    const runs = [];
+    const driverOptions = [];
+    let nativeGoal = null;
+    let engine;
+    const models = { ...fakeModels(),
+      async readSavedCodexGoal(threadId, options) {
+        readCwds.push(options.cwd);
+        if (pendingPhase === 'read') {
+          readEntered.resolve();
+          await releaseRead.promise;
+        }
+        return { ok: true, goal: nativeGoal };
+      },
+      async manageSavedCodexGoal(threadId, action, options) {
+        writeCwds.push(options.cwd);
+        nativeGoal = { threadId, objective: options.objective, status: 'active', tokensUsed: 0,
+          timeUsedSeconds: 0, createdAt: 1, updatedAt: 2, tokenBudget: null };
+        if (pendingPhase !== 'read') {
+          writeEntered.resolve();
+          await releaseWrite.promise;
+        }
+        return { ok: true, goal: nativeGoal };
+      },
+    };
+    agent.followup = (message) => {
+      followups.push(message);
+      session.append('step/end', { turn: 1, step: 1 });
+      session.append('turn/end', { turn: 1 });
+      session.append('turn/start', { turn: 2 });
+      session.append('step/start', { turn: 2, step: 1 });
+      session.append('user/message', message);
+      const run = collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [firstUser, message] }));
+      runs.push(run);
+      return run;
+    };
+    const made = makeEngine({ session, models, services: {
+      agents: { get: id => id === 'sess-1' ? agent : null },
+      sandboxPolicy: { resolve: () => ({ mode: permissionMode }) },
+    }, drivers: {
+      codex(options) {
+        driverOptions.push(options);
+        const threadId = options.resumeSessionId ?? 'native-cwd-thread';
+        options.onTurnStarted?.({ threadId, turnId: `turn-${driverOptions.length}` });
+        return { state: { decoded: 1, sessionId: threadId, goal: nativeGoal },
+          events: { next: async () => ({ done: true, value: { result: { ok: true } } }) }, stdout: () => '', cancel() {} };
+      },
+    } });
+    engine = made.engine;
+    await collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [firstUser] }));
+
+    const pending = engine.sessionGoalAction('sess-1', 'create', { objective: 'Keep the original workspace' });
+    const rpcEntered = pendingPhase === 'read' ? readEntered : writeEntered;
+    const reachedRpc = await Promise.race([
+      rpcEntered.promise.then(() => 'rpc'),
+      pending.then(result => ({ early: result })),
+    ]);
+    assert.equal(reachedRpc, 'rpc', `operation returned before expected RPC: ${JSON.stringify(reachedRpc)}`);
+    if (pendingPhase === 'read') {
+      await readEntered.promise;
+      session.header.cwd = 'D:/work/changed-during-rpc';
+      releaseRead.resolve();
+    } else {
+      await writeEntered.promise;
+      if (pendingPhase === 'write') session.header.cwd = 'D:/work/changed-during-rpc';
+      else if (pendingPhase === 'permission') permissionMode = 'read-only';
+      else agent.session = { ...session };
+      releaseWrite.resolve();
+    }
+    const result = await pending;
+    await Promise.all(runs);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /changed while its native goal (?:was being read|operation was in progress)/);
+    assert.deepEqual(readCwds, [originalCwd]);
+    if (pendingPhase === 'read') assert.deepEqual(writeCwds, []);
+    else assert.deepEqual(writeCwds, [originalCwd], 'the goal/set RPC uses the workspace captured at operation start');
+    assert.deepEqual(followups, [], 'a changed workspace never queues the continuation');
+    assert.equal(driverOptions.length, 1, 'no resumed native turn is started');
+  });
+});
+
+test('an explicit pre-start followup refusal safely pauses the goal; an entered driver failure is not rolled back', async (t) => {
+  for (const mode of ['refused', 'driver-failed']) await t.test(mode, async () => {
+    const session = fakeSession();
+    const firstUser = user('u1', 'Start Codex');
+    const agent = { session, status: 'idle', options: { provider: engineProviderId('codex'), model: 'gpt' } };
+    let nativeGoal = null;
+    let engine;
+    const nativeCalls = [];
+    const models = { ...fakeModels(),
+      async readSavedCodexGoal(threadId, options) { return { ok: true, goal: nativeGoal }; },
+      async manageSavedCodexGoal(threadId, action, options) {
+        nativeCalls.push({ action, cwd: options.cwd });
+        if (action === 'create') nativeGoal = { threadId, objective: options.objective, status: 'active', tokensUsed: 0,
+          timeUsedSeconds: 0, createdAt: 1, updatedAt: 2, tokenBudget: null };
+        if (action === 'pause') nativeGoal = { ...nativeGoal, status: 'paused', updatedAt: nativeGoal.updatedAt + 1 };
+        return { ok: true, goal: nativeGoal };
+      },
+    };
+    const followupRuns = [];
+    agent.followup = (message) => {
+      if (mode === 'refused') throw new Error('host rejected followup');
+      session.append('step/end', { turn: 1, step: 1 });
+      session.append('turn/end', { turn: 1 });
+      session.append('turn/start', { turn: 2 });
+      session.append('step/start', { turn: 2, step: 1 });
+      session.append('user/message', message);
+      const run = collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [firstUser, message] }));
+      followupRuns.push(run);
+      return run;
+    };
+    const { engine: createdEngine } = makeEngine({ session, models, services: {
+      agents: { get: id => id === 'sess-1' ? agent : null },
+    }, drivers: {
+      codex(options) {
+        const threadId = options.resumeSessionId ?? 'native-followup-thread';
+        const started = Boolean(options.onTurnStarted);
+        if (mode !== 'driver-failed') options.onTurnStarted?.({ threadId, turnId: 'goal-turn' });
+        return { state: { decoded: 1, sessionId: threadId, goal: nativeGoal },
+          events: { next: async () => ({ done: true, value: { result: started ? { ok: false, error: 'startup ended' } : { ok: true } } }) },
+          stdout: () => '', cancel() {} };
+      },
+    } });
+    engine = createdEngine;
+    await collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [firstUser] }));
+    const result = await engine.sessionGoalAction('sess-1', 'create', { objective: 'Finish safely' });
+    await Promise.all(followupRuns);
+    assert.equal(result.ok, false);
+    if (mode === 'refused') {
+      assert.equal(nativeGoal.status, 'paused');
+      assert.equal(result.goal.status, 'paused');
+      assert.match(result.error, /safely paused/);
+      assert.deepEqual(nativeCalls.map(({ action }) => action), ['create', 'pause']);
+      assert.equal(engine.bindingOf('sess-1').goal.status, 'paused');
+    } else {
+      assert.equal(nativeGoal.status, 'active', 'a driver that entered the thread is not blindly rolled back');
+      assert.deepEqual(nativeCalls.map(({ action }) => action), ['create']);
+    }
+    assert.ok(nativeCalls.every(({ cwd }) => cwd === session.header.cwd));
+  });
+});
+
+test('Codex goal events stay with their native thread and connection', async () => {
+  const session = fakeSession();
+  const agent = { session, status: 'idle', options: { provider: engineProviderId('codex'), model: 'gpt' } };
+  let engine;
+  let goalStep = 1;
+  const history = [];
+  const continuationRuns = [];
+  agent.followup = (message) => {
+    session.append('step/end', { turn: goalStep, step: 1 });
+    session.append('turn/end', { turn: goalStep });
+    goalStep += 1;
+    session.append('turn/start', { turn: goalStep });
+    session.append('step/start', { turn: goalStep, step: 1 });
+    session.append('user/message', message);
+    const run = collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: [...history, message] }));
+    continuationRuns.push(run);
+    return run;
+  };
+  let assigned = { id: 'account-a', revision: 1 };
+  let epoch = 'epoch-a';
+  const nativeGoals = new Map();
+  const goalKey = (connectionId, threadId) => `${connectionId}:${threadId}`;
+  const threadIds = ['thread-a', 'thread-a', 'thread-a', 'thread-b', 'thread-b', 'thread-c'];
+  let turns = 0;
+  const models = {
+    ...fakeModels(),
+    async readSavedCodexGoal(threadId, { connection }) {
+      return { ok: true, goal: nativeGoals.get(goalKey(connection.id, threadId)) ?? null };
+    },
+    async manageSavedCodexGoal(threadId, action, { connection, objective, tokenBudget }) {
+      assert.equal(action, 'create');
+      const key = goalKey(connection.id, threadId);
+      const goal = { threadId, objective, status: 'active', tokensUsed: 0, timeUsedSeconds: 0,
+        createdAt: 1, updatedAt: (nativeGoals.get(key)?.updatedAt ?? 1) + 1, tokenBudget: tokenBudget ?? null };
+      nativeGoals.set(key, goal);
+      return { ok: true, goal };
+    },
+  };
+  const connections = {
+    find(_sessionId, harness) { return harness === 'codex' ? assigned : null; },
+    contextEpoch() { return epoch; },
+    launch(connection) { return connection ? { id: connection.id, executable: `codex-${connection.id}`, args: [], env: {} } : null; },
+  };
+  ({ engine } = makeEngine({ session, models, connections, installed: ['codex'], services: {
+    agents: { get: id => id === 'sess-1' ? agent : null },
+  }, drivers: {
+    codex(options) {
+      const turn = turns++;
+      const threadId = options.onTurnStarted ? options.resumeSessionId ?? threadIds[turn] : threadIds[turn];
+      options.onTurnStarted?.({ threadId, turnId: `goal-turn-${turn}` });
+      const connectionId = options.connection?.id ?? 'default';
+      const state = { decoded: 1, sessionId: threadId };
+      if (turn !== 3) state.goal = nativeGoals.get(goalKey(connectionId, threadId)) ?? null;
+      return {
+        state,
+        events: (async function* () { return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    },
+  } }));
+  const send = async (id) => {
+    history.push(user(id, `Request ${id}`));
+    const result = await collect(engine.stream({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages: history }));
+    assert.equal(finishOf(result).kind, 'stop', `${JSON.stringify(finishOf(result))} · driver turns: ${turns}`);
+    history.push(assistant(`answer-${id}`, 'Done.'));
+  };
+  const events = async () => (await engine.sessionGoalAction('sess-1', 'events')).events;
+
+  await send('u1');
+  assert.equal((await engine.sessionGoalAction('sess-1', 'create', { objective: 'Goal on thread A' })).ok, true);
+  await Promise.all(continuationRuns);
+  const threadAEvents = await events();
+  assert.equal(threadAEvents.length, 1);
+  assert.equal(threadAEvents[0].goal.threadId, 'thread-a');
+
+  await send('u2');
+  assert.deepEqual(await events(), threadAEvents, 'refreshing the same bound thread keeps its observed history');
+
+  await send('u3');
+  const newThread = await engine.sessionGoalAction('sess-1', 'events');
+  assert.deepEqual(newThread.events, [], 'a new native thread does not inherit the previous thread event history');
+  assert.equal(newThread.goal, null, 'a missing snapshot on a new native thread does not retain the previous goal');
+  assert.equal((await engine.sessionGoalAction('sess-1', 'create', { objective: 'Goal on thread B' })).ok, true);
+  await Promise.all(continuationRuns);
+  const threadBEvents = await events();
+  assert.equal(threadBEvents.length, 1);
+  assert.equal(threadBEvents[0].goal.threadId, 'thread-b');
+
+  assigned = { id: 'account-b', revision: 1 };
+  epoch = 'epoch-b';
+  await send('u4');
+  assert.deepEqual(await events(), [], 'the same native thread ID in another connection has separate goal events');
+  engine.dispose();
+});
+
 test('enginePrompt carries the briefing, the earlier conversation and the new message', () => {
   const log = [user('u1', 'first'), assistant('a1', 'answer'), user('u2', 'second')];
   const prompt = enginePrompt({ ...turnInput(log, null), briefing: 'BRIEFING' });
@@ -2919,6 +3861,7 @@ test('The Claude lead gets scoped hub tools, a stable system policy, and the cur
     mcp,
     sessionFile: path.join(dir, 'engine-sessions.json'),
   });
+  engine.setSessionTeamProfileId('sess-1', 'default');
   engine.attach({ get: (name) => name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write' }) } : undefined });
   await collect(engine.stream(request([user('u1', 'plan this')])));
   const args = runner.runs[0].extraArgs;
@@ -2951,6 +3894,7 @@ test('A live Claude team uses an owned per-turn MCP bridge and expires it after 
   const tools = new Map(['agent_hub_worker_start', 'agent_hub_worker_read'].map((name) => [name, { name,
     execute(_args, exec) {
       seen.push(exec.reviewAgent);
+      assert.equal(exec.teamProfileId, 'team');
       assert.equal(exec.agent.session.header.cwd, session.header.cwd);
       return { marker: name };
     },
@@ -2974,8 +3918,9 @@ test('A live Claude team uses an owned per-turn MCP bridge and expires it after 
     bridges.push({ configFile, post });
     return ['{"type":"result","subtype":"success","result":"ok","session_id":"s"}'];
   });
-  const engine = createEngine({ store: { file: path.join(dir, 'state.json'), get: () => ({ profiles: [{ id: 'team' }] }) },
+  const engine = createEngine({ store: { file: path.join(dir, 'state.json'), get: () => ({ profiles: [{ id: 'team', workers: [{ id: 'w', name: 'Worker', provider: 'codex', model: 'gpt' }] }] }) },
     detector: fakeDetector(), runner, models: fakeModels(), mcp: { tools } });
+  engine.setSessionTeamProfileId('sess-1', 'team');
   const services = { agents: { get: () => hasAgent ? agent : undefined }, sessions: { get: () => session }, sandboxPolicy: { resolve: () => ({ mode }) } };
   engine.attach({ get: (name) => services[name] });
   const first = user('one', 'Dispatch verification');
@@ -3008,14 +3953,17 @@ test('A task without a team gets no team tools; a named team\'s briefing names i
     id: 'review', name: 'Reviewers', rosterOnly: true, maxParallel: 2,
     architect: { mode: 'cli', agent: 'claude', providerId: 'claude', model: 'opus', effort: null },
     workers: [
-      { id: 'w1', name: 'First', provider: 'codex', providerId: 'codex', model: 'gpt', effort: null, enabled: true },
-      { id: 'w2', name: 'Second', provider: 'claude', providerId: 'claude', model: 'opus', effort: null, enabled: true },
+      { id: 'w1', name: 'First', provider: 'codex', providerId: null, model: 'gpt', effort: null, enabled: true },
+      { id: 'w2', name: 'Second', provider: 'claude', providerId: null, model: 'opus', effort: null, enabled: true },
     ],
   };
   const stateOf = (extra) => () => ({ profiles: [named], activeProfileId: 'review', ...extra });
   const runner = fakeRunner(async () => ['{"type":"result","subtype":"success","result":"ok","session_id":"s","usage":{"input_tokens":1,"output_tokens":1}}']);
-  const build = (state) => createEngine({ store: { file, get: state }, detector: fakeDetector(), runner, models: fakeModels(), mcp, sessionFile: path.join(dir, 'engine-sessions.json') });
-  const briefingOf = async (engine, text) => {
+  let instance = 0;
+  const build = (state) => createEngine({ store: { file, get: state }, detector: fakeDetector(), runner, models: fakeModels(), mcp,
+    sessionFile: path.join(dir, `engine-sessions-${instance++}.json`) });
+  const briefingOf = async (engine, text, profileId = null) => {
+    if (profileId) engine.setSessionTeamProfileId('sess-1', profileId);
     engine.attach({ get: (name) => name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write' }) } : undefined });
     await collect(engine.stream(request([user('u1', text)])));
     const { extraArgs: args, prompt } = runner.runs.at(-1);
@@ -3028,26 +3976,30 @@ test('A task without a team gets no team tools; a named team\'s briefing names i
   assert.equal(single.briefing, '');
   assert.equal(single.args.includes('--mcp-config'), false, 'no team tools either');
 
+  const unselected = await briefingOf(build(stateOf({ teamEnabled: true })), 'unselected');
+  assert.equal(unselected.briefing, '', 'the globally active profile does not bind an ordinary session');
+  assert.equal(unselected.args.includes('--mcp-config'), false);
+
   // A named team: led by its own model, using only the models it lists. With routing on and a rated
   // model in the team, the routing note follows that sentence and "omit them" is not said
   // (`architect.rs:712-714`, `routing.rs::prompt_note`). With no guidance saved, none is spoken of.
-  const team = await briefingOf(build(stateOf({ teamEnabled: true })), 'review this');
+  const team = await briefingOf(build(stateOf({ teamEnabled: true })), 'review this', 'review');
   assert.match(team.briefing, /^You are the lead of this DSH Agent Hub team \(Reviewers\), answering the user directly/);
   assert.match(team.briefing, /You lead the Reviewers team with your own model \(opus via claude\)\. Use only these models for workers, never any other\. Router first: use model "auto" or omit agent, model and provider_id so Panda Router picks from this team's 1 rated models, /);
   assert.doesNotMatch(team.briefing, /or omit them to use your own model/);
   assert.match(team.briefing, /Maximum parallel workers: 2\./);
   assert.doesNotMatch(team.briefing, /Team guidance from the user/);
 
-  // Routing off: no note, and the team lists the lead's model, so it may be asked for by omission.
-  const unrouted = await briefingOf(build(stateOf({ teamEnabled: true, routing: { enabled: false } })), 'review this');
-  assert.match(unrouted.briefing, /never any other\. To pick one, name the agent and model of one of these entries, or omit them to use your own model\./);
+  // Routing off: no note, and assignments must name an enabled member.
+  const unrouted = await briefingOf(build(stateOf({ teamEnabled: true, routing: { enabled: false } })), 'review this', 'review');
+  assert.match(unrouted.briefing, /never any other\. To pick one, name the agent and model of an enabled entry\./);
   assert.doesNotMatch(unrouted.briefing, /Router first:/);
 
   // The guidance that applies: the team's own, else the app-wide one from Settings.
   const own = { ...named, leadGuidance: 'Review every change twice.' };
-  const withOwn = await briefingOf(build(stateOf({ profiles: [own], defaults: { leadGuidance: 'GLOBAL' } })), 'review this');
+  const withOwn = await briefingOf(build(stateOf({ profiles: [own], defaults: { leadGuidance: 'GLOBAL' } })), 'review this', 'review');
   assert.match(withOwn.briefing, /\n\nTeam guidance from the user \(follow it alongside these rules, every turn\):\nReview every change twice\.$/);
-  const global = await briefingOf(build(stateOf({ defaults: { leadGuidance: 'Prefer small diffs.' } })), 'review this');
+  const global = await briefingOf(build(stateOf({ defaults: { leadGuidance: 'Prefer small diffs.' } })), 'review this', 'review');
   assert.match(global.briefing, /\n\nTeam guidance from the user \(follow it alongside these rules, every turn\):\nPrefer small diffs\.$/);
 });
 
@@ -3058,7 +4010,7 @@ test('Claude migrates cached legacy guidance once, then refreshes team rules on 
   fs.writeFileSync(sessionFile, JSON.stringify({ sessions: { 'sess-1': {
     adapter: 'claude', cliSessionId: 'legacy', lastMessageId: 'old', steered: ['steer'],
   } } }));
-  const team = { id: 'team', name: 'Reviewers' };
+  const team = { id: 'team', name: 'Reviewers', workers: [{ id: 'w', name: 'Worker', provider: 'codex', model: 'gpt' }] };
   const state = { profiles: [team], activeProfileId: 'team', teamEnabled: true, defaults: { leadGuidance: 'global rule' } };
   const runner = fakeRunner(async (_options, attempt) => [attempt === 1
     ? '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"retry","session_id":"failed"}'
@@ -3067,6 +4019,7 @@ test('Claude migrates cached legacy guidance once, then refreshes team rules on 
     const engine = createEngine({ store: { file: path.join(dir, 'state.json'), get: () => state },
       detector: fakeDetector(), runner, models: fakeModels(), sessionFile,
       mcp: { tools: new Map([['agent_hub_worker_start', { name: 'agent_hub_worker_start' }]]) } });
+    engine.setSessionTeamProfileId('sess-1', 'team');
     engine.attach({ get: (name) => name === 'sandboxPolicy' ? { resolve: () => ({ mode: 'workspace-write' }) } : undefined });
     return engine;
   };
@@ -3089,6 +4042,7 @@ test('Claude migrates cached legacy guidance once, then refreshes team rules on 
   assert.equal(await ask(engine, 'two', 'second question'), 'stop');
   assert.match(runner.runs[2].prompt, /team override/);
   assert.doesNotMatch(runner.runs[2].prompt, /global rule/);
+  engine.setSessionTeamProfileId('sess-1', null);
   state.teamEnabled = false;
   assert.equal(await ask(engine, 'three', 'third question'), 'stop');
   assert.match(runner.runs[3].prompt, /No team briefing applies to this turn/);

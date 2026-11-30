@@ -1,0 +1,273 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { createTeamSessions, projectSessionWorkers } from '../src/team-sessions.js';
+
+const dsh = process.env.DSH_AGENT_HUB_DSH_ROOT ?? path.join(homedir(), 'AppData', 'Roaming', 'npm',
+  'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai');
+const sessionModule = path.join(dsh, 'dsh-session', 'lib', 'index.js');
+
+test('workers and Codex threads publish native child addresses and append their conversation once', {
+  skip: !existsSync(sessionModule) && 'DSH Session is required to validate the native event log',
+}, async () => {
+  const { Session } = await import(pathToFileURL(sessionModule).href);
+  const sessions = new Map();
+  const saved = new Map();
+  const makeSession = (id, meta = {}, seed) => Session.create(id, seed,
+    { version: 4, id, createdAt: 1000, isSeeded: false, ...meta });
+  const root = makeSession('main', { cwd: process.cwd() });
+  const other = makeSession('other', { cwd: process.cwd() });
+  sessions.set(root.id, root);
+  sessions.set(other.id, other);
+  const agents = {
+    async create({ sessionId, meta, setup }) {
+      assert.equal(sessions.has(sessionId), false);
+      const session = makeSession(sessionId, meta);
+      setup(null, { session });
+      sessions.set(sessionId, session);
+      return { agent: { session } };
+    },
+    async resume({ resumeSessionId: id }) {
+      const old = saved.get(id);
+      const session = makeSession(id, old.header, old.snapshotEvents());
+      sessions.set(id, session);
+      return { agent: { session } };
+    },
+  };
+  const child = { id: 'codex-child', name: 'Codex delegate', status: 'running', number: 1, parent: 'codex-root' };
+  const engine = { codexTaskState(id, detailId) {
+    if (id !== root.id) return {};
+    if (detailId) return { prompt: 'Check the build', response: 'Build checked' };
+    return { childThreads: [child] };
+  } };
+  const ctx = { get: key => ({ sessions, agents, subagents: true })[key] };
+  const sync = createTeamSessions({ ctx, engine, onError: error => { throw error; } });
+  const worker = { id: 'worker-1', name: 'Worker', status: 'running', leadSessionId: root.id,
+    transcript: [{ role: 'user', text: 'Run the tests', at: 1 }] };
+  const roster = [{ id: 'sub-1', parentId: worker.id, name: 'Queued child', task: 'Check a file', status: 'idle', createdAt: 2 }];
+  const [{ addresses }] = await Promise.all([sync(root.id, [worker], roster), sync(root.id, [worker], roster)]);
+  assert.equal(root.snapshotEvents().filter(event => event.type === 'subagent/catalog').length, 2);
+  assert.equal(addresses['sub-1'].parentSessionId, addresses[worker.id].childSessionId);
+  const codexAddress = addresses['codex:codex-child'];
+  const codex = sessions.get(codexAddress.childSessionId);
+  assert.equal(codex.header.parentSession, root.id);
+  assert.equal(codex.snapshotEvents().find(event => event.type === 'subagent/descriptor').data.mode, 'one-shot');
+  assert.deepEqual(codex.deriveMessages().filter(row => row.role !== 'system').map(row => row.content[0].text), ['Check the build']);
+  const initialRows = (await sync(root.id, [worker], roster)).sessionWorkers;
+  assert.deepEqual(initialRows.map(row => row.id), ['worker-1', 'sub-1', 'codex:codex-child']);
+  assert.deepEqual(initialRows.map(row => row.source), ['worker', 'subagent', 'codex']);
+  assert.equal(initialRows[0].address.childSessionId, addresses[worker.id].childSessionId);
+  assert.equal(initialRows[1].address.parentSessionId, addresses[worker.id].childSessionId);
+  assert.deepEqual((await sync(other.id, [], [])).addresses, {});
+
+  child.status = 'completed';
+  worker.status = 'failed';
+  worker.transcript.push({ role: 'assistant', text: 'Test output', at: 3 });
+  const completed = await sync(root.id, [worker], roster);
+  await sync(root.id, [worker], roster);
+  assert.deepEqual(completed.sessionWorkers.find(row => row.id === 'worker-1').status, 'failed');
+  assert.deepEqual(completed.sessionWorkers.find(row => row.id === 'worker-1').summary, 'Test output');
+  assert.deepEqual(completed.sessionWorkers.find(row => row.id === 'codex:codex-child').status, 'completed');
+  assert.deepEqual(completed.sessionWorkers.find(row => row.id === 'codex:codex-child').summary, 'Build checked');
+  assert.deepEqual(codex.deriveMessages().filter(row => row.role !== 'system').map(row => row.content[0].text),
+    ['Check the build', 'Build checked']);
+  const workerSession = sessions.get(addresses[worker.id].childSessionId);
+  assert.equal(workerSession.snapshotEvents().at(-1).data.reason.kind, 'error');
+  saved.set(codex.id, codex);
+  sessions.delete(codex.id);
+  assert.deepEqual((await sync(root.id, [worker], roster)).addresses['codex:codex-child'], codexAddress);
+  assert.deepEqual(sessions.get(codex.id).deriveMessages(), codex.deriveMessages());
+});
+
+test('native host children use explicit parent links and expose only a bounded completion summary', async () => {
+  class MemorySession {
+    constructor(id, header = {}) { this.id = id; this.header = { id, ...header }; this.events = []; this.messages = []; }
+    snapshotEvents() { return this.events; }
+    append(type, data) { this.events.push({ type, data }); }
+    deriveMessages() { return this.messages; }
+  }
+  const root = new MemorySession('root');
+  const child = new MemorySession('host-child', { parentSession: root.id, origin: 'subagent' });
+  child.events.push({ type: 'turn/start', data: { turn: 1 } }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  child.messages.push({ role: 'assistant', text: 'Host child finished the work.' });
+  const unrelated = new MemorySession('unrelated-child', { parentSession: 'another-session', origin: 'subagent' });
+  unrelated.events.push({ type: 'turn/start', data: { turn: 1 } });
+  root.events.push(
+    { type: 'subagent/catalog', data: { childId: child.id, label: 'Native child' } },
+    { type: 'subagent/catalog', data: { childId: unrelated.id, label: 'Unrelated child' } },
+  );
+  const sessions = new Map([[root.id, root], [child.id, child], [unrelated.id, unrelated]]);
+  const subagents = { async listDescendants(id) {
+    assert.equal(id, root.id);
+    return [
+      { kind: 'child', id: child.id, parentId: root.id, depth: 1, mode: 'one-shot', label: 'Native child', activity: 'inactive', hasChildren: false },
+      { kind: 'child', id: unrelated.id, parentId: 'another-session', depth: 1, mode: 'one-shot', label: 'Unrelated child', activity: 'running', hasChildren: false },
+    ];
+  } };
+  const ctx = { get: key => ({ sessions, agents: { async create() { throw new Error('unexpected write'); } }, subagents })[key] };
+  const sync = createTeamSessions({ ctx, engine: {} });
+  const result = await sync(root.id, [], []);
+  assert.deepEqual(result.sessionWorkers, [{
+    id: child.id,
+    name: 'Native child',
+    status: 'completed',
+    source: 'host',
+    address: { parentSessionId: root.id, childSessionId: child.id, mode: 'one-shot' },
+    summary: 'Host child finished the work.',
+  }]);
+});
+
+test('unloaded native children project only parent-attributed settlement or verified read-only history', async () => {
+  class MemorySession {
+    constructor(id, header = {}) { this.id = id; this.header = { id, ...header }; this.events = []; this.messages = []; }
+    snapshotEvents() { return this.events; }
+    append(type, data) { this.events.push({ type, data }); }
+    deriveMessages() { return this.messages; }
+  }
+  const root = new MemorySession('root');
+  const running = new MemorySession('running-child', { parentSession: root.id, origin: 'subagent' });
+  running.events.push({ type: 'turn/start', data: { turn: 1 } });
+  running.messages.push({ role: 'assistant', content: [{ type: 'text', text: 'Current live output' }] });
+
+  const statusText = (id, status) => ({
+    completed: `Background subagent ${id} finished and will do no further work unless you send it more.`,
+    failed: `Background subagent ${id} failed before it finished.`,
+    cancelled: `Background subagent ${id} was stopped before it finished.`,
+  })[status];
+  const notice = (id, status, closingText) => ({
+    type: 'user/message',
+    data: {
+      id: `notice-${id}-${root.events.length}`,
+      role: 'user',
+      content: [
+        { type: 'text', text: statusText(id, status) },
+        { type: 'text', text: 'Its closing message:' },
+        { type: 'text', text: closingText },
+      ],
+      source: { kind: 'subagent-settled', form: 'notice', senderSessionId: id, summary: statusText(id, status) },
+    },
+  });
+  root.events.push(
+    notice('settled-child', 'failed', 'Earlier failure'),
+    notice('settled-child', 'completed', 'Latest closing answer'),
+    notice('failed-child', 'failed', 'Failed closing details'),
+    notice('cancelled-child', 'cancelled', 'Cancelled closing details'),
+    notice('running-child', 'completed', 'Stale completed answer'),
+    notice('some-other-child', 'completed', 'Must not be attributed'),
+  );
+
+  const history = new Map([
+    ['history-only-child', {
+      session: { id: 'history-only-child', parentSession: root.id, origin: 'subagent' },
+      events: [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'History-only one-shot result' }] } } },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+      ],
+    }],
+    ['unverified-child', {
+      session: { id: 'unverified-child', parentSession: 'foreign-parent', origin: 'subagent' },
+      events: [{ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Unverified private output' }] } } }],
+    }],
+  ]);
+  const readCalls = [];
+  const sessionQuery = { async readSession(id) {
+    readCalls.push(id);
+    return history.get(id) ?? { session: { id, parentSession: root.id, origin: 'subagent' }, events: [] };
+  } };
+  const sessions = new Map([[root.id, root], [running.id, running]]);
+  let creates = 0;
+  const subagents = { async listDescendants() {
+    return [
+      { kind: 'child', id: 'settled-child', parentId: root.id, depth: 1, mode: 'continuable', label: 'Settled', activity: 'inactive' },
+      { kind: 'child', id: 'failed-child', parentId: root.id, depth: 1, mode: 'one-shot', label: 'Failed', activity: 'inactive' },
+      { kind: 'child', id: 'cancelled-child', parentId: root.id, depth: 1, mode: 'continuable', label: 'Cancelled', activity: 'inactive' },
+      { kind: 'child', id: 'history-only-child', parentId: root.id, depth: 1, mode: 'one-shot', label: 'History only', activity: 'inactive' },
+      { kind: 'child', id: running.id, parentId: root.id, depth: 1, mode: 'continuable', label: 'Running', activity: 'running' },
+      { kind: 'child', id: 'unverified-child', parentId: root.id, depth: 1, mode: 'one-shot', label: 'Unverified', activity: 'inactive' },
+      { kind: 'child', id: 'foreign-child', parentId: 'foreign-parent', depth: 1, mode: 'one-shot', label: 'Foreign', activity: 'inactive' },
+    ];
+  } };
+  const ctx = { get: key => ({ sessions, agents: { async create() { creates += 1; throw new Error('unexpected child write'); } }, subagents, sessionQuery })[key] };
+  const sync = createTeamSessions({ ctx, engine: {} });
+  const result = await sync(root.id, [], []);
+  const byId = new Map(result.sessionWorkers.map(row => [row.id, row]));
+
+  assert.equal(byId.get('settled-child').status, 'completed');
+  assert.equal(byId.get('settled-child').summary, 'Latest closing answer');
+  assert.equal(byId.get('failed-child').status, 'failed');
+  assert.equal(byId.get('failed-child').summary, 'Failed closing details');
+  assert.equal(byId.get('cancelled-child').status, 'cancelled');
+  assert.equal(byId.get('cancelled-child').summary, 'Cancelled closing details');
+  assert.equal(byId.get('history-only-child').status, 'completed');
+  assert.equal(byId.get('history-only-child').summary, 'History-only one-shot result');
+  assert.equal(byId.get(running.id).status, 'running');
+  assert.equal(byId.get('unverified-child').status, 'waiting');
+  assert.equal(byId.get('unverified-child').summary, undefined);
+  assert.equal(byId.has('foreign-child'), false);
+  assert.deepEqual(readCalls.sort(), ['history-only-child', 'unverified-child'].sort());
+  assert.equal(creates, 0);
+});
+
+test('worker summaries use only a uniquely owned child on the current roster parent chain', () => {
+  const worker = { id: 'worker-a', leadSessionId: 'root-a', taskId: 'child-a', status: 'idle' };
+  const child = { id: 'child-a', parentId: 'worker-a', status: 'done', checkpoint: { summary: 'child checkpoint' } };
+  const current = projectSessionWorkers({ rootId: 'root-a', workers: [worker], ownershipWorkers: [worker], roster: [child] });
+  assert.deepEqual(current.map(row => row.id), ['worker-a']);
+  assert.equal(current[0].summary, 'child checkpoint');
+
+  const foreignParent = projectSessionWorkers({ rootId: 'root-a', workers: [worker], ownershipWorkers: [worker],
+    roster: [{ ...child, parentId: 'session:root-b', checkpoint: { summary: 'foreign checkpoint' } }] });
+  assert.deepEqual(foreignParent.map(row => row.id), ['worker-a']);
+  assert.equal(foreignParent[0].summary, undefined);
+
+  const conflictingOwner = projectSessionWorkers({ rootId: 'root-a', workers: [worker],
+    ownershipWorkers: [worker, { id: 'worker-b', leadSessionId: 'root-b', taskId: 'child-a' }], roster: [child] });
+  assert.deepEqual(conflictingOwner.map(row => row.id), ['worker-a', 'child-a']);
+  assert.equal(conflictingOwner[0].summary, undefined);
+  assert.equal(conflictingOwner[1].summary, 'child checkpoint');
+
+  const duplicateChild = projectSessionWorkers({ rootId: 'root-a', workers: [worker], ownershipWorkers: [worker],
+    roster: [child, { ...child, parentId: 'session:root-b', checkpoint: { summary: 'ambiguous checkpoint' } }] });
+  assert.deepEqual(duplicateChild.map(row => row.id), ['worker-a']);
+  assert.equal(duplicateChild[0].summary, undefined);
+});
+
+test('native sync does not publish a worker transcript through an ambiguously owned roster child', async () => {
+  class MemorySession {
+    constructor(id, header = {}) { this.id = id; this.header = { id, ...header }; this.events = []; }
+    snapshotEvents() { return this.events; }
+    append(type, data) { this.events.push({ type, data }); }
+    deriveMessages() { return []; }
+  }
+  const root = new MemorySession('root-a');
+  const sessions = new Map([[root.id, root]]);
+  const agents = {
+    async create({ sessionId, meta, setup }) {
+      const session = new MemorySession(sessionId, { ...meta, createdAt: 1 });
+      setup(null, { session });
+      sessions.set(sessionId, session);
+      return { agent: { session } };
+    },
+  };
+  const currentWorker = { id: 'worker-a', leadSessionId: root.id, taskId: 'child-a', status: 'idle',
+    transcript: [{ role: 'user', text: 'Worker prompt', at: 1 }, { role: 'assistant', text: 'Worker private report', at: 2 }] };
+  const foreignWorker = { id: 'worker-b', leadSessionId: 'root-b', taskId: 'child-a', status: 'idle' };
+  const child = { id: 'child-a', parentId: `session:${root.id}`, name: 'Child', task: 'Do child work', status: 'done',
+    checkpoint: { summary: 'Child checkpoint' } };
+  const subagents = { async listDescendants() { return []; } };
+  const ctx = { get: key => ({ sessions, agents, subagents })[key] };
+  const sync = createTeamSessions({ ctx, engine: { codexTaskState: () => ({ childThreads: [] }) } });
+  const result = await sync(root.id, [currentWorker], [child], [currentWorker, foreignWorker]);
+
+  assert.deepEqual(result.sessionWorkers.map(row => row.id), ['worker-a', 'child-a']);
+  assert.equal(result.sessionWorkers.find(row => row.id === 'child-a').summary, 'Child checkpoint');
+  const childSession = sessions.get(result.addresses['child-a'].childSessionId);
+  const userTexts = childSession.snapshotEvents().filter(event => event.type === 'user/message')
+    .flatMap(event => event.data.content.filter(part => part.type === 'text').map(part => part.text));
+  assert.deepEqual(userTexts, ['Do child work']);
+  assert.equal(childSession.snapshotEvents().some(event => event.type === 'assistant/message'), false);
+});

@@ -474,6 +474,37 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-pop,.ah-modal,.ah-picker{background:var(--ah-glass);backdrop-filter:blur(26px) saturate(1.35);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),inset 1px 0 0 rgb(255 255 255 / .07),var(--ah-shadow-pop)}
 
 .ah-pop{position:fixed;z-index:1100;width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 32px);overflow:auto;padding:14px 16px 12px;border:1px solid var(--ah-line-2);border-radius:18px}
+.ah-team-orchestrator.ah-pop{display:flex;flex-direction:column;width:min(620px,calc(100vw - 28px));max-height:min(680px,calc(100dvh - 120px));padding:0;overflow:hidden;overscroll-behavior:contain;background:radial-gradient(ellipse at 8% 0,color-mix(in srgb,var(--ah-team) 10%,transparent),transparent 55%),var(--ah-glass);backdrop-filter:blur(26px) saturate(145%);box-shadow:inset 0 1px 0 rgb(255 255 255 / .24),var(--ah-shadow-pop)}
+.ah-team-orchestrator>.ah-pop-head{flex:0 0 auto;margin:0;padding:12px 15px;border-bottom:1px solid var(--ah-line);background:var(--ah-glass)}
+.ah-team-orchestrator>.ah-pop-head strong{font-size:16px;font-weight:600}
+.ah-team-orchestrator .ah-pop-actions{gap:8px}
+.ah-team-body{min-height:0;overflow:auto;overscroll-behavior:contain;padding:12px 15px 8px}
+.ah-team-body::-webkit-scrollbar,.ah-status-list::-webkit-scrollbar,.ah-msg-list::-webkit-scrollbar,.ah-team-task-list::-webkit-scrollbar{width:6px}
+.ah-team-body::-webkit-scrollbar-thumb,.ah-status-list::-webkit-scrollbar-thumb,.ah-msg-list::-webkit-scrollbar-thumb,.ah-team-task-list::-webkit-scrollbar-thumb{background:var(--ah-line-2);border-radius:3px}
+.ah-team-session{display:flex;align-items:center;gap:8px;min-width:0;margin:0 0 8px;color:var(--ah-faint);font-size:11px}
+.ah-team-session code{min-width:0;padding:2px 6px;border:1px solid var(--ah-line);border-radius:6px;background:var(--ah-card-inner);color:var(--ah-muted);font:inherit;overflow-wrap:anywhere}
+.ah-team-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 9px}
+.ah-team-actions .ah-btn{min-height:30px;font-size:12px}
+.ah-team-tabs{display:flex;align-items:center;gap:4px;margin:0 0 9px;padding:3px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
+.ah-team-tabs button{flex:1;min-width:0;min-height:29px;padding:3px 8px;border:0;border-radius:7px;background:transparent;color:var(--ah-muted);font-size:12px;cursor:pointer}
+.ah-team-tabs button[aria-pressed=true]{background:var(--ah-raised);box-shadow:inset 0 0 0 1px var(--ah-line-2);color:var(--ah-text)}
+.ah-team-tabs button:focus-visible{outline:2px solid var(--ah-accent);outline-offset:1px}
+.ah-team-work-section{margin:10px 0 0}
+.ah-team-section-head{display:flex;align-items:baseline;gap:8px;margin:0 2px 5px}
+.ah-team-section-head h3{margin:0;color:var(--ah-text);font-size:12px;font-weight:600}
+.ah-team-section-head span{color:var(--ah-faint);font-size:11px}
+.ah-team-section-head .ah-team-section-count{margin-left:auto;font-variant-numeric:tabular-nums}
+.ah-team-empty{padding:9px 8px;border:1px dashed var(--ah-line-2);border-radius:8px;color:var(--ah-faint);font-size:12px}
+.ah-team-task-list{display:flex;flex-direction:column;gap:5px;max-height:min(34vh,260px);overflow:auto;overscroll-behavior:contain;margin-top:9px}
+.ah-team-task{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 8px;padding:7px 9px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card-inner)}
+.ah-team-task strong{min-width:0;color:var(--ah-text);font-size:12px;font-weight:500;overflow-wrap:anywhere}
+.ah-team-task small{color:var(--ah-faint);font-size:10px;overflow-wrap:anywhere}
+.ah-team-task-state{grid-column:2;grid-row:1/3;align-self:center;color:var(--ah-muted);font-size:11px;white-space:nowrap}
+.ah-team-task-state[data-stage=running],.ah-team-task-state[data-stage=review]{color:var(--ah-info)}
+.ah-team-task-state[data-stage=completed]{color:var(--ah-success)}
+.ah-team-task-state[data-stage=failed]{color:var(--ah-danger)}
+@media(max-width:560px){.ah-team-orchestrator.ah-pop{right:12px!important;bottom:12px!important;width:calc(100vw - 24px);max-height:calc(100dvh - 24px)}.ah-team-orchestrator>.ah-pop-head,.ah-team-body{padding-inline:11px}.ah-team-actions .ah-btn{flex:1 1 auto}.ah-team-section-head{flex-wrap:wrap}}
+@media(prefers-reduced-transparency:reduce){.ah-team-orchestrator.ah-pop,.ah-team-orchestrator>.ah-pop-head{background:var(--ah-glass-solid);backdrop-filter:none}}
 .ah-pop *{box-sizing:border-box}
 .ah-pop-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .ah-btw{top:68px;right:18px;width:min(432px,calc(100vw - 36px));max-height:calc(100vh - 86px);display:flex;flex-direction:column;gap:12px}
@@ -994,6 +1025,10 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-modal-kicker{margin:3px 0 0;color:var(--ah-faint);font-size:12px}
 .ah-profile-line{display:flex;align-items:center;gap:7px;margin:14px 0 10px}
 .ah-profile-line .ah-select{flex:1;min-width:0}
+.ah-session-team-line{margin:10px 0 6px;padding:8px 10px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
+.ah-session-team-line>span{color:var(--ah-muted);font-size:13px;white-space:nowrap}
+.ah-session-team-line .ah-select{flex:1;min-width:0}
+.ah-session-team-note{margin:-2px 2px 10px;color:var(--ah-faint);font-size:11px;line-height:1.4}
 .ah-saveas{display:flex;align-items:center;gap:7px;margin:0 0 14px}
 .ah-saveas .ah-input{flex:1;min-width:0;min-height:32px;font-size:13px}
 .ah-section{padding:13px 0 2px;border-top:1px solid var(--ah-line)}
@@ -1078,17 +1113,51 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-link{flex:0 0 auto;padding:2px 0;border:0;background:transparent;color:var(--ah-muted);font-size:12px;text-decoration:underline;text-decoration-color:var(--ah-line-2);text-underline-offset:2px;cursor:pointer}
 .ah-link:hover{color:var(--ah-text)}
 .ah-modal-footer .ah-btn:disabled{opacity:.4;cursor:default}
-.ah-status-list{display:flex;flex-direction:column;gap:2px;margin:8px 0 2px}
-.ah-status-row{display:flex;align-items:center;gap:9px;min-height:44px;padding:4px 6px;border-radius:8px}
+.ah-status-list{display:flex;flex-direction:column;gap:4px;margin:4px 0 2px}
+.ah-status-row{display:flex;align-items:flex-start;gap:9px;min-height:44px;padding:4px 6px;border:0;border-radius:8px;background:transparent;text-align:start;cursor:pointer}
 .ah-status-row .ah-avatar{width:28px;height:28px;border-radius:8px;font-size:12px}
 .ah-status-row:hover{background:var(--ah-hover)}
+.ah-status-row.is-static{cursor:default}
 .ah-status-main{display:flex;flex-direction:column;gap:1px;flex:1;min-width:0}
-.ah-status-main strong{font-size:13px;font-weight:500;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ah-status-main small{font-size:12px;color:var(--ah-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-status-main strong{font-size:13px;font-weight:500;color:var(--ah-text);white-space:normal;overflow-wrap:anywhere}
+.ah-status-main small{font-size:12px;color:var(--ah-faint);white-space:normal;overflow-wrap:anywhere}
+.ah-status-main .ah-status-recovery{margin-top:2px;color:var(--ah-muted);font-size:11px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-team-context{display:flex;flex-direction:column;gap:5px;margin:6px 0 8px;padding:9px 10px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
+.ah-team-context-head{display:flex;align-items:baseline;gap:8px;min-width:0}
+.ah-team-context-head strong{min-width:0;font-size:13px;font-weight:550;overflow-wrap:anywhere}
+.ah-team-context-head span{flex:0 0 auto;color:var(--ah-muted);font-size:11px}
+.ah-team-context p{margin:0;color:var(--ah-muted);font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+.ah-team-context-members{display:flex;flex-direction:column;gap:3px;max-height:112px;overflow:auto;margin:0;padding:0;list-style:none;color:var(--ah-faint);font-size:11px;line-height:1.45}
+.ah-team-context-members strong{color:var(--ah-muted);font-weight:500}
+.ah-work-summary{display:flex;flex-wrap:wrap;gap:5px;margin:7px 0 9px}
+.ah-work-summary-item{display:inline-flex;align-items:baseline;gap:5px;padding:2px 7px;border:1px solid var(--ah-line);border-radius:999px;background:var(--ah-card-inner);color:var(--ah-muted);font-size:11px;line-height:17px}
+.ah-work-summary-item b{color:var(--ah-text);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
+.ah-work-summary-item[data-task-state=approval],.ah-work-summary-item[data-task-state=review],.ah-work-summary-item[data-task-state=attention]{color:var(--ah-warn)}
+.ah-work-summary-item[data-task-state=dispatch]{color:var(--ah-muted)}
+.ah-work-summary-item[data-task-state=running]{color:var(--ah-info)}
+.ah-work-summary-item[data-task-state=waiting]{color:var(--ah-muted)}
+.ah-work-summary-item[data-task-state=failed]{color:var(--ah-danger)}
 .ah-status-state{flex:0 0 auto;color:var(--ah-muted);font-size:12px}
 .ah-status-state.is-running{color:var(--ah-info)}
 .ah-status-state.is-done{color:var(--ah-success)}
 .ah-status-state.is-warn{color:var(--ah-warn)}
+.ah-team-orchestrator .ah-status-list{max-height:min(30vh,230px);overflow:auto;overscroll-behavior:contain}
+.ah-team-orchestrator .ah-status-row{display:flex;flex-direction:column;align-items:stretch;min-height:0;padding:7px;border:1px solid var(--ah-line);background:var(--ah-card-inner);cursor:default}
+.ah-team-orchestrator .ah-status-row,.ah-team-orchestrator .ah-team-task,.ah-team-orchestrator .ah-msg-line{flex:0 0 auto}
+.ah-team-orchestrator .ah-status-row.is-active{border-inline-start:3px solid var(--ah-info)}
+.ah-team-orchestrator .ah-status-row.is-settled{border-inline-start:3px solid var(--ah-line-2)}
+.ah-status-core{display:flex;align-items:flex-start;gap:8px;min-width:0;width:100%;flex:1}
+.ah-team-orchestrator .ah-status-core{flex:0 0 auto}
+.ah-status-open,.ah-status-static{display:flex;align-items:flex-start;gap:8px;min-width:0;width:100%}
+.ah-status-open{padding:0;border:0;background:transparent;color:inherit;text-align:start;cursor:pointer}
+.ah-status-open:hover .ah-status-main>strong{text-decoration:underline;text-underline-offset:2px}
+.ah-status-main>strong{line-height:1.35}
+.ah-status-main .ah-status-id{color:var(--ah-faint);font:11px ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
+.ah-status-details{margin-top:2px;color:var(--ah-muted);font-size:11px}
+.ah-status-details summary{width:max-content;max-width:100%;color:var(--ah-accent);cursor:pointer}
+.ah-status-details p{margin:4px 0 0;color:var(--ah-muted);font-size:11px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-team-context-details summary{color:var(--ah-accent);font-size:11px;cursor:pointer}
+.ah-team-orchestrator .ah-msg-list{max-height:min(52vh,400px);overflow:auto;overscroll-behavior:contain}
 .ah-status-empty{display:flex;align-items:center;gap:8px;padding:10px 6px 12px;color:var(--ah-muted);font-size:13px}
 .ah-status-empty .ah-btn{margin-left:auto;min-height:30px;font-size:13px}
 .ah-team-btn{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:2px 7px;border:0;border-radius:8px;background:transparent;color:var(--ah-muted);font-size:12px;cursor:pointer}
@@ -1267,9 +1336,15 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-card.is-selected{border-color:var(--ah-line-2);background:var(--ah-accent-soft)}
 .ah-board-card-open{appearance:none;display:flex;flex-direction:column;align-items:stretch;gap:4px;width:100%;padding:0;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer}
 .ah-board-card-open strong{font-size:15px;font-weight:450;line-height:1.4;color:var(--ah-text);overflow-wrap:anywhere}
-.ah-board-card-desc{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:13px;line-height:1.5;color:var(--ah-muted);overflow-wrap:anywhere}
+.ah-board-card-desc{display:block;white-space:pre-wrap;font-size:13px;line-height:1.5;color:var(--ah-muted);overflow-wrap:anywhere}
 .ah-board-card-meta{display:flex;align-items:center;gap:8px;min-width:0;min-height:28px;margin-top:2px;color:var(--ah-muted);font-size:13px}
 .ah-board-card-meta .ah-avatar{width:20px;height:20px;font-size:11px}
+.ah-board-task-state{display:inline-flex;align-self:flex-start;max-width:100%;padding:2px 7px;border:1px solid var(--ah-line);border-radius:999px;background:var(--ah-card-inner);color:var(--ah-muted);font-size:11px;line-height:16px;overflow-wrap:anywhere}
+.ah-board-task-state[data-task-state=approval],.ah-board-task-state[data-task-state=review],.ah-board-task-state[data-task-state=attention]{border-color:color-mix(in srgb,var(--ah-warn) 34%,transparent);color:var(--ah-warn)}
+.ah-board-task-state[data-task-state=dispatch]{color:var(--ah-muted)}
+.ah-board-task-state[data-task-state=running]{border-color:color-mix(in srgb,var(--ah-info) 34%,transparent);color:var(--ah-info)}
+.ah-board-task-state[data-task-state=waiting]{color:var(--ah-muted)}
+.ah-board-task-state[data-task-state=failed]{border-color:color-mix(in srgb,var(--ah-danger) 34%,transparent);color:var(--ah-danger)}
 .ah-board-card-agent{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ah-board-card-ws{max-width:48%;color:var(--ah-faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ah-board-chip{display:inline-flex;align-items:center;gap:5px;max-width:100%;min-height:22px;padding:0 8px;border:1px solid var(--ah-line);border-radius:999px;background:var(--ah-raised);color:var(--ah-muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1283,6 +1358,7 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-card:has(.ah-board-card-start) .ah-board-card-meta{padding-right:78px}
 .ah-board-card:has(>.ah-board-links) .ah-board-card-meta{padding-right:0}
 .ah-board-card:has(>.ah-board-links)>.ah-board-card-start{position:static;align-self:flex-end}
+.ah-board-card:has(>.ah-board-card-error)>.ah-board-card-start{position:static;align-self:flex-end}
 .ah-board-empty{display:grid;place-items:center;min-height:40px;padding:12px;border-radius:10px;background:var(--ah-card);color:var(--ah-muted);font-size:13px;text-align:center;cursor:default;user-select:none}
 .ah-board-detail{display:flex;flex-direction:column;flex:0 0 400px;width:400px;min-height:0;overflow:auto;padding:13px 16px 16px;border:1px solid var(--ah-line);border-radius:16px;background:var(--ah-card);box-shadow:var(--ah-shadow-card)}
 .ah-board-detail-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:36px}
@@ -1294,6 +1370,8 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-board-detail-desc{margin:14px 0;color:var(--ah-muted);font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
 .ah-board-detail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:0 0 14px}
 .ah-board-detail-actions .ah-btn{min-height:34px;font-size:14px}
+.ah-board-detail-error{margin:0 0 14px;padding:9px 11px;border:1px solid color-mix(in srgb,var(--ah-danger) 24%,transparent);border-radius:10px;background:color-mix(in srgb,var(--ah-danger) 4%,transparent);color:var(--ah-danger);font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.ah-board-detail-recovery{display:flex;justify-content:flex-start;margin:-6px 0 14px}
 .ah-board-detail-working{display:inline-flex;align-items:center;gap:7px;color:var(--ah-muted);font-size:13px}
 .ah-board-detail-notice{display:flex;flex-direction:column;gap:2px;margin:0 0 12px;padding:8px 10px;border:1px solid var(--ah-line-2);border-radius:10px;background:var(--ah-accent-soft);font-size:13px}
 .ah-board-detail-notice b{font-size:13px;font-weight:500}
@@ -1493,6 +1571,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-codex-console .ah-board-terminal-surface{min-height:0}
 .ah-codex-console .ah-board-terminal-screen{height:clamp(160px,calc(100dvh - 180px),440px)}
 .ah-codex-console-status{margin:0;color:var(--ah-muted);font-size:12px}
+.ah-console-command{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:8px 10px;border:1px solid var(--ah-line);border-radius:12px;background:var(--ah-card-inner)}
+.ah-console-command code{flex:1 1 240px;min-width:0;max-height:5em;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;font:12px/1.5 Cascadia Mono,Consolas,monospace}
+.ah-console-command .ah-btn{margin-inline-start:auto}
 .ah-codex-console-empty{display:flex;min-height:180px;align-items:center;justify-content:center;padding:12px;border:1px solid var(--ah-line);border-radius:12px;background:var(--ah-card-inner)}
 @media(prefers-reduced-transparency:reduce){.ah-codex-console,.ah-codex-console-entry{background:var(--ah-glass-solid);backdrop-filter:none}.ah-codex-console::backdrop{background:rgba(0,0,0,.6);backdrop-filter:none}}
 .ah-board-run-preview-link{text-decoration:none}
@@ -1574,6 +1655,24 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-codex-goal-form{display:grid;gap:6px;border-top:1px solid var(--ah-line);padding-top:6px}
 .ah-codex-goal-form p{margin:2px 0 0}
 .ah-codex-goal-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(118px,29%);gap:6px;align-items:start}
+.ah-session-goal{margin:7px 0 0;border-top:1px solid var(--ah-line)}
+.ah-session-goal>summary{display:flex;align-items:baseline;gap:8px;min-height:36px;padding:6px 4px;color:var(--ah-text);cursor:pointer;list-style:none}
+.ah-session-goal>summary::-webkit-details-marker{display:none}
+.ah-session-goal-title{font-size:13px;font-weight:500}
+.ah-session-goal-subtitle{min-width:0;color:var(--ah-faint);font-size:11px;overflow-wrap:anywhere}
+.ah-session-goal-state{margin-inline-start:auto;color:var(--ah-muted);font-size:11px;white-space:nowrap}
+.ah-session-goal-body{display:grid;gap:8px;padding:4px 4px 10px}
+.ah-session-goal-body-bounded{max-block-size:min(18vh,144px);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.ah-session-goal-actions{display:flex;justify-content:flex-end;padding:0 4px 4px}
+.ah-session-goal-meta{margin:0;color:var(--ah-faint);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+.ah-session-goal-capabilities{display:flex;flex-wrap:wrap;gap:4px}
+.ah-session-goal-capabilities span{padding:1px 6px;border:1px solid var(--ah-line);border-radius:999px;color:var(--ah-muted);font-size:10px;line-height:15px}
+.ah-session-goal-capabilities span[data-available=true]{color:var(--ah-success)}
+.ah-session-goal-copy{margin:0;color:var(--ah-text);font-size:13px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-session-goal-legacy{display:grid;gap:5px;padding:8px;border:1px solid var(--ah-line);border-radius:9px;background:var(--ah-card-inner)}
+.ah-session-goal-legacy pre{max-height:200px;overflow:auto;margin:0;color:var(--ah-muted);font:11px/1.45 var(--dsh-font-family-code,ui-monospace,SFMono-Regular,Consolas,monospace);white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-session-goal-confirm{display:flex;align-items:flex-start;gap:7px;color:var(--ah-muted);font-size:12px;line-height:1.45}
+.ah-session-goal-confirm input{margin:2px 0 0;accent-color:var(--ah-accent)}
 .ah-codex-child-list{list-style:none;margin:8px 0;padding:0;display:grid;gap:4px}
 .ah-codex-jobs{margin:4px 12px 8px;border:1px solid var(--ah-line);border-radius:var(--ah-radius-inner);background:var(--ah-glass);backdrop-filter:blur(14px) saturate(1.2)}
 .ah-codex-jobs-trigger{display:flex;align-items:center;gap:7px;width:100%;min-height:32px;padding:5px 9px;border:0;border-radius:inherit;background:transparent;color:var(--ah-text);font:inherit;font-weight:600;text-align:start;cursor:pointer}
@@ -1670,6 +1769,21 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 /* The keyboard cursor (model-picker.css .model-menu-active): the row Enter picks; a row in use keeps its own fill. */
 .ah-picker-model.is-cursor:not(.is-active),.ah-picker-harness.is-cursor{background:var(--ah-hover)}
 .ah-picker-provider-model .ah-picker-model-id{color:var(--ah-accent)}
+.ah-architect-tree{display:flex;flex-direction:column;gap:5px;padding:2px 4px}
+.ah-architect-tree-branch{overflow:hidden;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
+.ah-architect-tree-toggle{display:flex;align-items:center;gap:8px;width:100%;min-height:38px;padding:5px 9px;border:0;background:transparent;color:var(--ah-text);text-align:left;cursor:pointer}
+.ah-architect-tree-toggle:hover{background:var(--ah-hover)}
+.ah-architect-tree-toggle:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+.ah-architect-tree-mark{display:grid;place-items:center;flex:0 0 auto;width:22px;height:22px}
+.ah-architect-tree-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.ah-architect-tree-count{flex:0 0 auto;color:var(--ah-faint);font-size:11px;font-variant-numeric:tabular-nums}
+.ah-architect-tree-current{flex:0 0 auto;color:var(--ah-accent);font-size:11px}
+.ah-architect-tree-chevron{display:grid;place-items:center;flex:0 0 auto;width:14px;height:14px;color:var(--ah-faint);transition:transform .14s ease-out}
+.ah-architect-tree-toggle[aria-expanded=true] .ah-architect-tree-chevron{transform:rotate(90deg)}
+.ah-architect-tree-models{display:grid;gap:1px;margin:0 8px 6px 18px;padding:3px 0 0 8px;border-left:1px solid var(--ah-line)}
+.ah-architect-tree-models .ah-picker-model{min-height:34px}
+.ah-architect-tree-search-group{display:flex;align-items:center;gap:8px;margin-top:5px}
+.ah-architect-tree-search-group .ah-architect-tree-count{margin-left:auto}
 .ah-link-btn{appearance:none;padding:0;border:0;background:transparent;color:var(--ah-accent);font-size:12px;cursor:pointer}
 .ah-link-btn:hover{text-decoration:underline}
 /* Anchored above the composer trigger like PandaCode's .model-menu (model-picker.ts):
@@ -1697,6 +1811,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 .ah-picker.is-anchored .ah-icon-btn{flex:none;border-radius:50%}
 .ah-picker.is-anchored .ah-picker-tools{display:flex;align-items:center;gap:4px 14px;flex-wrap:wrap;padding:0 14px}
 .ah-picker.is-anchored .ah-picker-tools:has(>*){padding-bottom:7px}
+.ah-picker.is-anchored .ah-picker-composer-toolbar{position:relative;z-index:5;display:flex;align-items:center;justify-content:space-between;gap:8px;flex:0 0 auto;min-height:34px;padding:0 12px 7px}
+.ah-picker.is-anchored .ah-picker-composer-tools{position:relative;z-index:13;flex:0 0 auto}
+.ah-picker.is-anchored .ah-picker-composer-connection{flex:1 1 auto;min-width:0}
+.ah-picker.is-anchored .ah-picker-composer-connection .ah-picker-search{display:flex;align-items:center;gap:7px;min-height:27px;padding:0;border:0;background:transparent}
+.ah-picker.is-anchored .ah-picker-composer-connection .ah-picker-search label{display:flex;align-items:center;gap:5px;min-width:0;color:var(--ah-muted);font-size:12px}
+.ah-picker.is-anchored .ah-picker-composer-connection .ah-select{min-width:104px;max-width:min(240px,40vw);min-height:26px;height:26px;padding:0 6px}
+.ah-picker.is-anchored .ah-picker-composer-settings-toggle{display:inline-flex;align-items:center;gap:6px;flex:none;min-height:28px;padding:0 9px;border:1px solid var(--ah-line-2);border-radius:9px;background:var(--ah-picker-well);color:var(--ah-muted);font-size:12px;cursor:pointer}
+.ah-picker.is-anchored .ah-picker-composer-settings-toggle:hover{background:var(--ah-hover);color:var(--ah-text)}
+.ah-picker.is-anchored .ah-picker-composer-settings-toggle:focus-visible{outline:2px solid var(--ah-accent);outline-offset:2px}
+.ah-picker-composer-settings-chevron{display:inline-flex;width:14px;height:14px;align-items:center;justify-content:center;transition:transform .15s ease}
+.ah-picker-composer-settings-chevron svg{width:13px;height:13px}
+.ah-picker-composer-settings-toggle[aria-expanded=true] .ah-picker-composer-settings-chevron{transform:rotate(180deg)}
+.ah-picker.is-anchored .ah-picker-composer-settings-panel{position:absolute;z-index:12;inset-block-start:calc(100% + 4px);inset-inline-end:8px;display:flex;flex-direction:column;width:min(380px,calc(100vw - 36px));max-height:340px;overflow:hidden;border:1px solid var(--ah-line-2);border-radius:13px;background:var(--ah-glass);backdrop-filter:blur(26px) saturate(1.35);box-shadow:var(--ah-shadow-pop)}
+.ah-picker.is-anchored .ah-picker-composer-settings-panel[hidden]{display:none}
+.ah-picker-composer-settings-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:0 0 auto;padding:6px 9px 5px 12px;border-bottom:1px solid var(--ah-line)}
+.ah-picker-composer-settings-head strong{font-size:13px;font-weight:550;color:var(--ah-text)}
+.ah-picker-composer-settings-scroll{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--ah-line-2) transparent;padding:0 12px 10px}
 .ah-picker.is-anchored .ah-picker-tools .ah-picker-search{padding:0;font-size:12px;gap:9px}
 .ah-picker.is-anchored .ah-picker-tools .ah-picker-search label{display:inline-flex;align-items:center;gap:5px;color:var(--ah-muted)}
 .ah-picker.is-anchored .ah-picker-tools .ah-select{min-height:26px;height:26px;width:auto;padding:0 6px}
@@ -1746,7 +1877,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 .ah-picker.is-anchored .ah-picker-model:focus-visible,.ah-picker.is-anchored .ah-picker-side button:focus-visible,.ah-picker.is-anchored .ah-picker-effort-option:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
 .ah-picker.is-anchored .ah-picker-effort-label{display:inline-flex;align-items:center;gap:5px}
 .ah-picker.is-anchored .ah-picker-effort-label>svg{display:block;width:14px;height:14px}
-@media(prefers-reduced-transparency:reduce){.ah-pop,.ah-modal,.ah-picker,.ah-picker.is-anchored{background:var(--ah-glass-solid);backdrop-filter:none}.ah-picker-overlay,.ah-overlay{backdrop-filter:none}}
+@media(prefers-reduced-transparency:reduce){.ah-pop,.ah-modal,.ah-picker,.ah-picker.is-anchored,.ah-picker-composer-settings-panel{background:var(--ah-glass-solid);backdrop-filter:none}.ah-picker-overlay,.ah-overlay{backdrop-filter:none}}
 .ah-picker-error{flex:0 0 auto;margin:0;padding:6px 12px 0;color:var(--ah-danger);font-size:12px;line-height:1.5;overflow-wrap:anywhere}
 .ah-picker-note{margin:0;padding:0 8px 6px;color:var(--ah-faint);font-size:12px;line-height:1.5}
 @media (max-width:1100px){
@@ -1891,6 +2022,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       'kilo': { kind: 'svg-inline', value: "<svg class=\"ah-logo\" aria-hidden=\"true\" focusable=\"false\" xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\" fill=\"currentColor\">\n  <path d=\"M0,0v100h100V0H0ZM92.5925926,92.5925926H7.4074074V7.4074074h85.1851852v85.1851852ZM61.1111044,71.9096084h9.2592593v7.4074074h-11.6402116l-5.026455-5.026455v-11.6402116h7.4074074v9.2592593ZM77.7777711,71.9096084h-7.4074074v-9.2592593h-9.2592593v-7.4074074h11.6402116l5.026455,5.026455v11.6402116ZM46.2962963,61.1114207h-7.4074074v-7.4074074h7.4074074v7.4074074ZM22.2222222,53.7040133h7.4074074v16.6666667h16.6666667v7.4074074h-19.047619l-5.026455-5.026455v-19.047619ZM77.7777711,38.8888889v7.4074074h-24.0740741v-7.4074074h8.2781918v-9.2592593h-8.2781918v-7.4074074h10.6591442l5.026455,5.026455v11.6402116h8.3884749ZM29.6296296,30.5555556h9.2592593l7.4074074,7.4074074v8.3333333h-7.4074074v-8.3333333h-9.2592593v8.3333333h-7.4074074v-24.0740741h7.4074074v8.3333333ZM46.2962963,30.5555556h-7.4074074v-8.3333333h7.4074074v8.3333333Z\"/>\n</svg>" },
       'kimi': { kind: 'png-data', value: "data:image/png;base64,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" },
       'mimo': { kind: 'png-data', value: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAhcAAAIWCAYAAADkha/tAAAACXBIWXMAAC4jAAAuIwF4pT92AAAgAElEQVR4nO3dzXWkWLb28d3vrTnMeijSAlHDOxJpQeBBIAuELBCyQKQFQhYkskAnLEjCgiIsKMIC3oEuKqVKHxHBhnOA/2+tvXp1dxU6gULwcDgf/xGRSESeBAAAoL/b/2e7BQAAYF4IFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACg6g/bDQA6vu9LGIYShqH4vi8iIsYYqeta6rq22zgA+EQYhhIEgYRhKCIiVVVJXddSVZXlltkTiUhLUbYqjuPWGNN+pqqqNkkS622lKIrqKgiCtiiKtmmaD69dTdO0RVG0QRBYb++IlYkQLihL5fv+l6HivZARhqH1tlMUtexK0/TTUPGeNE2tt3ukykQIF5SFCsPw6D/MTtM0BAyKoqxVURQnXbvatm2LorDe/hEqEyFcUCOX7/ttVVUn/3F2AWNh3YwURTlQaZr2una1bdtmWWb9cwxcmQjhghq58jzv/cfZtm1rjLH+WSiKWk4FQaBy7Wrbdu69rxlTUTGqIAjk6upK5VgXFxcSRZHKsQDgK1mWOXksFxEuMKo4jlWPlySJ6vEA4D2+78t6vVY73mq1eplyP0eEC4xKO1zQcwFgDENca+Z8/SJcYFTdAjNazs7OVI8HAO/RvnYNdUxXEC4wKs/z1I855/QPAFM063ARBIE0TSNt26pU0zQSBIHtj6UqSRK189O2rZRlafsjAQAsm3W4qOta9R2/53lSluVsBuFEUST39/dqx9tut1YGWBpjRv+ZAICPzTpciDzfeK6vr9WOd35+Lnmeqx3PliAIVHsZ9vu9JEkiTdN8+s9tNhu1n9n9XAAY2hAbkM15Q8bZhwsRkTzP5eHhQe146/Va0jRVO97YfN+XsixVxz/EcXzQH592LwOvYQCMYYge0rn3ukZifzWvwUtjyem34ji2/rlOqT7r4r/nmM14NFe4a9u2jaLI+vmkKGoZVZal2rVr5isMZyILCRcizze2UzfLes8UN9DSWBf/tVM24dEKNzP/46QoyrEKw1Dl2tW2s38wykQWFC5EpI2iSO3L0bbPW4D7vm/9cx1ScRw78dl93+8d8qYY7CiKmn5p7I2U57n1zzFwZSILCxci0iZJ0vvL8VpZltY/01fVZ4vz9/TdlbRve6b6SoqiqOkXW65/WZnIAsNF3y/He1zeQneI8SYaXXphGB7drrqu6bGgKMp6ZVl29HVzAT0WXWUiCw0XIqJ+w02SxPpneq80ByG17XEDOA+pJEnauq4//Zl1XbdZlk3mFRRFUfOvMAwPelAty3JpD0XZf+Q5XDzJAvm+L3Vdq03J3O/3EkXRIPOhT5Vlmdzc3Kgd7+HhYbCFsoIgkCiKflsFta5rqarKqXMKAK/5vi9hGP5rKwJjjFRV9eX6PzN0K7LgngsR3dG/3RO2K0/X2mNLqqqy/pkoiqIo5ytbxCJan6mqSi4vL9WOd3Z25sTCTmEYqq4k2vXKAADwlf8RkUBEErvNsKuqKvn27Zva9rdBEMi3b9+shQzf98UYI//973/Vjvm///u/s16qFgCgZiOy8Ncir8sYo/oawdYAz7l8DoqiKGqStewBnW/5vi9VVcnZ2ZnaMf/8889RByMWRSHr9VrteEMO4FyCMAw/3EW3aRoGqmIU730PXfv+dYMi33KtnTjILeHijTAMxRijOoMkCIJRRgsnSaK+hbrWq6I5C8Pwt/J9X87Pz486xm63+21mjDFmMa+huptKd+4+C2Qi/9xsuv9c6Gj8D3WzFqIokjAMv3xY2u12YowRY4yUZTnKuXzdxiAIDvp72e/3L38bZVkSONzGbJH3aoqzLOY868W1CsOwTdNU/fXTe7+Doihmtxqp7/ttHMdtURRfrm9y7LlKkmSR39sgCNosy1TOZ1mWg+x74fu+Whvb9vl3nud5r5WCqcEqEyFcvFsa68e/NuSSrxp7dbzGvh3/rjAM2zzP1S6Mp/xOpn4hjeNYfUG3j5RluYixQkEQqK823DHGqIQM3/cHa2OnKIpJ/23MsDIRwsWHpf1kqr2yZVdTXGlU49yO8R1IkkT9/PY1pQup9tPqsZqmsbqyq8ZGiR/d4NM0VX2o+EifJavHamNnjG0YTln220Y7LVcmQrj4sHzfV78oanc3aj8RjLX2vcvhorshjnlRPFbTNIOFVa1y6RzaChlDhAvf9wd/JffWsTsg+74/Wi/Ve20dMnwTLg6qTIRw8Wm5tpvo60rTVK1dbfvcDTrWeXU1XIz9pNWXMca5MQZRFFnrqfhKXdejjmHRDhdDbEJ4qEM3DbTZxs6Qr3YJFwdVJkK4+LLiOFb4uv/j2KeA90rjovXa2AM4XQsXLt8Qv+LKGJkx3q1rKctylO+7Zrhw4ab91bXLhTZ2mqYZ5BUv4eKgYvnvQ5RlKbe3t2rHOz8/l6IoTv73gyBQXf1zv99LHMeLnM7n+77keS5PT0+q65uMyfM8McZYnTYchqFUVaW6xsqQVquV1HU9qanWZVkePcVZ2/n5uRhjPvz/jTHW29jxPE/yPJ/U73hOCBcHyrJMHh8f1Y63Wq0ky7Kj/z3f96UsS7V1OERE0jRd5Jzx7oZ4dXVluym92QwYSZKIMWZy4czzPPn169ckFolL01QuLi5sN0NEngPGe9euPM+dCRad7u/i9U7LGE8k9rtQJlFDdPkd+/5Xe5CUre45269FkiSZ1NiKQ439ekt7TRhbhhrIrPFaJI5jJ7+rr1/Fab861qa51hCvRQ6qTIRwcVQNMcDz0PflGl/q18qytHYebYeLqY6vOMRYv9e5BIvOEGvRaISLsWeGHKobAD7ErLohaN3QCRcHFWMujlVVlWo3qud5UhTFp8sdi4jEcSw3NzdqP3e73U6iO3gop7ySmorVaiVxHA/6M7SXmnfBer2WPM9tN+NfXHkd8tbFxYVEUSRpmk7ilViaprweGRHh4gRDDPD8bIBmGIa9BoC+td/vJUmSRQ7g7BRFIbvdznYzBnNIYD3VHINF5+rqatGh+1hZlkmaprabcRDP82b9UOEawsWJsiyTh4cHteNdXFy8+9Tk+74URaE6gDNJkkUO4Hxrzhcaz/MGueiHYejk072m+/t7iaLIdjMm4eLiQvXaNLT1ek3vxUj+sN2AKUvTVMIwVBshfXV1JVVV/dZLoT397Pb2VnUa65QVRSFZlql36Xa7N4rIv6btvd5Weuju7jRNJc9ztR6qIWYquaosy9F2M8a4siyjd2oEhIsemqaROI6lqiq1C26e5y/bSOd5rnoDenx8nPXT+inSNJWfP3/2OsZ2u33ZstoYc9QNqdt6eoj31p7nSRzHaq/UiqIY/N366221uy3VO6+3ZI+iaNCQ43melGU5qR6MzWYjxhip61rquhYRkSiKxPd9iePYqXER3d9M0zQvATwIAgmCQKIoGjR4Dz0eCf+IxP7I0knXEKtlai/trbEqqGbZni3Sty3d70hzD4MoitSnOmtNwRtyqmG34+uxq4x2O9UOOU2z7/4t2teGt7pVKA/52w7D0PoKqoduuuf7fpskyWCzUPqs3MlskYMqEyFcqJR2GNCkuZ+JVrkULo65ARhjBt+bQnvKcd/f/VBTDTU3Extq3ZKmaXq1b8hwURTFSW2Lomj0dTOqqjppifqhlpTvM+2YcHFQZSKEC7Wy/VTwEe2dWDXKpXBxSHuMMaOeR801JPo+fWuHnbYdZm8P3/fbPM/V29rnRjRUuOi7JseYe4Bo9JpqP7w1TWP174FwQR1VLm3a03F1W27XwsVHNwGbW5trXVD77HYbBIH6U+4Qm0m9riF6MU7t/RkiXGgt9uX7/uA9GJqvY7Uf3k7d7I9wcVBlIoQL1RriYnyqIVYc1CrXwsV7bXJhO3Ot1RlP/fmaF/SmaUbr/dFeSffUvyXXdy8eekyI9m69mg9vpz40EC4OKlbo1FbXtRMjzLfb7WQWt3HF6/N1fX0tURRZn4qoNbvnlO9kN8tASxzHn+6oqamqKomiSPb7vcrxXFkfQXvxO2OM6no9r93e3qqvp6N5TXPh9zlnhIsBVFUll5eX1n7+krdQ76OqKrm9vZXv3787s1CUMUa2223v45yyW2qapmrTPS8vL0cLFh3tpfpth/Vuqqm2Iaan7/f7Qf6GjDGy2WxUjsVW7MMiXAykKIrBngi+Esfxyzx3HCfLstFvgl/RWKfilKc0rRvz4+Oj6vL1xyjLUn78+KFyLNsLLw11Duu6Vr9WlWU52MONVmih52JYhIsBJUmi8tR5DBtPiBiWRtfysU9pURSpLLrU7WNjU5ZlKvvIeJ5n7bPs9/tBA5r2qr1D9vyVZanyusulRcXmiHAxMM33vl95eHiw9oSI4WiExWM3MdO6iaZpav31XNM0aq80bK3uOPSS/Vo3bBGR3W43+N5FbGHgPsLFwJqmGWWA59K3UJ+7vk/ex+5Po/Gd3e12zoTdsixV3tWvViuF1hxvjN5IrZ8xpbYOtXMwCBejGHqA536/d2KGCoYz5hiaMAxVuoxd28dGK+jY6L0YYxdjrZ8xRlu1/h4Y1DkcwsVIiqJQG1j2lgtTJjEfGkF1v98713VdFIVK17+NID/GDVurN2BKbcVw2BV1RN1Wv5q7OT48PIzyx4zDdDt3djeg7r+LPI9On8IgMo2b55CzBfooikKurq56HWPsp12NwaiH0Pp9jdXLtt/vB90ZF/0QLkZUFIX6H8N6vRZjjDPvtpek2x46iiIJw/DocQ1ji6LooCc+jXDh6pNlWZa9w8WQ24G/Z6ybtdZDypjtHft3gcMRLkaSZdlgg8HyPJeqqujBGEEcxxLHsdpUTdf4vq8SgF17JdLRCj1hGPL3BnyCMRcjSJJEbm5uBju+53lSliUjnwcShqEURSFN08jPnz9lvV7PMliI6HT5b7dbJ1+JdDRmjbAAE/A5wsXAwjAcZSnps7MzZ58Wp6p7jfDr1y9Zr9eLeL+rcdN0/YnexqJkwNIQLgbk+76UZTnaTeni4sKZPTGmrAsVT09Pi3unqxEuXF96XqN99BICnyNcDKgsy9G7z6+urlhM60S+70tRFIsMFR2NmyY9FwAIFwPJ89zaDer+/p6L35GiKJK6rmW9XttuilUa3xuXx1sAGAfhYgBJkvSe7taXMYau2wOlaSpPT0+LGFMB93tWgDkgXCgLw1Du7+9tN0M8z3N2rQGXFEUhd3d3tpuBEdGzAgyPcKHI932nbujn5+csrvWJoigW/xoEAIZAuFBkjHGua329XjPA8x1ZlhEsAGAghAslRVE4u/zz/f09u6a+EkXRoIuawW0sgAUMj3ChIEkS1afg/X4vt7e3ascTeZ4Wy0X1n7VHsFz8HQDDY2+RnqIoUh/AGcexGGMkCAK10NItEb707dmzLBvt1dV2u5W6rqWqKqnr+mXxplPG5RhjRpnarPFzuHkDIFz0EASB+lPw9fX1y80nTVPV3TbPz88lz/PFjsEIgmDQKcK73U7KshRjjBhjFhviXA8Xc971FXAF4eJEQyzt/fj4+Nvy3U3TSBzHUlWV2s9Zr9dS17VkWaZyvCkZ6jM/PDxIURSzuOFoLI3t+gJurocfYA4Yc3GiPM9VB3But9t3exTqulbvabi5uZE4jlWP6Trf99U/82azkW/fvkmSJIMHi7EWRFtCuNBo3xyCJDAkwsUJtKcx7vd7SZLkw270sizVB3gWReH8TUBTHMeqvUyXl5cvS4aPYayZSBo3zbOzM2d7B3zfVzmXrm/OBthGuDhSHMfq0xjTNP1ySeIsy+Tx8VHtZ3qeJ0VRLGaJcK2puPv9Xv78889RFycbexrxbrfrfQxXpz5rtGu/3xMugC8QLo4QhqH6TeXHjx8HHzNJEpULf2dJK3hq3ewOCYLaxn6FpdF74eprN412sTcJ8DXCxYG67bg1u9Y3m42kaXrwP98N8Nzv92ptWK1Wvw0inauzs7Pex9hsNlbC2BTDxWq1cu7ViNa4G8ZbAF8jXBxIewXO/X5/0oWuqqqjAskhrq6uZj09VavXwkYIi6JIJRgdQ+vm6dp3KkkSlYcDFmEDvka4OECe57JarVSP2Wcxq6Io5OHhQbU9eZ4vaoDnKWzcVGzcoOu6Vnn9lqapU2N6NEL5fr/ntQhwAMLFF5IkUV946fr6uvcFKkkS2W63Si36ZwVPl24GLtlsNqP/zDAMrW2uphGkPM9T72U7VZqmKj1A9FoAhyFcfCIMQ/Wu8IeHB7VjRlGkOv7i7OyM98kOsTkWRmtsyc3NjfWxF77vqy2gtpQB0EBfhIsPDLEC53a7VX2S6wZ4alrSDJJjjLGvx2tpmo7+M1+rqkqtZ8z2077W3/FutyN8AwciXHzAGKM6kK4bwKm934QxRq6vr1WPuV6vnRuM54KxxqSEYejE8uxaPSc2A2uWZWohbQmzqgAthIt3aM8MEXkeIzHUwjt5nqsusCUicn9/zwDPN8YIXEP0mJ2qKAq11242AmuSJGoL3u33e3r0gCMQLt5IkkR9EN3t7e3gXcPaAzxFnntF5jDAU3Nq5ZDnw/d99R6zvjSf1u/v70cb4Jkkidzf36sdL8/zxe5yC5yCcPFKGIaqFySR51kGY3RxN00jSZKoDvD0PG82AUNjamW3ZPoQgiAQY8xoe4gcKs9z1e/U3d3d4MvO53mu+ne83+95JQIciXDxf7qnRk273W7U1RWrqlLvej4/P5/FhVVrbYLVaqUeMOI4lqqqnAsWIs+hVbu3Yb1eS1VV6vuPhGEoVVWpTx2n1wI4HuFC/gkWmu+5hxrA+ZWyLOXHjx+qx1yv186sV3AqzeCodXMMgkDKspSfP386McbiI0VRqL9yOzs7k6enJynLsvfYniAIpCgK+fXrl3pA2+12TgyuBaaGcCHPTybaFyUbG1y9/tnaiz7d3d05u9PlIbTHvJyfn7/cHI/tnYrjWIqikL/++kt95dehDDUYc7Vaya9fv16WtT90TYwgCCRJEjHGyF9//TXYYmPMmgJO84ftBtiWpqn6henh4cH6yPI4jqWua9Un4u4pc4rbTdd1LZvNRn3tiNVq9RIQNpuNVFUlTdO8/KfI840wCAIJw1CiKHK6l+IjVVXJ7e2t2uyLt87Pz+Xu7k7u7u5eltiu6/q375rv+xKGoYRhOMo5/PHjB+taACdadLiIokju7u5Uj7ndbp142mmaRqIokl+/fqkds1sivM++KDYVRTHowlQXFxdWF74aWpZlEkXR4J/R8zzr53K73fI6BOhhsa9Fuvfdmk7d6XQoVVXJ5eWl6jGnvIJnURQqs0aWLI5j1dkjLrI1XgqYk0WGi6EWKupeRbhkiB1UV6vVZJ/qpj4w1bauR2zOASOKIuf+joGpWWS4GGIFzuvra2ffz6Zpqj7a/+bmxqlemkOVZWllh9M5qapqkr/7Q1xeXrKlOqBgceEiyzL1EfqPj49OrwXRbXCm/bRZFMUklwhfQtf+0Iwx6q/cbLu8vJzsKz/ANYsKF3Ecq492d2UA51fqulZvZzfAc2oreE6ta3+/3zs5VqQoCvnzzz8ncx4/st/vCRaAssWEizAM1S8e+/1ekiSZzMCvsizl9vZW9ZhnZ2fWt9Q+Rbeuguv2+73TYwC6xcRcDD+H6M4vwQLQtYhwMdQATpsLZZ0qyzL1HVQvLi6cfi30kaIo5Pv3784+eXc3Pte/Y1VVSRiG6t+roW02GwmCwPnzC0zRIsJFWZbqO03++PFjsk87SZKoP2leXV1N4vXQW8YYiaJIfcBrX9vt9mWvjCnoxvVcX187G9Zeu729nex6LcAUzD5c5HmuvhjPZrOZRJf6R4Ya4Jnn+SQHeHZd+9p7spzq9vZ2siuhdt8BV3sxNpuNfPv2bbJTqYGpmHW4SJJEfYdE1xbKOtUQYw6mvEV7t/vn9+/frU1VfXx8nMWNr65riePY6rl8a7PZyPfv350evwLMyWzDRRiGg4wDmFNX6hALbHUBY6q61yTfv38f7en74eFBvn375uQibH3YOJdvvQ4VU/5eAlMz271FhggXVVVN5h34oZIkGeSGFgTBp8ctisLpi70xRowxEgSBxHEsSZKoLby23+/FGCNlWUpZlgeFVY3zZSu4DHku37PdbqUsSymKwnpYq+u69wytMT+D9myyIdn6m9C4brl87dPyHxGJROTJcjsA5wVBIFEUvezMechYnt1uJ3Vdv+zyaYyZXUA9RXcuu/PZJ2zsdruX81qWpfVAAUBuCRdAT1EU/fbf324VjsN05/Ht+XxPt6X9Ep4AgQkiXAAAAFW3sx3QCQAA7CBcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVYQLAACginABAABUES4AAIAqwgUAAFBFuAAAAKoIFwAAQBXhAgAAqCJcAAAAVX/YbgAAQCQIAgmCQKIoEhGRMAzF9/0v/726rn8rY8ywDQUOsLhwEYahhGEoQRBIXddSVZVUVWW7WZPkwrl83YamaaSqqtEvrkEQvLRDRMQYI1VVSdM0o7ZjDl6fS1u/z7FEUfRSYRiK53knHefi4uJf/9tut3v5HpZlKXVd92wtcLxIRNq5V5ZlbV3X7Xvqum7TNLXexqnUV+cySZLB25AkyYdtaJqmzbKs9X1/0DZEUdQaYz5sQ1EUg7dhLrWEc+n7fpskSVuW5bufc0h1Xbd5nrdRFFk/D9QiKhOZebjwfb+tquqgP0BjzOQvYHM/l77vt0VRHNSGqqraMAwHORd5nh/UhqZpBmvDXGru5zKOYyuB4iNd0AiCwPq5oWZbmciMw8UxN8NOVVUEDMVzqd2OYy/SdV2r/z4PvRl2pnpTHKMODYpTO5e+77dpmn7Yu+YKYwy9GdQQlYnMOFwcexPoEDB+r1OCRSfLMrV2pGl6UhvKslRrQxRFJ7VhKjfFMevYYNEZIrRqVhzHbdM0J302WwgZlHJlIjMNF77v9/pjI2D8cx5PDRZt+3xT1TqPfZ4CtW7sH40LOPRcEDCe69Rg0Ynj2PpnGOJz2UbIoJQqE5lpuEiSpPcf2tIDRt9g0dEY4Hlqj0FHowclCILe54KAoXMD1uyN0iqNa44r5jCAlrJa2WwX0ermivdxfn4uxpiD5prPje/7YoyR8/Pz3scKgqD3Mfr+PjW+Dxqfw/M8Mca8TFtdmqIoZL1e9z6Oa+fP933J89x2M9Ss12up61riOLbdFEzUbMOFxo1AZJkBQzNYiLh3IziV1udYasDQChYiImdnZyrH0ZIkycnrVLjK8zz5+fOnlGW5qOsfdMw2XGhaUsDQDhbdMedAcyGipQUMzWDhojk/4a9WK6mqajHfVeiYbbjQXtVvCQFjiGAxJ9orbi4lYMw9WIjMp3fuI2dnZ2KMkSRJbDcFEzHbcFGWpfox5xwwCBZfM8bIfr9XPebcA8YSgoWIzO6VyHs8z5P7+3tJ09R2UzABsw0XVVXJbrdTP+4cAwbB4nBDDNqba8BYSrAQkUGuNa66u7uToihsNwOOm224EJHBuvDmFDAIFsfJ83yQG8ncAsaSgoWILG7zw/V6TcDAp2YdLowxcnl5Ocix5xAwCBbHa5pG4jhWfz0iMp+AsbRgITLMa1jXETDwmdlvud59+e/v79WP3QWMKIomt702weJ0VVVJFGKpkeoAABAySURBVEVijFF/194FjCiKJvk0vMRgIfL8ubMsU50iu9vtpK7rl63n3+rWbnlvy/WxdL9rBnriPZHYX81r8Bpy9bypreSptfLmoYwxvducZZn1NrytMAwH20Niiit5jr30te3P+973oY+yLNs0TU9afjsIgjaO4zbP81H/tjsaq/BSs6pMZCHhQoSAITJ+sGjb+YYLEQJGVzb21LD9md+rJEmO+j6UZTnIPilBELRpmo76t86eJNSrykQWFC5Elh0wbASLtp13uBAhYNjarMv25/7s+/DZBndN07RZlo12rYiiaJTfUdM0bRAE1s8/5URlIgsLFyLLDBi2gkXbzj9ciCw3YNjcBdT2Z/+qut6DLMteyuZurkEQDP77qqrK+nmnnKhMZIHhQmRZAcNmsGjbZYQLkeUFDNvbi9v+/FOtKIoGvR5o7EBMTb4ykYWGC5FlBAzbwaJtlxMuRJYTMGwHi7YlXPStvn9Tn3Hle0pZq/luuX6IoihmvQ4G003H101TnfM6GEuYbhpF0aTXsDlElmXy/fv3Qb6rrH8BkQX3XHQ1xx4MF3osOkvquehqrj0YLvRYdDQ/VxAEbZ7nbV3Xv/2Mpmnaoihm/SQ+1LUiTVPrn42yVpkI4aIVmVfAcClYtO0yw4XI/AKGS8GibfXCRZqmB/28PM9H/w6NVb7vfzrD5RRN0zjxapiyUpkI4eKl5hAwXAsWbbvccCEyn4DhWrBoW51wkef5UT+zKAor36OxSvv3zODOxVYmQrj4raYcMFwMFm277HAhMv2A4WKwaNv+4SKO45N+7py7+7WvIax9sdjKRAgX/6opBgxXg0XbEi5EphswXA0Wbds/XLwdX3GouXf3a19L6L1YZC17tshHpjaLZOhZIUOMJl+aKc4iGXJWiO3vVJIkJ28y5nmexHGs3CJ3NE0jSZKo/Y7SNJ39zBv8G+HiA1MJGEMHi8vLy0nuzumiKQWMIYPFw8OD5Hk+yLEP1XcXzzmHC5Hn72qapirH8jyPXVMXiHDxCdcDxhjBgvnquqYQMIYOFrZvNEEQ9N6mfAlP4kVRyOPjo8qxtIIKpoNw8QVXAwbBYrpcDhhzDxYi3OiOofV65OzsTKIo6t8gTAbh4gCuBQyCxfS5GDCWECxEdF5pNE2j0BL3NU0jWZapHMuV3z/GQbg4kCsBg2AxHy4FjKUEiyiKTh7I+Zoxpn9jJiLPc9ntdr2PM/dxKvgd4eIItgMGwWJ+XAgYSwkWIno3uLIsVY4zFRq9F57n8WpkQQgXR7IVMAgW82UzYCwpWIjohIuHhwep67p/YyakKAp6L3AUwsUJxg4YBIv5sxEwlhYsgiBQeSViexqtLRrXCHouluMP2w0YUxzHEkXRbxfZqqqkLMuj36F2f2j39/eKLXzWBYzuD5Fg4a4gCCRJkt8umk3TSFmWUpblUQP/uoBhjBHP81Tb2QWMKIqkqqrFBQsRnRvbdrtd7LovRVHIzc1Nr2Ocn5+L7/uLGRC7dJHYXyp00ArD8MvlbKuqOmkJ5aGXCh9ySe8kSQ76jH13S5zj8t++73+5NHbTNG0cxyd9X4dcKrwsy0GO3baHb+zV9/fZtscv/33sJmXvmfO+IoeUxvUoiiLrn4MavDKRmYeLJEkOvlA3TXPSF3/IgDGUQ4OFCOHibR2798IpO2kOGTCGcszntBEuNLYUX/omXIduT/8Z9hpZRM17b5EwDCXP84O7mD3Pk7IsJQiCo37OkGMwhsCrkH6OfU21Xq+PXrhpyDEYQ3D1VchrfVfl3O12ixvI+ZbGLBntPXDgplmHi2OCRcfzvJNuvFMJGASLfrIsO2n8S5ZlR6/EOpWAMYVgcewDw3uWtLbFR+q67j1rRON3AffNNlyEYXjyk8rFxcVJ6dr1gEGw6O/Um+ipmze5HjCmECxECBea+g5oHWpwOtwy23DRdz71qf++qwGDYNFfGIa9pjKe+p1yNWBMJViI6ISLpb8S6WjMllnCxm9LN9tw0fe9Xp+LkWsBg2Cho+8Fsc87f9cCxpSChQg9F5o0wgXjLuZvtuGi742g78XIlYBBsNBjewEgVwLG1IKFBtvn3CWsUYFDzDZcuMB2wCBYzI/tgDHVYNH3YWGpC2e9h3OBQxAuBmYrYBAs5stWwJhqsBBhhoImjZ4Lfh/zR7gYwdgBg2Axf2MHjCkHC7iHcDF/hIuRjBUwCBbLMVbAIFgAOBbhYkRDBwyCxfIMHTAIFgBOQbgY2VABg2CxXEMFjDkFC9aocAvTeuePcGGBdsAgWEA7YMwpWIj0Dxesy/APzgUOQbiwRCtgECzQ0QoYcwsWGo7do2jOWF0ThyBcWNQ3YBAs8FbfgDHXYKExfZIn9mca54GFuOaPcGHZqQGDYIGPnBow5hosRHQWfmL65DON88BCXPNHuHDAMQFjv98TLPClLmAcuj32nIOFiM6Tsu3l313R9zywlPoyEC4cURSFfPv2TR4eHj78Zx4eHiQMQ4IFDlJVlYRhKLe3tx9e0LfbrXz//n3WwUJE50mZcPE83qLvlun0WizDH7YbgH/UdS1JkkiaphKGoURRJE3TSFVVUlUV7ylxtKZpJMsyybJMoiiSIAgkCIKX79SSpmhut9teN8bz83PxfX/Rf4caAYtwsQyECwc1TSPGGOaCQ9XSv09VVfV+6o7jeNE9h3Ec9z4G4WIZeC0CYBE0bmoaN9cpI1zgUIQLAIug0XOzWq0WO2skSZLe633s93vCxUIQLgAsQlVVB8+e+czcB79+RONzL/3V3JIQLgAshsbNLU3T/g2ZmDAM5eLiovdxyrJUaA2mgHABYDE0bm6e5y2u90IrUBEuloNwAWAxyrJUWcQpz/NF7bGhMZBzs9ksehrv0hAuACyKVu/Fkl6PaGzctuQpvEtEuACwKFo3uZubGzYzOwKvRJaFcAFgUYwxKrNGRHgaP9TDwwOvRBaGcAFgcfI8VznO+fm52rFctt1ue/37SzhH+B3hAsDiFEWhtjvn1dXV7GeP9Omh2Ww2LJy1QIQLAIvTNI3q0/T9/f2sx18URXHyq6Qsy3Qbg0kgXABYpDzP1XovRJ7Hcsw1YDRNc1LvzI8fP1iVc6EIFwAWSbv3wvO8WQcMY4xcXl4eHMh+/PixqOm6+B3hAsBiZVmmNnNE5J+AEUWR2jFdUhSFhGEoDw8PH/4zm81Gvn//TrBYuD9sNwAAbErTVH7+/Kl2PM/z5OnpSa6vr2c5S6Kua0mSRNI0lSiKXnpq6roWY4zUdW23gXAC4QLAopVlKY+Pj7JarVSPe3d3J1EUSZIks1zjoWkaKcuSxbHwLl6LAFi8JElUB3d2VquV1HWtsjcHMCWECwCLd+psiEN4nic/f/50YrCn7/sSRdFLAUMhXACAPL8e+fHjx2DHv7i4kF+/fr0MihxTFEVijJG///5bnp6eXqptWynLkqABdYQLAPg/aZr2Xur6K+v1Wn79+iXGGEmSZLCt233flzRNpa5reXp6kouLi3f/udVqJU9PT7McfAp7CBcA8EoURYOMv3jr4uJC7u/v5e+//5ayLCVJEgmCoNcxwzCUNE1feinu7u7k7OzsoH/36uqKjdightkiAPBK0zQvrxE8zxvlZ65Wq5fZKvv9XqqqelnZ8rMVLqMoEt/3JQxDCcOwd3vX67VUVUUvBnojXADAG1VVjR4wOp7nycXFxctrjJubm1F/fpZlhAv0xmsRAHhHFzDGeEXiEs/zmDqL3ggXAPCBpQYM21NmMX2ECwD4xBIDBlNT0RfhAgC+0AWMoaepumKOy5VjXIQLADhAFzAeHx9tN2VwVVXZbgImjnABAAdqmkbiOJbr62vbTRkU4QJ9zTZc9O3WY9tgPXO5UH223gCO0/c7YXv8Q57n8ueff87yNclut2OnU/Q223DR9+I1lxuihr43VY2g5sLvs29g3Ww2vdswF32/Ey78fVZVJWEYyu3tre2mqErT1HYTMBORiLRzqzAM2z6CILD+GVwpF86l7/tt0zQntyGKIpVzUdf1yW1I09T679KlmtO5DIKgNcac/HlcURSF9XNJzaIykZmGCxE5+Y/dGGO97a7VqedS82KVZZn132eSJCe1oWma1vd9679HlypN09mdyyiKJhsysiyzfv6o2VQmMuNwEQTB0U+7TdPQa/FOhWFo/Vz6vt9WVXV0G8IwVD0Xp9w8kiSx/jt0sY79fbZt28ZxbL3dX9WUQkZRFFzzKO3KRGYcLkSOuykOcSOaU7lwLo8JGC60oW0JFks+l0EQtEVR9HqlN4S6rtssywgV1FCVicw8XIgc9j7UGMMf2gEVhqH1c+n7fpvnufNtqOt6Ek/Ztmsp5zJJkrYsy08/55CapmmLopj8eaQmUdl/5DlcPMkChGEocRz/trStMUbKsnRi9PmUuHAufd+XOI4lCAIJw1CqqpKmaaQsy9GmEgdB8HIefN8XEXnZLpvpfMdZ0rnsPmcURXJ+fj7Yz9lsNmKMeSlgJLeLChcA4KIoiiQMw5egHASBnJ2dHfzvb7dbaZpGqqqSuq5fQhlgCeECAFwWBIEEQfCv/72uaxb7g6tu/7DdAgDAxwgRmKLZrtAJAADsIFwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFQRLgAAgCrCBQAAUEW4AAAAqggXAABAFeECAACoIlwAAABVhAsAAKCKcAEAAFT9ISKNiGxsNwQAAMxC/f8BBqgHK2JRnjQAAAAASUVORK5CYII=" },
+      'minimax': { kind: 'svg-data', value: "data:image/svg+xml;utf8,%3Csvg%20viewBox%3D%220%200%2024%2024%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22minimax-gradient%22%20x1%3D%220%25%22%20x2%3D%22100.182%25%22%20y1%3D%2250.057%25%22%20y2%3D%2250.057%25%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23E2167E%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23FE603C%22%3E%3C%2Fstop%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpath%20d%3D%22M16.278%202c1.156%200%202.093.927%202.093%202.07v12.501a.74.74%200%2000.744.709.74.74%200%2000.743-.709V9.099a2.06%202.06%200%20012.071-2.049A2.06%202.06%200%200124%209.1v6.561a.649.649%200%2001-.652.645.649.649%200%2001-.653-.645V9.1a.762.762%200%2000-.766-.758.762.762%200%2000-.766.758v7.472a2.037%202.037%200%2001-2.048%202.026%202.037%202.037%200%2001-2.048-2.026v-12.5a.785.785%200%2000-.788-.753.785.785%200%2000-.789.752l-.001%2015.904A2.037%202.037%200%200113.441%2022a2.037%202.037%200%2001-2.048-2.026V18.04c0-.356.292-.645.652-.645.36%200%20.652.289.652.645v1.934c0%20.263.142.506.372.638.23.131.514.131.744%200a.734.734%200%2000.372-.638V4.07c0-1.143.937-2.07%202.093-2.07zm-5.674%200c1.156%200%202.093.927%202.093%202.07v11.523a.648.648%200%2001-.652.645.648.648%200%2001-.652-.645V4.07a.785.785%200%2000-.789-.78.785.785%200%2000-.789.78v14.013a2.06%202.06%200%2001-2.07%202.048%202.06%202.06%200%2001-2.071-2.048V9.1a.762.762%200%2000-.766-.758.762.762%200%2000-.766.758v3.8a2.06%202.06%200%2001-2.071%202.049A2.06%202.06%200%20010%2012.9v-1.378c0-.357.292-.646.652-.646.36%200%20.653.29.653.646V12.9c0%20.418.343.757.766.757s.766-.339.766-.757V9.099a2.06%202.06%200%20012.07-2.048%202.06%202.06%200%20012.071%202.048v8.984c0%20.419.343.758.767.758.423%200%20.766-.339.766-.758V4.07c0-1.143.937-2.07%202.093-2.07z%22%20fill%3D%22url(%23minimax-gradient)%22%20fill-rule%3D%22nonzero%22%3E%3C%2Fpath%3E%3C%2Fsvg%3E" },
       'muse': { kind: 'svg-data', value: "data:image/svg+xml;utf8,%3Csvg%20width%3D%2232%22%20height%3D%2232%22%20viewBox%3D%220%200%2032%2032%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%0A%3Cpath%20d%3D%22M10.5119%206.03125C10.5023%206.03125%2010.4927%206.03128%2010.4831%206.03133L10.4436%209.28995C10.4526%209.28986%2010.4616%209.28978%2010.4707%209.28978H10.4707C12.6156%209.28978%2014.2792%2010.9809%2017.8952%2017.0717L18.1157%2017.4425L18.1301%2017.4668L20.1543%2014.4297L20.1403%2014.4062C19.6639%2013.6315%2019.2062%2012.9186%2018.7673%2012.2677C18.2583%2011.5135%2017.7715%2010.8397%2017.2991%2010.2382C14.907%207.19246%2012.906%206.03125%2010.5119%206.03125Z%22%20fill%3D%22url(%23paint0_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M10.4832%206.03133C8.07758%206.04371%205.95081%207.5993%204.4151%209.97968C4.4106%209.98665%204.40611%209.99363%204.40161%2010.0006L7.22059%2011.5349C7.22516%2011.528%207.22976%2011.5211%207.23436%2011.5142C8.13112%2010.164%209.24711%209.30277%2010.4438%209.28995C10.4528%209.28986%2010.4618%209.28978%2010.4709%209.28978L10.5121%206.03125C10.5025%206.03125%2010.4929%206.03128%2010.4832%206.03133Z%22%20fill%3D%22url(%23paint1_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M4.41535%209.98047C4.41086%209.98744%204.40636%209.99442%204.40187%2010.0014C3.39273%2011.5723%202.64046%2013.5%202.2339%2015.5796C2.23214%2015.5886%202.23039%2015.5976%202.22864%2015.6066L5.39564%2016.3538C5.3973%2016.3448%205.39896%2016.3358%205.40063%2016.3267C5.73914%2014.4991%206.38363%2012.8041%207.22083%2011.5357C7.2254%2011.5288%207.23%2011.5219%207.2346%2011.515L4.41535%209.98047Z%22%20fill%3D%22url(%23paint2_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M5.40046%2016.3253L2.23373%2015.5781C2.23197%2015.5871%202.23021%2015.5961%202.22846%2015.6052C2.00677%2016.7488%201.89399%2017.911%201.89162%2019.0759C1.89161%2019.0853%201.8916%2019.0948%201.8916%2019.1042L5.13949%2019.3947C5.13923%2019.3853%205.13896%2019.376%205.13874%2019.3665C5.13715%2019.2989%205.13634%2019.2304%205.13631%2019.161C5.13793%2018.2189%205.22467%2017.2789%205.39547%2016.3524C5.39712%2016.3434%205.39879%2016.3343%205.40046%2016.3253Z%22%20fill%3D%22url(%23paint3_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M5.23828%2020.4083C5.18002%2020.0735%205.147%2019.7348%205.13949%2019.395C5.13923%2019.3855%205.13896%2019.3762%205.13874%2019.3667L1.89162%2019.0762C1.89161%2019.0856%201.8916%2019.095%201.8916%2019.1044V19.1063C1.8916%2019.8313%201.95207%2020.5101%202.06958%2021.1373C2.07127%2021.1463%202.07294%2021.1552%202.07467%2021.1643L5.24319%2020.4354C5.24152%2020.4264%205.2399%2020.4174%205.23828%2020.4083Z%22%20fill%3D%22url(%23paint4_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M5.97788%2022.0873C5.62446%2021.7015%205.37433%2021.145%205.24283%2020.4334C5.24117%2020.4244%205.23955%2020.4153%205.23793%2020.4062L2.06921%2021.1352C2.07091%2021.1443%202.07258%2021.1532%202.07431%2021.1622C2.31381%2022.4197%202.78352%2023.4677%203.45618%2024.2605C3.46216%2024.2676%203.46816%2024.2746%203.47418%2024.2816L5.99676%2022.1076C5.99045%2022.1009%205.98413%2022.0941%205.97788%2022.0873Z%22%20fill%3D%22url(%23paint5_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M15.3659%2013.0742C13.4565%2016.003%2012.2997%2017.84%2012.2997%2017.84C9.75613%2021.8273%208.87619%2022.7209%207.46004%2022.7209C6.86912%2022.7209%206.37545%2022.5105%205.99724%2022.1083C5.99094%2022.1016%205.98462%2022.0948%205.97837%2022.088L3.45667%2024.2613C3.46265%2024.2683%203.46865%2024.2754%203.47467%2024.2824C4.40346%2025.365%205.71446%2025.9657%207.3363%2025.9657C9.79005%2025.9657%2011.5548%2024.8089%2014.6921%2019.3249C14.6921%2019.3249%2015.9999%2017.0155%2016.8995%2015.4246C16.3422%2014.5248%2015.8351%2013.7459%2015.3659%2013.0742Z%22%20fill%3D%22%230082FB%22%2F%3E%0A%3Cpath%20d%3D%22M18.7696%208.45312C18.7631%208.45996%2018.7566%208.46694%2018.7501%208.47379C18.2487%209.00804%2017.7675%209.60466%2017.2993%2010.2377C17.7717%2010.8392%2018.2594%2011.5143%2018.7685%2012.2684C19.3684%2011.3425%2019.9284%2010.5925%2020.4773%2010.0177C20.4838%2010.0109%2020.4902%2010.0043%2020.4967%209.99749L18.7696%208.45312Z%22%20fill%3D%22url(%23paint6_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M28.0392%208.16596C26.7076%206.82063%2025.1197%206.03125%2023.4223%206.03125C21.6324%206.03125%2020.1269%207.01209%2018.7689%208.45306C18.7625%208.45989%2018.7559%208.46688%2018.7495%208.47373L20.4767%2010.0176C20.4832%2010.0108%2020.4896%2010.0042%2020.4961%209.99742C21.3906%209.06692%2022.2564%208.60233%2023.2161%208.60233H23.2161C24.249%208.60233%2025.2161%209.08859%2026.0536%209.94106C26.0601%209.94774%2026.0666%209.95436%2026.0732%209.96109L28.059%208.18599C28.0524%208.17928%2028.0458%208.17264%2028.0392%208.16596Z%22%20fill%3D%22%230082FB%22%2F%3E%0A%3Cpath%20d%3D%22M31.8895%2018.6478C31.8149%2014.3282%2030.3034%2010.4665%2028.0597%208.18604C28.053%208.17933%2028.0464%208.1727%2028.0398%208.16602L26.0542%209.94111C26.0608%209.94779%2026.0673%209.95441%2026.0738%209.96114C27.7617%2011.695%2028.9195%2014.9199%2029.0248%2018.6468C29.025%2018.6562%2029.0253%2018.6656%2029.0256%2018.675L31.89%2018.6759C31.8898%2018.6665%2031.8897%2018.6572%2031.8895%2018.6478Z%22%20fill%3D%22url(%23paint7_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M31.8892%2018.6756C31.8891%2018.6662%2031.8889%2018.6568%2031.8888%2018.6474L29.024%2018.6465C29.0243%2018.6559%2029.0246%2018.6652%2029.0248%2018.6746C29.0295%2018.8496%2029.0318%2019.0255%2029.0318%2019.2026C29.0318%2020.2187%2028.8801%2021.0401%2028.5714%2021.6331C28.5668%2021.6419%2028.5621%2021.6508%2028.5575%2021.6595L30.6934%2023.8808C30.6987%2023.8728%2030.7039%2023.8647%2030.7091%2023.8566C31.4845%2022.6602%2031.8916%2020.9981%2031.8916%2018.9826C31.8916%2018.88%2031.8908%2018.7776%2031.8892%2018.6756Z%22%20fill%3D%22url(%23paint8_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M28.5715%2021.6328C28.5669%2021.6416%2028.5622%2021.6504%2028.5576%2021.6591C28.2904%2022.159%2027.9092%2022.4924%2027.4108%2022.6382L28.3845%2025.7068C28.5134%2025.663%2028.6389%2025.6139%2028.7611%2025.5593C28.7975%2025.5431%2028.8337%2025.5264%2028.8696%2025.5092C28.8903%2025.4993%2028.9109%2025.4892%2028.9314%2025.479C29.5752%2025.1581%2030.1193%2024.6849%2030.5593%2024.0751C30.5862%2024.0378%2030.6128%2024.0003%2030.6389%2023.9621C30.6573%2023.9351%2030.6755%2023.9079%2030.6934%2023.8805C30.6987%2023.8725%2030.7039%2023.8644%2030.7092%2023.8563L28.5715%2021.6328Z%22%20fill%3D%22url(%23paint9_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M26.7913%2022.7234C26.4648%2022.7234%2026.1767%2022.6748%2025.8948%2022.5488L24.8978%2025.6905C25.4582%2025.8819%2026.0559%2025.9682%2026.7225%2025.9682C27.3367%2025.9682%2027.9005%2025.8762%2028.4116%2025.6991L27.4381%2022.6315C27.2283%2022.6944%2027.0103%2022.7254%2026.7913%2022.7234V22.7234Z%22%20fill%3D%22url(%23paint10_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M24.7959%2021.6464C24.7897%2021.6393%2024.7836%2021.6322%2024.7774%2021.625L22.4834%2024.0108C22.4898%2024.0177%2022.4962%2024.0246%2022.5026%2024.0314C23.2998%2024.8808%2024.0609%2025.4078%2024.9241%2025.697L25.9203%2022.5577C25.5565%2022.4014%2025.2047%2022.1182%2024.7959%2021.6464Z%22%20fill%3D%22url(%23paint11_linear)%22%2F%3E%0A%3Cpath%20d%3D%22M24.7774%2021.6268C24.0893%2020.8266%2023.2381%2019.4942%2021.8991%2017.3398L20.1542%2014.4297L20.1402%2014.4062L18.1156%2017.4426L18.13%2017.4668L19.3664%2019.5467C20.5648%2021.5522%2021.5412%2023.003%2022.4834%2024.0126C22.4898%2024.0195%2022.4962%2024.0263%2022.5026%2024.0331L24.7958%2021.6482C24.7897%2021.6411%2024.7836%2021.634%2024.7774%2021.6268Z%22%20fill%3D%22url(%23paint12_linear)%22%2F%3E%0A%3Cdefs%3E%0A%3ClinearGradient%20id%3D%22paint0_linear%22%20x1%3D%2218.8088%22%20y1%3D%2216.2317%22%20x2%3D%2212.0884%22%20y2%3D%227.42566%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.0006%22%20stop-color%3D%22%230867DF%22%2F%3E%0A%3Cstop%20offset%3D%220.4539%22%20stop-color%3D%22%230668E1%22%2F%3E%0A%3Cstop%20offset%3D%220.8591%22%20stop-color%3D%22%230064E0%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint1_linear%22%20x1%3D%225.72574%22%20y1%3D%2210.5272%22%20x2%3D%2210.333%22%20y2%3D%227.02944%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.1323%22%20stop-color%3D%22%230064DF%22%2F%3E%0A%3Cstop%20offset%3D%220.9988%22%20stop-color%3D%22%230064E0%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint2_linear%22%20x1%3D%223.77317%22%20y1%3D%2215.6609%22%20x2%3D%225.62131%22%20y2%3D%2211.0086%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.0147%22%20stop-color%3D%22%230072EC%22%2F%3E%0A%3Cstop%20offset%3D%220.6881%22%20stop-color%3D%22%230064DF%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint3_linear%22%20x1%3D%223.52202%22%20y1%3D%2219.0203%22%20x2%3D%223.73586%22%20y2%3D%2216.179%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.0731%22%20stop-color%3D%22%23007CF6%22%2F%3E%0A%3Cstop%20offset%3D%220.9943%22%20stop-color%3D%22%230072EC%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint4_linear%22%20x1%3D%223.63962%22%20y1%3D%2220.5639%22%20x2%3D%223.48665%22%20y2%3D%2219.4256%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.0731%22%20stop-color%3D%22%23007FF9%22%2F%3E%0A%3Cstop%20offset%3D%221%22%20stop-color%3D%22%23007CF6%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint5_linear%22%20x1%3D%223.54947%22%20y1%3D%2220.8609%22%20x2%3D%224.50275%22%20y2%3D%2222.8828%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.0731%22%20stop-color%3D%22%23007FF9%22%2F%3E%0A%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230082FB%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint6_linear%22%20x1%3D%2218.2019%22%20y1%3D%2211.0803%22%20x2%3D%2219.4622%22%20y2%3D%229.3373%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.2799%22%20stop-color%3D%22%23007FF8%22%2F%3E%0A%3Cstop%20offset%3D%220.9141%22%20stop-color%3D%22%230082FB%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint7_linear%22%20x1%3D%2227.7838%22%20y1%3D%228.82128%22%20x2%3D%2230.4203%22%20y2%3D%2218.5198%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20stop-color%3D%22%230082FB%22%2F%3E%0A%3Cstop%20offset%3D%220.9995%22%20stop-color%3D%22%230081FA%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint8_linear%22%20x1%3D%2231.0561%22%20y1%3D%2218.8904%22%20x2%3D%2229.3875%22%20y2%3D%2222.2622%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.0619%22%20stop-color%3D%22%230081FA%22%2F%3E%0A%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230080F9%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint9_linear%22%20x1%3D%2228.0615%22%20y1%3D%2224.0495%22%20x2%3D%2229.6212%22%20y2%3D%2222.9872%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20stop-color%3D%22%23027AF3%22%2F%3E%0A%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230080F9%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint10_linear%22%20x1%3D%2225.6157%22%20y1%3D%2224.2585%22%20x2%3D%2227.7831%22%20y2%3D%2224.2585%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20stop-color%3D%22%230377EF%22%2F%3E%0A%3Cstop%20offset%3D%220.9994%22%20stop-color%3D%22%230279F1%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint11_linear%22%20x1%3D%2223.731%22%20y1%3D%2223.0623%22%20x2%3D%2225.2892%22%20y2%3D%2223.9791%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.0019%22%20stop-color%3D%22%230471E9%22%2F%3E%0A%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230377EF%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3ClinearGradient%20id%3D%22paint12_linear%22%20x1%3D%2218.9779%22%20y1%3D%2216.3045%22%20x2%3D%2223.9693%22%20y2%3D%2222.5803%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%0A%3Cstop%20offset%3D%220.2765%22%20stop-color%3D%22%230867DF%22%2F%3E%0A%3Cstop%20offset%3D%221%22%20stop-color%3D%22%230471E9%22%2F%3E%0A%3C%2FlinearGradient%3E%0A%3C%2Fdefs%3E%0A%3C%2Fsvg%3E" },
       'omp': { kind: 'svg-data', value: "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22omp-gradient%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%22%20stop-color%3D%22%23ed4abf%22%20%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22.5%22%20stop-color%3D%22%239b4dff%22%20%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%221%22%20stop-color%3D%22%235ad8e6%22%20%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2212%22%20fill%3D%22%230f0a14%22%20%2F%3E%0A%20%20%3Cpath%20fill%3D%22url(%23omp-gradient)%22%20d%3D%22M14%2016h36v8H40v32h-8V24h-6v22h-8V24h-4z%22%20%2F%3E%0A%3C%2Fsvg%3E" },
       'opencode': { kind: 'png-data', value: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAYAAADimHc4AAABzUlEQVR4AeycQQrCQBAEF1+g6J/0o5LPCXmCnnNx0E2nNqGEPciw024VffV0PZ/fHo7BqflBCSgAxd+aAhQAE4DjbYACYAJwvA1QAEwAjrcBCgAIDBRpA2AZClAATACOtwEKgAnA8TZAATABOD7egNc8tz2ftJ+4gPQD9r5fAbDBDQXALx00XgGwGAUoACYAx9sABcAE4HgboACYABxvAxSwJHC7XFryLNP4bzYg7KBar4CKUHiugDDgar0CKkLhuQLCgKv1CqgIhecKCAOu1iugIhSeKyAMuFqvgIpQeK6AMOBq/XAC7o9H6z5fdlRAtp4PJ2BrAHSeAmADClAATACOtwEKgAnA8TZAATABON4GKAAmAMev2AD4JTuNVwAsTgEKgAnA8TZAATABON4GKAAmAMfbAAXABOB4G9ApoPe6AnoJdt5XQCfA3uvDCXhOU0ueXmBr3x9OwNoPHH2fAmBDClAATACOtwEKgAnA8TZAAX8QONAVGwDLVIACYAJwfLwByf/+2WJ32k9cQPoBe9+vANigAhQAE4DjbYACYAJw/A8NgH/pQeMVAItVgAJgAnC8DVAATACOtwEKgAnA8TZAATABON4GFALS4w8AAAD//x7wkLQAAAAGSURBVAMAKj5LkLSa6SQAAAAASUVORK5CYII=" },
@@ -1985,6 +2117,52 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return String(error);
     }
 
+    const TEAM_ROUTING_DIAGNOSTIC_CODES = new Set([
+      'TEAM_ROUTE_NO_CANDIDATE', 'TEAM_CLI_UNAVAILABLE', 'TEAM_CLI_STATUS_UNKNOWN',
+      'TEAM_PROVIDER_UNAVAILABLE', 'TEAM_UNKNOWN_CLI', 'TEAM_CLI_NOT_RUNNABLE', 'TEAM_PROVIDER_NOT_LISTED',
+    ]);
+
+    function routeDiagnosticOf(value) {
+      const diagnostic = value?.routeDiagnostic ?? value?.payload?.diagnostic ?? value?.diagnostic ?? value;
+      return diagnostic && typeof diagnostic.code === 'string' && diagnostic.evidence
+        && typeof diagnostic.evidence === 'object' && !Array.isArray(diagnostic.evidence) ? diagnostic : null;
+    }
+
+    function teamRoutingRecoveryAvailable(error, diagnostic = null) {
+      const code = routeDiagnosticOf(diagnostic)?.code;
+      if (code && TEAM_ROUTING_DIAGNOSTIC_CODES.has(code)) return true;
+      const message = typeof error === 'string' ? error.trim() : messageOf(error).trim();
+      if (message === 'Team CLI installation status is unknown. Refresh the agent list or configure an executable before routing.'
+        || message === 'No eligible team worker: every listed CLI is known to be unavailable. Install it or configure its executable in team settings.'
+        || message === 'No eligible team worker for routing. Check CLI installation, provider availability and routing exclusions in team settings.') return true;
+      return /^No eligible team worker for routing \(.+\)\. Check the roster and routing settings, or choose an enabled member explicitly\.$/.test(message);
+    }
+
+    function boardTeamSettingsTarget(task, data, sessionId) {
+      const profiles = Array.isArray(data?.profiles) ? data.profiles : [];
+      const profileExists = (id) => typeof id === 'string' && profiles.some((profile) => profile?.id === id);
+      const hasTaskTeamBinding = task && Object.hasOwn(task, 'teamProfileId');
+      const taskProfileId = typeof task?.teamProfileId === 'string' && task.teamProfileId.trim()
+        ? task.teamProfileId : null;
+      if (hasTaskTeamBinding) {
+        if (!taskProfileId) return null;
+        if (!profileExists(taskProfileId)) return null;
+        const currentSessionMatches = typeof sessionId === 'string' && sessionId.length > 0
+          && data?.sessionTeamProfileId === taskProfileId;
+        return {
+          profileId: taskProfileId,
+          sessionId: currentSessionMatches ? sessionId : null,
+          label: '打开任务绑定团队配置',
+        };
+      }
+      const sessionProfileId = data?.sessionTeamProfileId;
+      if (typeof sessionId === 'string' && sessionId.length > 0 && task?.sessionId === sessionId
+        && profileExists(sessionProfileId)) {
+        return { profileId: sessionProfileId, sessionId, label: '打开当前会话团队配置' };
+      }
+      return null;
+    }
+
     async function api(pathname, options = {}) {
       const init = { ...options, headers: { accept: 'application/json', ...(options.headers ?? {}) } };
       if (init.body !== undefined && typeof init.body !== 'string') {
@@ -2005,6 +2183,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         // apart from another (a route preview answers `off: true` when off).
         failure.status = response.status;
         failure.payload = payload ?? null;
+        const diagnostic = routeDiagnosticOf(payload);
+        if (diagnostic) failure.routeDiagnostic = diagnostic;
         throw failure;
       }
       return payload;
@@ -2012,28 +2192,36 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
     const unknownRoute = (failure, pathname) => failure?.status === 404 && failure.message === 'unknown route ' + pathname;
 
-    function useOverview({ poll = true } = {}) {
+    function useOverview({ poll = true, sessionId = null, enabled = true } = {}) {
       const [state, setState] = useState({ loading: true, error: '', data: null });
-      const alive = useRef(true);
+      const request = useRef(null);
       const load = useCallback(async (silent) => {
-        if (!silent) setState((previous) => ({ ...previous, loading: true }));
+        if (!enabled || (silent && request.current)) return;
+        request.current?.abort();
+        const controller = new AbortController();
+        request.current = controller;
+        if (!silent) setState((previous) => ({ ...previous, sessionId, loading: true, data: previous.sessionId === sessionId ? previous.data : null }));
         try {
-          const data = await api('/overview');
-          if (!alive.current) return;
-          setState({ loading: false, error: '', data });
+          const query = sessionId ? `?teamSessionId=${encodeURIComponent(sessionId)}` : '';
+          const data = await api(`/overview${query}`, { signal: controller.signal });
+          if (controller.signal.aborted) return;
+          for (const id of data.nativeTeam?.changedParents ?? []) hostServices.refreshSessionProjections?.(id);
+          setState({ sessionId, loading: false, error: '', data });
         } catch (error) {
-          if (!alive.current) return;
+          if (controller.signal.aborted) return;
           setState((previous) => ({ loading: false, error: messageOf(error), data: previous.data }));
+        } finally {
+          if (request.current === controller) request.current = null;
         }
-      }, []);
+      }, [enabled, sessionId]);
       useEffect(() => {
-        alive.current = true;
+        if (!enabled) return undefined;
         void load(false);
-        if (!poll) return () => { alive.current = false; };
-        const timer = setInterval(() => { void load(true); }, POLL_MS);
-        return () => { alive.current = false; clearInterval(timer); };
-      }, [load, poll]);
-      return { ...state, reload: useCallback(() => load(false), [load]) };
+        const timer = poll ? setInterval(() => { void load(true); }, POLL_MS) : null;
+        return () => { request.current?.abort(); request.current = null; clearInterval(timer); };
+      }, [enabled, load, poll]);
+      const current = state.sessionId === sessionId ? state : { loading: true, error: '', data: null };
+      return { ...current, reload: useCallback(() => load(false), [load]) };
     }
 
     function icon(path, extra) {
@@ -2878,6 +3066,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     const PICKER_HEIGHT = 500;
     const PICKER_GAP = 8;
     const PICKER_PAD = 12;
+    const PICKER_SETTINGS_GAP = 4;
+    const PICKER_SETTINGS_MAX_HEIGHT = 340;
+
+    /** Keep the composer settings overlay below its toolbar, inside the picker and viewport. */
+    function composerSettingsMaxHeight(toolbarBottom, pickerBottom, viewportHeight, preferredHeight = PICKER_SETTINGS_MAX_HEIGHT) {
+      const lowerEdge = Math.min(pickerBottom, viewportHeight - PICKER_PAD);
+      return Math.max(0, Math.min(preferredHeight, lowerEdge - toolbarBottom - PICKER_SETTINGS_GAP));
+    }
 
     /**
      * Where an anchored panel goes for one trigger rect (model-picker.ts
@@ -2915,7 +3111,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     function ModelPicker({
       data, initial, onSelect, onClose, onRefresh, runnableOnly = false,
       conversation = null, anchorRef = null, error = '', conversationOnly = false,
-      onTeamSelect = null, onEffortSelect = null, connectionControl = null, allowTeams = true,
+      onTeamSelect = null, onEffortSelect = null, connectionControl = null, composerTools = null, allowTeams = true,
+      conversationTree = false,
       label = conversationOnly ? '选择当前对话的模型' : '选择模型',
     }) {
       const catalog = useMemo(() => buildModelCatalog(data), [data]);
@@ -2944,6 +3141,27 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const close = (reason) => onClose?.(reason);
       const [query, setQuery] = useState('');
       const q = query.trim().toLowerCase();
+      const [architectTreeOpen, setArchitectTreeOpen] = useState(() => new Set());
+      const architectTreeTouched = useRef(false);
+      useEffect(() => {
+        if (!conversationTree || architectTreeTouched.current || !directory
+          || directory.status === 'idle' || directory.status === 'loading') return;
+        const activeProvider = directory.providers.some((provider) => provider.id === directory.current?.provider)
+          ? directory.current.provider
+          : directory.providers[0]?.id;
+        if (!activeProvider && directory.status !== 'ready') return;
+        setArchitectTreeOpen(activeProvider ? new Set([activeProvider]) : new Set());
+        architectTreeTouched.current = true;
+      }, [conversationTree, directory?.status, directory?.current?.provider, directory?.providers]);
+      const toggleArchitectTree = (providerId) => {
+        architectTreeTouched.current = true;
+        setArchitectTreeOpen((previous) => {
+          const next = new Set(previous);
+          if (next.has(providerId)) next.delete(providerId);
+          else next.add(providerId);
+          return next;
+        });
+      };
       const [side, setSide] = useState(teamSelected ? 'teams' : (directory ? 'conversation' : 'harness'));
       const [agentId, setAgentId] = useState(seedAgent);
       const [connectionView, setConnectionView] = useState('');
@@ -3016,6 +3234,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [seatError, setSeatError] = useState('');
       const [saving, setSaving] = useState(false);
       const [anchorPos, setAnchorPos] = useState(null);
+      const [composerSettingsOpen, setComposerSettingsOpen] = useState(false);
+      const [composerSettingsHeight, setComposerSettingsHeight] = useState(PICKER_SETTINGS_MAX_HEIGHT);
+      const composerSettingsToggleRef = useRef(null);
+      const composerSettingsAnchorRef = useRef(null);
       const inputRef = useRef(null);
       // The search autofocuses (spec §1) and so takes the keys (model-picker.ts focuses it on
       // open). A panel anchored to its trigger is laid out hidden until the trigger is measured,
@@ -3034,11 +3256,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const listRef = useRef(null);
       const effortRef = useRef(null);
       const [listId] = useState(() => `ah-picker-list-${pickerSequence += 1}`);
+      const composerSettingsId = `${listId}-session-settings`;
       const inflight = useRef(new Set());
       const providerInflight = useRef(new Set());
       // Every provider id this picker already asked about, so a provider that
       // keeps failing can never re-trigger itself on the next render.
       const providerAsked = useRef(new Set());
+      useEffect(() => {
+        if (composerTools?.initialOpen === true) setComposerSettingsOpen(true);
+      }, [composerTools?.initialOpen]);
 
       // Rows wait for the host while a selection is in flight, whichever entry started it.
       const seatBusy = seatPending || directory?.status === 'selecting';
@@ -3089,12 +3315,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if (event.key !== 'Escape') return;
           movedCursor.current = false;
           setActiveKey('');
+          if (composerSettingsOpen) {
+            setComposerSettingsOpen(false);
+            composerSettingsToggleRef.current?.focus?.({ preventScroll: true });
+            return;
+          }
           if (query) { setQuery(''); return; }
           close('escape');
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
-      }, [onClose, query]);
+      }, [onClose, query, composerSettingsOpen]);
 
       // The cursor row is kept in view when the cursor moves (model-picker.ts `setActive`).
       useEffect(() => {
@@ -3136,6 +3367,24 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // search, account controls and extended catalogs; both panes remain scrollable.
       const menuHeight = visibleHarness?.live && visibleHarness.id !== 'codex' && !aliasProvidersOf(catalog, visibleHarness.id).length
         ? Math.min(PICKER_HEIGHT, Math.max(388, 188 + visibleHarness.models.length * 42)) : PICKER_HEIGHT;
+      const composerSettingsLimit = Math.max(0, Math.min(PICKER_SETTINGS_MAX_HEIGHT, menuHeight - 90));
+      useLayout(() => {
+        if (anchorRef === null || !composerSettingsOpen) return undefined;
+        const updateSettingsBounds = () => {
+          const toolbar = composerSettingsAnchorRef.current?.getBoundingClientRect?.();
+          const picker = panelRef.current?.getBoundingClientRect?.();
+          if (!toolbar || !picker) return;
+          const height = composerSettingsMaxHeight(toolbar.bottom, picker.bottom, window.innerHeight, composerSettingsLimit);
+          setComposerSettingsHeight(previous => previous === height ? previous : height);
+        };
+        updateSettingsBounds();
+        window.addEventListener('resize', updateSettingsBounds);
+        window.addEventListener('scroll', updateSettingsBounds, true);
+        return () => {
+          window.removeEventListener('resize', updateSettingsBounds);
+          window.removeEventListener('scroll', updateSettingsBounds, true);
+        };
+      }, [anchorRef, composerSettingsOpen, anchorPos, composerSettingsLimit]);
       // An anchored panel takes the room above its trigger, clamped inside the
       // viewport, and follows scroll and resize while it is open.
       useEffect(() => {
@@ -3430,7 +3679,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }
         // Search covers the conversation's own models first (model-picker.ts:
         // search always covers all).
-        if (directory) {
+        if (directory && conversationTree) {
+          // In the architect picker, a provider or CLI route is its own branch.
+          // Keep a provider-name match inside that branch; a match in one name
+          // must not make every session model look like a result.
+          for (const provider of directory.providers) {
+            const providerMatch = hit(provider.name) || hit(provider.id);
+            const models = provider.models.filter((model) => providerMatch || hit(model.id) || hit(model.name));
+            if (!providerMatch && models.length === 0) continue;
+            result.push({
+              id: `c:${provider.id}`,
+              title: provider.name,
+              conversationProvider: provider,
+              models,
+            });
+          }
+        } else if (directory) {
           const named = hit('当前对话') || hit(CONVERSATION_AGENT.name) || hit(CONVERSATION_AGENT.id)
             || directory.providers.some((provider) => hit(provider.name) || hit(provider.id));
           const rows = directory.models.filter((row) => named || hit(row.model.id) || hit(row.model.name));
@@ -3462,7 +3726,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           result.push({ id: `p:${entry.id}`, title: `${entry.name} · ${entry.agentName}`, owner: entry, provider: entry, models });
         }
         return result;
-      }, [catalog, directory, q, seedAgent, namedConnections, connectionCatalogs, previewPi, allowTeams]);
+      }, [catalog, directory, q, seedAgent, namedConnections, connectionCatalogs, previewPi, allowTeams, conversationTree]);
 
       // Same tile as every other row: the real mark when the id has one (the owner
       // of a picker entry is a catalog harness or a catalog provider row).
@@ -3577,7 +3841,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const panel = panelRef.current;
         const stops = [
           inputRef.current,
+          composerSettingsToggleRef.current,
           panel?.querySelector?.('[role="tab"][aria-selected="true"]'),
+          ...(conversationTree
+            ? Array.from(panel?.querySelectorAll?.('[data-architect-tree-toggle]:not(:disabled)') ?? [])
+            : []),
           effortRef.current?.querySelector?.('[role="radio"][aria-checked="true"]:not(:disabled)'),
           ...Array.from(panel?.querySelectorAll?.('[data-ah-task-setting]:not(:disabled):not([hidden])') ?? [])
             .filter((element) => element.getClientRects().length > 0),
@@ -3590,6 +3858,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const onPanelKey = (event) => {
         const target = event.target;
         const key = event.key;
+        if (key === 'Escape' && composerSettingsOpen) {
+          event.preventDefault();
+          event.stopPropagation();
+          setComposerSettingsOpen(false);
+          composerSettingsToggleRef.current?.focus?.({ preventScroll: true });
+          return;
+        }
         if (key === 'Tab') {
           event.preventDefault();
           cycleFocus(event.shiftKey);
@@ -3797,6 +4072,47 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : failure
             ? `读取失败：${messageOf(failure)}`
             : `可用模型 · ${directory.models.length} 个`;
+        const branches = conversationTree
+          ? h('div', { className: 'ah-architect-tree', key: 'directory-tree' },
+            directory.providers.map((provider) => {
+              const expanded = architectTreeOpen.has(provider.id);
+              const current = directory.current?.provider === provider.id;
+              const route = routeHarness(provider);
+              const groupId = `${listId}-tree-${String(provider.id).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+              return h('div', { className: 'ah-architect-tree-branch', key: provider.id },
+                h('button', {
+                  type: 'button',
+                  className: 'ah-architect-tree-toggle',
+                  'data-architect-tree-provider': provider.id,
+                  'data-architect-tree-toggle': '',
+                  'aria-expanded': expanded,
+                  'aria-label': `${expanded ? '收起' : '展开'}${provider.name}模型`,
+                  ...(expanded ? { 'aria-controls': groupId } : {}),
+                  onClick: () => toggleArchitectTree(provider.id),
+                },
+                h('span', { className: 'ah-architect-tree-mark', 'aria-hidden': 'true' },
+                  avatar(route ?? { id: provider.id, name: provider.name })),
+                h('span', { className: 'ah-architect-tree-name' }, provider.name),
+                current ? h('span', { className: 'ah-architect-tree-current' }, '当前') : null,
+                h('span', { className: 'ah-architect-tree-count' }, `${provider.models.length} 个`),
+                h('span', { className: 'ah-architect-tree-chevron', 'aria-hidden': 'true' }, icons.chevron)),
+                expanded ? h('div', {
+                  id: groupId,
+                  className: 'ah-architect-tree-models',
+                  role: 'group',
+                  'aria-label': provider.name,
+                }, provider.models.length > 0
+                  ? provider.models.map((model) => conversationRow(provider, model))
+                  : h('div', { className: 'ah-picker-empty' }, '此目录没有可用模型。')) : null);
+            }))
+          : directory.providers.flatMap((provider) => [
+            // A harness route is headed by its CLI's name even as the only
+            // group: its rows answer as that CLI, not as the DSH agent.
+            mixed || harnessRouteOf(provider.id)
+              ? h('div', { className: 'ah-picker-group', key: `group:${provider.id}` }, provider.name)
+              : null,
+            ...provider.models.map((model) => conversationRow(provider, model)),
+          ]);
         return [
           h('div', { className: 'ah-picker-main-head', key: 'head' },
             avatar(CONVERSATION_AGENT),
@@ -3827,14 +4143,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               h('span', { className: 'ah-picker-model-id' }, '当前 · 已不可用')),
             h('span', { className: 'ah-picker-model-check' }, icons.check))
             : null,
-          ...directory.providers.flatMap((provider) => [
-            // A harness route is headed by its CLI's name even as the only
-            // group: its rows answer as that CLI, not as the DSH agent.
-            mixed || harnessRouteOf(provider.id)
-              ? h('div', { className: 'ah-picker-group', key: `group:${provider.id}` }, provider.name)
-              : null,
-            ...provider.models.map((model) => conversationRow(provider, model)),
-          ]),
+          ...(Array.isArray(branches) ? branches : [branches]),
           ...directory.failures.map((item) => h('div', {
             className: 'ah-picker-live ah-picker-live-error',
             key: `failure:${item.id}`,
@@ -4086,11 +4395,17 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         return groups.length === 0 && !searchingPi
           ? h('div', { className: 'ah-picker-empty' }, `没有匹配“${query.trim()}”的模型。`)
           : groups.map((group) => [
-            h('div', { className: 'ah-picker-group', key: `g:${group.id}` }, group.title),
+            h('div', {
+              className: `ah-picker-group${group.conversationProvider ? ' ah-architect-tree-search-group' : ''}`,
+              key: `g:${group.id}`,
+            }, group.title,
+            group.conversationProvider ? h('span', { className: 'ah-architect-tree-count' }, `${group.models.length} 个`) : null),
             // The conversation's rows name their provider; every other row keeps
             // its own group shape.
             ...(group.teams
               ? group.teams.map(teamRow)
+              : group.conversationProvider
+              ? group.models.map((model) => conversationRow(group.conversationProvider, model))
               : group.conversation
               ? group.models.map((row) => conversationRow(row.provider, row.model, true, hasCurrentConnectionResult))
               : group.target
@@ -4246,7 +4561,40 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         })),
         h('button', { type: 'button', className: 'ah-icon-btn', 'aria-label': '关闭', onClick: () => close('button') }, icons.close)),
       shownError ? h('p', { className: 'ah-picker-error', role: 'alert' }, shownError) : null,
-      connectionControl ? h('div', { className: 'ah-picker-tools' }, connectionControl) : null,
+      composerTools ? h('div', { className: 'ah-picker-composer-tools', ref: composerSettingsAnchorRef },
+        h('div', { className: 'ah-picker-composer-toolbar' },
+          composerTools.connection ? h('div', { className: 'ah-picker-composer-connection' }, composerTools.connection) : null,
+          h('button', {
+            ref: composerSettingsToggleRef,
+            type: 'button',
+            className: 'ah-picker-composer-settings-toggle',
+            'data-ah-task-setting': '',
+            'aria-expanded': composerSettingsOpen,
+            'aria-controls': composerSettingsId,
+            onClick: () => setComposerSettingsOpen(value => !value),
+          }, '会话设置', h('span', { className: 'ah-picker-composer-settings-chevron', 'aria-hidden': 'true' }, icons.chevron))),
+        h('div', {
+          id: composerSettingsId,
+          className: 'ah-picker-composer-settings-panel',
+          role: 'region',
+          'aria-label': '会话设置',
+          hidden: !composerSettingsOpen,
+          style: { maxHeight: `${composerSettingsHeight}px` },
+        },
+        h('div', { className: 'ah-picker-composer-settings-head' },
+          h('strong', null, '会话设置'),
+          h('button', {
+            type: 'button',
+            className: 'ah-icon-btn',
+            'data-ah-task-setting': '',
+            'aria-label': '关闭会话设置',
+            onClick: () => {
+              setComposerSettingsOpen(false);
+              composerSettingsToggleRef.current?.focus?.({ preventScroll: true });
+            },
+          }, icons.close)),
+        h('div', { className: 'ah-picker-composer-settings-scroll' }, composerTools.settings)))
+      : connectionControl ? h('div', { className: 'ah-picker-tools' }, connectionControl) : null,
       h('div', { className: 'ah-picker-body' },
         // A conversation-only picker has the one view: no rail, the list takes the whole panel.
         conversationOnly ? null : h('aside', { className: 'ah-picker-side', role: 'tablist', 'aria-orientation': 'vertical', 'aria-label': directory ? '模型与智能体框架' : '智能体框架', onClick: onRailClick },
@@ -6407,6 +6755,20 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       action?.open();
     }
 
+    const nativeConsoleActions = new Set();
+
+    function onNativeConsoleCommandExecuted(sessionId, name, result, expectedHarness) {
+      if (name !== 'console' || result?.kind !== 'success') return;
+      const text = result.text ?? '';
+      if (typeof text !== 'string' || text.length > 4096 || (text && (
+        new TextEncoder().encode(text).length > 8180 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(text)
+        || !/^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(text)
+      ))) return;
+      const action = [...nativeConsoleActions].find(item => item.sessionId === sessionId
+        && (!expectedHarness || item.harness === expectedHarness) && item.visible());
+      action?.open({ text });
+    }
+
     const goalStatusLabels = {
       active: '正在执行目标', paused: '已暂停', blocked: '需要处理',
       usageLimited: '已达用量上限', budgetLimited: '已达 Token 预算上限', complete: '目标已完成',
@@ -6421,6 +6783,233 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       else if (seconds >= 60) parts.push(`${Math.floor(seconds / 60)} 分钟 ${seconds % 60} 秒`);
       else if (seconds > 0) parts.push(`${seconds} 秒`);
       return parts.join(' · ');
+    }
+
+    function SessionGoalPanel({ sessionId, harness, cliName, model }) {
+      const endpoint = `/session-goal?sessionId=${encodeURIComponent(sessionId)}`;
+      const [snapshot, setSnapshotState] = useState(null);
+      const [objective, setObjective] = useState('');
+      const [budget, setBudget] = useState('');
+      const [confirmedMigrationToken, setConfirmedMigrationToken] = useState(null);
+      const [working, setWorking] = useState('');
+      const [error, setError] = useState('');
+      const [notice, setNotice] = useState('');
+      const objectiveDirty = useRef(false);
+      const request = useRef(null);
+      const goal = snapshot?.goal ?? null;
+      const capability = snapshot?.capability ?? null;
+      const actions = capability?.actions ?? {};
+      const migration = snapshot?.migration ?? null;
+      const migrationToken = migration?.token ?? null;
+      const migrationConfirmed = migrationToken !== null && confirmedMigrationToken === migrationToken;
+      const legacyGoal = snapshot?.legacyGoal ?? null;
+      const legacyEvents = Array.isArray(snapshot?.legacyEvents) ? snapshot.legacyEvents : [];
+      const nativeEvents = Array.isArray(snapshot?.events) ? snapshot.events : [];
+      const usage = goal && snapshot?.budget ? { ...goal, ...snapshot.budget } : goal;
+      const legacyObjective = typeof legacyGoal?.objective === 'string' ? legacyGoal.objective : '';
+      const supported = snapshot?.supported === true;
+      const bound = snapshot?.nativeSessionBound === true;
+      const canUseNative = supported && bound;
+      const actionLabels = { read: '读取', create: '创建', pause: '暂停', resume: '继续', clear: '清除', events: '读取记录', budget: '预算' };
+      const stateLabel = goal?.status ? goalStatusLabels[goal.status] ?? goal.status
+        : migration?.status === 'available' ? '旧目标可迁移'
+          : migration?.status === 'migrated' ? '旧目标已迁移'
+            : snapshot && legacyGoal ? '旧目标仅可读'
+              : snapshot?.supported === false ? '原生目标不可用'
+                : snapshot?.nativeSessionBound === false ? '未绑定原生会话' : '没有活动目标';
+      const syncDraft = (answer) => {
+        const current = answer?.goal;
+        if (!objectiveDirty.current) setObjective(current?.objective ?? '');
+        const tokenBudget = answer?.budget?.tokenBudget ?? current?.tokenBudget;
+        setBudget(tokenBudget == null ? '' : String(tokenBudget));
+      };
+      const load = async (signal) => {
+        const answer = await api(endpoint, { signal });
+        if (!signal?.aborted) {
+          setSnapshotState(answer);
+          setConfirmedMigrationToken(prior => prior === answer?.migration?.token ? prior : null);
+          syncDraft(answer);
+        }
+        return answer;
+      };
+      useEffect(() => {
+        const controller = new AbortController();
+        request.current?.abort();
+        request.current = controller;
+        setSnapshotState(null);
+        setConfirmedMigrationToken(null);
+        setError('');
+        void load(controller.signal).catch((failure) => {
+          if (!controller.signal.aborted) setError(messageOf(failure));
+        }).finally(() => {
+          if (request.current === controller) request.current = null;
+        });
+        return () => {
+          controller.abort();
+          if (request.current === controller) request.current = null;
+        };
+      }, [endpoint]);
+      useEffect(() => {
+        if (!objectiveDirty.current) setObjective(goal?.objective ?? '');
+      }, [goal?.objective]);
+      const perform = async (action, values = {}) => {
+        if (request.current) return;
+        const controller = new AbortController();
+        request.current = controller;
+        setWorking(action);
+        setError('');
+        setNotice('');
+        try {
+          const answer = await api('/session-goal', { method: 'POST', signal: controller.signal,
+            body: { sessionId, action, ...values } });
+          if (controller.signal.aborted) return;
+          setSnapshotState(answer);
+          syncDraft(answer);
+          objectiveDirty.current = false;
+          setConfirmedMigrationToken(null);
+          setNotice(action === 'events' ? '原生目标事件已读取' : '目标状态已更新');
+        } catch (failure) {
+          if (values.confirmMigration && !controller.signal.aborted) setConfirmedMigrationToken(null);
+          if (!controller.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (request.current === controller) request.current = null;
+          if (!controller.signal.aborted) setWorking('');
+        }
+      };
+      const refresh = async () => {
+        if (request.current) return;
+        const controller = new AbortController();
+        request.current = controller;
+        setWorking('read');
+        setError('');
+        try {
+          await load(controller.signal);
+        } catch (failure) {
+          if (!controller.signal.aborted) setError(messageOf(failure));
+        } finally {
+          if (request.current === controller) request.current = null;
+          if (!controller.signal.aborted) setWorking('');
+        }
+      };
+      const label = cliName || snapshot?.harness || harness || '当前 CLI';
+      const identity = [label, model, snapshot?.agentId].filter(Boolean).join(' · ');
+      const statusMessage = error ? '' : !snapshot ? '正在读取当前会话的目标…'
+        : snapshot.supported !== true ? '当前 CLI 不提供原生目标操作；旧目标仍可查看。'
+          : !bound ? '当前 CLI 尚未绑定原生会话；原生目标操作不可用。'
+            : goal ? stateLabel : '当前 CLI 会话没有原生目标。';
+      const capabilityRows = Object.entries(actions).filter(([, value]) => typeof value === 'boolean');
+      const migrationAvailable = migration?.status === 'available';
+      const migrationNeedsConfirm = migration?.requiresConfirmation === true;
+      const migrationReady = canUseNative && actions.create === true && migrationAvailable
+        && legacyObjective.trim().length > 0 && migrationConfirmed;
+      const submitCreate = (sourceGoal = false) => {
+        if (sourceGoal && !migrationReady) return;
+        const nextObjective = sourceGoal ? legacyObjective : objective;
+        const sourceBudget = sourceGoal && Number.isSafeInteger(legacyGoal?.tokenBudget) && legacyGoal.tokenBudget > 0 ? legacyGoal.tokenBudget
+          : (!sourceGoal && budget.trim() !== '' ? Number(budget) : undefined);
+        if (!nextObjective.trim() || sourceBudget !== undefined && (!Number.isSafeInteger(sourceBudget) || sourceBudget < 1)) return;
+        void perform('create', {
+          objective: nextObjective,
+          ...(sourceBudget === undefined ? {} : { tokenBudget: sourceBudget }),
+          ...(sourceGoal ? { confirmMigration: true, migrationToken } : {}),
+        });
+      };
+      const legacyView = legacyGoal
+        ? h('div', { className: 'ah-session-goal-legacy' },
+          h('strong', null, migration?.status === 'migrated' ? '旧目标已迁移' : migrationAvailable ? '旧目标可迁移' : '旧目标仅可读'),
+          legacyObjective ? h('p', { className: 'ah-session-goal-copy' }, legacyObjective)
+            : h(React.Fragment, null, h('p', { className: 'ah-session-goal-meta' }, '旧目标没有可解析的正文。'),
+              h('pre', null, JSON.stringify(legacyGoal, null, 2))))
+        : null;
+      const eventView = legacyEvents.length
+        ? h('details', { className: 'ah-session-goal-legacy' },
+          h('summary', { 'data-ah-task-setting': '' }, `旧目标事件 · ${legacyEvents.length}`),
+          h('pre', null, JSON.stringify(legacyEvents, null, 2))) : null;
+      const nativeEventView = nativeEvents.length
+        ? h('details', { className: 'ah-session-goal-legacy' },
+          h('summary', { 'data-ah-task-setting': '' }, `原生目标事件 · ${nativeEvents.length}`),
+          h('pre', null, JSON.stringify(nativeEvents, null, 2))) : null;
+      return h('details', { className: 'ah-session-goal' },
+        h('summary', { 'data-ah-task-setting': '' },
+          h('span', { className: 'ah-session-goal-title' }, '目标与预算'),
+          h('span', { className: 'ah-session-goal-subtitle' }, identity),
+          h('span', { className: 'ah-session-goal-state' }, stateLabel)),
+        h('div', { className: `ah-session-goal-body${goal || legacyGoal ? ' ah-session-goal-body-bounded' : ''}`,
+          ...(goal || legacyGoal ? { role: 'region', 'aria-label': '目标详情', tabIndex: 0,
+            onKeyDown: event => {
+              const target = event.currentTarget;
+              if (event.target !== target) return;
+              const page = Math.max(target.clientHeight - 32, 32);
+              let nextScrollTop;
+              if (event.key === 'ArrowDown') nextScrollTop = target.scrollTop + 40;
+              else if (event.key === 'ArrowUp') nextScrollTop = target.scrollTop - 40;
+              else if (event.key === 'PageDown') nextScrollTop = target.scrollTop + page;
+              else if (event.key === 'PageUp') nextScrollTop = target.scrollTop - page;
+              else if (event.key === 'Home') nextScrollTop = 0;
+              else if (event.key === 'End') nextScrollTop = target.scrollHeight;
+              else return;
+              event.preventDefault();
+              target.scrollTop = nextScrollTop;
+            } } : {}),
+          'aria-busy': Boolean(working) },
+          h('p', { className: 'ah-session-goal-meta' }, snapshot
+            ? `${identity || snapshot.harness || '当前 CLI'} · ${bound ? '已绑定原生会话' : '未绑定原生会话'}`
+            : '正在读取当前绑定…'),
+          capability?.protocol ? h('p', { className: 'ah-session-goal-meta' },
+            `${capability.protocol}${capability.version == null ? '' : ` · v${capability.version}`}`,
+            capability.events?.source ? ` · 事件来源：${capability.events.source}` : '',
+            capability.events?.completeHistory === false ? ' · 不是完整历史' : '') : null,
+          capabilityRows.length ? h('div', { className: 'ah-session-goal-capabilities', 'aria-label': '目标能力' },
+            capabilityRows.map(([name, available]) => h('span', { key: name, 'data-available': available },
+              `${actionLabels[name] ?? name} ${available ? '可用' : '不可用'}`))) : null,
+          goal ? h('div', { className: 'ah-session-goal-legacy' },
+            h('strong', null, stateLabel),
+            h('p', { className: 'ah-session-goal-copy' }, goal.objective ?? ''),
+            Number.isFinite(usage?.tokensUsed) && Number.isFinite(usage?.timeUsedSeconds) ? h('p', { className: 'ah-session-goal-meta' }, goalSummary(usage)) : null)
+            : snapshot?.supported === true && bound ? h('p', { className: 'ah-session-goal-meta', role: 'status' }, '当前 CLI 会话没有原生目标。') : null,
+          !goal && canUseNative && actions.create === true ? h('div', { className: 'ah-session-goal-body' },
+            h('textarea', { className: 'ah-textarea', 'data-ah-task-setting': '', 'aria-label': '新目标正文', rows: 3,
+              maxLength: 32768, value: objective, disabled: Boolean(working), placeholder: '描述希望 CLI 完成的结果',
+              onChange: event => { objectiveDirty.current = true; setObjective(event.target.value); } }),
+            h('input', { className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Token 预算（可选）',
+              type: 'number', min: 1, step: 1, max: Number.MAX_SAFE_INTEGER, inputMode: 'numeric',
+              placeholder: 'Token 预算（可选）', value: budget, disabled: Boolean(working),
+              onChange: event => setBudget(event.target.value) }),
+            h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: Boolean(working) || !objective.trim(),
+              onClick: () => submitCreate(false) }, working === 'create' ? '创建中…' : '开始目标')) : null,
+          goal && canUseNative && actions.budget === true ? h('div', { className: 'ah-provider-actions' },
+            h('input', { className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Token 预算（可选）', type: 'number',
+              min: 1, step: 1, max: Number.MAX_SAFE_INTEGER, inputMode: 'numeric', value: budget,
+              placeholder: 'Token 预算（可选）', disabled: Boolean(working), onChange: event => setBudget(event.target.value) }),
+            h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(working)
+              || Boolean(budget.trim()) && (!Number.isSafeInteger(Number(budget)) || Number(budget) < 1),
+              onClick: () => void perform('budget', { tokenBudget: budget.trim() ? Number(budget) : null }) }, '保存预算')) : null,
+          goal && canUseNative ? h('div', { className: 'ah-provider-actions' },
+            actions.pause === true ? h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(working) || goal.status !== 'active',
+              onClick: () => void perform('pause') }, '暂停目标') : null,
+            actions.resume === true ? h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(working) || goal.status === 'active',
+              onClick: () => void perform('resume') }, '继续目标') : null,
+            actions.clear === true ? h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: Boolean(working),
+              onClick: () => void perform('clear') }, '清除目标') : null) : null,
+          migrationAvailable ? h('div', { className: 'ah-session-goal-legacy' },
+            migrationNeedsConfirm ? h('label', { className: 'ah-session-goal-confirm' },
+              h('input', { type: 'checkbox', 'aria-label': '确认迁移旧目标', checked: migrationConfirmed, disabled: Boolean(working) || !migrationToken,
+                onChange: event => setConfirmedMigrationToken(event.target.checked ? migrationToken : null) }),
+              h('span', null, '确认将旧目标迁移到当前 CLI；迁移会创建原生目标。')) : null,
+            !legacyObjective ? h('p', { className: 'ah-session-goal-meta' }, '旧目标无法解析为可迁移正文，只能查看原始记录。') : null,
+            h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(working) || !migrationReady,
+              onClick: () => submitCreate(true) }, migrationNeedsConfirm ? '确认迁移旧目标' : '迁移旧目标')) : null,
+          legacyView,
+          eventView,
+          nativeEventView,
+          actions.events === true ? h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: Boolean(working),
+            onClick: () => void perform('events') }, '读取原生目标事件') : null,
+          statusMessage ? h('p', { className: 'ah-session-goal-meta', role: 'status' }, statusMessage) : null,
+          notice ? h('p', { className: 'ah-session-goal-meta', role: 'status' }, notice) : null,
+          errorBox(error)),
+        snapshot ? h('div', { className: 'ah-session-goal-actions' },
+          h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: Boolean(working),
+            onClick: () => void refresh() }, icons.refresh, '刷新目标')) : null);
     }
 
     function NativeConsoleEntry({ name, active, onOpen }) {
@@ -6467,10 +7056,6 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [childError, setChildError] = useState('');
       const [childNotice, setChildNotice] = useState('');
       const [reviewInstructions, setReviewInstructions] = useState('');
-      const [objective, setObjective] = useState('');
-      const [budget, setBudget] = useState('');
-      const goalDraftDirty = useRef(false);
-      const budgetField = useRef(null);
       const actionRequest = useRef(null);
       const [pendingAction, setPendingAction] = useState(null);
       const [notice, setNotice] = useState('');
@@ -6537,22 +7122,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             await hostServices.openSession(childId);
             return;
           }
-          const route = ['compact', 'review'].includes(name) ? '/codex-command' : '/codex-goal';
-          const answer = await api(route, { method: 'PUT', signal: request.signal, body: {
-            sessionId, action: name === 'refresh' ? 'get' : name,
-            ...(name === 'set' ? { objective, tokenBudget: budget === '' ? null : Number(budget) } : {}),
+          const answer = await api('/codex-command', { method: 'PUT', signal: request.signal, body: {
+            sessionId, action: name,
             ...(name === 'review' && reviewInstructions.trim() ? { instructions: reviewInstructions.trim() } : {}),
           } });
           if (request.signal.aborted) return;
           if (answer?.queued) setNotice('已发送到当前对话。');
           if (name === 'review') setReviewInstructions('');
-          if (name === 'set' || name === 'clear') {
-            goalDraftDirty.current = false;
-            if (answer && Object.hasOwn(answer, 'goal')) {
-              setObjective(answer.goal?.objective ?? '');
-              setBudget(answer.goal?.tokenBudget == null ? '' : String(answer.goal.tokenBudget));
-            }
-          }
           const refreshed = await api(endpoint, { signal: request.signal });
           if (!request.signal.aborted) setState(refreshed);
         } catch (failure) {
@@ -6568,14 +7144,6 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         type: 'button', className: 'ah-btn', 'data-ah-task-setting': '', disabled: working || disabled,
         onClick: () => void action(name),
       }, label);
-      const goal = state?.goal;
-      const savedObjective = goal?.objective ?? '';
-      const savedBudget = goal?.tokenBudget == null ? '' : String(goal.tokenBudget);
-      useEffect(() => {
-        if (goalDraftDirty.current) return;
-        setObjective(savedObjective);
-        setBudget(savedBudget);
-      }, [savedObjective, savedBudget]);
       const statusLabel = (status) => ({
         running: '运行中', waiting: '等待中', completed: '已完成', failed: '失败', stopped: '已停止',
       }[status] ?? status);
@@ -6631,7 +7199,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         className: 'ah-codex-activity', open: expanded,
         onToggle: (event) => setExpanded(event.currentTarget.open),
       },
-        h('summary', { 'data-ah-task-setting': '' }, 'Codex 命令、目标与子线程'),
+        h('summary', { 'data-ah-task-setting': '' }, 'Codex 命令与子线程'),
         h('div', { className: 'ah-codex-options' },
           h('div', { className: 'ah-provider-actions' },
             control('compact', '压缩上下文', running),
@@ -6644,29 +7212,6 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             placeholder: '审查说明（可选）', value: reviewInstructions, rows: 2, disabled: working || running,
             onChange: (event) => setReviewInstructions(event.target.value),
           }),
-          h('div', { className: 'ah-codex-goal-form' },
-            goal ? h('div', null,
-              h('strong', null, goal.objective),
-              h('p', { role: 'status' }, goalSummary(goal)))
-              : h('span', null, '当前没有目标'),
-            h('div', { className: 'ah-codex-goal-fields' },
-              h('textarea', {
-                className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Codex 目标', rows: 2, maxLength: 16384,
-                placeholder: '输入目标', value: objective, disabled: working,
-                onChange: (event) => { goalDraftDirty.current = true; setObjective(event.target.value); },
-              }),
-              h('input', {
-                className: 'ah-input', 'data-ah-task-setting': '', 'aria-label': 'Token 预算（可选）',
-                ref: budgetField, type: 'number', min: 1, step: 1, max: Number.MAX_SAFE_INTEGER, inputMode: 'numeric',
-                placeholder: 'Token 预算（可选）', value: budget, disabled: working,
-                onChange: (event) => { goalDraftDirty.current = true; setBudget(event.target.value); },
-              })),
-            h('div', { className: 'ah-provider-actions' },
-              control('set', goal ? '保存目标' : '开始目标', !state || !objective.trim()),
-              control('pause', '暂停目标', goal?.status !== 'active'),
-              control('resume', '继续目标', state?.pauseSettling || !['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(goal?.status)),
-              control('clear', '清除目标', !goal),
-              control('refresh', '刷新状态', false)))),
         notice ? h('p', { role: 'status' }, notice) : null,
         errorBox(error),
         state?.childThreads?.length ? h('ul', { className: 'ah-codex-child-list', 'aria-label': '子线程' },
@@ -6680,7 +7225,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             },
             onClick: () => setSelected(row.id),
           }, `${childLabel(row)} · ${statusLabel(row.status)}`,
-          childrenById.has(row.parent) ? h('small', null, ` · 由 ${childLabel(childrenById.get(row.parent))} 发起`) : null)))) : null));
+          childrenById.has(row.parent) ? h('small', null, ` · 由 ${childLabel(childrenById.get(row.parent))} 发起`) : null)))) : null)));
     }
 
     /** The variables of one scope (the global list, or a harness's own), and a row to add one. */
@@ -7527,10 +8072,32 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return parts[parts.length - 1] || text;
     }
 
-    /** A run is live only while the newest one is still running. */
-    function boardLiveRun(task) {
-      const runs = Array.isArray(task?.runs) ? task.runs : [];
-      return runs.length > 0 && runs[runs.length - 1]?.status === 'running';
+    /** A matching worker is current evidence; run history is only the cold-start fallback. */
+    function boardWorker(task, worker) {
+      if (!worker || (task?.workerId && worker.id !== task.workerId)) return null;
+      return worker;
+    }
+
+    function boardActivity(task, worker) {
+      const linked = boardWorker(task, worker);
+      if (linked) {
+        const status = linked.status;
+        return {
+          worker: linked,
+          running: status === 'running',
+          parked: status === 'parked',
+          queued: status === 'queued',
+          working: ['queued', 'running', 'parked'].includes(status),
+          canStop: ['queued', 'running', 'parked'].includes(status),
+          canSteer: status === 'running',
+        };
+      }
+      if (task?.stage === 'completed') {
+        return { worker: null, running: false, parked: false, queued: false, working: false, canStop: false, canSteer: false };
+      }
+      const latest = Array.isArray(task?.runs) ? task.runs.at(-1) : null;
+      const running = latest?.status === 'running';
+      return { worker: null, running, parked: false, queued: false, working: running, canStop: running, canSteer: running };
     }
 
     const githubPullStates = { open: '开放', draft: '草稿', closed: '已关闭', merged: '已合并' };
@@ -7551,9 +8118,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h(BoardGithubLink, { source: task.githubPullRequest, pull: true }));
     }
 
-    function BoardCard({ task, agent, worktree, workspace, selected, busy, onSelect, onStart }) {
-      const live = boardLiveRun(task);
-      const startable = task.stage === 'pending' || (task.stage === 'in_progress' && !live);
+    function BoardCard({ task, agent, worktree, workspace, selected, busy, worker, workStatus, onSelect, onStart }) {
+      const activity = boardActivity(task, worker);
+      const linked = activity.worker;
+      const runtimeAgentName = agent?.name ?? linked?.agent ?? task.agent ?? 'CLI';
+      const runtimeModel = linked?.model ?? task.model ?? 'default';
+      const startable = !activity.working && (task.stage === 'pending' || task.stage === 'in_progress');
       return h('article', { className: `ah-board-card${selected ? ' is-selected' : ''}` },
         h('button', {
           type: 'button',
@@ -7563,10 +8133,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           onClick: () => onSelect(task.id),
         },
         h('strong', null, task.title || '（未命名任务）'),
-        task.description ? h('span', { className: 'ah-board-card-desc' }, clip(task.description, 240)) : null,
+        task.description ? h('span', { className: 'ah-board-card-desc' }, task.description) : null,
+        workStatus ? h('span', { className: 'ah-board-task-state', 'data-task-state': workStatus.id }, workStatus.label) : null,
         h('span', { className: 'ah-board-card-meta' },
           agentAvatar(agent, 'is-sm'),
-          h('span', { className: 'ah-board-card-agent' }, agent?.name ?? task.agent ?? 'CLI'),
+          h('span', { className: 'ah-board-card-agent', title: `${runtimeAgentName} · ${runtimeModel}` }, `${runtimeAgentName} · ${clip(runtimeModel, 22)}`),
           workspace ? h('span', { className: 'ah-board-card-ws' }, workspace) : null,
           task.worktreeId
             ? h('span', {
@@ -7574,9 +8145,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               title: `工作树 ${worktree?.branch ?? task.worktreeId}`,
             }, clip(worktree?.branch ?? task.worktreeId, 20))
             : null,
-          live ? h('span', { className: 'ah-board-running', title: '智能体工作中', 'aria-label': '智能体工作中' }) : null)),
+          activity.running ? h('span', { className: 'ah-board-running', title: '智能体工作中', 'aria-label': '智能体工作中' }) : null)),
         h(BoardGithubLinks, { task }),
-        task.error ? h('div', { className: 'ah-board-card-error' }, clip(task.error, 140)) : null,
+        task.error ? h('div', { className: 'ah-board-card-error' }, task.error) : null,
         startable
           ? h('button', {
             type: 'button',
@@ -7688,7 +8259,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }, approval ? '发送下一条' : '继续队列') : null);
     }
 
-    function BoardDetail({ task, agent, worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, pullRef, onLinkPull, createPullRef, onCreatePull, viewPullRef, onViewPull, changesRef, onViewChanges, terminalRef, onViewTerminal, runRef, onRunScript, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue, onSteer }) {
+    function BoardDetail({ task, agent, agents = [], worker: overviewWorker, worktree, workspace, busy, confirmDelete, notice, editRef, onEdit, pullRef, onLinkPull, createPullRef, onCreatePull, viewPullRef, onViewPull, changesRef, onViewChanges, terminalRef, onViewTerminal, runRef, onRunScript, onClose, onStart, onStop, onSettle, onReopen, onDelete, draft = '', onDraft, onReply, onQueue, onSteer, routeFailure = null, routeDiagnostic = null, teamSettingsTarget = null, teamSettingsRef = null, onOpenTeamSettings = null }) {
       const [storedWorker, setStoredWorker] = useState(null);
       useEffect(() => {
         if (overviewWorker || !task.workerId) return undefined;
@@ -7699,10 +8270,25 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         return () => controller.abort();
       }, [overviewWorker, task.workerId, task.updatedAt]);
       const worker = overviewWorker ?? (storedWorker?.id === task.workerId ? storedWorker : null);
+      const linkedWorker = boardWorker(task, worker);
       const runs = Array.isArray(task.runs) ? task.runs : [];
-      const live = boardLiveRun(task);
-      const workerBusy = ['queued', 'running', 'parked'].includes(worker?.status);
-      const working = live || workerBusy;
+      const activity = boardActivity(task, worker);
+      const live = activity.running;
+      const working = activity.working;
+      const runtimeAgentId = linkedWorker?.agent ?? task.agent;
+      const runtimeAgent = agents.find((item) => item.id === runtimeAgentId)
+        ?? (agent?.id === runtimeAgentId ? agent : runtimeAgentId ? { id: runtimeAgentId, name: runtimeAgentId } : agent);
+      const runtimeModel = linkedWorker?.model ?? task.model ?? 'default';
+      const taskError = typeof task.error === 'string' && task.error.trim() ? task.error : null;
+      const workerError = ['failed', 'interrupted', 'cancelled'].includes(linkedWorker?.status)
+        && typeof linkedWorker?.error === 'string' && linkedWorker.error.trim()
+        ? linkedWorker.error : null;
+      const transientRouteFailure = routeFailure?.taskId === task.id ? routeFailure : null;
+      const error = transientRouteFailure?.message ?? taskError ?? workerError ?? null;
+      const diagnostic = routeDiagnosticOf(routeDiagnostic ?? task?.routeDiagnostic ?? task?.diagnostic
+        ?? linkedWorker?.routeDiagnostic ?? linkedWorker?.diagnostic ?? transientRouteFailure?.diagnostic);
+      const showTeamSettingsRecovery = Boolean(teamSettingsTarget?.profileId && onOpenTeamSettings
+        && teamRoutingRecoveryAvailable(error, diagnostic));
       const replyAvailable = task.stage !== 'completed' && (task.stage === 'pending' || working || Boolean(worker?.sessionId));
       const enqueue = working || Boolean(task.queue?.length);
       const stage = BOARD_STAGES.find((item) => item.id === task.stage);
@@ -7711,8 +8297,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         : task.stage === 'review'
           ? h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: busy, onClick: () => onSettle(task) }, icons.check, '结算')
           : working
-            ? h('span', { className: 'ah-board-detail-working' }, h('span', { className: 'ah-board-running' }),
-              worker?.status === 'queued' ? workerStatusText(worker) : '智能体工作中')
+            ? h('span', { className: 'ah-board-detail-working', 'data-worker-state': linkedWorker?.status ?? 'running' },
+              live ? h('span', { className: 'ah-board-running' }) : null,
+              linkedWorker?.status === 'parked' ? workerStatusText(linkedWorker)
+                : linkedWorker?.status === 'queued' ? workerStatusText(linkedWorker) : '智能体工作中')
             : h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: busy, onClick: () => onStart(task) },
               icons.play, task.stage === 'pending' ? '启动任务' : '重试任务');
       const turns = worker && Array.isArray(worker.transcript) ? worker.transcript.slice(-10) : [];
@@ -7739,9 +8327,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务详情' }, icons.close))),
         h('h2', { className: 'ah-board-detail-title' }, task.title || '（未命名任务）'),
         h('div', { className: 'ah-board-detail-meta' },
-          agentAvatar(agent, 'is-sm'),
-          h('span', null, agent?.name ?? task.agent ?? 'CLI'),
-          h('span', null, clip(task.model || 'default', 30)),
+          agentAvatar(runtimeAgent, 'is-sm'),
+          h('span', null, runtimeAgent?.name ?? runtimeAgentId ?? 'CLI'),
+          h('span', null, clip(runtimeModel, 30)),
           h('span', { className: 'ah-board-chip' }, task.approval ?? 'ask'),
           h('span', { className: 'ah-board-chip ah-board-chip-worktree' }, task.worktreeId
             ? `工作树 · ${clip(worktree?.branch ?? task.worktreeId, 22)}`
@@ -7751,13 +8339,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         task.description ? h('p', { className: 'ah-board-detail-desc' }, task.description) : null,
         h('div', { className: 'ah-board-detail-actions' },
           primary,
-          live ? h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: busy, onClick: () => onStop(task) }, '停止') : null,
+          activity.canStop ? h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', disabled: busy, onClick: () => onStop(task) }, '停止') : null,
           h('button', {
             type: 'button',
             className: 'ah-btn ah-btn-ghost',
             disabled: busy,
             onClick: () => onDelete(task),
           }, confirmDelete ? '确认删除' : '删除')),
+        error ? h(React.Fragment, null,
+          h('div', { className: 'ah-board-detail-error', 'aria-label': '失败原因' }, error),
+          showTeamSettingsRecovery ? h('div', { className: 'ah-board-detail-recovery' },
+            h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', ref: teamSettingsRef,
+              'aria-haspopup': 'dialog', onClick: () => onOpenTeamSettings(teamSettingsTarget) }, teamSettingsTarget.label)) : null) : null,
         notice ? h('div', { className: 'ah-board-detail-notice' },
           h('b', null, notice.title),
           h('small', null, notice.detail)) : null,
@@ -7800,7 +8393,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             placeholder: enqueue ? '任务空闲后依序发送…' : task.stage === 'pending' ? '发送回复将启动任务' : '继续向工作智能体提问…',
             readOnly: busy, maxLength: 20000,
           }), h('div', { className: 'ah-board-reply-actions' },
-            working && onSteer ? h('button', { type: 'button', className: 'ah-btn', title: '送入当前回合', disabled: busy || !draft.trim(),
+            activity.canSteer && onSteer ? h('button', { type: 'button', className: 'ah-btn', title: '送入当前回合', disabled: busy || !draft.trim(),
               onClick: () => onSteer(task, draft.trim()) }, icons.play, '插话') : null,
             h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: busy || !draft.trim() }, enqueue ? '加入队列' : '发送回复'))) : null));
     }
@@ -8099,13 +8692,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
      * turns and session id, with the transcript, live output, a follow-up box
      * and cancel. Everything reads the shared overview poll.
      */
-    function WorkersPanel({ overview }) {
+    function WorkersPanel({ overview, focusWorker = '' }) {
       const data = overview?.data ?? overview ?? null;
-      const workers = Array.isArray(data?.workers) ? data.workers : [];
+      const workers = (Array.isArray(data?.workers) ? data.workers : []).filter(worker => !focusWorker || worker.id === focusWorker);
       const agents = Array.isArray(data?.agents) ? data.agents : [];
       // A worker dispatched through a provider (GLM/MiMo) names it in the row.
       const catalog = useMemo(() => buildModelCatalog(data), [data]);
-      const [expanded, setExpanded] = useState('');
+      const [expanded, setExpanded] = useState(focusWorker);
       const [drafts, setDrafts] = useState({});
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
@@ -8589,7 +9182,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       };
     }
 
-    function BoardTerminalPane({ route, scope, terminal, active, focusOnActivate, onUpdate, label }) {
+    function BoardTerminalPane({ route, scope, terminal, active, focusOnActivate, onUpdate, label, onInputReady, commandInput }) {
       const { id, platform, replayUntil = 0 } = terminal;
       const host = useRef(null);
       const activeRef = useRef(active);
@@ -8607,6 +9200,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         let renderer, observer, timer, removeInput, removeResize;
         let cursor = 0;
         let stopped = false;
+        let hasOutput = false;
         let filter = platform === 'win32' ? filterWindowsNativeTerminalOutput() : null;
         let inputQueue = Promise.resolve();
         const identity = { ...scope, terminalId: id };
@@ -8614,6 +9208,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           method: 'POST', signal, body: { ...identity, ...values },
         });
         const error = failure => { if (!signal.aborted) setIssue(messageOf(failure)); };
+        const queueInput = parts => {
+          const task = inputQueue.then(async () => {
+            for (const part of parts) {
+              if (signal.aborted || stopped) throw new Error('终端已断开。');
+              await write('input', { data: part });
+            }
+          });
+          inputQueue = task.catch(() => {});
+          return task;
+        };
         const render = (data, final = false) => {
           const output = filter ? filter(data, final) : data;
           return output ? new Promise(resolve => renderer.write(output, resolve)) : Promise.resolve();
@@ -8638,6 +9242,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             const final = stopped && !answer.more;
             if (historyLength < answer.output.length || final) await render(answer.output.slice(historyLength), final);
             if (signal.aborted) return;
+            if (onInputReady) {
+              if (!hasOutput && answer.output) {
+                const buffer = renderer.buffer.active;
+                for (let offset = 0; offset < renderer.rows; offset++) {
+                  if (buffer.getLine(buffer.viewportY + offset)?.translateToString(true).trim()) {
+                    hasOutput = true;
+                    break;
+                  }
+                }
+              }
+              onInputReady(id, hasOutput && !renderer.options.disableStdin);
+            }
             onUpdate(answer.terminal);
             if (!stopped || answer.more) timer = setTimeout(poll, answer.more ? 0 : activeRef.current ? 125 : 400);
           } catch (failure) {
@@ -8667,14 +9283,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             if (activeRef.current && host.current?.clientWidth > 0 && host.current?.clientHeight > 0) fit.fit();
           };
           activator.current = shouldFocus => { fitVisible(); if (shouldFocus) renderer.focus(); };
+          if (commandInput) commandInput.current = async text => {
+            if (!hasOutput || renderer.options.disableStdin) throw new Error('终端尚未就绪。');
+            await queueInput([`\x1b[200~${text}\x1b[201~`]);
+            if (!signal.aborted && !stopped) renderer.focus();
+          };
           removeInput = renderer.onData(data => {
             if (stopped || signal.aborted) return;
-            inputQueue = inputQueue.then(async () => {
-              for (const part of data.match(/[\s\S]{1,1024}/gu) ?? []) {
-                if (signal.aborted || stopped) return;
-                await write('input', { data: part });
-              }
-            }).catch(error);
+            void queueInput(data.match(/[\s\S]{1,1024}/gu) ?? []).catch(error);
           });
           removeResize = renderer.onResize(({ cols, rows }) => {
             if (!stopped && rows > 0 && cols > 0) void write('resize', { cols, rows }).catch(error);
@@ -8694,8 +9310,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           removeResize?.dispose();
           renderer?.dispose();
           activator.current = null;
+          if (commandInput) commandInput.current = null;
         };
-      }, [route, scope, id, platform, replayUntil, onUpdate]);
+      }, [route, scope, id, platform, replayUntil, onUpdate, onInputReady, commandInput]);
       const accessibility = label ? { role: 'region', 'aria-label': label }
         : { role: 'tabpanel', id: 'ah-terminal-pane-' + terminal.id, 'aria-labelledby': 'ah-terminal-tab-' + terminal.id };
       return h('div', { className: 'ah-board-terminal-pane', hidden: !active, ...accessibility },
@@ -8707,7 +9324,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return terminal;
     }
 
-    function NativeConsole({ sessionId, harness, name, fresh, notice, sessionRunning, onClose }) {
+    function NativeConsole({ sessionId, harness, name, fresh, notice, sessionRunning, offer, onClose }) {
       const route = '/sessions/terminals';
       const label = `${name} 原生终端`;
       const scope = useMemo(() => ({ sessionId }), [sessionId]);
@@ -8716,8 +9333,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [work, setWork] = useState('');
       const [error, setError] = useState('');
       const [confirmEnd, setConfirmEnd] = useState(false);
+      const [inputReadyId, setInputReadyId] = useState(null);
+      const [insertedOffer, setInsertedOffer] = useState(null);
       const dialog = useRef(null);
       const pending = useRef(null);
+      const commandInput = useRef(null);
+      const launchOffer = useRef(null);
       const closeButton = useRef(null);
       const confirmButton = useRef(null);
       const restoreEndFocus = useRef(false);
@@ -8768,6 +9389,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         setTerminal(previous => previous?.id === value.id && (previous.status !== value.status || previous.exitCode !== value.exitCode)
           ? { ...previous, ...value } : previous);
       }, []);
+      const updateInputReady = useCallback((id, ready) => setInputReadyId(ready ? id : null), []);
       const running = terminal?.status === 'running';
       const openingFresh = fresh === true;
       const terminalNotice = terminal?.notice ?? notice;
@@ -8788,6 +9410,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             ...(typeof fresh === 'boolean' ? { fresh } : {}),
           } });
           if (!signal.aborted) setTerminal(result.terminal);
+        });
+      };
+      useEffect(() => {
+        if (!offer || launchOffer.current === offer || !loaded || work || sessionRunning) return;
+        launchOffer.current = offer;
+        if (!running) start();
+      });
+      const insertCommand = () => {
+        if (!offer?.text || insertedOffer === offer || inputReadyId !== terminal?.id || !running || !commandInput.current) return;
+        void act('insert', async signal => {
+          await commandInput.current(offer.text);
+          if (!signal.aborted) setInsertedOffer(offer);
         });
       };
       const dismiss = () => {
@@ -8835,9 +9469,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         status ? h('p', { className: 'ah-codex-console-status', role: 'status' }, status) : null,
         terminalNotice ? h('p', { className: 'ah-codex-console-status' }, terminalNotice) : null,
         errorBox(error),
+        offer?.text && !confirmEnd ? h('div', { className: 'ah-console-command' },
+          h('code', null, offer.text),
+          insertedOffer === offer ? h('span', { className: 'ah-codex-console-status', role: 'status' }, '已插入，按 Enter 提交')
+            : h('button', { type: 'button', className: 'ah-btn', disabled: Boolean(work) || !running || inputReadyId !== terminal?.id,
+              onClick: insertCommand }, '插入命令')) : null,
         terminal ? h('div', { className: 'ah-board-terminal-surface', inert: confirmEnd || undefined },
           h(BoardTerminalPane, { key: terminal.id, route, scope, terminal, active: true, focusOnActivate: running,
-            onUpdate: update, label: `${name} 终端输出` }))
+            onUpdate: update, onInputReady: updateInputReady, commandInput, label: `${name} 终端输出` }))
           : h('div', { className: 'ah-codex-console-empty' },
             loaded ? h('button', { type: 'button', className: 'ah-btn ah-btn-primary', disabled: Boolean(work) || sessionRunning, onClick: start },
               icons.terminal, openingFresh ? '打开终端' : '续接会话')
@@ -9900,10 +10539,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
     /** Full-page project board: four stages, a selected-task panel and the add dialog. */
     function ProjectBoard({ overview, onClose, sessionId = null }) {
+      const projectOverview = useOverview({ enabled: !overview });
+      overview ??= projectOverview;
       const data = overview?.data ?? overview ?? null;
       const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
       const agents = Array.isArray(data?.agents) ? data.agents : [];
       const workers = Array.isArray(data?.workers) ? data.workers : [];
+      const taskIds = new Set(tasks.map((task) => task?.id).filter((id) => typeof id === 'string'));
+      const pendingApprovalRecords = (Array.isArray(data?.approvals) ? data.approvals : [])
+        .filter((item) => item?.status === 'pending' && (!sessionId || taskIds.has(item?.meta?.taskId)));
+      const workersById = new Map(workers.map((worker) => [worker.id, worker]));
       const worktrees = Array.isArray(data?.worktrees) ? data.worktrees : [];
       const hostCwd = typeof data?.host?.cwd === 'string' ? data.host.cwd : '';
       const workspace = baseName(hostCwd);
@@ -9951,6 +10596,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const messages = Array.isArray(coordination.messages) ? coordination.messages : [];
       const [selectedId, setSelectedId] = useState(null);
       const [panel, setPanel] = useState('');
+      const [routeFailure, setRouteFailure] = useState(null);
+      const [teamSettingsTarget, setTeamSettingsTarget] = useState(null);
+      const [teamSettingsOpen, setTeamSettingsOpen] = useState(false);
+      const teamSettingsTrigger = useRef(null);
+      const restoreTeamSettingsFocus = useRef(false);
       const [dialogOpen, setDialogOpen] = useState(false);
       const [dialogPickerOpen, setDialogPickerOpen] = useState(false);
       const [githubProject, setGithubProject] = useState(null);
@@ -10031,7 +10681,20 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const selectTask = useCallback((id) => {
         setPanel('');
         setSelectedId(id);
+        setRouteFailure((previous) => previous?.taskId === id ? previous : null);
       }, []);
+
+      const openTeamSettings = (target) => {
+        if (!target?.profileId) return;
+        restoreTeamSettingsFocus.current = false;
+        setTeamSettingsTarget(target);
+        setTeamSettingsOpen(true);
+      };
+      const closeTeamSettings = () => {
+        restoreTeamSettingsFocus.current = true;
+        setTeamSettingsOpen(false);
+        setTeamSettingsTarget(null);
+      };
 
       const selectProject = key => {
         setFilterKey(key);
@@ -10147,8 +10810,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }, [edit, busy]);
 
       useEffect(() => {
+        if (teamSettingsOpen || !restoreTeamSettingsFocus.current) return;
+        restoreTeamSettingsFocus.current = false;
+        teamSettingsTrigger.current?.focus?.({ preventScroll: true });
+      }, [teamSettingsOpen]);
+
+      useEffect(() => {
         const onKey = (event) => {
           if (event.key !== 'Escape' || event.defaultPrevented) return;
+          // TeamModal owns Escape while open; keep the board and selected task mounted.
+          if (teamSettingsOpen) return;
           if ((terminalTask || terminalProject) && event.target?.closest?.('.xterm')) return;
           // An open model picker consumes Escape on its own.
           if ((dialogOpen || githubDraft) && dialogPickerOpen) return;
@@ -10171,15 +10842,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         };
         document.addEventListener('keydown', onKey);
         return () => document.removeEventListener('keydown', onKey);
-      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, changesTask, terminalTask, terminalProject, terminalAutoRun, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, onClose]);
+      }, [viewPullTask, listedPull, createPullTask, pullTask, githubProject, actionsProject, projectPulls, githubDraft, changesTask, terminalTask, terminalProject, terminalAutoRun, edit, busy, filterOpen, dialogOpen, dialogPickerOpen, panel, teamSettingsOpen, onClose]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
         setError('');
+        const taskAction = /^(?:start|reply|queue):/.test(key);
+        if (taskAction) setRouteFailure(null);
         try {
           await runner();
         } catch (failure) {
-          setError(messageOf(failure));
+          const message = messageOf(failure);
+          const taskId = taskAction ? key.slice(key.indexOf(':') + 1) : null;
+          const diagnostic = routeDiagnosticOf(failure);
+          if (taskId && teamRoutingRecoveryAvailable(message, diagnostic)) {
+            setRouteFailure({ taskId, message, diagnostic });
+            setError('');
+          } else setError(message);
         } finally {
           setBusy('');
         }
@@ -10332,6 +11011,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       };
 
       const selected = visibleTasks.find((task) => task.id === selectedId) ?? null;
+      const selectedWorker = selected ? workersById.get(selected.workerId) ?? null : null;
       const projectName = task => projectsByPath.get(projectKey(taskProject(task)))?.name || workspace;
       const selectedGithubAvailable = selected && hostProjects.some(item => projectKey(item.path) === projectKey(taskProject(selected)));
       const lastProjectRunEnd = tasks.reduce((latest, task) => projectKey(taskProject(task)) === targetProject?.key
@@ -10445,6 +11125,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             title: 'GitHub Actions', 'aria-haspopup': 'dialog', onClick: () => setActionsProject(targetProject) }, icons.workflow) : null,
           h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭任务看板' }, icons.close))),
       errorBox(error),
+      h(TeamWorkSummary, { data, sessionId, className: 'ah-board-work-summary' }),
       h('div', { className: 'ah-board-body' },
         h('div', { className: 'ah-board-grid' }, BOARD_STAGES.map((column) => {
           const items = visibleTasks
@@ -10460,17 +11141,23 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 : null),
             h('div', { className: 'ah-board-cards' }, items.length === 0
               ? h('div', { className: 'ah-board-empty' }, column.empty)
-              : items.map((task) => h(BoardCard, {
-                key: task.id,
-                task,
-                agent: agents.find((item) => item.id === task.agent) ?? null,
-                worktree: worktrees.find((item) => item.id === task.worktreeId) ?? null,
-                workspace: projectName(task),
-                selected: task.id === selectedId,
-                busy: busy.endsWith(task.id),
-                onSelect: selectTask,
-                onStart: start,
-              }))));
+              : items.map((task) => {
+                const worker = workersById.get(task.workerId) ?? null;
+                const runtimeAgentId = boardWorker(task, worker)?.agent ?? task.agent;
+                return h(BoardCard, {
+                  key: task.id,
+                  task,
+                  worker,
+                  workStatus: taskWorkStatus(task, worker, pendingApprovalRecords),
+                  agent: agents.find((item) => item.id === runtimeAgentId) ?? null,
+                  worktree: worktrees.find((item) => item.id === task.worktreeId) ?? null,
+                  workspace: projectName(task),
+                  selected: task.id === selectedId,
+                  busy: busy.endsWith(task.id),
+                  onSelect: selectTask,
+                  onStart: start,
+                });
+              })));
         })),
         panel
           ? h(BoardDrawer, {
@@ -10489,8 +11176,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           : selected ? h(BoardDetail, {
             key: selected.id,
             task: selected,
-            agent: agents.find((item) => item.id === selected.agent) ?? null,
-            worker: workers.find((item) => item.id === selected.workerId) ?? null,
+            agent: agents.find((item) => item.id === (boardWorker(selected, selectedWorker)?.agent ?? selected.agent)) ?? null,
+            agents,
+            worker: selectedWorker,
             worktree: worktrees.find((item) => item.id === selected.worktreeId) ?? null,
             workspace: projectName(selected),
             busy: busy.endsWith(selected.id),
@@ -10515,6 +11203,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             onReply: reply,
             onQueue: updateQueue,
             onSteer: steer,
+            routeFailure: routeFailure?.taskId === selected.id ? routeFailure : null,
+            routeDiagnostic: routeFailure?.taskId === selected.id ? routeFailure.diagnostic : null,
+            teamSettingsTarget: boardTeamSettingsTarget(selected, data, sessionId),
+            teamSettingsRef: teamSettingsTrigger,
+            onOpenTeamSettings: openTeamSettings,
             onClose: () => setSelectedId(null),
             onStart: start,
             onStop: stop,
@@ -10581,7 +11274,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           createAndStart: githubDraft?.start === true,
           onClose: githubDraft ? closeGithubDraft : () => setDialogOpen(false),
         })
-        : null);
+        : null,
+      teamSettingsOpen && teamSettingsTarget ? h(TeamModal, {
+        key: `board-team:${teamSettingsTarget.profileId}:${teamSettingsTarget.sessionId ?? 'global'}`,
+        overview: data,
+        profileId: teamSettingsTarget.profileId,
+        sessionId: teamSettingsTarget.sessionId,
+        onClose: closeTeamSettings,
+        onSaved: () => { void reload(); },
+      }) : null);
     }
 
     function ApprovalsSection({ overview }) {
@@ -11809,7 +12510,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               : h('p', { className: 'ah-tier-empty' }, tier ? '空' : (rankable.length === 0 ? (poolLoaded ? '没有可分级的模型' : '加载中…') : '没有未分级的模型'))))))));
     }
 
-    function TeamModal({ overview, onClose, onSaved, onBoard, embedded = false, sessionId = null }) {
+    function TeamModal({ overview, onClose, onSaved, onBoard, embedded = false, sessionId = null, profileId = null }) {
       // In session mode the lead is the conversation itself (architect.rs
       // `ModelSelection::from_session`): the row shows, and its picker changes,
       // the model this session answers with. One directory per session.
@@ -11825,8 +12526,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const sessionModel = useMemo(() => conversationCatalog(sessionSnapshot), [sessionSnapshot]);
       const source = useMemo(() => {
         if (!overview || !Array.isArray(overview.profiles) || overview.profiles.length === 0) return null;
-        return clone(overview.profiles.find((item) => item.id === overview.activeProfileId) ?? overview.profiles[0]);
-      }, [overview]);
+        return clone(overview.profiles.find((item) => item.id === profileId)
+          ?? overview.profiles.find((item) => item.id === overview.activeProfileId)
+          ?? overview.profiles[0]);
+      }, [overview, profileId]);
       const [draft, setDraft] = useState(source);
       const [saveAs, setSaveAs] = useState('');
       // The inline rename of the profile line (team-profiles.ts `editName('rename')`).
@@ -11843,6 +12546,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [subDraft, setSubDraft] = useState({ name: '', agent: '', providerId: null, model: 'default', effort: null, dependsOn: [] });
       const [subForm, setSubForm] = useState(false);
       const [subBusy, setSubBusy] = useState('');
+      const sessionIdRef = useRef(sessionId);
+      sessionIdRef.current = sessionId;
+      const sessionTeamRequest = useRef(0);
+      const [sessionTeamWrite, setSessionTeamWrite] = useState(null);
+      const [sessionTeamSelection, setSessionTeamSelection] = useState(null);
       const modalRef = useRef(null);
       const saveAsRef = useRef(null);
       const renameRef = useRef(null);
@@ -11880,10 +12588,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // few seconds; replacing the draft on each poll would erase edits.
       useEffect(() => { if (!draft && source) setDraft(source); }, [draft, source]);
       useEffect(() => {
-        const parent = subParent ?? draft?.id ?? source?.id ?? null;
+        const parent = subParent ?? (sessionId ? `session:${sessionId}` : draft?.id ?? source?.id ?? null);
         if (!parent || subAgents.parent === parent) return;
         void loadSubagents(parent);
-      }, [draft?.id, source?.id, subParent, subAgents.parent, loadSubagents]);
+      }, [sessionId, draft?.id, source?.id, subParent, subAgents.parent, loadSubagents]);
       useEffect(() => {
         const onKey = (event) => {
           // While the model picker is open it owns Escape; keep the editor mounted.
@@ -11920,6 +12628,37 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         .sort((left, right) => Number(Boolean(right.installed)) - Number(Boolean(left.installed)));
       const workerPickerData = { ...(overview ?? {}), agents: workerAgents };
       const profiles = Array.isArray(overview?.profiles) ? overview.profiles : [];
+      const sessionTeamProfileId = sessionTeamSelection?.sessionId === sessionId
+        ? sessionTeamSelection.profileId
+        : (overview?.sessionTeamProfileId ?? null);
+      const sessionTeamSaving = sessionTeamWrite?.sessionId === sessionId && sessionTeamWrite.saving === true;
+      const sessionTeamError = sessionTeamWrite?.sessionId === sessionId ? sessionTeamWrite.error : '';
+      const saveSessionTeam = async (profileId) => {
+        if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionTeamSaving) return;
+        const requestSessionId = sessionId;
+        const requestId = ++sessionTeamRequest.current;
+        setSessionTeamWrite({ sessionId: requestSessionId, requestId, saving: true, error: '' });
+        try {
+          const answer = await api('/session-team', {
+            method: 'PUT',
+            body: { sessionId: requestSessionId, profileId },
+          });
+          if (sessionIdRef.current !== requestSessionId || requestId !== sessionTeamRequest.current) return;
+          const savedProfileId = Object.prototype.hasOwnProperty.call(answer ?? {}, 'sessionTeamProfileId')
+            ? answer.sessionTeamProfileId
+            : profileId;
+          setSessionTeamSelection({ sessionId: requestSessionId, profileId: savedProfileId ?? null });
+          onSaved?.();
+        } catch (failure) {
+          if (sessionIdRef.current === requestSessionId && requestId === sessionTeamRequest.current) {
+            setSessionTeamWrite({ sessionId: requestSessionId, requestId, saving: false, error: messageOf(failure) });
+          }
+        } finally {
+          setSessionTeamWrite((previous) => previous?.sessionId === requestSessionId && previous.requestId === requestId
+            ? { ...previous, saving: false }
+            : previous);
+        }
+      };
       const workersDraft = Array.isArray(draft.workers) ? draft.workers : [];
       const architect = draft.architect ?? { mode: 'session', agent: null, model: null, effort: null };
       // In session mode the DSH session itself plans and reviews: the row names
@@ -11992,8 +12731,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       // One parent at a time: the profile itself (its architect) or one of the
       // workers this profile dispatches. Both ids are what the host records.
-      const subParentOptions = [{ id: draft.id, name: `架构师 · ${draft.name ?? draft.id}` }]
-        .concat(workersDraft.map((worker, index) => ({ id: worker.id ?? `worker-${index}`, name: `工作智能体 · ${worker.name || worker.id}` })));
+      const subParentOptions = [{ id: sessionId ? `session:${sessionId}` : draft.id, name: `架构师 · ${draft.name ?? draft.id}` }]
+        .concat((sessionId ? overview?.workers ?? [] : workersDraft)
+          .map((worker, index) => ({ id: worker.id ?? `worker-${index}`, name: `工作智能体 · ${worker.name || worker.id}` })));
       const currentSubParent = subParentOptions.some((item) => item.id === subParent)
         ? subParent
         : (subParentOptions[0]?.id ?? '');
@@ -12402,6 +13142,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('div', { className: 'ah-modal-head' },
           h('h2', null, '架构师与工作智能体'),
           embedded ? null : h('button', { type: 'button', className: 'ah-icon-btn', onClick: onClose, 'aria-label': '关闭' }, icons.close)),
+        sessionId ? h(React.Fragment, null,
+          h('div', { className: 'ah-profile-line ah-session-team-line' },
+            h('span', { className: 'ah-profile-label' }, '当前会话团队'),
+            h('select', {
+              className: 'ah-select',
+              value: profiles.some((profile) => profile.id === sessionTeamProfileId) ? sessionTeamProfileId : '',
+              disabled: sessionTeamSaving,
+              onChange: (event) => { void saveSessionTeam(event.target.value || null); },
+              'aria-label': '当前会话团队',
+            }, [
+              h('option', { key: 'single-agent', value: '' }, '单智能体 / 未选团队'),
+              ...profiles.map((profile) => h('option', { key: profile.id, value: profile.id }, profile.name)),
+            ])),
+          h('p', { className: 'ah-session-team-note' }, '只影响当前会话，不会更改全局团队配置。'),
+          sessionTeamError ? h('p', { className: 'ah-error', role: 'alert' }, sessionTeamError) : null)
+          : null,
         h('div', { className: 'ah-profile-line' },
           h('span', { className: 'ah-profile-label' }, '团队配置'),
           h('select', {
@@ -12786,6 +13542,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             data: overview,
             conversation: { snapshot: sessionSnapshot, select: conversation.select, load: conversation.load },
             conversationOnly: true,
+            conversationTree: true,
           } : {
             data: picker.scope === 'lead' ? overview : workerPickerData,
             initial: picker.initial,
@@ -12816,6 +13573,132 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       return 'is-done';
     }
 
+    const SESSION_WORKER_STATUS = Object.freeze({
+      queued: { text: '等待启动', className: 'is-warn' },
+      running: { text: '工作中…', className: 'is-running' },
+      waiting: { text: '等待中', className: 'is-warn' },
+      completed: { text: '已完成', className: 'is-done' },
+      failed: { text: '失败', className: 'is-warn' },
+      cancelled: { text: '已取消', className: 'is-warn' },
+    });
+
+    function sessionWorkerSourceText(source) {
+      const labels = { host: 'Host', worker: '工作者', subagent: '子代理', codex: 'Codex' };
+      return labels[source] ?? '工作回传';
+    }
+
+    /** Only structured host addresses can navigate away from the current session. */
+    function hostSessionWorkerAddress(worker) {
+      if (worker?.source !== 'host') return null;
+      const address = worker.address;
+      const safeId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 512
+        && value.trim() === value && !/[\u0000-\u0020\u007f]/.test(value);
+      if (safeId(address)) return address;
+      if (!address || typeof address !== 'object' || Array.isArray(address)) return null;
+      return safeId(address.parentSessionId) && safeId(address.childSessionId) ? address : null;
+    }
+
+    const TASK_WORK_STATES = Object.freeze([
+      { id: 'approval', label: '等待审批' },
+      { id: 'dispatch', label: '等待派工' },
+      { id: 'running', label: '运行中' },
+      { id: 'waiting', label: '等待子任务' },
+      { id: 'attention', label: '需要关注' },
+      { id: 'failed', label: '失败' },
+      { id: 'review', label: '等待复核' },
+    ]);
+
+    /** Prefer a matching worker snapshot; use the latest run only before one is available. */
+    function taskWorkStatus(task, worker, approvals = []) {
+      if (!task) return null;
+      const linked = boardWorker(task, worker);
+      // Keep a terminal lane terminal when the only live-looking evidence is
+      // run history; a matching active worker can still surface a real wait.
+      if (task.stage === 'completed' && !['running', 'parked'].includes(linked?.status)) return null;
+      const activity = boardActivity(task, worker);
+      if (activity.running) return TASK_WORK_STATES.find((item) => item.id === 'running');
+      if (activity.parked) return TASK_WORK_STATES.find((item) => item.id === 'waiting');
+      if (task.stage === 'completed') return null;
+      if (task.queueHold === 'approval' || approvals.some((item) => item?.status === 'pending' && item?.meta?.taskId === task.id)) {
+        return TASK_WORK_STATES.find((item) => item.id === 'approval');
+      }
+      if (linked?.status === 'failed') return TASK_WORK_STATES.find((item) => item.id === 'failed');
+      if (linked?.status === 'interrupted' || linked?.status === 'cancelled') {
+        return TASK_WORK_STATES.find((item) => item.id === 'attention');
+      }
+      const latest = Array.isArray(task.runs) ? task.runs.at(-1) : null;
+      if (task.queueHold === 'stopped' || latest?.status === 'cancelled' || task.error === 'stopped' || task.error === 'cancelled') {
+        return TASK_WORK_STATES.find((item) => item.id === 'attention');
+      }
+      if (task.stage === 'review') return TASK_WORK_STATES.find((item) => item.id === 'review');
+      if (task.queueHold === 'failed' || task.error || (!linked && latest?.status === 'failed')) {
+        return TASK_WORK_STATES.find((item) => item.id === 'failed');
+      }
+      if (linked?.status === 'queued') return TASK_WORK_STATES.find((item) => item.id === 'dispatch');
+      if (task.stage === 'pending') return TASK_WORK_STATES.find((item) => item.id === 'dispatch');
+      // `in_progress` describes the board lane, not proof that a CLI is live.
+      // With a known idle worker (or no worker and no running latest turn), it
+      // needs attention instead of inheriting a stale run/lane as “running”.
+      if (task.stage === 'in_progress') return TASK_WORK_STATES.find((item) => item.id === 'attention');
+      return null;
+    }
+
+    function sessionOnlyWorkers(data, sessionId, workers) {
+      if (!sessionId || !Array.isArray(data?.sessionWorkers)) return [];
+      const seen = new Set(workers.map(worker => worker.id));
+      return data.sessionWorkers.filter(worker => {
+        if (typeof worker?.id !== 'string' || !worker.id || seen.has(worker.id)) return false;
+        seen.add(worker.id);
+        return true;
+      });
+    }
+
+    /** Keep session-scoped summaries on the tasks and approvals linked to that session. */
+    function teamQueueCounts(data, sessionId = null) {
+      const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
+      const workers = Array.isArray(data?.workers) ? data.workers : [];
+      const taskIds = new Set(tasks.map((task) => task?.id).filter((id) => typeof id === 'string'));
+      const approvals = (Array.isArray(data?.approvals) ? data.approvals : [])
+        .filter((item) => item?.status === 'pending' && (!sessionId || taskIds.has(item?.meta?.taskId)));
+      const byWorker = new Map(workers.map((worker) => [worker.id, worker]));
+      const counts = { approval: 0, dispatch: 0, running: 0, waiting: 0, attention: 0, failed: 0, review: 0 };
+      const countedWorkers = new Set();
+      for (const task of tasks) {
+        if (task.workerId) countedWorkers.add(task.workerId);
+        const state = taskWorkStatus(task, byWorker.get(task.workerId), approvals);
+        if (!state) continue;
+        counts[state.id] += 1;
+      }
+      for (const worker of workers) {
+        if (countedWorkers.has(worker.id)) continue;
+        if (worker.status === 'queued') counts.dispatch += 1;
+        else if (worker.status === 'running') counts.running += 1;
+        else if (worker.status === 'parked') counts.waiting += 1;
+        else if (worker.status === 'interrupted' || worker.status === 'cancelled') counts.attention += 1;
+        else if (worker.status === 'failed') counts.failed += 1;
+      }
+      for (const worker of sessionOnlyWorkers(data, sessionId, workers)) {
+        if (worker.status === 'queued') counts.dispatch += 1;
+        else if (worker.status === 'running') counts.running += 1;
+        else if (worker.status === 'waiting') counts.waiting += 1;
+        else if (worker.status === 'cancelled') counts.attention += 1;
+        else if (worker.status === 'failed') counts.failed += 1;
+      }
+      const rawPending = Number.isFinite(data?.pendingApprovals) ? data.pendingApprovals : Number(data?.pendingApprovals ?? 0) || 0;
+      const pendingCount = sessionId ? approvals.length : Math.max(rawPending, approvals.length);
+      counts.approval = Math.max(counts.approval, pendingCount);
+      return counts;
+    }
+
+    function TeamWorkSummary({ data, sessionId = null, className = '' }) {
+      if (!data) return null;
+      const counts = teamQueueCounts(data, sessionId);
+      return h('div', { className: `ah-work-summary${className ? ` ${className}` : ''}`, role: 'group', 'aria-label': '任务状态' },
+        TASK_WORK_STATES.map((state) => h('span', { className: 'ah-work-summary-item', key: state.id,
+          'data-task-state': state.id, 'aria-label': `${state.label} ${counts[state.id]}` },
+        h('span', null, state.label), h('b', null, String(counts[state.id])))));
+    }
+
     /**
      * The one counting rule behind every team badge (the status card's header
      * badge and the composer 团队 badge) and its tooltip, read straight from the
@@ -12826,31 +13709,33 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
      * `breakdown` spells out the same numbers so they can be added up:
      * 进行中任务 + 运行中工作智能体 − 已在执行进行中任务的 = 团队工作中.
      */
-    function teamCounts(data) {
+    function teamCounts(data, sessionId = null) {
       const workers = Array.isArray(data?.workers) ? data.workers : [];
+      const nativeWorkers = sessionOnlyWorkers(data, sessionId, workers);
       const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
       const inProgress = tasks.filter((task) => task.stage === 'in_progress');
       const running = workers.filter((worker) => worker.status === 'running' || worker.status === 'parked');
+      const runningWorkers = running.length + nativeWorkers.filter(worker => worker.status === 'running' || worker.status === 'waiting').length;
       const busy = new Set(inProgress
         .map((task) => task.workerId)
         .filter((id) => typeof id === 'string' && id.length > 0));
       const shared = running.filter((worker) => busy.has(worker.id)).length;
-      const working = inProgress.length + (running.length - shared);
+      const working = inProgress.length + (runningWorkers - shared);
       const reviewTasks = tasks.filter((task) => task.stage === 'review').length;
       const rawPending = data?.pendingApprovals;
       const pendingApprovals = Math.max(0, Number.isFinite(rawPending) ? rawPending : Number(rawPending ?? 0) || 0);
       const breakdown = [
         `团队工作中 ${working}`,
         `进行中任务 ${inProgress.length}`,
-        `运行中工作智能体 ${running.length}`,
+        `运行中工作智能体 ${runningWorkers}`,
         shared > 0 ? `已在执行进行中任务的 ${shared}` : null,
         `待审查 ${reviewTasks}`,
         `待审批 ${pendingApprovals}`,
       ].filter((part) => part !== null).join(' · ');
       return {
-        workers: workers.length,
+        workers: workers.length + nativeWorkers.length,
         tasks: tasks.length,
-        runningWorkers: running.length,
+        runningWorkers,
         inProgressTasks: inProgress.length,
         sharedWorkers: shared,
         reviewTasks,
@@ -16631,11 +17516,12 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     }
 
     function TeamAction({ sessionId = null }) {
-      const overview = useOverview();
+      const overview = useOverview({ sessionId });
       const [open, setOpen] = useState(false);
-      const [messagesOpen, setMessagesOpen] = useState(false);
+      const [activeTab, setActiveTab] = useState('work');
       const [teamOpen, setTeamOpen] = useState(false);
       const [boardOpen, setBoardOpen] = useState(false);
+      const [selectedWorker, setSelectedWorker] = useState(null);
       // Fixed above the composer's right edge. This uses no third-party slot
       // or DOM contract: only the official header action owns the trigger.
       const position = { bottom: 92, right: 24 };
@@ -16644,17 +17530,98 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const data = overview.data;
       const agents = data?.agents ?? [];
       const workers = Array.isArray(data?.workers) ? data.workers : [];
+      const sessionWorkers = (sessionId && Array.isArray(data?.sessionWorkers) ? data.sessionWorkers : [])
+        .filter((worker) => typeof worker?.id === 'string' && worker.id.length > 0);
+      const sessionWorkerById = new Map(sessionWorkers.map((worker) => [worker.id, worker]));
+      const persistentWorkerRows = workers.map((worker) => {
+        const projection = sessionWorkerById.get(worker?.id);
+        const mergedWorker = projection?.summary && !worker?.summary
+          ? { ...worker, sessionSummary: projection.summary }
+          : worker;
+        return { worker: mergedWorker, isSessionWorker: false };
+      });
+      const activeWorkerRows = persistentWorkerRows.filter(({ worker }) =>
+        ['queued', 'running', 'parked'].includes(worker?.status));
+      const otherWorkerRows = persistentWorkerRows.filter(({ worker }) =>
+        !['queued', 'running', 'parked'].includes(worker?.status));
+      const uniqueSessionRows = sessionOnlyWorkers(data, sessionId, workers)
+        .map((worker) => ({ worker, isSessionWorker: true }));
+      const isActiveWorker = (worker) => ['queued', 'running', 'parked', 'waiting'].includes(worker?.status);
+      const activeStatusRows = [
+        ...activeWorkerRows,
+        ...uniqueSessionRows.filter(({ worker }) => isActiveWorker(worker)),
+      ];
+      const settledStatusRows = [
+        ...uniqueSessionRows.filter(({ worker }) => !isActiveWorker(worker)),
+        ...otherWorkerRows,
+      ];
       const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
       const coordination = data?.coordination ?? {};
       const messages = Array.isArray(coordination.messages) ? coordination.messages : [];
       const rawUnread = coordination.unread;
       const unread = Number.isFinite(rawUnread) ? rawUnread : Number(rawUnread?.unread ?? 0);
+      const configuredProfile = data
+        ? (sessionId
+          ? profilesOf(data).find((profile) => profile.id === data.sessionTeamProfileId) ?? null
+          : activeProfileOf(data))
+        : null;
+      const currentTeam = sessionId
+        ? configuredProfile
+        : (data && teamEnabledOf(data) ? configuredProfile : null);
+      const configuredMembers = Array.isArray(currentTeam?.workers) ? currentTeam.workers : [];
+      const leadAgentId = currentTeam?.architect?.agent;
+      const leadAgent = agents.find((item) => item.id === leadAgentId) ?? null;
+      const leadRoute = [leadAgent?.name ?? leadAgentId, currentTeam?.architect?.model].filter(Boolean).join(' · ');
       // One counting rule for the header badge and the status card heading.
-      const counts = teamCounts(data);
+      const counts = teamCounts(data, sessionId);
       const heading = counts.reviewTasks > 0
-        ? '待审查'
-        : counts.working > 0 ? '团队工作中…' : '团队';
+        ? `待审查 ${counts.reviewTasks} 项`
+        : counts.working > 0 ? `进行中 ${counts.working} 项` : null;
       const toggle = useCallback(() => setOpen((value) => !value), []);
+      const openWorker = (worker, isSessionWorker = false) => {
+        setOpen(false);
+        const address = isSessionWorker
+          ? hostSessionWorkerAddress(worker) ?? data?.nativeTeam?.addresses?.[worker.id]
+          : data?.nativeTeam?.addresses?.[worker.id];
+        if (address && hostServices.openSession) hostServices.openSession(address);
+        else if (!isSessionWorker) setSelectedWorker(worker.id);
+      };
+      const renderStatusRow = ({ worker, isSessionWorker }) => {
+        const entry = agents.find((item) => item.id === worker.agent) ?? null;
+        const recovery = worker.failover || (worker.status === 'failed' && worker.error ? `失败原因：${worker.error}` : '');
+        const sessionStatus = SESSION_WORKER_STATUS[worker.status];
+        const sessionSummary = isSessionWorker ? worker.summary : worker.sessionSummary || worker.summary;
+        const sessionAddress = isSessionWorker
+          ? hostSessionWorkerAddress(worker) ?? data?.nativeTeam?.addresses?.[worker.id]
+          : null;
+        const canOpen = isSessionWorker
+          ? Boolean(sessionAddress && hostServices.openSession)
+          : true;
+        const source = isSessionWorker
+          ? `当前会话 · ${sessionWorkerSourceText(worker.source)}`
+          : `团队工作者 · ${[entry?.name ?? worker.agent ?? 'CLI', worker.model].filter(Boolean).join(' · ')}`;
+        const statusText = isSessionWorker ? (sessionStatus?.text ?? '状态未知') : workerStatusText(worker);
+        const statusClass = isSessionWorker ? (sessionStatus?.className ?? 'is-warn') : workerStatusClass(worker);
+        const rowClass = isActiveWorker(worker) ? 'is-active' : 'is-settled';
+        const identity = h('div', { className: 'ah-status-main' },
+          h('strong', null, worker.name || '工作智能体'),
+          h('small', { className: 'ah-status-id' }, `#${worker.id}`),
+          h('small', { className: 'ah-status-source' }, source),
+          sessionSummary ? h('small', { className: 'ah-status-recovery' }, oneLineClip(sessionSummary, 180)) : null);
+        return h('article', { className: `ah-status-row ${rowClass}`, key: worker.id, 'data-worker-id': worker.id },
+          h('div', { className: 'ah-status-core' },
+            canOpen
+              ? h('button', { type: 'button', className: 'ah-status-open', 'aria-label': `${isSessionWorker ? '打开回传会话' : '打开工作智能体详情'} ${worker.name || worker.id}`,
+                onClick: () => openWorker(worker, isSessionWorker) },
+                agentAvatar(entry ?? (isSessionWorker && worker.source === 'codex' ? { id: 'codex', name: 'Codex' } : null), 'is-sm'), identity)
+              : h('div', { className: 'ah-status-static' },
+                agentAvatar(entry ?? (isSessionWorker && worker.source === 'codex' ? { id: 'codex', name: 'Codex' } : null), 'is-sm'), identity),
+            h('span', { className: `ah-status-state ${statusClass}`, 'aria-label': `状态：${statusText}` }, statusText)),
+          sessionSummary || recovery ? h('details', { className: 'ah-status-details' },
+            h('summary', null, recovery ? '展开工作详情' : '查看完整摘要'),
+            sessionSummary ? h('p', null, sessionSummary) : null,
+            recovery ? h('p', null, recovery) : null) : null);
+      };
 
       useEffect(() => {
         if (!open) return undefined;
@@ -16663,7 +17630,11 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           if (triggerRef.current?.contains(event.target)) return;
           setOpen(false);
         };
-        const onKey = (event) => { if (event.key === 'Escape') setOpen(false); };
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return;
+          setOpen(false);
+          triggerRef.current?.focus?.({ preventScroll: true });
+        };
         document.addEventListener('mousedown', onDown);
         document.addEventListener('keydown', onKey);
         return () => {
@@ -16686,52 +17657,88 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('span', null, '团队'),
         teamCountNode(counts, 'ah-trigger-count')),
         open ? h('div', {
-          className: 'ah-pop ah-root',
+          className: 'ah-pop ah-root ah-team-orchestrator',
           ref: popRef,
           role: 'dialog',
-          'aria-label': '团队',
+          'aria-label': '团队编排',
           style: { bottom: `${position.bottom}px`, right: `${position.right}px` },
         },
         h('div', { className: 'ah-pop-head' },
           h('div', { className: 'ah-pop-title' },
-            h('strong', null, heading)),
+            h('strong', null, '团队编排')),
           h('div', { className: 'ah-pop-actions' },
-            h('span', null, `${tasks.length} 个任务`),
+            heading ? h('span', null, heading) : null,
             h('button', { type: 'button', className: 'ah-icon-btn', onClick: () => setOpen(false), 'aria-label': '关闭' }, icons.close))),
         overview.error ? h('p', { className: 'ah-error', role: 'alert' }, overview.error) : null,
-        workers.length === 0
-          ? h('div', { className: 'ah-status-empty' },
-            h('span', null, '没有活动中的工作智能体'),
-            h('button', { type: 'button', className: 'ah-btn', onClick: () => { setOpen(false); setTeamOpen(true); } }, '架构师与工作智能体'))
-          : h('div', { className: 'ah-status-list' },
-            workers.slice(0, 6).map((worker) => {
-              const entry = agents.find((item) => item.id === worker.agent) ?? null;
-              return h('div', { className: 'ah-status-row', key: worker.id },
-                agentAvatar(entry, 'is-sm'),
-                h('div', { className: 'ah-status-main' },
-                  h('strong', null, clip(worker.name || '工作智能体', 42)),
-                  h('small', null, `${entry?.name ?? worker.agent ?? 'CLI'} · ${clip(worker.model || 'default', 26)}`)),
-                h('span', { className: `ah-status-state ${workerStatusClass(worker)}` }, workerStatusText(worker)));
-            })),
-        h('button', { type: 'button', className: 'ah-msg-toggle', 'aria-expanded': messagesOpen, onClick: () => setMessagesOpen((value) => !value) },
-          h('span', { className: `ah-chevron${messagesOpen ? ' is-open' : ''}` }, icons.chevron),
-          '团队消息',
-          h('span', { className: 'ah-msg-count' }, unread > 0 ? `${unread} 条未读 / ${messages.length}` : String(messages.length))),
-        messagesOpen ? h('div', { className: 'ah-msg-list' },
+        h('div', { className: 'ah-team-body' },
+        h('div', { className: 'ah-team-session' },
+          h('span', null, sessionId ? '当前会话' : '全局团队视图'),
+          h('code', null, sessionId || '所有会话')),
+        h('div', { className: 'ah-team-actions', role: 'group', 'aria-label': '编排操作' },
+          h('button', { type: 'button', className: 'ah-btn ah-btn-primary', onClick: () => { setOpen(false); setTeamOpen(true); } }, '架构师与工作智能体'),
+          h('button', { type: 'button', className: 'ah-btn', onClick: () => { setOpen(false); setBoardOpen(true); } }, icons.board, '任务看板'),
+          h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', onClick: () => { void overview.reload(); } }, icons.refresh, '刷新')),
+        data ? h('section', { className: 'ah-team-context', 'aria-label': '当前团队配置' },
+          h('div', { className: 'ah-team-context-head' },
+            h('strong', null, currentTeam?.name ?? (sessionId ? '单智能体 / 未选团队' : (configuredProfile ? '单智能体模式' : '未配置团队'))),
+            h('span', null, currentTeam ? '已启用' : '未启用')),
+          leadRoute ? h('p', null, `已配置主导 CLI / model · ${leadRoute}`) : null,
+          currentTeam ? h('div', null,
+            h('p', null, `已配置 ${configuredMembers.length} 位工作成员`),
+            configuredMembers.length
+              ? h('details', { className: 'ah-team-context-details' },
+                h('summary', null, '查看团队成员'),
+                h('ul', { className: 'ah-team-context-members' }, configuredMembers.map((member, index) => {
+                const provider = agents.find((item) => item.id === member.provider);
+                const providerName = provider?.name ?? member.provider ?? '';
+                const route = [providerName, member.model].filter(Boolean).join(' · ');
+                return h('li', { key: member.id ?? `${member.provider}:${member.model}:${index}` },
+                  h('strong', null, member.name || providerName || `成员 ${index + 1}`),
+                  route && route !== member.name ? h('span', null, ` · ${route}`) : null);
+              })))
+              : h('p', null, '当前配置没有工作成员')) : null)
+          : null,
+        h('div', { className: 'ah-team-tabs', role: 'group', 'aria-label': '团队工作视图' },
+          h('button', { type: 'button', 'aria-pressed': activeTab === 'work', onClick: () => setActiveTab('work') }, `工作 ${activeStatusRows.length + settledStatusRows.length}`),
+          h('button', { type: 'button', 'aria-pressed': activeTab === 'tasks', onClick: () => setActiveTab('tasks') }, `任务 ${tasks.length}`),
+          h('button', { type: 'button', 'aria-pressed': activeTab === 'messages', onClick: () => setActiveTab('messages') },
+            unread > 0 ? `消息 ${unread}/${messages.length}` : `消息 ${messages.length}`)),
+        activeTab === 'work' ? h('section', { className: 'ah-team-work-view', 'aria-label': '进行中的工作和结算回传' },
+          h('section', { className: 'ah-team-work-section', 'aria-label': '进行中的工作' },
+            h('div', { className: 'ah-team-section-head' }, h('h3', null, '进行中的工作'), h('span', null, '正在运行、排队或等待'), h('span', { className: 'ah-team-section-count' }, String(activeStatusRows.length))),
+            activeStatusRows.length
+              ? h('div', { className: 'ah-status-list', 'aria-label': '进行中的工作' }, activeStatusRows.map(renderStatusRow))
+              : h('div', { className: 'ah-team-empty' }, '当前没有进行中的工作。')),
+          h('section', { className: 'ah-team-work-section', 'aria-label': '结算回传' },
+            h('div', { className: 'ah-team-section-head' }, h('h3', null, '结算回传'), h('span', null, '可展开摘要；可打开的会话可直接进入'), h('span', { className: 'ah-team-section-count' }, String(settledStatusRows.length))),
+            settledStatusRows.length
+              ? h('div', { className: 'ah-status-list', 'aria-label': '结算回传' }, settledStatusRows.map(renderStatusRow))
+              : h('div', { className: 'ah-team-empty' }, '还没有结算回传。')))
+          : null,
+        activeTab === 'tasks' ? h('section', { className: 'ah-team-task-view', 'aria-label': '任务状态' },
+          data ? h(TeamWorkSummary, { data, sessionId }) : null,
+          tasks.length
+            ? h('div', { className: 'ah-team-task-list', 'aria-label': '任务列表' }, tasks.map((task, index) => {
+              const stageLabel = TASK_STAGES.find((stage) => stage.id === task.stage)?.label ?? task.stage ?? '未知状态';
+              const status = taskWorkStatus(task, workers.find((worker) => worker.id === task.workerId), data?.approvals ?? []);
+              const stateLabel = status?.label ?? stageLabel;
+              const summary = task.summary || task.description || task.error || '';
+              return h('article', { className: 'ah-team-task', key: task.id ?? `task-${index}` },
+                h('strong', null, task.title || task.name || '未命名任务'),
+                h('small', null, `#${task.id ?? `task-${index + 1}`}${summary ? ` · ${oneLineClip(summary, 160)}` : ''}`),
+                h('span', { className: 'ah-team-task-state', 'data-stage': task.stage || 'unknown' }, stateLabel));
+            }))
+            : h('div', { className: 'ah-team-empty' }, '当前会话没有任务。'))
+          : null,
+        activeTab === 'messages' ? h('section', { className: 'ah-team-message-view', 'aria-label': '团队消息' },
           messages.length === 0
-            ? h('div', { className: 'ah-empty' }, '还没有团队消息。')
-            : messages.slice(0, 8).map((message) => h('div', { className: `ah-msg-line${unread > 0 ? ' is-unread' : ''}`, key: message.id },
+            ? h('div', { className: 'ah-team-empty' }, '还没有团队消息。')
+            : h('div', { className: 'ah-msg-list', 'aria-label': '全部团队消息' }, messages.map((message) => h('div', { className: `ah-msg-line${unread > 0 ? ' is-unread' : ''}`, key: message.id },
               h('div', { className: 'ah-msg-line-head' },
-                h('b', null, clip(message.from || '未知', 20)),
-                h('span', null, '→'),
-                h('b', null, clip(message.to || 'all', 20)),
+                h('b', null, clip(message.from || '未知', 20)), h('span', null, '→'), h('b', null, clip(message.to || 'all', 20)),
                 message.at ? h('span', { style: { marginLeft: 'auto' } }, relativeTime(message.at)) : null),
-              h('p', null, clip(message.text, 240))))) : null,
-        h('div', { className: 'ah-pop-footer' },
-          h('button', { type: 'button', className: 'ah-btn', onClick: () => { setOpen(false); setTeamOpen(true); } }, '架构师与工作智能体'),
-          h('div', { className: 'ah-pop-footer-actions' },
-            h('button', { type: 'button', className: 'ah-btn', onClick: () => { setOpen(false); setBoardOpen(true); } }, icons.board, '任务看板'),
-            h('button', { type: 'button', className: 'ah-btn ah-btn-ghost', onClick: () => { void overview.reload(); } }, icons.refresh, '刷新')))) : null,
+                h('p', null, clip(message.text, 240))))))
+          : null)) : null,
         teamOpen ? h(TeamModal, {
           overview: data,
           sessionId,
@@ -16740,10 +17747,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           onBoard: () => { setTeamOpen(false); setBoardOpen(true); },
         }) : null,
         boardOpen ? h(ProjectBoard, {
-          overview,
           sessionId,
           onClose: () => setBoardOpen(false),
-        }) : null);
+        }) : null,
+        selectedWorker ? h('div', { className: 'ah-modal-backdrop ah-root', onClick: (event) => {
+          if (event.target === event.currentTarget) setSelectedWorker(null);
+        } }, h('div', { className: 'ah-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '工作智能体对话' },
+          h('div', { className: 'ah-modal-head' }, h('h2', null, '工作智能体对话'),
+            h('button', { type: 'button', className: 'ah-icon-btn', onClick: () => setSelectedWorker(null), 'aria-label': '关闭' }, icons.close)),
+          h(WorkersPanel, { overview, focusWorker: selectedWorker }))) : null);
     }
 
     /* ------------------------------------------------------ composer model seat */
@@ -16793,7 +17805,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
      * seat injects); surfaces opened inside a session use it to show and change
      * the conversation's own model. null where the host has no such service.
      */
-    const hostServices = { conversationFor: null, eventSourceFor: null, openSession: null, openRewind: null, appendBtwReply: null, boardWorkspaces: null };
+    const hostServices = { conversationFor: null, eventSourceFor: null, openSession: null, refreshSessionProjections: null, openRewind: null, appendBtwReply: null, boardWorkspaces: null };
 
     /**
      * The face the composer model seat injects for one session, the same one
@@ -16930,6 +17942,32 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const view = useMemo(() => conversationCatalog(pickerSnapshot), [pickerSnapshot]);
       const catalog = useMemo(() => buildModelCatalog(data), [data]);
       useEffect(() => { setConsoleSession(null); }, [sessionId, view.current?.provider]);
+      const nativeHarness = harnessRouteOf(view.current?.provider);
+      const consoleKey = sessionId && nativeHarness ? JSON.stringify([sessionId, nativeHarness]) : null;
+      useEffect(() => {
+        if (!consoleKey || (!available && !resolved?.available)) return;
+        let request;
+        const action = {
+          sessionId,
+          harness: nativeHarness,
+          visible: () => Boolean(triggerRef.current?.getClientRects().length),
+          async open(offer) {
+            request?.abort();
+            const controller = new AbortController();
+            request = controller;
+            try {
+              const state = await api(`/sessions/terminal-state?sessionId=${encodeURIComponent(sessionId)}`, { signal: controller.signal });
+              if (controller.signal.aborted || !action.visible() || state.harness !== nativeHarness || !(state.available || state.active)) return;
+              setOpen(false);
+              setConsoleSession({ key: consoleKey, fresh: state.fresh, notice: state.notice, offer });
+            } catch {
+              // The same session may have closed or changed its CLI before the state arrived.
+            }
+          },
+        };
+        nativeConsoleActions.add(action);
+        return () => { request?.abort(); nativeConsoleActions.delete(action); };
+      }, [consoleKey, sessionId, nativeHarness, available, resolved?.available]);
       if (!available && !resolved?.available) {
         if (addressed || resolved?.addressed || !inputActions?.setDraft) return null;
         return h('button', {
@@ -16950,9 +17988,6 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // The mark is the harness that answers the composer: the CLI of a harness
       // route, else DSH's own agent. Never the team's default CLI.
       const answering = routeHarnessOf(catalog, view.current?.provider) ?? CONVERSATION_AGENT;
-      const nativeHarness = harnessRouteOf(view.current?.provider);
-      const consoleKey = sessionId && nativeHarness && answering.id !== CONVERSATION_AGENT.id
-        ? JSON.stringify([sessionId, nativeHarness]) : null;
       const consoleName = nativeHarness === 'codex' ? 'Codex'
         : nativeHarness === answering.id ? answering.name
           : catalog.providers.find(row => row.id === nativeHarness)?.name ?? answering.name;
@@ -17167,19 +18202,26 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 item.id === row.provider && (item.installed || row.executable) && item.adapter)) : [],
             currentConnectionId,
           },
-          connectionControl: sessionId && answering.id !== CONVERSATION_AGENT.id
-            ? h(React.Fragment, null,
-              h(SessionConnection, { sessionId, harness: answering.id, onAssigned: () => {
+          composerTools: sessionId && answering.id !== CONVERSATION_AGENT.id
+            ? {
+              initialOpen: jobsOpening > 0,
+              connection: h(SessionConnection, { sessionId, harness: answering.id, onAssigned: () => {
                 void refreshPi();
                 void refreshConnections();
               } }),
-              answering.id === 'codex' ? h(React.Fragment, null,
-                h(CodexTaskSettings, { sessionId }), h(CodexTaskActivity, {
-                  key: sessionId, sessionId, sessionRunning: sessionState?.running,
-                  onOpenConsole: openNativeConsole,
-                }), h(CodexJobsPanel, { key: `jobs:${sessionId}:${jobsOpening}`, sessionId, initialOpen: jobsOpening > 0 }))
-                : consoleKey ? h(NativeConsoleMenu, { key: consoleKey, sessionId, harness: nativeHarness, name: consoleName,
-                  sessionRunning: sessionState?.running, onOpen: openNativeConsole }) : null)
+              settings: h(React.Fragment, null,
+                h(SessionGoalPanel, {
+                  key: `session-goal:${sessionId}:${answering.id}`,
+                  sessionId, harness: answering.id, cliName: answering.name, model: view.current?.model,
+                }),
+                answering.id === 'codex' ? h(React.Fragment, null,
+                  h(CodexTaskSettings, { sessionId }), h(CodexTaskActivity, {
+                    key: sessionId, sessionId, sessionRunning: sessionState?.running,
+                    onOpenConsole: openNativeConsole,
+                  }), h(CodexJobsPanel, { key: `jobs:${sessionId}:${jobsOpening}`, sessionId, initialOpen: jobsOpening > 0 }))
+                  : consoleKey ? h(NativeConsoleMenu, { key: consoleKey, sessionId, harness: nativeHarness, name: consoleName,
+                    sessionRunning: sessionState?.running, onOpen: openNativeConsole }) : null),
+            }
             : null,
           anchorRef: triggerRef,
           error: saveError,
@@ -17196,7 +18238,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }) : null,
         consoleKey && consoleSession?.key === consoleKey ? h(NativeConsole, {
           key: consoleKey, sessionId, harness: nativeHarness, name: consoleName, fresh: consoleSession.fresh,
-          notice: consoleSession.notice, sessionRunning: sessionState?.running,
+          notice: consoleSession.notice, offer: consoleSession.offer, sessionRunning: sessionState?.running,
           onClose: () => { setConsoleSession(null); triggerRef.current?.focus?.(); },
         }) : null);
     }
@@ -17413,7 +18455,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     }
 
     function ComposerControls({ sessionId = null }) {
-      const overview = useOverview();
+      const overview = useOverview({ sessionId });
       const seatOwned = useExternalStore(seatStore.subscribe, seatStore.getSnapshot);
       const [teamOpen, setTeamOpen] = useState(false);
       const [boardOpen, setBoardOpen] = useState(false);
@@ -17423,7 +18465,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const defaults = data?.defaults ?? {};
       const agents = Array.isArray(data?.agents) ? data.agents : [];
       // Same rule and same tooltip as the status card's badge (teamCounts).
-      const counts = teamCounts(data);
+      const counts = teamCounts(data, sessionId);
 
       // Same catalog the pickers use; it already carries colour, letter and adapter.
       const catalog = useMemo(() => buildModelCatalog(data), [data]);
@@ -17494,7 +18536,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           onSaved: () => { void overview.reload(); },
           onBoard: () => { setTeamOpen(false); setBoardOpen(true); },
         }) : null,
-        boardOpen ? h(ProjectBoard, { overview, sessionId, onClose: () => setBoardOpen(false) }) : null,
+        boardOpen ? h(ProjectBoard, { sessionId, onClose: () => setBoardOpen(false) }) : null,
         sessionId ? h(PrivateQuestionPrompt, { key: sessionId, sessionId }) : null,
         picker ? h(ModelPicker, {
           data,
@@ -17516,9 +18558,20 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       ctx.on?.('command/executed', (sessionId, name, result) => {
         onExportCommandExecuted(sessionId, name, result);
         onCodexJobsCommandExecuted(sessionId, name, result);
+        onNativeConsoleCommandExecuted(sessionId, name, result);
+      });
+      let consoleCommandRpc;
+      ctx.inject?.(['remote', 'remote.commands'], scope => {
+        const remote = scope.remote?.commands;
+        if (typeof remote?.execute !== 'function') return;
+        scope.effect(() => {
+          consoleCommandRpc = (sessionId, line) => remote.execute(sessionId, line, []);
+          return () => { consoleCommandRpc = undefined; };
+        }, 'dsh-agent-hub: console command dispatch');
       });
       ctx.inject?.(['inputTriggers'], scope => {
         if (typeof scope.inputTriggers?.registerSource !== 'function') return;
+        const terminalCatalog = (sessionId, signal) => api(`/slash-completions?sessionId=${encodeURIComponent(sessionId)}&terminal=1`, { signal });
         scope.effect(() => scope.inputTriggers.registerSource({
           trigger: '/', name: 'agent-hub-cli', order: 30, showGroupTitle: false,
           async candidates({ sessionId }, { query, position, signal }) {
@@ -17534,15 +18587,42 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
                 opencode: 'OpenCode', kilo: 'Kilo', kimi: 'Kimi Code', 'github-copilot': 'GitHub Copilot CLI',
                 deepseek: 'DeepSeek', muse: 'Muse Code', antigravity: 'Antigravity', grok: 'Grok Build', hermes: 'Hermes Agent',
                 commandcode: 'Command Code' }[harness] ?? 'Codex';
-              return (commands ?? []).filter(row => row.name.toLowerCase().includes(token) || row.description.toLowerCase().includes(token))
+              const relevance = row => {
+                const name = row.name.toLowerCase();
+                return name === token ? 0 : name.startsWith(token) ? 1 : name.includes(token) ? 2 : 3;
+              };
+              return (commands ?? []).filter(row => relevance(row) < 3 || row.description.toLowerCase().includes(token))
+                .sort((a, b) => relevance(a) - relevance(b))
                 .map(row => ({ name: row.name, description: row.description,
-                  section: row.mcpPrompt ? 'Claude Code MCP 提示' : `${label} ${row.skill ? '技能' : '命令'}` }));
+                  ...(row.terminalOnly ? { value: 'console' } : {}),
+                  section: row.terminalOnly ? `${label} 终端` : row.mcpPrompt ? 'Claude Code MCP 提示' : `${label} ${row.skill ? '技能' : '命令'}` }));
             } catch (error) {
               if (signal?.aborted || error.status === 404 && messageOf(error) === 'unknown route /codex-completions') return [];
               throw error;
             }
           },
-          onPick: ({ candidate }) => ({ text: `/${candidate.name} ` }),
+          onPick: ({ candidate }) => ({ text: `${candidate.value === 'console' ? '/console ' : ''}/${candidate.name} ` }),
+          async matchEnter({ sessionId }, line, signal, envelope) {
+            const spelling = /^\/(?:[\p{L}\p{N}_:.-]+|\?)(?=\s|$)/u.exec(line)?.[0];
+            if (!sessionId || !spelling || !consoleCommandRpc) return;
+            const name = spelling.slice(1);
+            const includesCommand = catalog => catalog.commands?.some(row => row.terminalOnly && row.name === name);
+            const catalog = await terminalCatalog(sessionId, signal);
+            if (!includesCommand(catalog)) return;
+            if (envelope?.attachments > 0) throw new Error('此命令需要单独发送。请先移除附件。');
+            return { claim: { name, token: `${spelling} `, async submit(args) {
+              const current = await terminalCatalog(sessionId);
+              if (current.harness !== catalog.harness || !includesCommand(current) || !consoleCommandRpc) {
+                return { kind: 'error', text: '当前会话的终端命令已更改，请重新选择。' };
+              }
+              const outcome = await consoleCommandRpc(sessionId, `/console ${spelling}${args ? ' ' + args : ''}`);
+              if (!outcome.ok || !outcome.value) return { kind: 'error', text: outcome.error?.message ?? '无法打开原生终端。' };
+              const result = outcome.value.result;
+              if (result.kind !== 'success') return { kind: 'error', text: result.text ?? '无法打开原生终端。' };
+              onNativeConsoleCommandExecuted(sessionId, 'console', result, current.harness);
+              return { kind: 'success' };
+            } } };
+          },
         }), 'dsh-agent-hub: CLI slash suggestions');
       });
       ctx.inject?.(['shortcuts', 'sessions', 'layout'], scope => {
@@ -17623,7 +18703,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           id: 'agent-hub',
           order: -10,
           label: '团队',
-          inject: (sessionId) => ({ sessionId }),
+          inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, TeamAction));
         ctx.effect?.(() => dispose, 'dsh-agent-hub: team status action');
       } catch {
@@ -17669,6 +18749,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           };
         });
         ctx.inject?.(['sessions', 'conversation'], (scope) => {
+          hostServices.refreshSessionProjections = (id) => scope.sessions.refreshProjections?.(id);
           hostServices.appendBtwReply = (id, reply) => {
             const binding = scope.sessions.binding?.(id);
             if (!binding || typeof reply !== 'string' || !reply.trim()) return false;
@@ -17742,7 +18823,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           id: 'agent-hub-composer',
           order: 100,
           label: '团队与默认 CLI',
-          inject: (sessionId) => ({ sessionId }),
+          inject: (sessionId) => ({ sessionId, key: sessionId }),
         }, ComposerControls));
         ctx.effect?.(() => dispose, 'dsh-agent-hub: composer CLI and team controls');
       } catch {

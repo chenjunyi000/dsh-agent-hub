@@ -16,6 +16,8 @@ import {
   modelRoutingTierModels,
   normalizeRouting,
   routeTask,
+  routeDetectionOf,
+  routeDetectionSnapshot,
   routingExclusionsOf,
   routingNote,
   routingPool,
@@ -184,6 +186,162 @@ test('a named agent team routes only within its roster', () => {
   assert.ok(routingPool({ state, detection: ALL }).length > 2);
 });
 
+test('named-team routing excludes unknown installations and uses the known available peer', () => {
+  const state = withCatalog();
+  state.teamEnabled = true;
+  state.profiles[0] = {
+    ...state.profiles[0],
+    rosterOnly: true,
+    name: 'Reviewers',
+    workers: [
+      { id: 'claude', name: 'Claude', provider: 'claude', providerId: null, model: 'opus', enabled: true },
+      { id: 'minimax', name: 'MiniMax', provider: 'minimax', providerId: null, model: 'minimax/minimax-m3.1-flash', enabled: true },
+    ],
+  };
+  const task = 'fix a typo';
+  const unknown = routeTask({ state, text: task, detection: {} });
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.error, /installation status is unknown/i);
+
+  const available = routeTask({
+    state,
+    text: task,
+    detection: { claude: { installed: false }, minimax: { installed: true, path: '/bin/minimax' } },
+  });
+  assert.equal(available.ok, true, available.error);
+  assert.equal(available.pick.agent, 'minimax');
+  assert.deepEqual(routingPool({
+    state,
+    detection: { claude: { installed: false }, minimax: { installed: true, path: '/bin/minimax' } },
+  }).map((entry) => entry.provider), ['minimax']);
+});
+
+test('named-team route diagnostics separate unavailable, provider, unknown, unsupported and no-candidate causes', () => {
+  const teamState = (workers, patch = {}) => {
+    const state = { ...withCatalog(), ...patch, teamEnabled: true };
+    state.profiles[0] = { ...state.profiles[0], rosterOnly: true, name: 'Reviewers', workers };
+    return state;
+  };
+  const task = 'fix a typo';
+  const row = (provider, extra = {}) => ({ id: provider, name: provider, provider, model: 'default', enabled: true, ...extra });
+
+  const absentMiniMax = routeTask({
+    state: teamState([row('minimax')]),
+    text: task,
+    detection: { minimax: { installed: false, path: 'C:\\must-not-be-returned\\mcode.cmd' } },
+  });
+  assert.equal(absentMiniMax.ok, false);
+  assert.equal(absentMiniMax.diagnostic.code, 'TEAM_CLI_UNAVAILABLE');
+  assert.match(absentMiniMax.error, /every listed CLI is known to be unavailable/);
+  assert.equal(absentMiniMax.diagnostic.evidence.unavailableCliRows, 1);
+  assert.doesNotMatch(JSON.stringify(absentMiniMax.diagnostic), /must-not-be-returned|mcode\.cmd/);
+
+  const presentMiniMax = routeTask({
+    state: teamState([row('minimax', { model: 'minimax/minimax-m3.1-flash' })]),
+    text: task,
+    detection: { minimax: { installed: true, path: '/synthetic/mcode' } },
+  });
+  assert.equal(presentMiniMax.ok, true, presentMiniMax.error);
+  assert.equal(presentMiniMax.pick.agent, 'minimax', 'the catalog ID itself resolves the installed CLI');
+
+  const missingProvider = routeTask({
+    state: teamState([row('claude', { providerId: 'missing-team-row', model: 'opus' })]),
+    text: task,
+    detection: { claude: { installed: true } },
+  });
+  assert.equal(missingProvider.ok, false);
+  assert.equal(missingProvider.diagnostic.code, 'TEAM_PROVIDER_UNAVAILABLE');
+  assert.equal(missingProvider.diagnostic.evidence.missingProviderRows, 1);
+
+  const providerState = teamState([row('claude', { providerId: 'claude', model: 'opus' })]);
+  providerState.providers = providerState.providers.map((provider) => provider.id === 'claude' ? { ...provider, enabled: false } : provider);
+  const disabledProvider = routeTask({ state: providerState, text: task, detection: { claude: { installed: true } } });
+  assert.equal(disabledProvider.ok, false);
+  assert.equal(disabledProvider.diagnostic.code, 'TEAM_PROVIDER_UNAVAILABLE');
+  assert.equal(disabledProvider.diagnostic.evidence.disabledProviderRows, 1);
+
+  assert.throws(() => routeTask({
+    state: teamState([row('claude', { enabled: false })]),
+    text: task,
+    detection: { claude: { installed: true } },
+  }), (error) => {
+    assert.match(error.message, /no enabled roster models/);
+    assert.equal(error.routeDiagnostic.code, 'TEAM_ROUTE_NO_CANDIDATE');
+    assert.equal(error.routeDiagnostic.evidence.disabledRosterRows, 1);
+    return true;
+  });
+
+  const misspelled = routeTask({ state: teamState([row('minmax')]), text: task, detection: {} });
+  assert.equal(misspelled.ok, false);
+  assert.equal(misspelled.diagnostic.code, 'TEAM_UNKNOWN_CLI');
+  assert.equal(misspelled.diagnostic.evidence.unknownCliRows, 1);
+
+  const detectOnly = routeTask({ state: teamState([row('harbor')]), text: task, detection: { harbor: { installed: true } } });
+  assert.equal(detectOnly.ok, false);
+  assert.equal(detectOnly.diagnostic.code, 'TEAM_CLI_NOT_RUNNABLE');
+  assert.equal(detectOnly.diagnostic.evidence.nonRunnableCliRows, 1);
+
+  const excludedState = teamState([row('claude', { model: 'opus' })], {
+    routingExclusions: { providers: ['claude'], models: [] },
+  });
+  const excluded = routeTask({ state: excludedState, text: task, detection: { claude: { installed: true } } });
+  assert.equal(excluded.ok, false);
+  assert.equal(excluded.diagnostic.code, 'TEAM_ROUTE_NO_CANDIDATE');
+  assert.equal(excluded.diagnostic.evidence.excludedRows, 1);
+
+  const mixedState = teamState([
+    row('minmax'),
+    row('harbor'),
+    row('claude', { providerId: 'missing-team-row', model: 'opus' }),
+    row('minimax', { model: 'minimax/minimax-m3.1-flash' }),
+    row('grok'),
+  ], { routingExclusions: { providers: ['grok'], models: [] } });
+  const mixed = routeTask({ state: mixedState, text: task, detection: {
+    claude: { installed: true }, minimax: { installed: false }, grok: { installed: true },
+  } });
+  assert.equal(mixed.ok, false);
+  assert.equal(mixed.diagnostic.code, 'TEAM_ROUTE_NO_CANDIDATE', 'mixed causes keep a neutral primary code');
+  assert.deepEqual({
+    unknown: mixed.diagnostic.evidence.unknownCliRows,
+    nonRunnable: mixed.diagnostic.evidence.nonRunnableCliRows,
+    missingProvider: mixed.diagnostic.evidence.missingProviderRows,
+    unavailable: mixed.diagnostic.evidence.unavailableCliRows,
+    excluded: mixed.diagnostic.evidence.excludedRows,
+  }, { unknown: 1, nonRunnable: 1, missingProvider: 1, unavailable: 1, excluded: 1 });
+});
+
+test('route installation normalizes Claude aliases and saved executable overrides', () => {
+  const detection = routeDetectionOf({
+    claude: { installed: false, path: null },
+    glm: { installed: false, error: 'configured via Claude' },
+    mimo: { installed: false, error: 'configured via Claude' },
+  }, (id) => id === 'claude' ? 'C:\\custom\\claude.cmd' : null);
+  assert.equal(detection.claude.installed, true);
+  assert.equal(detection.claude.path, 'C:\\custom\\claude.cmd');
+  assert.equal(detection.glm.installed, true);
+  assert.equal(detection.mimo.installed, true);
+  assert.equal(detection.glm.configuredExecutable, true);
+});
+
+test('concurrent route snapshots share one probe and consume the returned map', async () => {
+  let snapshots = 0;
+  const detector = {
+    async snapshot() {
+      snapshots += 1;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { codex: { installed: true, path: '/bin/codex' } };
+    },
+    get() { return undefined; },
+  };
+  const [first, second] = await Promise.all([
+    routeDetectionSnapshot(detector),
+    routeDetectionSnapshot(detector),
+  ]);
+  assert.equal(snapshots, 1);
+  assert.equal(first.codex.installed, true);
+  assert.equal(second.codex.installed, true);
+});
+
 test('a task is routed by the keyword heuristic, with the pick, the why, the ladder and what is unrated', () => {
   // `panda_router.rs::Route` (`:114-137`); `architect/routing.rs::job` (`:160-164`): every run is a tool-using agent.
   const state = withCatalog();
@@ -228,7 +386,7 @@ test('models that already failed a task are stepped past, oldest first', () => {
   // `route_request` (`routing.rs:341-343`).
   const refused = routeTask({ state, text: task, detection: ALL, failed: [{ provider: 'nope', model: 'x' }] });
   assert.equal(refused.ok, false);
-  assert.equal(refused.error, 'Failed models need a known harness and a model ID under 200 bytes.');
+  assert.equal(refused.error, 'Unknown harness "nope".');
 });
 
 test('with nothing rated the pick is null and the lead chooses', () => {
@@ -312,9 +470,9 @@ test('the lead rules carry the routing note where the reference puts it', () => 
   const configured = leadBriefing({ maxParallel: 0, workers, closing: 'END.', routingNote: note });
   assert.ok(configured.includes(`does not limit parallel workers.${note} Available profiles:`));
   const named = leadBriefing({ maxParallel: 0, workers, teamName: 'Reviewers', rosterOnly: true, closing: 'END.', routingNote: note });
-  assert.ok(named.includes(`never any other.${note} To pick one, name the agent and model of one of these entries.`), 'and "omit them" is not said while something is routed');
+  assert.ok(named.includes(`never any other.${note} To pick one, name the agent and model of an enabled entry.`));
   assert.equal(named.includes('or omit them'), false);
-  assert.ok(leadBriefing({ maxParallel: 0, workers, teamName: 'Reviewers', rosterOnly: true, closing: 'END.', lead: { agent: 'claude', model: 'opus' } }).includes('or omit them to use your own model'), 'said again with nothing routed and the lead model listed');
+  assert.ok(leadBriefing({ maxParallel: 0, workers, teamName: 'Reviewers', rosterOnly: true, closing: 'END.', lead: { agent: 'claude', model: 'opus' } }).includes('name the agent and model of an enabled entry'));
 });
 test('a model paused after a failure is not routed until it is allowed again', () => {
   // `model_routing.rs::available` (`:316-318`) with model_health.rs `healthy`: the pool without the paused models.

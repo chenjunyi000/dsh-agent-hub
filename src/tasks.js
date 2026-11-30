@@ -14,8 +14,9 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { normalizeConfiguredEffort } from './adapters.js';
 import { getAgent } from './catalog.js';
-import { permissionSupported } from './approvals.js';
+import { approvalModeSupported } from './approvals.js';
 import { DEFAULT_PROVIDERS, resolveProviderId } from './providers.js';
+import { namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam } from './store.js';
 import { DEFAULT_AGENT, DEFAULT_MODEL, MAX_PROMPT_CHARS } from './constants.js';
 
 export const TASK_STAGES = ['pending', 'in_progress', 'review', 'completed'];
@@ -290,6 +291,8 @@ export function normalizeTask(input, now = Date.now()) {
     agent: fields.agent,
     model: fields.model,
     providerId: fields.providerId,
+    ...(input.teamProfileId === null || typeof input.teamProfileId === 'string'
+      ? { teamProfileId: input.teamProfileId === null ? null : input.teamProfileId.slice(0, 64) } : {}),
     cwd: fields.cwd,
     files: fields.files,
     worktreeId: fields.worktreeId,
@@ -443,11 +446,45 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     }
   }
 
-  function create(input) {
+  function create(input, { teamProfileId } = {}) {
     if (!isObject(input)) throw fail('task must be an object');
+    if (teamProfileId !== undefined && teamProfileId !== null && typeof teamProfileId !== 'string') {
+      throw fail('The team context is invalid.');
+    }
     rejectUnknownFields(input, 'create');
-    const fields = resolveFields(input, defaultsOf());
-    const task = newPendingTask(fields, clock());
+    let selectedTeamProfileId = teamProfileId;
+    const scope = resolveTeamScope(store.get(), teamProfileId);
+    if (selectedTeamProfileId === undefined && scope.team) selectedTeamProfileId = scope.team.id;
+    let fields = resolveFields(input, defaultsOf());
+    if (scope.team) {
+      const hasAgent = input.agent !== undefined && input.agent !== null && String(input.agent).trim().length > 0;
+      const hasModel = input.model !== undefined && input.model !== null && String(input.model).trim().length > 0;
+      const own = ownModelOf(scope.state, scope.team);
+      const pick = staffNamedTeam(scope.team, {
+        agent: hasAgent ? fields.agent : undefined,
+        model: hasModel ? fields.model : undefined,
+        providerId: input.providerId,
+        effort: input.effort,
+        own,
+        anyUsable: !hasAgent && !hasModel && input.providerId == null,
+      });
+      if (!pick) throw fail('This team has no enabled roster models.');
+      if (pick.providerId && resolveProviderId(scope.state, pick.provider, pick.providerId) !== pick.providerId) {
+        throw fail(`Provider ${JSON.stringify(pick.providerId)} is unavailable or disabled for this team task.`);
+      }
+      // The roster choice itself is the task's provider binding. Applying the
+      // task/global default here could silently swap a provider the team did
+      // not select when the roster entry intentionally names its default row.
+      const providerId = pick.providerId ?? null;
+      fields = {
+        ...fields,
+        agent: pick.provider,
+        model: pick.model,
+        providerId,
+        effort: effortOf(pick.provider, input.effort ?? pick.effort),
+      };
+    }
+    const task = newPendingTask(fields, clock(), selectedTeamProfileId);
     const list = readAll();
     list.push(task);
     while (list.length > MAX_TASKS) list.shift();
@@ -455,10 +492,12 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     return clone(task);
   }
 
-  function newPendingTask(fields, at) {
+  function newPendingTask(fields, at, teamProfileId) {
     return {
       id: newTaskId(),
       ...fields,
+      ...(teamProfileId === null || typeof teamProfileId === 'string'
+        ? { teamProfileId: teamProfileId === null ? null : teamProfileId.slice(0, 64) } : {}),
       stage: 'pending',
       workerId: null,
       sessionId: null,
@@ -677,6 +716,35 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     return typeof worker?.sessionId === 'string' && worker.sessionId.length > 0;
   }
 
+  function approvalTarget(task, linked, isReply = false) {
+    const resumable = Boolean(task.workerId && hasResumableWorker(linked) && (isReply || linked.status === 'idle'));
+    return {
+      resumable,
+      agent: resumable ? linked.agent : task.agent,
+      mode: resumable ? approvalOf(linked.approval) : task.approval,
+    };
+  }
+
+  function assertApprovalSupported(agent, mode) {
+    const entry = getAgent(agent);
+    const supported = typeof workers?.supportsApprovalMode === 'function'
+      ? workers.supportsApprovalMode(agent, mode) === true
+      : approvalModeSupported(entry?.adapter, mode);
+    if (!supported) {
+      throw fail(`${entry?.name ?? agent} does not support approval mode "${mode}"; use ask or a supported native mode`);
+    }
+  }
+
+  /** Side-effect-free preflight for the task tool, before it creates approval records. */
+  function preflightStart(id, { isReply = false } = {}) {
+    const task = get(id);
+    if (!task) throw fail('unknown task');
+    const linked = readWorker(task.workerId);
+    const target = approvalTarget(task, linked, isReply);
+    assertApprovalSupported(target.agent, target.mode);
+    return target;
+  }
+
   function queuedReplyRequiresApproval(id) {
     const task = get(id);
     return requiresFullApproval(task, readWorker(task?.workerId));
@@ -807,6 +875,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     if (!task) throw fail('unknown task');
     if (task.stage === 'completed') throw fail('Reopen the task before sending a reply.');
     if (!queuedReplies(task).some(entry => entry.id === entryId)) throw fail('Unknown queued reply.');
+    preflightStart(id, { isReply: true });
     if (task.queueEditing === entryId) throw fail('Finish editing this queued reply first.');
     if (task.queueClaim || task.queuePriority || task.queueHold === 'uncertain' || inflight.has(id) || priorityStops.has(id)) {
       return { task, delivery: 'retained' };
@@ -843,6 +912,8 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     if (!worker || (priority.sessionId && priority.sessionId !== worker.sessionId) || !workerMatchesTaskCheckout(task, worker)) {
       return { task: holdQueue(id, 'unavailable'), delivery: 'retained' };
     }
+    const target = approvalTarget(task, worker, true);
+    assertApprovalSupported(target.agent, target.mode);
     const working = workerBusy(worker);
     if (working && (task.stage !== 'in_progress' || task.runs?.at?.(-1)?.status !== 'running')) {
       return { task, delivery: 'retained' };
@@ -1000,6 +1071,8 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     const index = indexOf(list, id);
     if (index < 0) throw fail('unknown task');
     const task = list[index];
+    const teamProfileId = Object.hasOwn(task, 'teamProfileId') ? task.teamProfileId : exec?.teamProfileId;
+    const workerExec = teamProfileId === undefined ? exec : { ...exec, teamProfileId };
     if (inflight.has(task.id) || priorityStops.has(task.id)) throw fail('task is already running or shutting down');
     const priority = queued?.priority ? queuedPriority(task.queuePriority) : null;
     if (queued?.priority && (priority?.id !== queued.id || priority.workerId !== task.workerId)) {
@@ -1013,7 +1086,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     if (workerBusy(linked)) throw fail('task is already running');
     const queue = queuedReplies(task);
     const isReply = reply !== null || Boolean(queued);
-    const resumable = Boolean(task.workerId && hasResumableWorker(linked) && (isReply || linked.status === 'idle'));
+    const { resumable, agent: targetAgent, mode: targetMode } = approvalTarget(task, linked, isReply);
     if (isReply) {
       if (task.stage === 'completed') throw fail('Reopen the task before sending a reply.');
       if (task.runs?.at?.(-1)?.status === 'running') throw fail('task is already running');
@@ -1029,11 +1102,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
         reply = entry.prompt;
       }
     } else if (typeof task.description !== 'string' || !task.description.trim()) throw fail('task description is required to start');
-    const agentEntry = getAgent(task.agent);
-    const adapter = agentEntry?.adapter ?? task.agent;
-    if (task.approval !== 'ask' && !permissionSupported(adapter)) {
-      throw fail(`${agentEntry?.name ?? task.agent} does not support approval mode "${task.approval}"; use ask or a Claude Code/Codex worker`);
-    }
+    assertApprovalSupported(targetAgent, targetMode);
     const cwd = cwdFor(task);
     if (resumable && !workerMatchesCheckout(linked, cwd)) {
       throw fail('The worker belongs to the task’s original checkout. Restore that checkout before continuing.');
@@ -1051,6 +1120,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     };
     const started = {
       ...task,
+      ...(teamProfileId === undefined ? {} : { teamProfileId }),
       stage: 'in_progress',
       error: null,
       startedAt: at,
@@ -1088,10 +1158,11 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
           // reuses the values the worker stored when it was created.
           effort: started.effort ?? null,
           providerId: started.providerId ?? null,
+          ...(typeof started.teamProfileId === 'string' ? { exactProvider: true } : {}),
           wait,
           timeoutSeconds,
           signal,
-          exec,
+          exec: workerExec,
         });
       }
     } catch (error) {
@@ -1140,6 +1211,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
 
   async function resumeQueue(id) {
     if (priorityStops.has(id)) throw fail('The original worker is still shutting down.');
+    preflightStart(id, { isReply: true });
     sync(id);
     const task = updateQueue(id, (current) => {
       if (!queuedReplies(current).length) return current;
@@ -1297,7 +1369,7 @@ export function createTasks({ store, workers, worktrees, github, now = () => Dat
     return clone(next);
   }
 
-  return { create, importGithubIssues, createGithubIssueTask, createGithubPullTask, linkGithubPull, unlinkGithubPull, updateGithubLinkStates, update, list, get, remove, start, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
+  return { create, importGithubIssues, createGithubIssueTask, createGithubPullTask, linkGithubPull, unlinkGithubPull, updateGithubLinkStates, update, list, get, remove, start, preflightStart, followup, queueReply, removeQueuedReply, beginQueuedEdit, cancelQueuedEdit,
     updateQueuedReply, reorderQueue, steerReply, sendQueuedReply, sendQueuedNow, queuedReplyRequiresApproval,
     resumeQueue, drainQueuedReplies, sync, settle, reopen, stop };
 }

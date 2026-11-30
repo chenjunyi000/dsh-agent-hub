@@ -39,7 +39,7 @@ import { recoverWorkerDispatch, workerDispatchOf, workerReviewReports } from './
 import { openTurnMcp, supportsTurnMcp } from './turn-mcp.js';
 import { ARCHITECT_CLOSING, leadBriefing } from './lead-prompt.js';
 import { resolveLeadGuidance } from './lead-guidance.js';
-import { detectionOf, routingNote } from './router.js';
+import { routeDetectionCached, routingNote } from './router.js';
 import { teamEnabledOf } from './store.js';
 import {
   ARCHITECT_MAX_RETRIES,
@@ -490,6 +490,10 @@ export function createArchitect({
       && ((typeof profileId === 'string' && profileId.length > 0) || teamEnabledOf(state))
       ? profile
       : null;
+    // Bind the selected setup to this architect turn's trusted MCP context.
+    // In single-agent mode the explicit null distinguishes it from older,
+    // unscoped callers that do not send a teamProfileId at all.
+    const teamProfileId = team ? (team.id ?? 'default') : null;
     const lead = hasAgent && (setup.mode === 'cli' || team !== null) ? setup : null;
     const named = typeof agent === 'string' && agent.trim().length > 0 ? agent.trim() : null;
     // Under a named team the lead is fixed. Applying the team with another
@@ -632,7 +636,7 @@ export function createArchitect({
         rosterOnly: team !== null,
         lead: team && lead ? { agent: lead.agent, model: lead.model } : null,
         // The routing part of the team rules, over what this machine has installed.
-        routingNote: routingNote({ state, detection: detectionOf(detector), secrets: secretsForEnv() }),
+        routingNote: routingNote({ state, detection: routeDetectionCached(detector, executableOverride), secrets: secretsForEnv() }),
       });
     if (protocolMcp && mcp.tools?.has('agent_hub_worker_start')) {
       prompt += '\n\nWhen you launch long-running persistent workers with wait:false, end this turn without polling. Their settled reports come back to this native session for review.';
@@ -745,6 +749,7 @@ export function createArchitect({
         if (protocolMcp) {
           mcpServer = await openTurnMcp({
             mcp, cwd: runCwd, sandbox: 'workspace-write', dynamic: entry.id === 'codex', beginWorkerReview, architectScope,
+            teamProfileId,
           });
           if (mcpServer) {
             tools = mcpServer.tools;

@@ -268,12 +268,13 @@ test('agent_hub_run in a named team dispatches only the team\'s models', async (
   assert.equal(automatic.effort, 'low');
   assert.match(automatic.routing.note, /^routed: /);
 
-  // The lead's roster entry is the default when routing is off.
+  // A named team requires an explicit member while routing is off.
   fixture.store.saveRouting({ enabled: false });
+  const before = fixture.calls.length;
   const own = JSON.parse(await run.execute({ prompt: 'x' }));
-  assert.equal(own.agent, 'codex');
-  assert.equal(own.model, 'gpt-lead');
-  assert.equal(own.effort, 'high', "the roster's effort, not the lead's own xhigh");
+  assert.equal(own.ok, false);
+  assert.match(own.error, /Model routing is off/);
+  assert.equal(fixture.calls.length, before);
 
   const half = JSON.parse(await run.execute({ prompt: 'x', agent: 'codex' }));
   assert.match(half.error, /Set provider and model together, or omit both to use your own model\./);
@@ -344,16 +345,25 @@ test('a persistent worker in a named team is staffed from the roster', async () 
 
 test('a sub-worker in a named team is staffed from the roster too', () => {
   const store = createStore({ file: tempState('agent-hub-named-'), now: () => 1000 });
-  store.saveProfiles([namedProfile({ leadListed: true })], 'reviewers');
+  const other = {
+    ...defaultProfile(1000),
+    id: 'pi-team',
+    name: 'Pi team',
+    rosterOnly: true,
+    workers: [{ id: 'pi', name: 'Pi', provider: 'pi', model: 'pi-model', enabled: true }],
+  };
+  store.saveProfiles([namedProfile({ leadListed: true }), other], 'pi-team');
   const roster = createSubagents({ store, now: () => 1000 });
   assert.throws(
-    () => roster.spawn('architect', { name: 'Sub', agent: 'claude', model: 'opus' }),
+    () => roster.spawn('architect', { name: 'Sub', agent: 'claude', model: 'opus' }, { teamProfileId: 'reviewers' }),
     /This team can only orchestrate its own models/,
   );
-  const row = roster.spawn('architect', { name: 'Sub', agent: 'codex', model: 'gpt-luna' });
+  const row = roster.spawn('architect', { name: 'Sub', agent: 'codex', model: 'gpt-luna' }, { teamProfileId: 'reviewers' });
   assert.equal(row.model, 'gpt-luna');
   assert.equal(row.effort, 'high');
-  const own = roster.spawn('architect', { name: 'Own' });
+  assert.equal(row.teamProfileId, 'reviewers');
+  assert.equal(roster.roster('architect').find((item) => item.id === row.id).teamProfileId, 'reviewers');
+  const own = roster.spawn('architect', { name: 'Own' }, { teamProfileId: 'reviewers' });
   assert.equal(own.provider, 'codex');
   assert.equal(own.model, 'gpt-lead');
   assert.equal(own.effort, 'high');
@@ -369,7 +379,7 @@ test('the briefing tells a named team it uses only its own models', () => {
   });
   assert.match(
     said,
-    /You lead the Reviewers team with your own model \(gpt-lead via codex\)\. Use only these models for workers, never any other\. To pick one, name the agent and model of one of these entries, or omit them to use your own model\./,
+    /You lead the Reviewers team with your own model \(gpt-lead via codex\)\. Use only these models for workers, never any other\. To pick one, name the agent and model of an enabled entry\./,
   );
   assert.doesNotMatch(said, /Team: Reviewers\./);
   assert.doesNotMatch(said, /if the user's request names models/);
@@ -378,7 +388,7 @@ test('the briefing tells a named team it uses only its own models', () => {
   const unlisted = leadBriefing({
     workers: namedProfile().workers, teamName: 'Reviewers', rosterOnly: true, lead: { agent: 'codex', model: 'gpt-lead' },
   });
-  assert.match(unlisted, /one of these entries\./);
+  assert.match(unlisted, /an enabled entry\./);
   assert.doesNotMatch(unlisted, /omit them/);
 
   // Other setups are told nothing of the kind.

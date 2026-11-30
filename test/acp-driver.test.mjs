@@ -317,7 +317,7 @@ test('a new session, its mode, model and effort, then the prompt and its updates
   assert.deepEqual(agent.written, [
     {
       jsonrpc: '2.0', id: 1, method: 'initialize',
-      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' } },
+      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' } },
     },
     { jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: 'D:/w', mcpServers: [] } },
     { jsonrpc: '2.0', id: 3, method: 'session/set_config_option', params: { sessionId: 'remote', configId: 'mode', value: 'build' } },
@@ -925,7 +925,7 @@ test('GitHub Copilot CLI and Hermes select the modes their fixtures record', asy
   });
 });
 
-test('MiniMax Code applies its own permissionMode before Default or Plan', async () => {
+test('MiniMax Code applies its own permissionMode and sends images when ACP advertises support', async () => {
   const session = {
     sessionId: 'minimax',
     modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'plan', name: 'Plan' }] },
@@ -934,18 +934,20 @@ test('MiniMax Code applies its own permissionMode before Default or Plan', async
       options: [{ value: 'default' }, { value: 'auto' }, { value: 'bypassPermissions' }],
     }],
   };
+  const image = { type: 'image', mimeType: 'image/png', data: 'AA==' };
   for (const [sandbox, permission, sessionMode] of [
     ['read-only', 'default', 'plan'],
     ['workspace-write', 'auto', 'default'],
     ['danger-full-access', 'bypassPermissions', 'default'],
   ]) {
     const agent = fakeAgent(cooperative({ session }));
-    const driver = turn(agent, { harness: 'minimax', sandbox });
+    const driver = turn(agent, { harness: 'minimax', sandbox, images: [image] });
     const { end } = await collect(driver);
     assert.equal(end.result.ok, true, sandbox);
     const settings = agent.written.filter((frame) => frame.method === 'session/set_config_option').map((frame) => frame.params);
     assert.deepEqual(pick(settings[0], ['configId', 'value']), { configId: 'permissionMode', value: permission });
     assert.deepEqual(agentFrame(agent, 'session/set_mode').params, { sessionId: 'minimax', modeId: sessionMode });
+    assert.deepEqual(agentFrame(agent, 'session/prompt').params.prompt[0], image);
     assert.ok(driver.state.status.includes('Applying task mode'));
   }
 
@@ -954,6 +956,12 @@ test('MiniMax Code applies its own permissionMode before Default or Plan', async
   const { end } = await collect(turn(partial, { harness: 'minimax', sandbox: 'workspace-write' }));
   assert.match(end.result.error, /does not advertise its permission mode/);
   assert.equal(partial.written.some((frame) => frame.method === 'session/prompt'), false, 'no prompt is sent');
+
+  const capabilities = { ...CAPABILITIES, agentCapabilities: { ...CAPABILITIES.agentCapabilities, promptCapabilities: { image: false } } };
+  const older = fakeAgent(cooperative({ capabilities, session }));
+  const { end: { result } } = await collect(turn(older, { harness: 'minimax', images: [image] }));
+  assert.match(result.error, /请更新 MiniMax Code/);
+  assert.deepEqual(older.written.map(frame => frame.method), ['initialize']);
 });
 
 /** The one frame an agent was sent for a method, if there is exactly one. */
@@ -1140,7 +1148,7 @@ function kimiTurn(agent, extra = {}) {
 
 const INITIALIZE = {
   jsonrpc: '2.0', id: 1, method: 'initialize',
-  params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' } },
+  params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' } },
 };
 
 test('Kimi opens or resumes its session, is put in the mode its engine means, and only then is prompted', async () => {

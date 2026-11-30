@@ -177,11 +177,14 @@ export function selectProvider(state, agentId, providerIdValue) {
  * An unknown, mismatched or disabled `providerIdValue` is ignored (never fatal):
  * the run falls back to the agent's own provider row, exactly like an absent id.
  */
-export function providerEnv(state, secrets, agentId, providerIdValue) {
+export function providerEnv(state, secrets, agentId, providerIdValue, { roster = false } = {}) {
+  if (roster && providerIdValue && !selectProvider(state, agentId, providerIdValue)) {
+    throw fail(`Provider ${JSON.stringify(providerIdValue)} is unavailable or disabled for this team worker.`);
+  }
   const explicit = typeof providerIdValue === 'string' && providerIdValue.trim().length > 0
     ? selectProvider(state, agentId, providerIdValue)
     : undefined;
-  const provider = explicit ?? selectProvider(state, agentId);
+  const provider = explicit ?? selectProvider(state, agentId, roster ? agentId : undefined);
   if (!provider || provider.enabled === false) return { env: {}, provider: null };
   const env = {};
   const base = envName(provider.protocol, provider.baseUrl);

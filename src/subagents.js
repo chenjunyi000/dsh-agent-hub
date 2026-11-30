@@ -37,10 +37,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getAgent } from './catalog.js';
 import { normalizeConfiguredEffort } from './adapters.js';
-import { APPROVAL_MODES, permissionSupported } from './approvals.js';
-import { DEFAULT_PROVIDERS, resolveProviderId } from './providers.js';
-import { namedTeamOf, ownModelOf, staffNamedTeam } from './store.js';
+import { APPROVAL_MODES, approvalModeSupported, permissionSupported } from './approvals.js';
+import { DEFAULT_PROVIDERS, resolveProviderId, selectProvider } from './providers.js';
+import { namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam } from './store.js';
 import { DEFAULT_AGENT, DEFAULT_MODEL, MAX_PROMPT_CHARS, WORKER_MAX_ATTEMPTS as MAX_ASSIGNMENT_ATTEMPTS } from './constants.js';
+import { PI_RPC_HARNESSES } from './harness-drivers.js';
 import { coordinationOwner } from './coordination.js';
 import { filesOf, scopesOverlap, validateChildScope, workerCheckoutKey } from './file-scopes.js';
 
@@ -74,7 +75,8 @@ function fail(message) {
 export function subagentApproval(worker, parent) {
   const mode = APPROVAL_MODES.includes(worker.approval) ? worker.approval : 'ask';
   if (worker.readOnly || parent?.readOnly || parent?.approval === 'plan') return 'plan';
-  if (mode === 'plan' || parent?.approval === 'full' || (!parent && worker.parentId === 'architect')) return mode;
+  if (mode === 'plan' || parent?.approval === 'full'
+    || (!parent && (worker.parentId === 'architect' || worker.parentId?.startsWith('session:')))) return mode;
   const ceiling = APPROVAL_MODES.includes(parent?.approval) ? parent.approval : 'ask';
   if (mode === 'full') return ceiling;
   return mode === ceiling ? mode : 'ask';
@@ -171,6 +173,8 @@ function normalizeRow(raw) {
     name: clampText(raw.name, MAX_NAME) || 'Sub-worker',
     provider: nullishText(raw.provider, 64),
     providerId: nullishText(raw.providerId, 64),
+    ...(raw.teamProfileId === null || typeof raw.teamProfileId === 'string'
+      ? { teamProfileId: raw.teamProfileId === null ? null : raw.teamProfileId.slice(0, 64) } : {}),
     model: clampText(raw.model, MAX_MODEL) || DEFAULT_MODEL,
     effort: normalizeConfiguredEffort(raw.provider, raw.effort),
     status,
@@ -203,6 +207,7 @@ function viewOf(row) {
     name: row.name,
     provider: row.provider,
     providerId: row.providerId,
+    ...(Object.hasOwn(row, 'teamProfileId') ? { teamProfileId: row.teamProfileId } : {}),
     model: row.model,
     effort: row.effort,
     status: row.status,
@@ -279,7 +284,12 @@ export function createSubagents({
   now = () => Date.now(),
   runTurn,
   routeAssignment,
-  supportsApproval = (agent) => permissionSupported(getAgent(agent)?.adapter),
+  supportsApproval = (agent, mode) => approvalModeSupported(getAgent(agent)?.adapter, mode),
+  // The omitted-mode default, kept at its pre-widening scope: `full` for the
+  // permission-flag adapters and — when the composition root injects it — for
+  // Pi/OMP while the live manager's trusted RPC capability answers. Harnesses
+  // whose Full access is newly exposed never default to `full`.
+  fullByDefault = (agent) => permissionSupported(getAgent(agent)?.adapter),
   hasRunningTurn = (worker) => worker.status === 'running',
 } = {}) {
   /** Last list read or written; the source of truth when the store has no slot. */
@@ -472,24 +482,27 @@ export function createSubagents({
    *
    * `spec`: { name, agent?, model?, effort?, providerId?, dependsOn?, id?,
    * approval?, readOnly? }. `agent` defaults to the saved default agent,
-   * `dependsOn` to none, `id` to a generated `sub-…` and `approval` to `full` on
-   * a harness that honours it (the parent ceiling and `plan` still win).
+   * `dependsOn` to none, `id` to a generated `sub-…` and `approval`, when
+   * omitted, to `full` only on the permission-flag adapters that always
+   * granted it (claude/codex) — a harness whose Full access is newly exposed
+   * spawns as `ask` unless the spec names `full` explicitly (the parent
+   * ceiling and `plan` still win).
    * Validation: name ≤ 80, a known runnable harness, deps
    * that exist among this parent's sub-workers and keep the graph acyclic, at
    * most 8 sub-workers per parent and 200 rows overall. A sub-worker cannot make
    * sub-workers (one level deep). The row is persisted before it is returned and
    * starts as `idle`.
    */
-  function spawn(parentId, spec = {}) {
+  function spawn(parentId, spec = {}, { teamProfileId } = {}) {
     const parent = textOf(parentId, 'parentId', MAX_ID, { required: true });
     const list = readAll().map((row) => clone(row));
-    const created = createRow(list, parent, spec);
+    const created = createRow(list, parent, spec, null, teamProfileId);
     list.push(created);
     writeAll(list);
     return viewOf(created);
   }
 
-  function createRow(list, parent, spec, replaced = null) {
+  function createRow(list, parent, spec, replaced = null, teamProfileId) {
     if (!isObject(spec)) throw fail('sub-worker spec must be an object');
     if (findRow(list, parent)) {
       throw fail('a sub-worker cannot start sub-workers; only the architect or a direct worker can');
@@ -499,6 +512,14 @@ export function createSubagents({
       ? null
       : textOf(spec.id, 'id', MAX_ID);
     if (requestedId && findRow(list, requestedId)) throw fail(`sub-worker ${JSON.stringify(requestedId)} already exists`);
+    const owner = store?.getWorker?.(parent);
+    let selectedTeamProfileId = teamProfileId;
+    if (selectedTeamProfileId === undefined && owner && Object.hasOwn(owner, 'teamProfileId')) {
+      selectedTeamProfileId = owner.teamProfileId;
+    }
+    const rawState = stateOf();
+    if (selectedTeamProfileId === undefined) selectedTeamProfileId = namedTeamOf(rawState)?.id;
+    const state = resolveTeamScope(rawState, selectedTeamProfileId).state;
     const defaults = defaultsOf();
     const entry = agentOf(spec.agent, defaults);
     const harness = harnessOf(entry);
@@ -507,16 +528,22 @@ export function createSubagents({
     // A named agent team's roster bounds sub-workers too: the reference staffs
     // them with the same `staff` as any worker (architect.rs:1575-1591,
     // 1628-1642), so the roster entry's model, provider row and effort apply.
-    const state = stateOf();
     const named = namedTeamOf(state);
+    const hasRoutedRosterProvider = Object.hasOwn(spec, 'rosterProviderId');
     const pick = named
       ? staffNamedTeam(named, {
         agent: typeof spec.agent === 'string' && spec.agent.trim().length > 0 ? entry.id : undefined,
         model: typeof spec.model === 'string' && spec.model.trim().length > 0 ? model : undefined,
+        ...(hasRoutedRosterProvider
+          ? { providerId: spec.rosterProviderId, exactProvider: true }
+          : { providerId: spec.providerId }),
         effort: spec.effort,
         own: ownModelOf(state, named),
       })
       : null;
+    if (pick?.providerId && !selectProvider(state, pick.provider, pick.providerId)) {
+      throw fail(`Provider ${JSON.stringify(pick.providerId)} is unavailable or disabled for this team sub-worker.`);
+    }
     if (spec.effort !== undefined && spec.effort !== null && typeof spec.effort !== 'string') {
       throw fail('effort must be a string or null');
     }
@@ -528,25 +555,29 @@ export function createSubagents({
     }
     const id = requestedId ?? newId(list);
     const dependsOn = depsOf(spec.dependsOn, list, parent, id);
-    const owner = store?.getWorker?.(parent);
     if (spec.readOnly !== undefined && typeof spec.readOnly !== 'boolean') throw fail('read_only must be a boolean');
     if (spec.approval !== undefined && !APPROVAL_MODES.includes(spec.approval)) throw fail('unknown approval mode');
     const readOnly = Boolean(spec.approval === 'plan' || replaced?.readOnly || replaced?.approval === 'plan'
       || (spec.readOnly ?? (owner?.readOnly === true || owner?.approval === 'plan')));
     const provider = pick ? pick.provider : harness.id;
     // Every row carries a permission mode, keyless `spawn` included: the parent's
-    // own ceiling when it caps anything, otherwise `full` on a harness that
-    // honours it. Read-only and read-only/plan parents become `plan` in
-    // `subagentApproval` below, and a ceiling that is not `full` still clamps.
+    // own ceiling when it caps anything, otherwise the pre-widening default
+    // (`fullByDefault`: permission-flag adapters, plus trusted Pi/OMP when the
+    // composition root injects it). A harness whose Full access was exposed by
+    // `fullAccessSupported` never promotes an omitted mode: the explicit
+    // request below is the only path to a stored `full` there.
     let defaultApproval = 'ask';
     if (APPROVAL_MODES.includes(owner?.approval) && owner.approval !== 'full') defaultApproval = owner.approval;
-    else if (supportsApproval(provider, 'full')) defaultApproval = 'full';
+    else if (fullByDefault(provider)) defaultApproval = 'full';
     // A replaced row keeps its recorded mode; a legacy row without one falls back
     // to the parent default instead of a hard-coded `ask`.
     const requestedApproval = spec.approval ?? replaced?.approval ?? defaultApproval;
     const files = spec.files === undefined ? owner?.files : filesOf(spec.files);
     validateChildScope(owner, files ?? [], readOnly);
     const clamped = subagentApproval({ parentId: parent, readOnly, approval: requestedApproval }, owner);
+    if (clamped === 'full' && PI_RPC_HARNESSES.includes(provider) && !supportsApproval(provider, 'full')) {
+      throw fail(`${harness.name} does not support approval mode "full" on an untrusted RPC runner`);
+    }
     // The manager would reject every turn of a harness that cannot take an
     // `auto`/`review` flag (Pi, Oh My Pi under an `auto` ceiling), so store the
     // mode it does accept. `plan` stays: a plan refusal is deliberate.
@@ -557,6 +588,7 @@ export function createSubagents({
       name,
       provider,
       providerId: pick ? pick.providerId : providerId,
+      ...(selectedTeamProfileId === undefined ? {} : { teamProfileId: selectedTeamProfileId }),
       model: pick ? pick.model : model,
       effort: normalizeConfiguredEffort(pick ? pick.provider : harness.id, pick ? pick.effort : spec.effort),
       status: 'idle',
@@ -581,8 +613,14 @@ export function createSubagents({
     return created;
   }
 
-  function dispatch(parentId, assignments, { automatic = false, languages = [] } = {}) {
+  function dispatch(parentId, assignments, { automatic = false, languages = [], teamProfileId, detection } = {}) {
     const parent = textOf(parentId, 'parentId', MAX_ID, { required: true });
+    const owner = store?.getWorker?.(parent);
+    let selectedTeamProfileId = teamProfileId;
+    if (selectedTeamProfileId === undefined && owner && Object.hasOwn(owner, 'teamProfileId')) {
+      selectedTeamProfileId = owner.teamProfileId;
+    }
+    if (selectedTeamProfileId === undefined) selectedTeamProfileId = namedTeamOf(stateOf())?.id;
     if (!Array.isArray(assignments) || assignments.length === 0) throw fail('Assign at least one worker.');
     const list = readAll().map((row) => clone(row));
     const previous = new Set(childOf(list, parent).map(({ id }) => id));
@@ -600,6 +638,7 @@ export function createSubagents({
       if (replaceReason && !replaces) throw fail('replace_reason requires replaces.');
       const request = createHash('sha256').update(JSON.stringify([
         spec.name, task, files, spec.agent, spec.model, spec.effort, spec.providerId, spec.readOnly ?? false, dependsOn,
+        selectedTeamProfileId,
         ...(replaces ? [replaces, replaceReason] : []),
         ...(spec.approval !== undefined ? [spec.approval] : []),
       ])).digest('hex');
@@ -613,10 +652,11 @@ export function createSubagents({
       if (dependsOn.some((id) => !previous.has(id))) throw fail('Dependencies must be previously returned worker IDs.');
       const replaced = replaces ? replacementTarget(list, previous, replaces) : null;
       const chain = replaced ? failureChain(list, replaced) : [];
-      const selected = routeAssignment?.({ ...spec, task, files, languages,
+      const selected = routeAssignment?.({ ...spec, task, files, languages, teamProfileId: selectedTeamProfileId,
+        ...(detection === undefined ? {} : { detection }),
         failed: chain.filter((row) => row.status === 'done').map(({ provider, model }) => ({ provider, model, name: model })),
       });
-      const created = createRow(list, parent, { ...spec, ...selected, files, task, dependsOn, readOnly: spec.readOnly ?? false }, replaced);
+      const created = createRow(list, parent, { ...spec, ...selected, files, task, dependsOn, readOnly: spec.readOnly ?? false }, replaced, selectedTeamProfileId);
       if (selected?.note) created.routingNote = selected.note.slice(0, 1024);
       created.key = spec.key;
       created.request = request;
@@ -667,9 +707,17 @@ export function createSubagents({
     const list = readAll().map((row) => clone(row));
     const row = mustRow(list, id);
     if (row.status !== 'running' || attemptsUsed(list, row) >= MAX_ASSIGNMENT_ATTEMPTS) return null;
-    const named = namedTeamOf(stateOf());
+    const state = resolveTeamScope(stateOf(), row.teamProfileId).state;
+    const named = namedTeamOf(state);
     const entry = getAgent(target.provider);
-    const pick = named ? staffNamedTeam(named, { agent: target.provider, model: target.model, effort: row.effort }) : null;
+    const pick = named ? staffNamedTeam(named, {
+      agent: target.provider,
+      model: target.model,
+      ...(Object.hasOwn(target, 'rosterProviderId')
+        ? { providerId: target.rosterProviderId, exactProvider: true }
+        : { providerId: target.providerId }),
+      effort: row.effort,
+    }) : null;
     row.failover = `Failover: ${row.model} via ${row.provider} failed (${String(failure).slice(0, 200)}); retried on ${target.provider}. ${row.failover ?? ''}`.trim().slice(0, 1024);
     row.failovers = (row.failovers ?? 0) + 1;
     row.provider = target.provider;

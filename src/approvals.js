@@ -16,6 +16,7 @@
  * No logging, no network, no processes: the caller owns every side effect.
  */
 import { randomBytes } from 'node:crypto';
+import { capabilitiesOf } from './catalog.js';
 
 /** Permission modes understood by the hub. Order is the UI order. */
 export const APPROVAL_MODES = Object.freeze(['ask', 'auto', 'review', 'plan', 'full']);
@@ -92,6 +93,44 @@ function isPlainObject(value) {
 /** True when we know how to pass a permission mode to this adapter. */
 export function permissionSupported(adapter) {
   return SUPPORTED_ADAPTERS.includes(adapterKey(adapter));
+}
+
+/**
+ * Shared Full-access eligibility, from the capability matrix: true when the
+ * argv table above expresses `full` (claude/codex) or when the catalog row
+ * states that the harness's own launch enforces Full access — an ACP mode
+ * policy or wildcard allow (OpenCode, Kilo), a bypass argv (Grok), a launch
+ * environment switch (DeepSeek's `DSH_PERMISSION_MODE`, Hermes's yolo env),
+ * a native bridge policy (Pi, and OMP's `--approval-mode yolo`), a dedicated
+ * driver (Muse, ZCode), a Claude-family alias (GLM, MiMo), or a session
+ * mode/config the driver must advertise or fail the run (MiniMax, Cline,
+ * Kimi, Command Code, Devin, Copilot). A row without a definite
+ * `fullAccess: true` (null = the CLI decides at run time, as Antigravity and
+ * Harbor) stays closed: eligibility is never guessed. Catalog aliases are
+ * normalized here (`dsh` → deepseek), so a harness id and its underlying
+ * adapter answer the same.
+ */
+export function fullAccessSupported(adapter) {
+  const key = adapterKey(adapter);
+  if (permissionSupported(key)) return true;
+  return capabilitiesOf(key)?.fullAccess === true;
+}
+
+/**
+ * Whether this integration has a verified way to honor one approval mode.
+ * Pi/OMP require the caller to prove it has the built-in trusted RPC bridge;
+ * MiniMax Plan is the narrow native-Plan exception negotiated by its ACP
+ * driver. Other non-argv plan/auto/review modes remain closed here.
+ */
+export function approvalModeSupported(adapter, mode, { trustedRunner = false } = {}) {
+  const key = adapterKey(adapter);
+  if (!APPROVAL_MODES.includes(mode)) return false;
+  if (mode === 'ask' || permissionSupported(key)) return true;
+  if (key === 'minimax' && mode === 'plan') return true;
+  if (mode === 'full' && fullAccessSupported(key)) {
+    return !['pi', 'omp'].includes(key) || trustedRunner === true;
+  }
+  return false;
 }
 
 /**

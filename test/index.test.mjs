@@ -7,7 +7,10 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { apply } from '../src/index.js';
 import { recordFailure, recordSuccess } from '../src/model-health.js';
-import { createStore } from '../src/store.js';
+import { createStore, defaultProfile } from '../src/store.js';
+import { CATALOG } from '../src/catalog.js';
+import { supportsResume } from '../src/adapters.js';
+import { createWorkers } from '../src/workers.js';
 import { createSkillRules } from '../src/skill-rules.js';
 import { createArchitect } from '../src/architect.js';
 import { ROUTE_PREFIX } from '../src/constants.js';
@@ -35,6 +38,7 @@ function makeFixture() {
   const tools = [];
   const sections = [];
   const routes = [];
+  const commands = new Map();
   const events = new Map();
   const adapters = [];
   const warnings = [];
@@ -50,6 +54,15 @@ function makeFixture() {
       const dispose = callback();
       assert.equal(typeof dispose, 'function');
     },
+  };
+  const commandCtx = {
+    commands: {
+      register(command) {
+        commands.set(command.name, command);
+        return () => commands.delete(command.name);
+      },
+    },
+    effect: webCtx.effect,
   };
   // The host's `llm` scope: the engine registers its provider routes here and
   // listens on the `llm/stream` waterfall through `on`.
@@ -76,7 +89,7 @@ function makeFixture() {
     systemPrompt: { section(section) { sections.push(section); return () => {}; } },
     inject(names, callback) {
       injected.push(names);
-      callback(names.includes('llm') ? llmCtx : webCtx);
+      callback(names.includes('commands') ? commandCtx : names.includes('llm') ? llmCtx : webCtx);
     },
     on(name, handler) { events.set(name, handler); },
     logger: { warn(message) { warnings.push(String(message)); } },
@@ -109,8 +122,52 @@ function makeFixture() {
     await dispatched;
     return sent.at(-1);
   };
-  return { ctx, store, detector, runner, tools, sections, routes, events, call, adapters, warnings, get injected() { return injected; }, calls };
+  return { ctx, store, detector, runner, tools, sections, routes, commands, events, call, adapters, warnings, get injected() { return injected; }, calls };
 }
+
+test('/console offers one slash command to its client without starting terminal maintenance', async t => {
+  const fixture = makeFixture();
+  const cwd = path.dirname(fixture.store.file);
+  t.after(() => { fixture.events.get('dispose')?.(); fs.rmSync(cwd, { recursive: true, force: true }); });
+  const session = { header: { cwd }, deriveMessages: () => [] };
+  const agent = { id: 'local-session', session, options: { provider: 'agent-hub:claude', model: 'default' },
+    runMaintenance() { assert.fail('the host command must never start the terminal'); },
+    followup() { assert.fail('the host command must never send a prompt'); } };
+  let authorized = true;
+  const services = {
+    agents: new Map([[agent.id, agent]]),
+    sessions: new Map([[agent.id, session]]),
+    remoteAccess: { allows: () => authorized },
+  };
+  fixture.ctx.get = key => services[key];
+  const inject = fixture.ctx.inject;
+  fixture.ctx.inject = (names, callback) => inject(names, scope => {
+    callback(names.includes('llm') ? { ...scope, get: fixture.ctx.get } : scope);
+  });
+  apply(fixture.ctx, {}, { store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    harnessDrivers: { drivers: {}, harnesses: [] }, warm: false });
+  const command = fixture.commands.get('console');
+  assert.ok(command.input.hint);
+  assert.equal(command.input.attachments, undefined);
+  assert.equal(command.recordInput, false);
+  const invoke = (rawInput, target = agent) => command.handler({ agent: target, rawInput, signal: new AbortController().signal });
+  assert.deepEqual(await invoke(' '), { kind: 'success', text: '' });
+  // DSH forwards the same result text to the client and records it with command/done.
+  assert.deepEqual(await invoke('  /命令  exact  args  '), { kind: 'success', text: '/命令  exact  args' });
+  assert.deepEqual(await invoke(' /?'), { kind: 'success', text: '/?' });
+  assert.equal((await invoke('/a ' + 'x'.repeat(4093))).kind, 'success');
+  const multibyte = '/a ' + '界'.repeat(2725) + 'xx';
+  assert.equal((await invoke(multibyte)).kind, 'success');
+  for (const bad of ['ls', '/help\n/exit', '/help\r', '/help\u001b', '/help\u2028/exit', '/a ' + 'x'.repeat(4094), multibyte + 'x']) {
+    assert.equal((await invoke(bad)).kind, 'error');
+  }
+  assert.equal((await invoke('/help', { id: 'missing' })).kind, 'error');
+  authorized = false;
+  assert.equal((await invoke('/help')).kind, 'error');
+  authorized = true;
+  agent.options.provider = 'native-unrelated';
+  assert.equal((await invoke('/help')).kind, 'error');
+});
 
 test('desktop deployment route revalidates the source and preserves existing copies', async t => {
   const fixture = makeFixture();
@@ -560,7 +617,7 @@ test('the P5 managers are constructed and the overview route exposes their secti
   fixture.store.setSection('tasks', [{ id: 'task-1', title: 'Wire P5', stage: 'pending' }]);
   fixture.store.setSection('worktrees', [{ id: 'wt-1', path: '/tmp/wt-1' }]);
   fixture.store.setSection('approvals', [
-    { id: 'ap-1', kind: 'task.full', status: 'pending' },
+    { id: 'ap-1', kind: 'task.full', status: 'pending', expiresAt: Date.now() + 60_000 },
     { id: 'ap-2', kind: 'worktree.force-remove', status: 'approved' },
   ]);
   fixture.store.setSection('teamNotes', [{ key: 'goal', value: 'ship P5' }]);
@@ -657,6 +714,260 @@ function makeSubagentFixture({ supportsSubagentApproval } = {}) {
   };
   return { ...fixture, calls, workers, tool };
 }
+
+function makeBoundSubagentFixture(t, agent) {
+  const fixture = makeFixture();
+  const root = path.dirname(fixture.store.file);
+  const model = `approved-${agent}`;
+  const teamProfileId = `team-${agent}`;
+  const otherProfileId = `other-${agent}`;
+  const team = {
+    ...defaultProfile(1000),
+    id: teamProfileId,
+    name: `Team ${agent}`,
+    rosterOnly: true,
+    workers: [{ id: `${teamProfileId}-worker`, name: agent, provider: agent, model, enabled: true }],
+  };
+  const other = {
+    ...defaultProfile(1000),
+    id: otherProfileId,
+    name: `Other ${agent}`,
+    rosterOnly: true,
+    workers: [{ id: `${otherProfileId}-worker`, name: agent, provider: agent, model: `other-${agent}`, enabled: true }],
+  };
+  fixture.store.saveProfiles([team, other], teamProfileId);
+  fixture.detector.get = (id) => ({ installed: true, version: '1.0.0', path: `C:\\tools\\${id}.cmd` });
+  fixture.detector.snapshot = async () => ({});
+  const launches = [];
+  fixture.runner.run = async (input) => {
+    const worker = fixture.store.listWorkers(60).find((row) => row.runId === input.id);
+    launches.push({
+      agent: input.entry.id,
+      model: input.model,
+      resumeSessionId: input.resumeSessionId,
+      taskId: worker?.taskId,
+      teamProfileId: worker?.teamProfileId,
+      providerId: worker?.providerId,
+    });
+    return {
+      id: input.id,
+      ok: true,
+      output: 'done',
+      sessionId: `native-${launches.length}`,
+      exitCode: 0,
+      stderr: '',
+      durationMs: 1,
+      truncated: false,
+      timedOut: false,
+      cancelled: false,
+      error: null,
+    };
+  };
+  const workers = createWorkers({
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+    secrets: { source() { return 'none'; }, get() { return ''; } },
+    now: () => 5000,
+  });
+  apply(fixture.ctx, {}, {
+    store: fixture.store,
+    detector: fixture.detector,
+    runner: fixture.runner,
+    workers,
+    harnessDrivers: { drivers: {}, harnesses: [] },
+    warm: false,
+  });
+  t.after(() => {
+    fixture.events.get('dispose')?.();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const tool = fixture.tools.find((item) => item.name === 'agent_hub_subagents');
+  assert.ok(tool, 'the real subagent tool is registered');
+  const execute = async (args, exec = { teamProfileId }) => JSON.parse(await tool.execute(args, exec));
+  const dispatch = (key, parentId) => execute({
+    action: 'dispatch',
+    parent_id: parentId,
+    assignments: [{ key, name: key, prompt: `Task ${key}`, files: [], agent, model }],
+  }, { teamProfileId });
+  const saveBaseline = (active = teamProfileId) => fixture.store.saveProfiles([team, other], active);
+  return { fixture, agent, model, team, other, teamProfileId, otherProfileId, workers, launches, execute, dispatch, saveBaseline };
+}
+
+const SUBAGENT_ADAPTERS = CATALOG.filter((entry) => entry.adapter && supportsResume(entry));
+
+for (const { id } of SUBAGENT_ADAPTERS) {
+  test(`${id}: subagent launch remains bound to its named team and refuses stale queued/followup roster entries`, async (t) => {
+    const f = makeBoundSubagentFixture(t, id);
+
+    // A queued subagent launches from its creation-time team even if another
+    // named team becomes active before the next turn.
+    const queuedParent = `parent-${id}-queued`;
+    const queued = await f.dispatch(`queued-${id}`, queuedParent);
+    assert.equal(queued.ok, true, queued.error);
+    const queuedRow = queued.workers[0];
+    assert.equal(queuedRow.teamProfileId, f.teamProfileId);
+    f.saveBaseline(f.otherProfileId);
+    const launched = await f.execute({ action: 'next', parent_id: queuedParent }, {});
+    assert.equal(launched.ok, true, launched.error);
+    assert.equal(launched.subagent.status, 'done');
+    assert.deepEqual(f.launches[0], {
+      agent: id,
+      model: f.model,
+      resumeSessionId: null,
+      taskId: queuedRow.id,
+      teamProfileId: f.teamProfileId,
+      providerId: null,
+    });
+
+    // A resumed subagent keeps the original team too. Simulate the persisted
+    // CLI session the production lookup finds for this roster row.
+    const followupParent = `parent-${id}-followup`;
+    const followup = await f.dispatch(`followup-${id}`, followupParent);
+    assert.equal(followup.ok, true, followup.error);
+    const followupRow = followup.workers[0];
+    const previous = f.fixture.store.upsertWorker({
+      id: `worker-previous-${id}`,
+      name: followupRow.name,
+      status: 'idle',
+      agent: followupRow.provider,
+      model: followupRow.model,
+      providerId: followupRow.providerId,
+      teamProfileId: f.teamProfileId,
+      approval: followupRow.approval,
+      sessionId: `native-previous-${id}`,
+      taskId: followupRow.id,
+      cwd: process.cwd(),
+      turns: 1,
+    });
+    f.saveBaseline(f.otherProfileId);
+    const resumed = await f.execute({ action: 'next', parent_id: followupParent }, {});
+    assert.equal(resumed.ok, true, resumed.error);
+    assert.equal(resumed.subagent.status, 'done');
+    assert.equal(f.launches[1].taskId, followupRow.id);
+    assert.equal(f.launches[1].teamProfileId, f.teamProfileId);
+    assert.equal(f.launches[1].resumeSessionId, previous.sessionId);
+
+    const mutations = [
+      ['disabled', (profile) => ({ ...profile, workers: [{ ...profile.workers[0], enabled: false }] }), /disabled in this team's roster/],
+      ['model', (profile) => ({ ...profile, workers: [{ ...profile.workers[0], model: `replacement-${id}` }] }), /only orchestrate its own models/],
+      ['provider', (profile) => ({ ...profile, workers: [{ ...profile.workers[0], providerId: `alternate-${id}` }] }), /Provider .* is not listed/],
+    ];
+
+    for (const [change, update, expected] of mutations) {
+      for (const phase of ['queued', 'followup']) {
+        const parentId = `parent-${id}-${change}-${phase}`;
+        const created = await f.dispatch(`${change}-${phase}-${id}`, parentId);
+        assert.equal(created.ok, true, created.error);
+        const row = created.workers[0];
+        if (change === 'provider') {
+          const providerId = `alternate-${id}`;
+          f.fixture.store.saveProviders([...f.fixture.store.getProviders(), {
+            id: providerId,
+            agent: id,
+            name: `Alternate ${id}`,
+            protocol: 'openai',
+            keyEnv: `ALT_${id.replace(/[^A-Za-z0-9]/g, '_').toUpperCase()}_KEY`,
+            models: [],
+            enabled: true,
+          }]);
+        }
+        const changedTeam = update(f.team);
+        f.fixture.store.saveProfiles([changedTeam, f.other], f.otherProfileId);
+        if (phase === 'followup') {
+          f.fixture.store.upsertWorker({
+            id: `worker-existing-${id}-${change}`,
+            name: row.name,
+            status: 'idle',
+            agent: row.provider,
+            model: row.model,
+            providerId: row.providerId,
+            teamProfileId: f.teamProfileId,
+            approval: row.approval,
+            sessionId: `existing-${id}-${change}`,
+            taskId: row.id,
+            cwd: process.cwd(),
+            turns: 1,
+          });
+        }
+        const rejected = await f.execute({ action: 'next', parent_id: parentId }, {});
+        assert.equal(rejected.ok, false, `${id}/${change}/${phase} must be refused`);
+        assert.match(rejected.error, expected, `${id}/${change}/${phase}`);
+        assert.equal(f.launches.length, 2, `${id}/${change}/${phase} must not start another runner`);
+        if (change === 'provider') {
+          f.fixture.store.saveProviders(f.fixture.store.getProviders().filter((provider) => provider.id !== `alternate-${id}`));
+        }
+        f.saveBaseline();
+      }
+    }
+
+    for (const phase of ['queued', 'followup']) {
+      const parentId = `parent-${id}-team-${phase}`;
+      const created = await f.dispatch(`team-${phase}-${id}`, parentId);
+      assert.equal(created.ok, true, created.error);
+      const row = created.workers[0];
+      if (phase === 'followup') {
+        f.fixture.store.upsertWorker({
+          id: `worker-existing-${id}-team`,
+          name: row.name,
+          status: 'idle',
+          agent: row.provider,
+          model: row.model,
+          providerId: row.providerId,
+          teamProfileId: f.teamProfileId,
+          approval: row.approval,
+          sessionId: `existing-${id}-team`,
+          taskId: row.id,
+          cwd: process.cwd(),
+          turns: 1,
+        });
+      }
+      f.fixture.store.saveProfiles([f.other], f.otherProfileId);
+      const rejected = await f.execute({ action: 'next', parent_id: parentId }, {});
+      assert.equal(rejected.ok, false, `${id}/team/${phase} must be refused`);
+      assert.match(rejected.error, /selected team setup .* is unavailable/);
+      assert.equal(f.launches.length, 2, `${id}/team/${phase} must not start another runner`);
+      f.saveBaseline();
+    }
+  });
+}
+
+test('a bound board task preserves its roster default and refuses a provider change before launch', async (t) => {
+  const f = makeBoundSubagentFixture(t, 'claude');
+  const alternateProviderId = 'alternate-claude';
+  f.fixture.store.saveProviders([...f.fixture.store.getProviders(), {
+    id: alternateProviderId,
+    agent: 'claude',
+    name: 'Alternate Claude provider',
+    protocol: 'anthropic',
+    keyEnv: 'ALTERNATE_CLAUDE_KEY',
+    models: [],
+    enabled: true,
+  }]);
+  f.fixture.store.setDefaults({ agent: 'claude', model: f.model, providerId: alternateProviderId });
+  const tool = f.fixture.tools.find((item) => item.name === 'agent_hub_tasks');
+  assert.ok(tool, 'the task board tool is registered');
+  const created = JSON.parse(await tool.execute({
+    action: 'create',
+    title: 'Bound task',
+    description: 'Run with the provider recorded by the team roster',
+    agent: 'claude',
+    model: f.model,
+  }, { teamProfileId: f.teamProfileId }));
+  assert.equal(created.ok, true, created.error);
+  assert.equal(created.task.providerId, null, 'the global default must not replace the roster’s default provider');
+  assert.equal(created.task.teamProfileId, f.teamProfileId);
+
+  const changedTeam = {
+    ...f.team,
+    workers: [{ ...f.team.workers[0], providerId: alternateProviderId }],
+  };
+  f.fixture.store.saveProfiles([changedTeam, f.other], f.teamProfileId);
+  const started = JSON.parse(await tool.execute({ action: 'start', id: created.task.id }, {}));
+  assert.equal(started.ok, false);
+  assert.match(started.error, /Provider .* is not listed/);
+  assert.equal(f.launches.length, 0, 'a provider change after task creation must be refused before runner start');
+});
 
 test('the sub-worker roster is built on the real store and started through the worker manager', async () => {
   const f = makeSubagentFixture();
@@ -1813,8 +2124,13 @@ test('urgent team notices use the bound driver and idle host Agent with receipt-
     return { events: stream.events, steer: (message) => { steers.push(message); return { ok: true }; }, cancel() {} };
   } };
   apply(f.ctx, {}, { store: f.store, detector: f.detector, runner: f.runner, harnessDrivers: { drivers, harnesses: ['codex'] }, warm: false });
+  const profileId = f.store.get().activeProfileId;
+  const selection = await f.call('PUT', '/session-team', { sessionId: 'lead', profileId });
+  assert.equal(selection.body.sessionTeamProfileId, profileId);
   const execute = async (name, args, exec) => JSON.parse(await f.tools.find((item) => item.name === name).execute(args, exec));
-  const start = await execute('agent_hub_worker_start', { agent: 'codex', cwd: dir, prompt: 'Wait for team input', wait: false }, { agent: lead });
+  const model = f.store.get().profiles.find((profile) => profile.id === profileId).workers.find((worker) => worker.provider === 'codex').model;
+  const start = await execute('agent_hub_worker_start', { agent: 'codex', model, cwd: dir, prompt: 'Wait for team input', wait: false }, { agent: lead });
+  assert.equal(start.ok, true, start.error);
   await started.promise;
   const worker = f.store.getWorker(start.worker.id);
   assert.equal(worker.leadSessionId, 'lead');

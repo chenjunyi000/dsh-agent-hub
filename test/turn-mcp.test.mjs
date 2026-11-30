@@ -41,6 +41,62 @@ test('a turn bridge pins the workspace, authorizes both list and call, and expir
   await assert.rejects(post(server, 'tools/list'));
 });
 
+test('static and dynamic turn MCP calls use the host-bound team profile, including standalone null', async (t) => {
+  const contextTool = {
+    name: 'agent_hub_team_context',
+    description: 'return trusted turn context',
+    parameters: { type: 'object', properties: { teamProfileId: { type: 'string' } } },
+    async execute(args, exec) {
+      return {
+        teamProfileId: exec.teamProfileId,
+        hasTeamProfileId: Object.hasOwn(exec, 'teamProfileId'),
+        suppliedProfileId: args.teamProfileId,
+      };
+    },
+  };
+  const mcp = { tools: new Map([[contextTool.name, contextTool]]), calls: [] };
+  const options = {
+    mcp, cwd: 'D:/src', sandbox: 'workspace-write', allowedTools: [contextTool.name],
+  };
+  const staticSelected = await openTurnMcp({ ...options, teamProfileId: 'default' });
+  t.after(staticSelected.close);
+  const staticReply = await post(staticSelected, 'tools/call', {
+    name: contextTool.name, arguments: { teamProfileId: 'model-supplied' },
+  });
+  assert.deepEqual(JSON.parse(staticReply.body.result.content[0].text), {
+    teamProfileId: 'default', hasTeamProfileId: true, suppliedProfileId: 'model-supplied',
+  });
+
+  const dynamicSelected = await openTurnMcp({ ...options, dynamic: true, teamProfileId: 'selected-team' });
+  t.after(dynamicSelected.close);
+  const selectedReply = await dynamicSelected.call({
+    namespace: null, tool: contextTool.name,
+    arguments: { teamProfileId: 'model-supplied' }, callId: 'team-context-selected',
+  });
+  assert.deepEqual(selectedReply, {
+    teamProfileId: 'selected-team', hasTeamProfileId: true, suppliedProfileId: 'model-supplied',
+  });
+
+  const dynamicStandalone = await openTurnMcp({ ...options, dynamic: true, teamProfileId: null });
+  t.after(dynamicStandalone.close);
+  const dynamicReply = await dynamicStandalone.call({
+    namespace: null, tool: contextTool.name,
+    arguments: { teamProfileId: 'model-supplied' }, callId: 'team-context-1',
+  });
+  assert.deepEqual(dynamicReply, {
+    teamProfileId: null, hasTeamProfileId: true, suppliedProfileId: 'model-supplied',
+  });
+
+  const legacy = await openTurnMcp(options);
+  t.after(legacy.close);
+  const legacyReply = await post(legacy, 'tools/call', {
+    name: contextTool.name, arguments: { teamProfileId: 'model-supplied' },
+  });
+  assert.deepEqual(JSON.parse(legacyReply.body.result.content[0].text), {
+    hasTeamProfileId: false, suppliedProfileId: 'model-supplied',
+  });
+});
+
 test('progress publishing uses the bound session and a turn-limited MCP beside Codex dynamic tools', async (t) => {
   const mcp = fixture();
   const session = { id: 'own-session', header: { cwd: process.cwd() } };

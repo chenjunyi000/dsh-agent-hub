@@ -56,7 +56,7 @@
  * steered: DSH runs it as a turn of its own.
  */
 import { TOKEN_SAVER_NOTICE_KIND } from './token-saver.js';
-import { isAcpPermissionCommand, isClaudeLocalSlash } from './slash-catalog.js';
+import { isAcpPermissionCommand, isClaudeLocalSlash, kimiConsoleCommands } from './slash-catalog.js';
 import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import os from 'node:os';
@@ -89,8 +89,8 @@ import { imageExtension, loadImages, takesImages, validateImageRequest } from '.
 import { homeDirectory } from './launch.js';
 import { LEAD_CLOSING, leadBriefing } from './lead-prompt.js';
 import { resolveLeadGuidance } from './lead-guidance.js';
-import { ownModelOf, teamOf } from './team.js';
-import { detectionOf, routingNote } from './router.js';
+import { ownModelOf, resolveTeamScope } from './team.js';
+import { routeDetectionCached, routingNote } from './router.js';
 import { CLAUDE_FAMILIES } from './claude-family.js';
 import { configureFork } from './session-fork.js';
 import { copilotNativeConsoleScopeAllowed } from './native-console-copilot.js';
@@ -181,8 +181,11 @@ const STEER_POLL_MS = 200;
 const MAX_STEERED = 32;
 /** How many session bindings the sidecar keeps, newest last. */
 const MAX_SESSIONS = 200;
+const MAX_SESSION_TEAMS = 5_000;
 const MAX_USAGE_SESSIONS = 1_000;
 const MAX_USAGE_LINKS = 32;
+const MAX_GOAL_MIGRATIONS = 1_000;
+const MAX_CODEX_GOAL_EVENTS = 50;
 const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'minimax', 'github-copilot', 'antigravity', 'grok', 'hermes', 'commandcode']);
 const RECIPE_SLASH_HARNESSES = new Set([
@@ -224,6 +227,11 @@ function clip(value, limit) {
 
 function cleanId(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function validSessionTeamId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 200
+    && value.trim() === value && !value.includes('\0');
 }
 
 function isAbortSignal(value) {
@@ -402,6 +410,8 @@ function noToolArgs(harness) {
 const STEP_BOUNDARY = Symbol('native turn step boundary');
 const STEP_ID_PREFIX = 'agent-hub-tool-step-';
 const CODEX_QUEUED_COMMAND_ID = /^agent-hub-(compact|review|goal)-/;
+const CODEX_GOAL_CONTINUATION_ID = /^agent-hub-goal-resume-[a-f0-9-]+$/;
+const CODEX_GOAL_CONTINUATION_TIMEOUT_MS = 60_000;
 const isStepNotice = (message) => message?.source?.kind === 'model-selection'
   && typeof message.id === 'string' && message.id.startsWith(STEP_ID_PREFIX);
 const queuedCodexCommand = message => isHuman(message) && typeof message.id === 'string'
@@ -612,6 +622,12 @@ function isHuman(message) {
   return message?.role === 'user' && message?.source?.kind === 'user';
 }
 
+function isGoalRound(message) {
+  const source = message?.source;
+  return message?.role === 'user' && source?.kind === 'goal'
+    && Number.isSafeInteger(source.round) && source.round > 0;
+}
+
 /** PandaCode's recovery gate leaves only an empty transcript eligible for a fresh console. */
 function blankConsoleSession(session) {
   if (session?.header?.isSeeded || typeof session?.deriveMessages !== 'function') return false;
@@ -664,8 +680,8 @@ function withTokenSaverGuidance(message, guidanceByMessage) {
  *
  * `messages` is the request as DSH assembled it. `fresh` are the user messages
  * the CLI has not been given yet: everything after `binding.lastMessageId`.
- * A human message has `source.kind === 'user'`; a session with none (a
- * sub-agent, where the task arrives as injected context) uses every user-role
+ * Human messages share the delivery cursor. A session with none (for example
+ * a sub-agent, where the task arrives as injected context) uses every user-role
  * message. With no binding, everything before the last message is history.
  * When the known message has left the log (DSH compacted it), only the last
  * message is taken as new and the rest is sent again as context.
@@ -675,23 +691,25 @@ export function turnInput(messages, binding = null, recovering = false, session 
   const guidance = tokenSaverGuidanceByMessage(original);
   const list = original.filter(message => !isStepNotice(message) && !isTokenSaverNotice(message));
   const humans = list.filter(isHuman);
-  const pool = humans.length > 0 ? humans : list.filter((message) => message?.role === 'user');
+  const pool = humans.length > 0 ? humans : list.filter((message) => message?.role === 'user' && !isGoalRound(message));
+  const latest = pool.at(-1);
   const known = cleanId(binding?.lastMessageId) || null;
   const knownIndex = known === null ? -1 : pool.findIndex((message) => message?.id === known);
   const first = known === null;
   // Where the new input starts, as an index into `pool`.
   const start = first || knownIndex === -1 ? Math.max(0, pool.length - 1) : knownIndex + 1;
-  const firstFresh = pool[start];
+  const fresh = pool.slice(start);
+  const firstFresh = fresh[0];
   const cut = firstFresh ? list.indexOf(firstFresh) : list.length;
   return {
-    fresh: pool.slice(start).map(message => withTokenSaverGuidance(message, guidance)),
+    fresh: fresh.map(message => withTokenSaverGuidance(message, guidance)),
     transcript: recovering
       ? contextRecoveryHistory(savedRecoveryHistory(session, firstFresh) ?? list.slice(0, cut).map(recoveryRow))
       : transcriptOf(list.slice(0, cut)),
     // The transcript is sent when the CLI has no history of its own yet, or lost sight of the log.
     needsTranscript: recovering || ((first || knownIndex === -1) && !(first && binding?.importedHistoryWithoutUser)),
     first,
-    lastMessageId: cleanId(pool[pool.length - 1]?.id) || known,
+    lastMessageId: cleanId(latest?.id) || known,
   };
 }
 
@@ -699,6 +717,7 @@ export function turnInput(messages, binding = null, recovering = false, session 
 function transcriptOf(messages) {
   const lines = [];
   for (const message of messages) {
+    if (message?.source?.kind === 'goal') continue;
     const role = isHuman(message) || message?.role === 'user' ? 'user' : message?.role === 'assistant' ? 'assistant' : null;
     if (!role) continue;
     const body = messageText(message).trim();
@@ -913,6 +932,10 @@ export function createEngine({
   /** DSH session id -> identity of the turn in flight. */
   const active = new Map();
   const activeCodex = new Map();
+  const sessionGoalLocks = new Map();
+  const goalContinuations = new Map();
+  const goalContinuationReceipts = new Map();
+  const pendingGoalMigrations = new Map();
   const recipeProbes = new Map();
   const inventoryProbes = new Set();
   const slashCompletionCatalogs = new Map();
@@ -928,6 +951,8 @@ export function createEngine({
   /* ------------------------------------------------------------- bindings */
 
   const bindings = new Map();
+  const sessionTeamBindings = new Map();
+  const goalMigrations = new Map();
   const usageLinks = new Map();
   const usageLimited = new Set();
 
@@ -938,6 +963,17 @@ export function createEngine({
       const rows = isRecord(parsed?.sessions) ? parsed.sessions : {};
       for (const [sessionId, row] of Object.entries(rows)) {
         if (cleanId(sessionId) && isRecord(row) && cleanId(row.adapter)) bindings.set(sessionId, { ...row });
+        if (cleanId(sessionId) && isRecord(row?.legacyGoalMigration)) goalMigrations.set(sessionId, { ...row.legacyGoalMigration });
+      }
+      const teams = isRecord(parsed?.sessionTeams) ? parsed.sessionTeams : {};
+      for (const [sessionId, profileId] of Object.entries(teams).slice(-MAX_SESSION_TEAMS)) {
+        if (validSessionTeamId(sessionId) && validSessionTeamId(profileId)) sessionTeamBindings.set(sessionId, profileId);
+      }
+      const migrations = isRecord(parsed?.goalMigrations) ? parsed.goalMigrations : {};
+      for (const [sessionId, row] of Object.entries(migrations).slice(-MAX_GOAL_MIGRATIONS)) {
+        if (cleanId(sessionId) && isRecord(row) && (cleanId(row.sourceMessageId) || cleanId(row.goalId))) {
+          goalMigrations.set(sessionId, { ...row });
+        }
       }
       // Old sidecars kept only the current native session. An older switch
       // may have discarded a link even when today's binding can be restored.
@@ -956,6 +992,39 @@ export function createEngine({
   }
 
   loadBindings();
+
+  function sessionTeamProfileId(sessionId) {
+    if (!validSessionTeamId(sessionId)) return null;
+    const profileId = sessionTeamBindings.get(sessionId);
+    // Keep a deleted profile distinct from an explicitly unlinked session.
+    // The dispatch guard resolves this ID against the current roster.
+    return validSessionTeamId(profileId) ? profileId : null;
+  }
+
+  function setSessionTeamProfileId(sessionId, profileId) {
+    if (!validSessionTeamId(sessionId)) {
+      throw Object.assign(new Error('A valid DSH session ID is required.'), { code: 'AGENT_HUB_INVALID' });
+    }
+    if (profileId !== null && !validSessionTeamId(profileId)) {
+      throw Object.assign(new Error('Choose a valid team profile or null to unlink it.'), { code: 'AGENT_HUB_INVALID' });
+    }
+    if (profileId !== null) {
+      let exists = false;
+      try { exists = store.get()?.profiles?.some(profile => profile?.id === profileId) === true; } catch { /* reported below */ }
+      if (!exists) throw Object.assign(new Error('The selected team profile no longer exists.'), { code: 'AGENT_HUB_NOT_FOUND' });
+    }
+
+    const previous = new Map(sessionTeamBindings);
+    sessionTeamBindings.delete(sessionId);
+    if (profileId !== null) sessionTeamBindings.set(sessionId, profileId);
+    while (sessionTeamBindings.size > MAX_SESSION_TEAMS) sessionTeamBindings.delete(sessionTeamBindings.keys().next().value);
+    if (!persistBindings()) {
+      sessionTeamBindings.clear();
+      for (const [id, saved] of previous) sessionTeamBindings.set(id, saved);
+      throw Object.assign(new Error('Could not save this session team binding.'), { code: 'AGENT_HUB_SESSION_TEAM' });
+    }
+    return sessionTeamProfileId(sessionId);
+  }
 
   function appendUsageLink(sessionId, link) {
     if (!validUsageId(sessionId) || !link) return false;
@@ -1000,6 +1069,38 @@ export function createEngine({
     return persistBindings();
   }
 
+  function goalMigrationOf(sessionId, binding) {
+    return goalMigrations.get(sessionId) ?? binding?.legacyGoalMigration ?? null;
+  }
+
+  function codexGoalStatePatch(binding, goal, forceEvent = false) {
+    const previous = binding?.goal ?? null;
+    const events = Array.isArray(binding?.codexGoalEvents) ? binding.codexGoalEvents.slice(-MAX_CODEX_GOAL_EVENTS) : [];
+    const same = JSON.stringify(previous) === JSON.stringify(goal);
+    if (same && !forceEvent) return { goal, codexGoalEvents: events };
+    if (goal === null && previous === null && !forceEvent) return { goal, codexGoalEvents: events };
+    const type = goal === null ? 'cleared' : 'updated';
+    const snapshot = goal === null ? null : {
+      threadId: goal.threadId, objective: clip(goal.objective, 256), status: goal.status,
+      tokensUsed: goal.tokensUsed, timeUsedSeconds: goal.timeUsedSeconds,
+      tokenBudget: goal.tokenBudget ?? null, updatedAt: goal.updatedAt,
+    };
+    const last = events.at(-1);
+    if (!(last?.type === type && JSON.stringify(last.goal ?? null) === JSON.stringify(snapshot))) {
+      events.push({
+        id: randomUUID(), type, at: Number.isSafeInteger(goal?.updatedAt) ? goal.updatedAt : now(),
+        ...(snapshot ? { goal: snapshot } : {}),
+      });
+    }
+    return { goal, codexGoalEvents: events.slice(-MAX_CODEX_GOAL_EVENTS) };
+  }
+
+  function saveCodexGoal(sessionId, binding, goal, forceEvent = false, extra = {}) {
+    if (!binding || bindings.get(sessionId) !== binding) return false;
+    setBinding(sessionId, { ...binding, ...codexGoalStatePatch(binding, goal, forceEvent), ...extra });
+    return true;
+  }
+
   function requireBinding(sessionId, row, message) {
     const previous = bindings.get(sessionId);
     if (setBinding(sessionId, row)) return;
@@ -1024,7 +1125,8 @@ export function createEngine({
       fs.mkdirSync(path.dirname(bookFile), { recursive: true });
       fs.writeFileSync(temporary, JSON.stringify({
         version: 1, sessions: Object.fromEntries(bindings), usageLinks: Object.fromEntries(usageLinks),
-        usageLimited: [...usageLimited],
+        usageLimited: [...usageLimited], sessionTeams: Object.fromEntries(sessionTeamBindings),
+        goalMigrations: Object.fromEntries([...goalMigrations].slice(-MAX_GOAL_MIGRATIONS)),
       }, null, 2), { mode: 0o600, flag: 'wx' });
       fs.renameSync(temporary, bookFile);
       try {
@@ -1341,8 +1443,542 @@ export function createEngine({
     return answer;
   }
 
+  function legacyGoalRows(sessionId) {
+    let messages = [];
+    try { messages = hostSession(sessionId)?.deriveMessages?.() ?? []; } catch { /* A compacted or detached host session can have no readable history. */ }
+    return messages.filter(isGoalRound).slice(-MAX_CODEX_GOAL_EVENTS).map((message) => {
+      const source = message.source;
+      const body = messageText(message);
+      const match = body.match(/^<goal_round>\s*Objective:[ \t]*([^\r\n]+)\r?\nRound:[ \t]*\d+[ \t]*\/[ \t]*\d+[ \t]*\r?\n(?:[\s\S]*\r?\n)?<\/goal_round>\s*$/);
+      let objective = null;
+      if (match) {
+        try {
+          const decoded = JSON.parse(match[1]);
+          if (typeof decoded === 'string' && decoded.trim().length > 0 && Buffer.byteLength(decoded) <= 32 * 1024) objective = decoded.trim();
+        } catch { /* Keep the legacy event visible without guessing its objective. */ }
+      }
+      return {
+        id: clip(cleanId(message.id), 200) || null,
+        goalId: clip(cleanId(source.goalId), 200) || null,
+        revision: Number.isSafeInteger(source.revision) ? source.revision : null,
+        round: Number.isSafeInteger(source.round) ? source.round : null,
+        objective,
+        ...(objective === null ? { legacyText: clip(body, 2_000) } : {}),
+      };
+    });
+  }
+
+  function currentLegacyGoal(rows) {
+    return rows.slice().sort((left, right) => (left.revision ?? -1) - (right.revision ?? -1)
+      || (left.round ?? -1) - (right.round ?? -1)).at(-1) ?? null;
+  }
+
+  function liveLegacyGoal(agent, rows) {
+    try {
+      const goal = agent && scope?.get?.('goals')?.get(agent);
+      const objective = typeof goal?.objective === 'string' ? goal.objective.trim() : '';
+      if (!cleanId(goal?.id) || !Number.isSafeInteger(goal.revision) || !objective || Buffer.byteLength(objective) > 32 * 1024) return null;
+      const round = rows.findLast(row => row.goalId === goal.id && row.revision === goal.revision);
+      return { id: round?.id ?? null, goalId: goal.id, revision: goal.revision,
+        round: Number.isSafeInteger(goal.roundsStarted) ? goal.roundsStarted : round?.round ?? null, objective, phase: goal.phase };
+    } catch { return null; }
+  }
+
+  function nativeGoalCapability() {
+    return {
+      protocol: 'codex-app-server/thread-goal', version: 1,
+      actions: { read: true, create: true, pause: true, resume: true, clear: true, events: true, budget: true },
+      events: { source: 'engine-sidecar-observed-updates', completeHistory: false },
+    };
+  }
+
+  function withSessionGoalLock(sessionId, operation) {
+    const previous = sessionGoalLocks.get(sessionId) ?? Promise.resolve();
+    const pending = previous.catch(() => {}).then(operation);
+    sessionGoalLocks.set(sessionId, pending);
+    return pending.finally(() => {
+      if (sessionGoalLocks.get(sessionId) === pending) sessionGoalLocks.delete(sessionId);
+    });
+  }
+
+  function sameCodexOwner(current, expected) {
+    return current?.adapter === 'codex' && current?.cliSessionId === expected?.cliSessionId
+      && (current?.connectionKey ?? null) === (expected?.connectionKey ?? null)
+      && (current?.connectionEpoch ?? null) === (expected?.connectionEpoch ?? null);
+  }
+
+  function selectedCodexIdentity(selection) {
+    return JSON.stringify([selection?.provider ?? null, selection?.model ?? null, selection?.reasoningEffort ?? null]);
+  }
+
+  function goalContinuationStillBound(value) {
+    try {
+      const snapshot = value.snapshot ?? value;
+      checkConnectionSession(snapshot.sessionId);
+      const agent = hostAgent(snapshot.sessionId);
+      const current = bindings.get(snapshot.sessionId);
+      const assigned = connections?.find(snapshot.sessionId, 'codex');
+      const connectionKey = assigned ? `${assigned.id}#${assigned.revision}` : null;
+      return agent === snapshot.agent && (cleanId(agent?.id) || null) === snapshot.agentId
+        && (agent?.session ?? null) === snapshot.agentSession
+        && hostSession(snapshot.sessionId) === snapshot.hostSession
+        && selectedCodexIdentity(selectedModel(agent)) === snapshot.selection
+        && sessionCwd(snapshot.sessionId) === snapshot.cwd
+        && sessionSandbox(snapshot.sessionId) === snapshot.sandbox
+        && sameCodexOwner(current, snapshot.binding)
+        && connectionKey === snapshot.connectionKey
+        && (connections?.contextEpoch?.(snapshot.sessionId) ?? null) === snapshot.connectionEpoch;
+    } catch {
+      return false;
+    }
+  }
+
+  function goalContinuationIdleReady(snapshot) {
+    const agent = hostAgent(snapshot.sessionId);
+    return goalContinuationStillBound(snapshot)
+      && agent?.status === 'idle' && typeof agent.followup === 'function'
+      && !(agent.inbox?.nextStep?.length > 0) && !active.has(snapshot.sessionId)
+      && !selectingConnections.has(snapshot.sessionId) && !suspended.has(snapshot.sessionId)
+      && !nativeConsoleActive?.(snapshot.sessionId);
+  }
+
+  async function pauseUnstartedGoal(continuation, goal) {
+    const snapshot = continuation.snapshot;
+    if (continuation.streamClaimed || goal?.status !== 'active' || !goalContinuationIdleReady(snapshot)
+      || activeCodexDriver(snapshot.sessionId) || typeof models.manageSavedCodexGoal !== 'function') return null;
+    const reservation = { id: `goal-pause-${randomUUID()}`, harness: 'codex', goalPause: true };
+    active.set(snapshot.sessionId, reservation);
+    try {
+      const answer = await models.manageSavedCodexGoal(continuation.threadId, 'pause', {
+        cwd: continuation.cwd, connection: connections?.launch(snapshot.assigned),
+      });
+      if (!answer?.ok || answer.goal?.threadId !== continuation.threadId || answer.goal.status !== 'paused'
+        || continuation.streamClaimed || active.get(snapshot.sessionId) !== reservation
+        || selectingConnections.has(snapshot.sessionId) || suspended.has(snapshot.sessionId)
+        || nativeConsoleActive?.(snapshot.sessionId) || !goalContinuationStillBound(snapshot)) return null;
+      const current = bindings.get(continuation.sessionId);
+      if (!sameCodexOwner(current, snapshot.binding)
+        || !saveCodexGoal(continuation.sessionId, current, answer.goal)) return null;
+      return answer.goal;
+    } catch {
+      return null;
+    } finally {
+      if (active.get(snapshot.sessionId) === reservation) active.delete(snapshot.sessionId);
+    }
+  }
+
+  function createGoalContinuation(snapshot) {
+    let settlePromise;
+    const continuation = {
+      id: `agent-hub-goal-resume-${randomUUID()}`,
+      snapshot,
+      sessionId: snapshot.sessionId,
+      threadId: snapshot.binding.cliSessionId,
+      binding: snapshot.binding,
+      assigned: snapshot.assigned,
+      connectionKey: snapshot.connectionKey,
+      connectionEpoch: snapshot.connectionEpoch,
+      cwd: snapshot.cwd,
+      sandbox: snapshot.sandbox,
+      streamClaimed: false,
+      settled: false,
+      promise: new Promise((resolve) => { settlePromise = resolve; }),
+      settle(answer) {
+        if (continuation.settled) return false;
+        continuation.settled = true;
+        clearTimeout(continuation.timer);
+        settlePromise(answer);
+        return true;
+      },
+    };
+    goalContinuations.set(continuation.id, continuation);
+    continuation.timer = setTimeout(() => {
+      continuation.settle({ ok: false, error: 'Codex did not confirm that its bound goal thread resumed.' });
+      if (active.get(snapshot.sessionId)?.goalContinuationId === continuation.id) {
+        activeCodexDriver(snapshot.sessionId)?.cancel?.();
+      }
+    }, CODEX_GOAL_CONTINUATION_TIMEOUT_MS);
+    continuation.timer.unref?.();
+    return continuation;
+  }
+
+  function queuedGoalContinuation(messages, stepUsers) {
+    const message = (messages ?? []).find((row) => row?.role === 'user'
+      && typeof row.id === 'string' && CODEX_GOAL_CONTINUATION_ID.test(row.id)
+      && (stepUsers?.has(row.id) || goalContinuations.has(row.id)));
+    return message ? { message, continuation: goalContinuations.get(message.id) ?? null } : null;
+  }
+
+  async function sessionGoalAction(sessionId, action, options = {}) {
+    const allowed = ['read', 'create', 'pause', 'resume', 'clear', 'events', 'budget'];
+    if (!allowed.includes(action)) return { ok: false, supported: false, error: 'Unknown session goal action.' };
+    if (!sessionId || typeof sessionId !== 'string') return { ok: false, supported: false, error: 'Choose a session first.' };
+    return withSessionGoalLock(sessionId, async () => {
+      checkConnectionSession(sessionId);
+      const legacyEvents = legacyGoalRows(sessionId);
+      const agent = scope?.get?.('agents')?.get?.(sessionId);
+      const legacyGoal = liveLegacyGoal(agent, legacyEvents) ?? currentLegacyGoal(legacyEvents);
+      const assigned = connections?.find(sessionId, 'codex');
+      const binding = savedCodexBinding(sessionId, assigned);
+      const selection = selectedModel(agent);
+      const selectedProvider = selection?.provider ?? null;
+      const selectedHarness = engineHarnessOf(selectedProvider);
+      const selectedCodex = selectedProvider === engineProviderId('codex');
+      const supported = selectedCodex && Boolean(binding?.cliSessionId);
+      const snapshot = Object.freeze({
+        sessionId,
+        agent,
+        agentId: cleanId(agent?.id) || null,
+        agentSession: agent?.session ?? null,
+        hostSession: hostSession(sessionId),
+        binding: Object.freeze({ ...binding }),
+        assigned: assigned ? Object.freeze({ ...assigned }) : null,
+        connectionKey: assigned ? `${assigned.id}#${assigned.revision}` : null,
+        connectionEpoch: connections?.contextEpoch?.(sessionId) ?? null,
+        selection: selectedCodexIdentity(selection),
+        cwd: sessionCwd(sessionId),
+        sandbox: sessionSandbox(sessionId),
+      });
+      const priorMigration = goalMigrationOf(sessionId, binding);
+      const migrationStatus = (goal) => priorMigration ? 'migrated'
+        : legacyGoal?.objective ? !supported ? 'read-only' : goal === null ? 'available' : 'native-exists' : 'none';
+      const migrationInfo = {
+        status: migrationStatus(binding?.goal ?? null),
+        legacyAvailable: Boolean(legacyGoal?.objective), requiresConfirmation: supported && Boolean(legacyGoal?.objective),
+        ...(supported && legacyGoal?.objective && !priorMigration ? {
+          token: createHash('sha256').update(JSON.stringify([sessionId, binding.cliSessionId, binding.connectionKey,
+            binding.connectionEpoch, legacyGoal.goalId, legacyGoal.id, legacyGoal.revision, legacyGoal.objective])).digest('hex'),
+        } : {}),
+      };
+      const capability = supported ? nativeGoalCapability() : {
+        protocol: null, version: null,
+        actions: { read: false, create: false, pause: false, resume: false, clear: false, events: false, budget: false },
+        events: { source: 'dsh-session-history', completeHistory: true },
+      };
+      const legacy = {
+        harness: selectedHarness, agentId: selectedProvider, nativeSessionBound: supported,
+        legacyGoal, legacyEvents, migration: migrationInfo,
+      };
+      if (!supported) {
+        const answer = { ok: action === 'read' || action === 'events', supported: false, goal: null,
+          ...(action === 'events' ? { events: [] } : {}), ...legacy, capability };
+        if (!answer.ok) answer.error = selectedCodex
+          ? 'This session has no native Codex thread binding; no CLI was selected or started.'
+          : 'This CLI has no verified native goal protocol; no dispatch was started.';
+        return answer;
+      }
+
+      const idleContinuation = !active.has(sessionId) && ['create', 'resume'].includes(action);
+      const currentOwner = () => {
+        const current = savedCodexBinding(sessionId);
+        return goalContinuationStillBound(snapshot) && sameCodexOwner(current, snapshot.binding) ? current : null;
+      };
+      const callNative = async (nativeAction, payload = {}) => {
+        if (!goalContinuationStillBound(snapshot)) {
+          return { ok: false, error: 'The Codex owner, workspace, permissions, or session changed during goal control.' };
+        }
+        if (nativeConsoleActive?.(sessionId) && !active.has(sessionId)) {
+          if (nativeAction === 'read') return { ok: true, goal: bindings.get(sessionId)?.goal ?? null, stale: true };
+          return { ok: false, error: 'Close the active Codex console before changing its goal.' };
+        }
+        if (active.has(sessionId)) {
+          const driver = activeCodexDriver(sessionId);
+          if (typeof driver?.controlGoal !== 'function') {
+            return { ok: false, error: 'The bound Codex thread is busy and has no native goal control.' };
+          }
+          if (nativeAction === 'resume' && pausingCodexTurns.has(driver)) {
+            return { ok: false, error: 'Wait for the paused Codex turn to finish before resuming.' };
+          }
+          const control = nativeAction === 'create' ? 'set' : nativeAction;
+          const answer = await driver.controlGoal(control, payload);
+          if (nativeAction === 'pause' && answer.ok) pausingCodexTurns.add(driver);
+          return answer;
+        }
+        const connection = connections?.launch(snapshot.assigned);
+        const opts = { cwd: snapshot.cwd, connection };
+        if (nativeAction === 'read') {
+          if (typeof models.readSavedCodexGoal !== 'function') return { ok: false, error: 'Codex goal refresh is unavailable.' };
+          return models.readSavedCodexGoal(binding.cliSessionId, opts);
+        }
+        if (typeof models.manageSavedCodexGoal !== 'function') {
+          return { ok: false, error: 'Direct Codex goal RPC is unavailable for this installation.' };
+        }
+        return models.manageSavedCodexGoal(binding.cliSessionId, nativeAction, { ...opts, ...payload });
+      };
+
+      if (action === 'events') {
+        migrationInfo.status = migrationStatus(binding.goal ?? null);
+        return { ok: true, supported: true, goal: binding.goal ?? null, ...legacy,
+          events: Array.isArray(binding.codexGoalEvents) ? binding.codexGoalEvents.slice(-MAX_CODEX_GOAL_EVENTS) : [], capability };
+      }
+
+      const read = async () => {
+        const answer = await callNative('read');
+        if (!answer?.ok) return answer ?? { ok: false, error: 'Codex did not return its goal state.' };
+        const owner = currentOwner();
+        if (!owner) return { ok: false, error: 'This task changed while its native goal was being read.' };
+        if (answer.stale === true) return { ...answer, supported: true };
+        const current = bindings.get(sessionId);
+        saveCodexGoal(sessionId, current, answer.goal ?? null);
+        return answer;
+      };
+
+      if (action === 'read') {
+        const answer = await read();
+        if (answer?.ok) migrationInfo.status = migrationStatus(answer.goal ?? null);
+        return answer.ok ? { ...answer, supported: true, ...legacy,
+          budget: answer.goal ? { tokenBudget: answer.goal.tokenBudget ?? null, tokensUsed: answer.goal.tokensUsed,
+            timeUsedSeconds: answer.goal.timeUsedSeconds } : null, capability }
+          : { ...answer, supported: true, ...legacy, capability };
+      }
+
+      if (options.confirmMigration !== undefined && typeof options.confirmMigration !== 'boolean') {
+        return { ok: false, supported: true, error: 'confirmMigration must be true or false.', ...legacy, capability };
+      }
+      if (options.confirmMigration === true && action !== 'create') {
+        return { ok: false, supported: true, error: 'Legacy migration confirmation is only valid for create.', ...legacy, capability };
+      }
+      if (options.confirmMigration === true && (typeof options.objective === 'string'
+        && options.objective.trim() && options.objective.trim() !== legacyGoal?.objective)) {
+        return { ok: false, supported: true, error: 'A confirmed migration must use the saved legacy objective.', ...legacy, capability };
+      }
+
+      let goal = binding.goal ?? null;
+      if (action === 'budget' || action === 'create' || action === 'pause' || action === 'resume') {
+        const current = await read();
+        if (!current?.ok) return { ...current, supported: true, ...legacy, capability };
+        if (options.confirmMigration && current.stale) return { ok: false, supported: true,
+          error: 'Close the active Codex console before migrating a goal.', ...legacy, capability };
+        goal = current.goal ?? null;
+        migrationInfo.status = migrationStatus(goal);
+      }
+      const receipt = goalContinuationReceipts.get(sessionId);
+      const receiptOwnerMatches = receipt?.threadId === binding.cliSessionId
+        && receipt.connectionKey === (binding.connectionKey ?? null)
+        && receipt.connectionEpoch === (binding.connectionEpoch ?? null);
+      const requestedObjective = action === 'create' && !options.confirmMigration
+        ? (typeof options.objective === 'string' ? options.objective.trim() : '')
+        : null;
+      const duplicateCreate = action === 'create' && goal?.status === 'active' && receiptOwnerMatches
+        && receipt.action === 'create' && (options.confirmMigration === true
+          ? receipt.migrated === true && priorMigration
+          : receipt.objective === requestedObjective && receipt.tokenBudget === (options.tokenBudget ?? null));
+      const liveRun = active.get(sessionId);
+      const liveDriver = activeCodexDriver(sessionId);
+      const duplicateResume = action === 'resume' && goal?.status === 'active' && receiptOwnerMatches
+        && receipt.objective === goal.objective && typeof receipt.continuationId === 'string' && receipt.turnId
+        && liveRun?.goalContinuationId === receipt.continuationId
+        && liveDriver?.state?.sessionId === receipt.threadId && liveDriver.state.goal?.status === 'active'
+        && !pausingCodexTurns.has(liveDriver);
+      if (duplicateCreate || duplicateResume) {
+        return { ok: true, supported: true, goal,
+          budget: { tokenBudget: goal.tokenBudget ?? null, tokensUsed: goal.tokensUsed, timeUsedSeconds: goal.timeUsedSeconds },
+          migrated: receipt.migrated === true, ...legacy,
+          migration: { ...migrationInfo, status: migrationStatus(goal) }, capability };
+      }
+      let nativeAction = action;
+      const payload = {};
+      let migration = null;
+      if (action === 'create') {
+        if (goal !== null && (options.confirmMigration !== true || goal.objective !== legacyGoal?.objective)) {
+          return { ok: false, supported: true,
+            error: 'A native Codex goal already exists; clear it before creating another.', goal, ...legacy, capability };
+        }
+        if (options.confirmMigration === true) {
+          if (!legacyGoal?.objective || (!legacyGoal.id && !legacyGoal.goalId)) {
+            return { ok: false, supported: true, error: 'No readable legacy DSH goal is available to migrate.', goal: null,
+              ...legacy, capability };
+          }
+          if (priorMigration) {
+            return { ok: false, supported: true, error: 'This legacy goal was already migrated once.', goal: null,
+              ...legacy, capability };
+          }
+          if (!migrationInfo.token || options.migrationToken !== migrationInfo.token) {
+            return { ok: false, supported: true, error: 'The migration preview expired. Refresh and confirm the DSH goal again.',
+              goal: null, ...legacy, capability };
+          }
+          payload.objective = legacyGoal.objective;
+          migration = { sourceMessageId: legacyGoal.id, goalId: legacyGoal.goalId,
+            revision: legacyGoal.revision, round: legacyGoal.round, completedAt: now() };
+        } else payload.objective = typeof options.objective === 'string' ? options.objective.trim() : '';
+        if (!payload.objective || Buffer.byteLength(payload.objective) > 32 * 1024) {
+          return { ok: false, supported: true, error: 'Enter a goal between 1 and 32,768 bytes.', goal: null,
+            ...legacy, capability };
+        }
+        if (options.tokenBudget != null && (!Number.isSafeInteger(options.tokenBudget) || options.tokenBudget <= 0)) {
+          return { ok: false, supported: true, error: 'A goal token budget must be a positive whole number.', goal: null,
+            ...legacy, capability };
+        }
+        payload.tokenBudget = options.tokenBudget ?? null;
+        if (goal !== null) {
+          const pendingMigration = pendingGoalMigrations.get(sessionId);
+          const retryMatches = migration && pendingMigration?.threadId === binding.cliSessionId
+            && pendingMigration.connectionKey === (binding.connectionKey ?? null)
+            && pendingMigration.connectionEpoch === (binding.connectionEpoch ?? null)
+            && pendingMigration.objective === payload.objective
+            && pendingMigration.migration?.goalId === migration.goalId;
+          if (retryMatches && ['active', 'paused'].includes(goal.status) && goal.objective === payload.objective) {
+            // The native write may have succeeded before the host confirmed its resumed turn.
+            // Reuse that exact goal and retry only the same-thread continuation.
+            migration = { ...pendingMigration.migration, revision: migration.revision,
+              round: migration.round, completedAt: now() };
+            nativeAction = 'resume';
+          } else return { ok: false, supported: true,
+            error: 'A native Codex goal already exists; clear it before creating another.', goal, ...legacy, capability };
+        } else nativeAction = 'create';
+      } else if (action === 'budget') {
+        if (!goal) return { ok: false, supported: true, error: 'There is no native Codex goal to budget.', goal: null,
+          ...legacy, capability };
+        if (options.tokenBudget !== null && (!Number.isSafeInteger(options.tokenBudget) || options.tokenBudget <= 0)) {
+          return { ok: false, supported: true, error: 'A goal token budget must be a positive whole number.', goal,
+            ...legacy, capability };
+        }
+        nativeAction = 'budget';
+        Object.assign(payload, { objective: goal.objective, status: goal.status, tokenBudget: options.tokenBudget });
+      } else if (['pause', 'resume'].includes(action) && !goal) {
+        return { ok: false, supported: true, error: 'There is no native Codex goal to change.', goal: null,
+          ...legacy, capability };
+      }
+
+      if (idleContinuation) {
+        if (!snapshot.cwd || !goalContinuationIdleReady(snapshot)) {
+          return { ok: false, supported: true,
+            error: 'Wait until this session is idle and ready to resume its Codex goal.', goal,
+            ...legacy, capability };
+        }
+      }
+
+      let pausedLegacyGoal = false;
+      if (migration) {
+        const hostAgent = scope?.get?.('agents')?.get?.(sessionId);
+        const hostGoals = scope?.get?.('goals');
+        if (!currentOwner() || (hostAgent?.status && hostAgent.status !== 'idle') || active.has(sessionId)
+          || nativeConsoleActive?.(sessionId)) {
+          return { ok: false, supported: true, error: 'Wait until this session is idle before migrating its goal.', goal, ...legacy, capability };
+        }
+        try {
+          const hostGoal = hostGoals?.get(hostAgent);
+          if (hostGoal && (hostGoal.id !== migration.goalId || hostGoal.objective?.trim() !== payload.objective
+            || hostGoal.revision !== migration.revision)) {
+            return { ok: false, supported: true, error: 'The current DSH goal changed. Refresh it before migrating.', goal, ...legacy, capability };
+          }
+          if (hostGoal?.phase === 'active') {
+            const paused = hostGoals.pause(hostAgent, { id: hostGoal.id, revision: hostGoal.revision });
+            if (paused?.phase !== 'paused') throw new Error('DSH did not pause the goal.');
+            pausedLegacyGoal = true;
+          } else if (hostGoal?.phase === 'paused') pausedLegacyGoal = true;
+        } catch (error) {
+          return { ok: false, supported: true, error: `Could not pause the DSH goal: ${error?.message ?? String(error)}`, goal, ...legacy, capability };
+        }
+      }
+
+      const answer = await callNative(nativeAction, payload);
+      if (!answer?.ok) return { ...answer, supported: true, goal: bindings.get(sessionId)?.goal ?? goal,
+        ...legacy, capability, ...(pausedLegacyGoal ? { error: `${answer?.error ?? 'The native goal could not be created.'} The DSH goal remains paused.` } : {}) };
+      const owner = currentOwner();
+      if (!owner) return { ok: false, supported: true,
+        error: 'This task changed while its native goal operation was in progress.', goal: null, ...legacy, capability };
+      const current = bindings.get(sessionId);
+      if (current?.cliSessionId !== binding.cliSessionId || current.connectionKey !== binding.connectionKey
+        || current.connectionEpoch !== binding.connectionEpoch) {
+        return { ok: false, supported: true, error: 'The native Codex owner changed during the goal operation.',
+          goal: current?.goal ?? null, ...legacy, capability };
+      }
+      const resultGoal = answer.goal ?? (action === 'clear' ? null : null);
+      if (action !== 'clear' && !resultGoal) {
+        return { ok: false, supported: true, error: 'Codex did not return the updated native goal.', goal,
+          ...legacy, capability };
+      }
+      if (action === 'create' && migration && resultGoal) {
+        pendingGoalMigrations.set(sessionId, {
+          threadId: binding.cliSessionId, connectionKey: binding.connectionKey ?? null,
+          connectionEpoch: binding.connectionEpoch ?? null, objective: payload.objective,
+          migration: { ...migration },
+        });
+      }
+
+      let confirmedContinuation = null;
+      let continuationStart = null;
+      if (idleContinuation) {
+        const continuation = createGoalContinuation(snapshot);
+        confirmedContinuation = continuation;
+        const currentAgent = hostAgent(sessionId);
+        const ready = resultGoal?.status === 'active' && currentOwner() && goalContinuationIdleReady(snapshot);
+        if (!ready) {
+          continuation.settle({ ok: false, error: 'The Codex owner, workspace, or idle session changed before its goal could resume.' });
+        } else {
+          try {
+            const queued = currentAgent.followup({ id: continuation.id, role: 'user',
+              content: [{ type: 'text', text: '/goal resume' }], source: { kind: 'user' } });
+            const rejectQueue = (error) => continuation.settle({ ok: false, queueRefused: !continuation.streamClaimed,
+              error: `The Codex goal continuation could not be queued: ${error?.message ?? String(error)}` });
+            if (queued === false || isRecord(queued) && queued.ok === false) rejectQueue(new Error(queued?.error ?? 'The host rejected the followup.'));
+            else Promise.resolve(queued).then((answer) => {
+              if (answer === false || isRecord(answer) && answer.ok === false) rejectQueue(new Error(answer?.error ?? 'The host rejected the followup.'));
+            }, rejectQueue);
+          } catch (error) {
+            continuation.settle({ ok: false, queueRefused: !continuation.streamClaimed,
+              error: `The Codex goal continuation could not be queued: ${error?.message ?? String(error)}` });
+          }
+        }
+        let started;
+        try { started = await continuation.promise; }
+        finally { goalContinuations.delete(continuation.id); }
+        const latestOwner = currentOwner();
+        if (!started?.ok || !latestOwner || started.threadId !== binding.cliSessionId) {
+          const error = started?.error ?? 'The Codex owner changed before its bound goal resumed.';
+          let currentGoal = latestOwner ? resultGoal : bindings.get(sessionId)?.goal ?? null;
+          let pauseNote = '';
+          if (started?.queueRefused && !continuation.streamClaimed) {
+            const paused = await pauseUnstartedGoal(continuation, resultGoal);
+            if (paused) {
+              currentGoal = paused;
+              goalContinuationReceipts.delete(sessionId);
+              pauseNote = ' The native goal was safely paused so it can be resumed again.';
+            }
+          }
+          return { ok: false, supported: true,
+            error: `${error}${pauseNote}${pausedLegacyGoal ? ' The DSH goal remains paused.' : ''}`,
+            goal: currentGoal, migrated: false, ...legacy, migration: { ...migrationInfo, status: migrationStatus(currentGoal) }, capability };
+        }
+        continuationStart = started;
+      }
+
+      const latestGoal = bindings.get(sessionId)?.goal;
+      const confirmedGoal = latestGoal?.threadId === resultGoal?.threadId
+        && Number.isSafeInteger(latestGoal.updatedAt) && latestGoal.updatedAt >= resultGoal.updatedAt
+        ? latestGoal : resultGoal;
+      const extra = migration ? { legacyGoalMigration: migration } : {};
+      const saveOwner = bindings.get(sessionId);
+      if (!sameCodexOwner(saveOwner, binding)
+        || !saveCodexGoal(sessionId, saveOwner, confirmedGoal, action === 'clear', extra)) {
+        return { ok: false, supported: true,
+          error: 'The native Codex owner changed before its goal state could be saved.', goal: null,
+          ...legacy, migration: { ...migrationInfo, status: migrationStatus(null) }, capability };
+      }
+      if (migration) goalMigrations.set(sessionId, migration);
+      if (idleContinuation && confirmedGoal?.status === 'active') {
+        goalContinuationReceipts.set(sessionId, {
+          threadId: confirmedGoal.threadId, connectionKey: binding.connectionKey ?? null,
+          connectionEpoch: binding.connectionEpoch ?? null, objective: confirmedGoal.objective,
+          tokenBudget: confirmedGoal.tokenBudget ?? null, action, migrated: Boolean(migration),
+          continuationId: confirmedContinuation?.id ?? null, turnId: continuationStart?.turnId ?? null,
+        });
+      } else if (action === 'pause' || action === 'clear') goalContinuationReceipts.delete(sessionId);
+      if (migration) pendingGoalMigrations.delete(sessionId);
+      else if (action === 'clear') pendingGoalMigrations.delete(sessionId);
+      migrationInfo.status = migration ? 'migrated' : migrationStatus(confirmedGoal);
+      return { ok: true, supported: true, goal: confirmedGoal,
+        budget: confirmedGoal ? { tokenBudget: confirmedGoal.tokenBudget ?? null, tokensUsed: confirmedGoal.tokensUsed,
+          timeUsedSeconds: confirmedGoal.timeUsedSeconds } : null,
+        migrated: Boolean(migration), ...legacy,
+        migration: { ...migrationInfo, status: migration ? 'migrated' : migrationInfo.status }, capability };
+    });
+  }
+
   async function codexGoalAction(sessionId, action, objective, tokenBudget) {
     if (!['get', 'set', 'pause', 'resume', 'clear'].includes(action)) return { ok: false, error: 'Unknown goal action.' };
+    checkConnectionSession(sessionId);
     let command = `/goal ${action}`;
     let name;
     if (action === 'set') {
@@ -1588,6 +2224,7 @@ export function createEngine({
             const current = selectedModel(agent);
             acceptModelSelection(sessionId, current?.provider);
             settleLimit(current);
+            disarmHostGoalForExternalRoute(agent, current?.provider, { confirmedSelection: true });
             throw connectionSelectionError('Could not finish changing the connection or restore the model. Check the current selection before sending.', 'AGENT_HUB_CONFLICT');
           }
           if (error?.code?.startsWith('AGENT_HUB_')) throw error;
@@ -1595,6 +2232,7 @@ export function createEngine({
         }
         if (choice.current === connectionId) acceptModelSelection(sessionId, answer.selected.provider ?? provider);
         settleLimit(answer.selected, choice.epoch);
+        disarmHostGoalForExternalRoute(agent, answer.selected.provider ?? provider);
         return { ...answer, connectionId };
       });
     } finally {
@@ -1741,6 +2379,7 @@ export function createEngine({
     if (registration || typeof llm?.registerAdapter !== 'function') return false;
     try {
       registration = llm.registerAdapter(routes.map(engineProviderId), adapter);
+      disarmAttachedExternalGoals();
       return true;
     } catch {
       // Another registration holds a route (a reload that has not released it).
@@ -1788,6 +2427,42 @@ export function createEngine({
   function hostAgent(sessionId) {
     try { return scope?.get?.('agents')?.get?.(sessionId) ?? null; }
     catch { return null; }
+  }
+
+  /**
+   * Hand continuation ownership to a registered external CLI route without
+   * changing the host goal's durable phase or cancelling the current turn.
+   * The host scheduler reads this process-local activation before queueing a
+   * goal round; disarming is therefore enough to stop future host rounds.
+   */
+  function disarmHostGoalForExternalRoute(agent, provider, { confirmedSelection = false } = {}) {
+    try {
+      const sessionId = cleanId(agent?.id);
+      if (!sessionId || agent?.session?.id !== sessionId
+        || !confirmedSelection && connectionModelSelection.getStore() === sessionId
+        || !registration || hostAgent(sessionId) !== agent) return false;
+      const harness = engineHarnessOf(provider);
+      if (!harness || !routes.includes(harness) || provider !== engineProviderId(harness)) return false;
+      const goals = scope?.get?.('goals');
+      if (typeof goals?.get !== 'function' || typeof goals?.disarm !== 'function') return false;
+      const current = goals.get(agent);
+      if (current?.phase !== 'active' || current?.activation !== 'armed') return false;
+      goals.disarm(agent);
+      return true;
+    } catch {
+      // This is only an optional scheduler handoff. It must never block a turn.
+      return false;
+    }
+  }
+
+  function disarmAttachedExternalGoals() {
+    try {
+      for (const agent of scope?.get?.('agents')?.list?.() ?? []) {
+        disarmHostGoalForExternalRoute(agent, selectedModel(agent)?.provider);
+      }
+    } catch {
+      // Agent and goal services are optional during host startup and teardown.
+    }
   }
 
   function hostSession(sessionId) {
@@ -2025,18 +2700,24 @@ export function createEngine({
    * team off (`configure_state` with no config): the CLI that answers then
    * gets neither the team's tools nor its rules.
    */
-  function teamState() {
+  function teamScope(sessionId) {
+    const teamProfileId = sessionTeamProfileId(sessionId);
+    if (teamProfileId === null) return null;
     try {
-      return teamOf(store?.get?.());
+      return resolveTeamScope(store?.get?.(), teamProfileId);
     } catch {
       return null;
     }
   }
 
+  function teamState(sessionId) {
+    return teamScope(sessionId)?.team ?? null;
+  }
+
   /** What this machine has, harness by harness, as the router reads it (`installedCatalog`). */
   function detectionMap() {
     try {
-      return detectionOf(detector);
+      return routeDetectionCached(detector, executableOverride);
     } catch {
       return {};
     }
@@ -2049,10 +2730,10 @@ export function createEngine({
    * routed, and the guidance that applies follows the rules: the team's own,
    * else the app-wide one from Settings.
    */
-  function briefingFor(backgroundReview = false) {
-    const team = teamState();
-    if (!team) return '';
-    const state = store.get();
+  function briefingFor(sessionId, backgroundReview = false) {
+    const scope = teamScope(sessionId);
+    if (!scope?.team) return '';
+    const { team, state } = scope;
     const briefing = leadBriefing({
       maxParallel: team.maxParallel,
       workers: team.workers,
@@ -2095,17 +2776,20 @@ export function createEngine({
     return true;
   }
 
-  async function* converse(turn, options, signal, retry = null, stepUsers = null) {
+  async function* converse(turn, options, signal, retry = null, stepUsers = null, goalContinuation = null) {
     const claim = {};
     try {
-      yield* converseAttempt(turn, options, signal, claim, retry, stepUsers);
+      yield* converseAttempt(turn, options, signal, claim, retry, stepUsers, goalContinuation);
     } finally {
       claim.release?.();
       if (claim.owner && active.get(claim.sessionId)?.id === claim.owner) active.delete(claim.sessionId);
+      if (goalContinuation && !goalContinuation.settled) {
+        goalContinuation.settle({ ok: false, error: 'The Codex goal continuation ended before its bound thread resumed.' });
+      }
     }
   }
 
-  async function* converseAttempt(turn, options, signal, claim, retry, stepUsers) {
+  async function* converseAttempt(turn, options, signal, claim, retry, stepUsers, goalContinuation = null) {
     const harness = turn.harness;
     const name = harnessName(harness);
     const sessionId = cleanId(options.sessionId) || null;
@@ -2125,7 +2809,7 @@ export function createEngine({
     }
     const binding = sessionId ? bindings.get(sessionId) : null;
     const scopedClaude = baseOf(harness) === 'claude';
-    const sandbox = sessionId ? sessionSandbox(sessionId) : null;
+    const sandbox = sessionId ? (goalContinuation ? goalContinuation.sandbox : sessionSandbox(sessionId)) : null;
     // DeepSeek resumes the sandbox stored in the native session. Older named
     // connections could override that sandbox after the host set it.
     const savedDeepseekId = harness === 'deepseek' && binding?.adapter === harness ? cleanId(binding.cliSessionId) : '';
@@ -2153,9 +2837,22 @@ export function createEngine({
     }
     const delivery = known ?? (legacyClaudeBriefing || restoreDeepseek ? binding : null);
     const restoreHistory = recovering && !continuing;
+    const requestedMessages = Array.isArray(options.messages) ? options.messages : [];
+    const latestGoalIndex = requestedMessages.findLastIndex(isGoalRound);
+    const latestHumanIndex = requestedMessages.findLastIndex(isHuman);
+    if (latestGoalIndex >= 0 && latestGoalIndex > latestHumanIndex) {
+      // Legacy DSH goal rounds are host notifications, never model input. A
+      // Codex goal is resumed only when the user sends that native command.
+      yield* turn.finish({ kind: 'stop' });
+      return;
+    }
     const input = turnInput(options.messages, delivery, restoreHistory, restoreHistory ? forkSession ?? hostSession(sessionId) : null);
     if (stepUsers) {
       input.fresh = input.fresh.filter(message => !queuedCodexCommand(message) || stepUsers.has(message.id));
+    }
+    if (input.fresh.length === 0 && latestGoalIndex >= 0) {
+      yield* turn.finish({ kind: 'stop' });
+      return;
     }
     if (input.fresh.length === 0 && !delivery) {
       yield* turn.finish({ kind: 'error', failure: failureOf('the request carries no user message to answer', 'AGENT_HUB_ENGINE_NO_INPUT') });
@@ -2192,15 +2889,30 @@ export function createEngine({
         `Send /${mixedCommand} separately after the other messages are processed.`, 'AGENT_HUB_ENGINE_COMMAND') });
       return;
     }
-    const commandText = (harness === 'codex' || nativePromptHarness) && input.fresh.length === 1 ? messageText(input.fresh[0], commandNotes) : '';
+    const commandText = (harness === 'codex' || nativePromptHarness) && input.fresh.length === 1
+      ? messageText(input.fresh[0], commandNotes) : '';
     const nativeCommand = harness === 'codex' ? codexSlashCommand(commandText) : null;
+    const continuationInput = input.fresh.find(message => typeof message?.id === 'string'
+      && CODEX_GOAL_CONTINUATION_ID.test(message.id));
+    if (continuationInput && (!goalContinuation || continuationInput.id !== goalContinuation.id)
+      || goalContinuation && (continuationInput?.id !== goalContinuation.id || nativeCommand?.command !== '/goal'
+        || nativeCommand.args !== 'resume' || input.fresh.length !== 1)) {
+      const error = 'The Codex goal continuation was not the expected bound-thread resume command.';
+      goalContinuation?.settle({ ok: false, error });
+      yield* turn.finish({ kind: 'error', failure: failureOf(error, 'AGENT_HUB_ENGINE_GOAL') });
+      return;
+    }
     const commandError = nativeCommand && codexCommandError(nativeCommand, commandNotes.images > 0);
     if (commandError) {
       yield* turn.finish({ kind: 'error', failure: failureOf(commandError, 'AGENT_HUB_ENGINE_COMMAND') });
       return;
     }
     if (nativeCommand && recovering) {
-      yield* turn.finish({ kind: 'error', failure: failureOf('Send a normal message to restore the conversation before running this command.', 'AGENT_HUB_ENGINE_CONNECTION') });
+      const error = goalContinuation
+        ? 'The Codex thread, connection, workspace, or permissions changed before its goal resumed.'
+        : 'Send a normal message to restore the conversation before running this command.';
+      goalContinuation?.settle({ ok: false, error });
+      yield* turn.finish({ kind: 'error', failure: failureOf(error, 'AGENT_HUB_ENGINE_CONNECTION') });
       return;
     }
     const queuedSkill = input.fresh.find(message => /^agent-hub-recipe-.*~skill-[a-f0-9]{16}$/.test(message?.id));
@@ -2272,6 +2984,11 @@ export function createEngine({
         && cached.key === slashCatalogKey(sessionId, harness, slashCwd)
         ? cached.pending : readSlashPromptCatalog(harness, slashCwd, connection, requestedMcpPrompt)).catch(() => null);
       const command = entries?.find(row => row.name === slashInvocation[1]);
+      if (command?.terminalOnly || (harness === 'kimi' && !command
+        && kimiConsoleCommands(entries).some(row => row.name === slashInvocation[1]))) {
+        yield* turn.finish({ kind: 'error', failure: failureOf(`请通过 /console /${slashInvocation[1]} 在原生终端执行此命令。`, 'AGENT_HUB_ENGINE_COMMAND') });
+        return;
+      }
       if (requestedMcpPrompt && !command?.mcpPrompt) {
         yield* turn.finish({ kind: 'error', failure: failureOf('当前命名连接未公布该 MCP 提示，请从斜杠菜单重新选择。', 'AGENT_HUB_ENGINE_COMMAND') });
         return;
@@ -2324,6 +3041,21 @@ export function createEngine({
     const resumable = typeof protocolDrivers[harness] === 'function'
       || supports(ready.entry, 'resume', { version: ready.detection?.version ?? null });
     const resume = retry?.resumeId ?? (known?.cliSessionId && resumable ? cleanId(known.cliSessionId) || null : null);
+    if (goalContinuation) {
+      const expected = goalContinuation.binding;
+      const currentBinding = bindings.get(sessionId);
+      const matches = harness === 'codex' && sessionId === goalContinuation.sessionId
+        && sameCodexOwner(currentBinding, expected) && sameCodexOwner(known, expected)
+        && resume === goalContinuation.threadId && connectionKey === goalContinuation.connectionKey
+        && connectionEpoch === goalContinuation.connectionEpoch && sessionCwd(sessionId) === goalContinuation.cwd
+        && goalContinuationStillBound(goalContinuation) && !signal?.aborted;
+      if (!matches) {
+        const error = 'The Codex thread, connection, workspace, or permissions changed before its goal resumed.';
+        goalContinuation.settle({ ok: false, error });
+        yield* turn.finish({ kind: 'error', failure: failureOf(error, 'AGENT_HUB_ENGINE_GOAL') });
+        return;
+      }
+    }
     // The images of the new messages, handed to the harness where it takes them.
     const scratch = [];
     let images = [];
@@ -2348,8 +3080,17 @@ export function createEngine({
       yield* turn.finish({ kind: 'error', failure: failureOf('The connection changed while opening the turn. Send the message again.', 'AGENT_HUB_ENGINE_CONNECTION') });
       return;
     }
-    if (sessionId) active.set(sessionId, { id: runId, harness });
-    const cwd = sessionId ? sessionCwd(sessionId) : null;
+    if (goalContinuation && (!goalContinuationStillBound(goalContinuation.snapshot)
+      || resume !== goalContinuation.threadId)) {
+      for (const file of scratch) void removeAgentTemp(file);
+      const error = 'The Codex thread, connection, workspace, permissions, or session changed before driver startup.';
+      goalContinuation.settle({ ok: false, error });
+      yield* turn.finish({ kind: 'error', failure: failureOf(error, 'AGENT_HUB_ENGINE_GOAL') });
+      return;
+    }
+    if (sessionId) active.set(sessionId, { id: runId, harness,
+      ...(goalContinuation ? { goalContinuationId: goalContinuation.id } : {}) });
+    const cwd = sessionId ? (goalContinuation ? goalContinuation.cwd : sessionCwd(sessionId)) : null;
     if ((skill && skillCwd !== cwd) || ((slashPrompt || museSkill) && slashCwd !== cwd)) {
       if (sessionId) active.delete(sessionId);
       for (const file of scratch) void removeAgentTemp(file);
@@ -2377,12 +3118,14 @@ export function createEngine({
       if (harness === 'codex') metadataHome = codexHomeKey(usageHome('codex', cliEnvironment));
       let hub = { extraArgs: [], tools: [] };
       // Every team turn loads only the host tools attached to this invocation.
-      const team = teamState();
+      const teamProfileId = sessionTeamProfileId(sessionId);
+      const team = teamState(sessionId);
       if (team || tracking || (cwd && (mcp?.tools?.has(moodboardToolNames[0]) || mcp?.tools?.has(progressSnapshotTool)))) {
         turnAgent = sessionId ? hostAgent(sessionId) : null;
         if (scopedClaude || (typeof protocolDrivers[harness] === 'function' && supportsTurnMcp(harness))) {
           mcpServer = await openTurnMcp({ mcp, cwd, sandbox, turnAgent, tracking,
-            allowedTools: team ? undefined : [...moodboardToolNames, ...designReviewToolNames, progressSnapshotTool], dynamic: harness === 'codex' });
+            allowedTools: team ? undefined : [...moodboardToolNames, ...designReviewToolNames, progressSnapshotTool],
+            dynamic: harness === 'codex', teamProfileId });
           const bearer = mcpServer?.headers?.find(({ name }) => name === 'Authorization')?.value.slice(7);
           if (bearer) secretsToRedact.push(bearer);
           if (scopedClaude && mcpServer) {
@@ -2396,7 +3139,7 @@ export function createEngine({
       const backgroundReview = mcpServer?.required && typeof turnAgent?.followup === 'function'
         && turnAgent.session?.header?.origin !== 'subagent';
       const briefing = [
-        writableTeam ? briefingFor(backgroundReview) : '',
+        writableTeam ? briefingFor(sessionId, backgroundReview) : '',
         mcpServer?.tools?.includes(trackFiles) ? trackingInstruction : '',
         mcpServer?.tools?.includes(progressSnapshotTool) ? progressSnapshotInstruction : '',
       ].filter(Boolean).join('\n\n');
@@ -2418,6 +3161,13 @@ export function createEngine({
         const family = CLAUDE_FAMILIES.includes(harness) ? claudeFamilyLaunch?.(harness) : undefined;
         openedConsoleProfile = consoleProfile(harness, cwd, ready.entry.command,
           mergeChildEnv(process.platform, savedEnvironment.env, connection?.env), family);
+      }
+      if (goalContinuation && (!goalContinuationStillBound(goalContinuation.snapshot)
+        || active.get(sessionId)?.goalContinuationId !== goalContinuation.id
+        || resume !== goalContinuation.threadId)) {
+        const error = 'The Codex thread, connection, workspace, permissions, or session changed before driver startup.';
+        goalContinuation.settle({ ok: false, error });
+        throw new Error(error);
       }
       driver = startTurn(harness, {
         runner,
@@ -2462,6 +3212,19 @@ export function createEngine({
         ...(codexSettings ? { codexSettings } : {}),
         ...(skill ? { skill } : {}),
         ...(harness === 'codex' && sessionId ? {
+          ...(goalContinuation ? {
+            onTurnStarted: ({ threadId, turnId } = {}) => {
+              if (goalContinuation.settled) return;
+              if (threadId !== goalContinuation.threadId || typeof turnId !== 'string' || !turnId
+                || signal?.aborted || active.get(sessionId)?.goalContinuationId !== goalContinuation.id
+                || !goalContinuationStillBound(goalContinuation)) {
+                goalContinuation.settle({ ok: false,
+                  error: 'Codex did not start the requested goal turn on its bound thread and connection.' });
+                return;
+              }
+              goalContinuation.settle({ ok: true, threadId, turnId });
+            },
+          } : {}),
           onGoal: (goal) => {
             // A stop can be acknowledged just after the DSH stream settles.
             const binding = bindings.get(sessionId);
@@ -2469,7 +3232,7 @@ export function createEngine({
               && (binding.connectionEpoch ?? null) === connectionEpoch
               && (!goal || binding.cliSessionId === goal.threadId)
               && (!active.has(sessionId) || active.get(sessionId)?.id === runId)) {
-              setBinding(sessionId, { ...binding, goal });
+              setBinding(sessionId, { ...binding, ...codexGoalStatePatch(binding, goal) });
             }
           },
         } : {}),
@@ -2645,8 +3408,18 @@ export function createEngine({
     if (sessionId && !(creditRecovery && contextChanged)) {
       const cliSessionId = inputRejected ? resume : state.sessionId ?? known?.cliSessionId ?? null;
       if ((!recovering || ok || (acceptedThread && !aborted)) && (cliSessionId || known || delivered.length > 0)) {
+        const savedForGoalEvents = bindings.get(sessionId);
+        const observedGoalOwner = { cliSessionId, connectionKey, connectionEpoch };
+        const goalEventOwner = harness === 'codex' && Object.hasOwn(state, 'goal')
+          ? (sameCodexOwner(savedForGoalEvents, observedGoalOwner) ? savedForGoalEvents
+            : sameCodexOwner(known, observedGoalOwner) ? known : null)
+          : null;
+        const bindingBase = goalContinuation && sameCodexOwner(savedForGoalEvents, observedGoalOwner)
+          ? savedForGoalEvents : known;
+        const goalOwnerChanged = harness === 'codex' && known?.adapter === 'codex'
+          && !sameCodexOwner(known, observedGoalOwner) && !goalEventOwner;
         setBinding(sessionId, {
-          ...known,
+          ...bindingBase,
           adapter: harness,
           connectionKey,
           connectionEpoch,
@@ -2654,12 +3427,15 @@ export function createEngine({
           ...(ok && harness === 'hermes' ? {
             hermesEditorMcpFingerprint: hermesEditorBridgeFingerprint(mcpServer) ?? known?.hermesEditorMcpFingerprint ?? null,
           } : {}),
-          ...(Array.isArray(state.slashCommands) ? { slashCommands: state.slashCommands, slashCwd: cwd } : {}),
+          ...(Array.isArray(state.slashCommands) ? { slashCommands: state.slashCommands, slashCwd: cwd,
+            ...(scopedClaude ? { claudeRecipeCatalog: true } : {}) } : {}),
           ...(harness === 'deepseek' && state.sessionId ? { deepseekSandboxVerified: true } : {}),
           ...(scopedClaude ? { claudeTurnBriefing: claudeTurnBriefing || (!ok && delivery?.claudeTurnBriefing === true) } : {}),
           ...(harness === 'codex' ? {
             ...((ok || !known) ? { codexMetadataHome: metadataHome } : {}),
-            ...(Object.hasOwn(state, 'goal') ? { goal: state.goal } : {}),
+            ...(goalEventOwner ? codexGoalStatePatch(goalEventOwner, state.goal) : Object.hasOwn(state, 'goal') ? { goal: state.goal }
+              : goalOwnerChanged ? { goal: null } : {}),
+            ...(goalOwnerChanged ? { codexGoalEvents: [] } : {}),
             // `subagent_state.rs::finish`: a settled parent leaves no children or tools running.
             childThreads: persistCodexChildren(
               codexChildren(known?.childThreads, state.children),
@@ -2861,12 +3637,24 @@ export function createEngine({
     const humanMessages = Array.isArray(options?.messages) ? options.messages.filter(isHuman) : [];
     const queuedCommands = sessionId ? humanMessages.filter(queuedCodexCommand) : [];
     const stepUsers = queuedCommands.length > 0 ? stepUserIds(hostSession(sessionId)) : null;
+    const queuedGoal = queuedGoalContinuation(options?.messages, stepUsers);
+    const goalContinuation = queuedGoal?.continuation ?? null;
+    if (queuedGoal && (!goalContinuation || goalContinuation.settled)) {
+      yield* createTurn(options).finish({ kind: 'error', failure: failureOf('This internal Codex goal continuation expired before it could start.', 'AGENT_HUB_ENGINE_GOAL') });
+      return;
+    }
+    if (goalContinuation && (sessionId !== goalContinuation.sessionId || harness !== 'codex')) {
+      goalContinuation.settle({ ok: false, error: 'The Codex provider or session changed before its goal resumed.' });
+      yield* createTurn(options).finish({ kind: 'error', failure: failureOf('The Codex provider or session changed before its goal resumed.', 'AGENT_HUB_ENGINE_GOAL') });
+      return;
+    }
     const command = queuedCodexCommand(stepUsers && queuedCommands.find(message => stepUsers.has(message.id)));
     if (command) {
       const error = harness !== 'codex'
         ? `The model changed while /${command} was queued. Select a Codex model and run /${command} again.`
         : stepUsers.size > 1 ? `Send /${command} separately after the other messages are processed.` : null;
       if (error) {
+        goalContinuation?.settle({ ok: false, error });
         yield* createTurn(options).finish({ kind: 'error', failure: failureOf(error, 'AGENT_HUB_ENGINE_COMMAND') });
         return;
       }
@@ -2877,6 +3665,11 @@ export function createEngine({
     }
     const signal = isAbortSignal(options?.signal) ? options.signal : null;
     let current = sessionId ? suspended.get(sessionId) : null;
+    if (goalContinuation && current) {
+      goalContinuation.settle({ ok: false, error: 'Wait for the current Codex turn to finish before resuming its goal.' });
+      yield* createTurn(options).finish({ kind: 'error', failure: failureOf('Wait for the current Codex turn to finish before resuming its goal.', 'AGENT_HUB_ENGINE_GOAL') });
+      return;
+    }
     if (current) {
       const position = activeStep(hostSession(sessionId));
       if (current.provider === options.provider && current.model === options.model
@@ -2895,6 +3688,7 @@ export function createEngine({
         current = null;
       }
     }
+    if (goalContinuation) goalContinuation.streamClaimed = true;
     const turn = current?.turn ?? createTurn({ provider: options.provider, model: options.model });
     turn.harness = harness;
     let held = false;
@@ -2903,7 +3697,7 @@ export function createEngine({
         yield* auxiliary(turn, options, signal);
       } else {
         current ??= {
-          iterator: converse(turn, options, signal, null, stepUsers), turn, provider: options.provider, model: options.model, signal,
+          iterator: converse(turn, options, signal, null, stepUsers, goalContinuation), turn, provider: options.provider, model: options.model, signal,
           seen: new Set(humanMessages.map(({ id }) => id)), claimed: new Set(),
         };
         for (;;) {
@@ -2987,7 +3781,7 @@ export function createEngine({
     const options = { cwd, connection, forCompletion: true };
     if (harness === 'deepseek') return deepseekSkillCompletions(cwd, deepseekEnvironment(connection));
     if (harness === 'muse') return models.readMuseCommands?.(options);
-    if (baseOf(harness) === 'claude') return models.readClaudeCommands?.({ ...options, includeMcp }, harness);
+    if (baseOf(harness) === 'claude') return models.readClaudeCommands?.({ ...options, includeMcp, includeTerminal: true }, harness);
     if (ACP_SLASH_HARNESSES.has(harness)) return models.readAcpCommands?.(harness, options);
     return models.readPiCommands?.(harness, options);
   }
@@ -3000,7 +3794,7 @@ export function createEngine({
     ])).digest('hex');
   }
 
-  async function slashCompletions(sessionId, onlyHarness = null) {
+  async function slashCompletions(sessionId, onlyHarness = null, { terminalOnly = false } = {}) {
     checkConnectionSession(sessionId);
     const agent = hostAgent(sessionId);
     const registry = scope?.get?.('commands');
@@ -3008,6 +3802,11 @@ export function createEngine({
     const empty = { harness: null, commands: [] };
     if (!agent?.session || (!['codex', 'pi', 'omp', 'claude', 'glm', 'mimo', 'deepseek', 'muse'].includes(harness) && !ACP_SLASH_HARNESSES.has(harness))
       || (onlyHarness && onlyHarness !== harness) || typeof registry?.list !== 'function') return empty;
+    const consoleSource = () => (harness === 'kimi' || baseOf(harness) === 'claude') && attemptNativeConsoleSource(sessionId);
+    if (terminalOnly) {
+      const terminal = consoleSource();
+      if (!terminal || terminal.hasExtraArgs) return empty;
+    }
     const cwd = sessionCwd(sessionId);
     const key = slashCatalogKey(sessionId, harness, cwd);
     let cached = slashCompletionCatalogs.get(sessionId);
@@ -3035,7 +3834,11 @@ export function createEngine({
       ...CODEX_NATIVE_COMMANDS,
       ...(catalog ?? []).map(row => ({ name: row.command.slice(1), description: row.description || row.name, skill: true })),
     ] : catalog ?? [];
-    return { harness, commands: commands.filter(row => !reserved.has(row.name.toLowerCase())) };
+    const terminal = consoleSource();
+    const canOpenTerminal = terminal && !terminal.hasExtraArgs && reserved.has('console');
+    const rows = harness === 'kimi' && canOpenTerminal ? [...commands, ...kimiConsoleCommands(commands)] : commands;
+    return { harness, commands: rows.filter(row => !reserved.has(row.name.toLowerCase())
+      && (row.terminalOnly ? canOpenTerminal : !terminalOnly)) };
   }
 
   function recipeSlashCommands(sessionId, harness, { cwd: authorizedCwd } = {}) {
@@ -3047,6 +3850,7 @@ export function createEngine({
     const epoch = connections?.contextEpoch?.(sessionId);
     const key = assigned ? `${assigned.id}#${assigned.revision}` : null;
     if (harness !== 'codex' && binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
+      && (baseOf(harness) !== 'claude' || binding.claudeRecipeCatalog === true)
       && (binding.connectionEpoch ?? null) === (epoch ?? null) && Array.isArray(binding.slashCommands)) return binding.slashCommands;
     const contextKey = slashCatalogKey(sessionId, harness, cwd);
     const probeKey = JSON.stringify([sessionId, contextKey]);
@@ -3137,6 +3941,9 @@ export function createEngine({
     isActive: (sessionId) => active.has(sessionId),
     codexTaskState,
     codexGoalAction,
+    sessionGoalAction,
+    sessionTeamProfileId,
+    setSessionTeamProfileId,
     codexMetadataTarget,
     nativeConsoleSource,
     async prepareNativeHarness(source, launch, signal, assertCurrent) {
@@ -3145,7 +3952,8 @@ export function createEngine({
       if (typeof models.rebindHermesConsoleMcp !== 'function') throw refusal();
       signal?.throwIfAborted();
       const bridge = await openTurnMcp({ mcp, cwd: source.scope.cwd, sandbox: 'read-only', turnAgent: source.agent,
-        allowedTools: [...moodboardToolNames, ...designReviewToolNames] });
+        allowedTools: [...moodboardToolNames, ...designReviewToolNames],
+        teamProfileId: sessionTeamProfileId(source.scope.sessionId) });
       if (!bridge) throw refusal();
       try {
         assertCurrent();
@@ -3188,13 +3996,21 @@ export function createEngine({
       if (event?.type !== 'model/selection' || !session?.id) return false;
       if (connectionModelSelection.getStore() === session.id) return true;
       acceptModelSelection(session.id, event.data?.provider);
-      syncCodexCompact(hostAgent(session.id), event.data?.provider);
+      const agent = hostAgent(session.id);
+      syncCodexCompact(agent, event.data?.provider);
+      if (agent?.session === session) disarmHostGoalForExternalRoute(agent, event.data?.provider);
       return false;
     },
-    trackModelRequest(event, next) {
+    observeGoalChange(event) {
+      const agent = event?.agent;
+      return disarmHostGoalForExternalRoute(agent, selectedModel(agent)?.provider);
+    },
+    async trackModelRequest(event, next) {
       // prepareCall receives this same request signal, without a session id.
       if (event.signal && event.agent?.id) modelRequestSessions.set(event.signal, event.agent.id);
-      return next();
+      const request = await next();
+      disarmHostGoalForExternalRoute(event.agent, request?.provider);
+      return request;
     },
     async selectScopedPi(sessionId, selection) {
       if (selectingConnections.has(sessionId)) throw connectionSelectionError('Wait for the connection selection to finish.', 'AGENT_HUB_CONFLICT');
@@ -3240,7 +4056,7 @@ export function createEngine({
     },
     wakeTeamLead(sessionId, message) {
       const agent = hostAgent(sessionId);
-      if (!teamState() || agent?.session?.header?.origin === 'subagent' || agent?.status !== 'idle'
+      if (!teamState(sessionId) || agent?.session?.header?.origin === 'subagent' || agent?.status !== 'idle'
         || agent.inbox?.nextTurn?.length !== 0 || agent.inbox?.nextStep?.length !== 0
         || typeof agent.followup !== 'function') return false;
       agent.followup(message);
@@ -3261,6 +4077,7 @@ export function createEngine({
         compactListeners.push(scope.on('agent/disposed', ({ agent }) => removeCodexCompact(agent)));
       }
       for (const agent of scope?.get?.('agents')?.list?.() ?? []) syncCodexCompact(agent);
+      if (registration) disarmAttachedExternalGoals();
     },
     slashCompletions,
     async codexCompletions(sessionId) { return (await slashCompletions(sessionId, 'codex')).commands; },

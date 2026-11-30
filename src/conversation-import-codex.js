@@ -87,7 +87,7 @@ async function exchange({ command, args = [], env = {}, openRpc = openJsonRpcPro
       signal: deadline, timeoutMs: REQUEST_TIMEOUT_MS,
     });
     await rpc.request('initialize', {
-      clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' },
+      clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' },
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
     rpc.notify('initialized', {});

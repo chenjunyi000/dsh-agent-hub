@@ -7,6 +7,7 @@
  * its importers; `src/router.js` imports them from here, because the store
  * imports the router.
  */
+import { getAgent, normalizeAgentId } from './catalog.js';
 
 function fail(message) {
   const error = new Error(message);
@@ -40,6 +41,66 @@ export function teamOf(state) {
 export function namedTeamOf(state) {
   const profile = teamOf(state);
   return profile?.rosterOnly === true ? profile : null;
+}
+
+/**
+ * Resolve the trusted scope carried by one host/MCP turn against the latest
+ * saved state. `undefined` is the legacy path (the old active-team behavior),
+ * `null` is an explicit standalone turn, and a string is an exact profile ID.
+ * A bound profile is roster-limited even when older state predates
+ * `rosterOnly`; the trusted binding itself is the signal that this is a team
+ * turn. Never fall through to a different active profile when the binding is
+ * stale.
+ */
+export function resolveTeamScope(state, teamProfileId) {
+  if (teamProfileId === undefined) {
+    return {
+      state,
+      profile: activeProfileOf(state),
+      team: namedTeamOf(state),
+      bound: false,
+      teamProfileId: undefined,
+    };
+  }
+  if (teamProfileId === null) {
+    return {
+      state: { ...state, teamEnabled: false, activeProfileId: null, profiles: [] },
+      profile: null,
+      team: null,
+      bound: true,
+      teamProfileId: null,
+    };
+  }
+  if (typeof teamProfileId !== 'string') throw fail('The team context is invalid.');
+  const profiles = Array.isArray(state?.profiles) ? state.profiles : [];
+  const profile = profiles.find((item) => item?.id === teamProfileId);
+  if (!profile) throw fail(`The selected team setup ${JSON.stringify(teamProfileId)} is unavailable.`);
+  if (!Array.isArray(profile.workers) || profile.workers.length === 0) {
+    throw fail(`The selected team setup ${JSON.stringify(teamProfileId)} has no roster models.`);
+  }
+  const team = { ...profile, rosterOnly: true };
+  return {
+    state: {
+      ...state,
+      activeProfileId: teamProfileId,
+      teamEnabled: true,
+      profiles: profiles.map((item) => item?.id === teamProfileId ? team : item),
+    },
+    profile: team,
+    team,
+    bound: true,
+    teamProfileId,
+  };
+}
+
+/** Refuse an empty or fully disabled bound roster before any fallback can run. */
+export function assertTeamRosterEnabled(scope) {
+  if (!scope?.team) return;
+  const workers = Array.isArray(scope.team.workers) ? scope.team.workers : [];
+  if (workers.length === 0) throw fail('This team has no roster models.');
+  if (!workers.some((worker) => worker?.enabled !== false)) {
+    throw fail('This team has no enabled roster models.');
+  }
 }
 
 /**
@@ -78,28 +139,46 @@ export function rosterNames(profile) {
 export function staffNamedTeam(profile, choice = {}) {
   const workers = Array.isArray(profile?.workers) ? profile.workers : [];
   const named = (value) => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined);
-  const agent = named(choice.agent);
+  const rawAgent = named(choice.agent);
+  const agent = rawAgent === undefined ? undefined : normalizeAgentId(rawAgent);
+  if (rawAgent !== undefined && agent === undefined) throw fail(`unknown agent ${JSON.stringify(rawAgent)}`);
+  const harness = agent === undefined ? undefined : getAgent(agent);
+  if (harness && !harness.adapter) throw fail(`${harness.name} has no verified headless adapter yet`);
   const model = named(choice.model);
+  const providerId = named(choice.providerId)?.toLowerCase() ?? (choice.exactProvider ? null : undefined);
   const effort = named(choice.effort) === undefined ? undefined : choice.effort;
-  const own = { agent: named(choice.own?.agent), model: named(choice.own?.model) };
+  const ownAgent = named(choice.own?.agent);
+  const own = { agent: ownAgent === undefined ? undefined : normalizeAgentId(ownAgent) ?? ownAgent, model: named(choice.own?.model) };
   let provider = agent;
   let wanted = model;
   if (choice.anyUsable) {
     provider = own.agent;
     wanted = own.model;
-  } else if (provider === undefined && wanted === undefined && effort === undefined) {
+  } else if (provider === undefined && wanted === undefined && effort === undefined && providerId === undefined) {
     provider = own.agent;
     wanted = own.model;
   } else if (provider === undefined || wanted === undefined) {
     throw fail('Set provider and model together, or omit both to use your own model.');
   }
-  const isOwn = (worker) => worker?.provider === provider && worker?.model === wanted;
+  const isOwn = (worker) => normalizeAgentId(worker?.provider) === provider
+    && named(worker?.model) === wanted;
   if (choice.anyUsable) {
     const usable = workers.filter((worker) => worker?.enabled !== false);
     const entry = usable.find(isOwn) ?? usable[0];
     return entry ? { ...entry, effort: effort ?? entry.effort ?? null } : null;
   }
-  const entry = workers.find(isOwn);
+  const matches = workers.filter(isOwn);
+  const usable = matches.filter((worker) => worker?.enabled !== false);
+  if (usable.length === 0 && matches.length > 0) {
+    throw fail(`Model ${JSON.stringify(wanted)} via ${provider} is disabled in this team's roster.`);
+  }
+  const providerMatches = providerId === undefined
+    ? usable
+    : usable.filter((worker) => (named(worker?.providerId)?.toLowerCase() ?? null) === providerId);
+  if (providerId !== undefined && usable.length > 0 && providerMatches.length === 0) {
+    throw fail(`Provider ${JSON.stringify(providerId)} is not listed for ${provider} ${JSON.stringify(wanted)} in this team's roster.`);
+  }
+  const entry = providerMatches[0];
   if (!entry) {
     throw fail(choice.outside
       ?? `This team can only orchestrate its own models: ${rosterNames(profile)}. Pick one by naming its agent and model.`);

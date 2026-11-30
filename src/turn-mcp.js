@@ -24,7 +24,7 @@ export function supportsTurnMcp(harness) {
  * Each CLI invocation gets its own loopback connection. Its workspace and
  * catalog are fixed by the host, and the bearer expires when the turn ends.
  */
-export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools = READ_TOOLS, dynamic = false, turnAgent = null, tracking = null, beginWorkerReview = null, architectScope = null }) {
+export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools = READ_TOOLS, dynamic = false, turnAgent = null, tracking = null, beginWorkerReview = null, architectScope = null, teamProfileId }) {
   if (!(mcp?.tools instanceof Map)) return null;
   const writable = ['workspace-write', 'danger-full-access'].includes(sandbox);
   const allowed = allowedTools ? new Set(allowedTools) : null;
@@ -43,7 +43,7 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
   if (tools.length === 0) return null;
   const sessionTools = tools.filter(name => name === progressSnapshotTool || designReviewToolNames.includes(name));
   const progress = dynamic && sessionTools.length
-    ? await openTurnMcp({ mcp, cwd, sandbox, turnAgent, readTools, allowedTools: sessionTools })
+    ? await openTurnMcp({ mcp, cwd, sandbox, turnAgent, readTools, allowedTools: sessionTools, teamProfileId })
     : null;
   const bridge = createMcp({
     tools: registry,
@@ -52,6 +52,7 @@ export async function openTurnMcp({ mcp, cwd, sandbox, allowedTools, readTools =
     turnAgent,
     beginWorkerReview,
     architectScope,
+    teamProfileId,
     calls: mcp.calls,
   });
   if (dynamic) {

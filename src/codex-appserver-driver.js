@@ -85,7 +85,7 @@ const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 /** `providers.rs` `CODEX_NO_THREAD_LIMIT`: the old name on purpose, 0.144 and older refuse the new one. */
 export const CODEX_NO_THREAD_LIMIT = 'agents.max_threads=1024';
 
-const CLIENT_INFO = Object.freeze({ name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.1.0' });
+const CLIENT_INFO = Object.freeze({ name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.2.0' });
 
 /* ------------------------------------------------------------------ values */
 
@@ -1540,12 +1540,22 @@ export function createCodexProtocol(config = {}, out = {}) {
   }
 
   function controlGoal(action, reply, options = {}) {
-    if (!['get', 'set', 'pause', 'resume', 'clear'].includes(action) || !p.remoteId || p.phase === 0) {
+    if (!['get', 'set', 'budget', 'pause', 'resume', 'clear'].includes(action) || !p.remoteId || p.phase === 0) {
       throw new ProtocolError('Wait for the Codex session to finish connecting.');
     }
     if (goals.stopping) throw new ProtocolError('The agent is stopping. Wait before changing its goal.');
     const into = step();
     const { method, params } = action === 'set' ? setGoalOperation(p.remoteId, options.objective, options.tokenBudget)
+      : action === 'budget' ? (() => {
+        const current = goals.state;
+        if (!current || (options.tokenBudget !== null
+          && (!Number.isSafeInteger(options.tokenBudget) || options.tokenBudget <= 0))) {
+          throw new ProtocolError('A current Codex goal and a positive whole-number token budget are required.');
+        }
+        return { method: 'thread/goal/set', params: {
+          threadId: p.remoteId, status: current.status, objective: current.objective, tokenBudget: options.tokenBudget,
+        } };
+      })()
       : goalOperation(action === 'get' ? '' : action, p.remoteId);
     goalRequest(method, params, { kind: 'Control', method, status: params.status, reply }, into);
     return into;
@@ -1857,10 +1867,17 @@ export function createCodexProtocol(config = {}, out = {}) {
         if (field(params, 'threadId') === p.remoteId) reportUsage(params.tokenUsage);
         break;
       case 'turn/started':
-        if (openingInput === 'pending' && p.threadLoaded && field(params, 'threadId') === p.remoteId && field(params.turn, 'id')) {
-          openingInput = 'accepted';
+        {
+          const turnId = field(params.turn, 'id');
+          const newTurn = p.turnId !== turnId;
+          if (openingInput === 'pending' && p.threadLoaded && field(params, 'threadId') === p.remoteId && turnId) {
+            openingInput = 'accepted';
+          }
+          goalTurnStarted(turnId);
+          if (newTurn && field(params, 'threadId') === p.remoteId && turnId) {
+            try { out.turnStarted?.({ threadId: p.remoteId, turnId }); } catch { /* observers cannot break the protocol */ }
+          }
         }
-        goalTurnStarted(field(params.turn, 'id'));
         break;
       case 'item/agentMessage/delta':
         emitText(p.textStreams.delta(field(params, 'itemId'), null, field(params, 'delta')));
@@ -2661,6 +2678,7 @@ export function startCodexAppServerTurn(options = {}) {
         state.goal = goal;
         options.onGoal?.(goal);
       },
+      turnStarted: (turn) => options.onTurnStarted?.(turn),
     },
   );
   state.children = protocol.children;

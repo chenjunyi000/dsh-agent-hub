@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { PLUGIN_ID, ROUTE_PREFIX, WORKER_MAX_ATTEMPTS } from './constants.js';
 import { getAgent } from './catalog.js';
 import { supportsResume } from './adapters.js';
-import { createStore, defaultStateFile, namedTeamOf, staffNamedTeam } from './store.js';
+import { createStore, defaultStateFile, namedTeamOf, resolveTeamScope, staffNamedTeam } from './store.js';
 import { createDetector } from './detect.js';
 import { createRunner } from './runner.js';
 import { createSecrets } from './secrets.js';
@@ -30,7 +30,7 @@ import { resolveNativeConsoleLaunch } from './native-console-launch.js';
 import { createBoardRunPreview } from './board-run-preview.js';
 import { serveBoardTerminalAssets } from './board-terminal-assets.js';
 import { createWorktrees } from './worktrees.js';
-import { createApprovals, permissionSupported } from './approvals.js';
+import { approvalModeSupported, createApprovals, permissionSupported } from './approvals.js';
 import { createModelDiscovery } from './model-discovery.js';
 import { createCodexQuota } from './codex-quota.js';
 import { createAccountQuotaPanel } from './account-quota-panel.js';
@@ -48,6 +48,7 @@ import { createArchitectDrafts } from './architect-drafts.js';
 import { createArchitect } from './architect.js';
 import { createSubagents, subagentApproval } from './subagents.js';
 import { createSubagentScheduler } from './subagent-scheduler.js';
+import { createTeamSessions } from './team-sessions.js';
 import { createMoodboards } from './moodboards.js';
 import { createVisualProgress } from './visual-progress.js';
 import { searchProjectContent } from './project-content-search.js';
@@ -64,11 +65,11 @@ import { moodboardToolNames } from './moodboard-tools.js';
 import { createChangeReview } from './change-review.js';
 import { createTurnChanges } from './turn-changes.js';
 import { createEngine } from './engine.js';
-import { configuredClaudeFamily, createHarnessDrivers } from './harness-drivers.js';
+import { configuredClaudeFamily, createHarnessDrivers, PI_RPC_HARNESSES } from './harness-drivers.js';
 import { sandboxOfApproval, withDrivers } from './runner-drivers.js';
 import { registerTools, routedChoice } from './tools.js';
 import { createPrompt } from './prompt.js';
-import { detectionOf, repoLanguages, routeTask, routingByDefault, routingPool } from './router.js';
+import { routeDetectionCached, repoLanguages, routeTask, routingByDefault, routingPool } from './router.js';
 import { resolveCard } from './keyword-router.js';
 import { recordFailure, recordSuccess, sameModelAlternatives } from './model-health.js';
 import { createBoardGithubScope, createRouteHandler, serveHttp } from './routes.js';
@@ -302,6 +303,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   let subagentScheduler;
   const workers = overrides.workers ?? createWorkers({
     store, detector, runner, secrets, accounts, pooled, connections, turnChanges,
+    engine: { sessionTeamProfileId: (sessionId) => engine.sessionTeamProfileId?.(sessionId) },
     executableOverride,
     failoverWorker,
     mailboxBrief: (worker) => coordination.unreadBrief?.(worker.id, coordinationOwner({ worker }).scope),
@@ -507,7 +509,12 @@ export function apply(ctx, _config = {}, overrides = {}) {
     if (typeof workers.supportsSubagentApproval === 'function') {
       return workers.supportsSubagentApproval(agent, mode) === true;
     }
-    return mode === 'ask' || permissionSupported(getAgent(agent)?.adapter);
+    const entry = getAgent(agent);
+    if (mode === 'ask') return Boolean(entry?.adapter);
+    if (entry && PI_RPC_HARNESSES.includes(entry.id)) {
+      return runner.supportsSubagentApproval?.(entry, mode) === true;
+    }
+    return approvalModeSupported(entry?.adapter, mode);
   }
 
   /** The CLI worker record that already ran a sub-worker turn, if any. */
@@ -520,25 +527,36 @@ export function apply(ctx, _config = {}, overrides = {}) {
       && (!parent || workerCheckoutKey(row.cwd) === checkout)) ?? null;
   }
 
-  function staffingContext() { return { state: store.get(), detection: detectionOf(detector), secrets }; }
+  function staffingContext(teamProfileId, detection) {
+    return {
+      state: resolveTeamScope(store.get(), teamProfileId).state,
+      detection: detection ?? routeDetectionCached(detector, executableOverride),
+      secrets,
+    };
+  }
 
   function chooseSubagentModel(assignment) {
-    const context = staffingContext();
+    const context = staffingContext(assignment.teamProfileId, assignment.detection);
+    const named = namedTeamOf(context.state);
     const requested = assignment.model === 'auto';
-    if (!requested && (assignment.agent || assignment.model || assignment.providerId || !routingByDefault(context))) return null;
+    if (named && requested && (assignment.agent || assignment.providerId)) {
+      throw new Error('For automatic team routing, omit agent and provider_id.');
+    }
+    if (!requested && (assignment.agent || assignment.model || assignment.providerId || (!named && !routingByDefault(context)))) return null;
     const route = routeTask({ ...context, text: assignment.task, files: assignment.files.length,
       languages: assignment.languages, failed: assignment.failed });
-    if (!route.ok && !route.off) throw new Error(route.error);
+    if (!route.ok && (named || !route.off)) throw new Error(route.error);
     return route.pick ? routedChoice(route) : requested ? { model: undefined } : null;
   }
 
-  // MiniMax plan runs over the ACP driver (see workers.js), so a failed
-  // plan worker may fail over to it; every other mode stays with the
+  // MiniMax plan runs over the ACP driver (see workers.js), and `full` runs
+  // on every catalog row whose launch enforces Full access
+  // (`fullAccessSupported`); every other mode stays with the
   // permission-flag adapters.
   function sameModelWorkerTarget(agent, model, approval, supportsApproval = (harness) =>
-    approval === 'ask' || permissionSupported(harness.adapter)
-    || (harness.adapter === 'minimax' && approval === 'plan')) {
-    const pool = routingPool(staffingContext());
+    supportsSubagentApproval(harness.id, approval), teamProfileId) {
+    let pool;
+    try { pool = routingPool({ ...staffingContext(), teamProfileId, includeRosterSelection: true }); } catch { return null; }
     const failed = pool.find((entry) => entry.provider === agent && entry.model === model) ?? { provider: agent, model, name: model };
     return sameModelAlternatives(store.getModelHealth(), failed, pool, { resolveCard }).find((entry) => {
       const harness = getAgent(entry.provider);
@@ -555,16 +573,25 @@ export function apply(ctx, _config = {}, overrides = {}) {
       : recordSuccess(store.getModelHealth(), worker.agent, worker.model);
     if (health.ok && health.json) store.saveModelHealth(health.registry);
     if (!failed || (worker.failovers ?? 0) + 1 >= WORKER_MAX_ATTEMPTS) return null;
-    const next = sameModelWorkerTarget(worker.agent, worker.model, worker.approval);
+    const next = sameModelWorkerTarget(worker.agent, worker.model, worker.approval, undefined, worker.teamProfileId);
     if (!next) return null;
-    const named = namedTeamOf(store.get());
-    const pick = named ? staffNamedTeam(named, { agent: next.provider, model: next.model, effort: worker.effort }) : null;
+    let scopedState;
+    try { scopedState = resolveTeamScope(store.get(), worker.teamProfileId).state; } catch { return null; }
+    const named = namedTeamOf(scopedState);
+    const pick = named ? staffNamedTeam(named, {
+      agent: next.provider,
+      model: next.model,
+      ...(Object.hasOwn(next, 'rosterProviderId')
+        ? { providerId: next.rosterProviderId, exactProvider: true }
+        : {}),
+      effort: worker.effort,
+    }) : null;
     return { agent: next.provider, model: next.model, providerId: pick?.providerId ?? null, effort: pick?.effort ?? worker.effort };
   }
 
   function subagentFailover(worker, result, approval) {
     const next = sameModelWorkerTarget(result.agent, result.model, approval,
-      (harness) => supportsSubagentApproval(harness.id, approval));
+      (harness) => supportsSubagentApproval(harness.id, approval), worker.teamProfileId);
     return next ? roster.current.restaff(worker.id, next, result.error ?? 'the run failed') : null;
   }
 
@@ -616,6 +643,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
       let firstAttempt = true;
       for (;;) {
         const parent = store.getWorker?.(args.parentId);
+        const parentSession = args.parentId?.startsWith('session:')
+          ? ctx.get?.('sessions')?.get?.(args.parentId.slice('session:'.length)) : null;
         const approval = subagentApproval(worker, parent);
         const readOnly = approval === 'plan';
         validateChildScope(parent, worker.files ?? [], readOnly);
@@ -632,15 +661,17 @@ export function apply(ctx, _config = {}, overrides = {}) {
             model: worker.model,
             effort: worker.effort,
             providerId: worker.providerId,
+            ...(typeof worker.teamProfileId === 'string' && worker.providerId !== undefined ? { exactProvider: true } : {}),
             name: worker.name,
             taskId: worker.id,
-            leadSessionId: parent?.leadSessionId,
+            leadSessionId: parent?.leadSessionId ?? parentSession?.id,
             architectScope: parent?.architectScope,
+            exec: { teamProfileId: worker.teamProfileId },
             files: worker.files,
             readOnly,
             approval,
             requireSubagentApproval: true,
-            ...(parent ? { cwd: parent.cwd } : {}),
+            ...(parent?.cwd || parentSession?.header?.cwd ? { cwd: parent?.cwd ?? parentSession.header.cwd } : {}),
             ...(!overrides.workers ? { mcp: { configPath: workerConfigFile } } : {}),
             wait: true,
           });
@@ -685,6 +716,16 @@ export function apply(ctx, _config = {}, overrides = {}) {
     hasRunningTurn: workers.hasRunningTurn,
     routeAssignment: chooseSubagentModel,
     supportsApproval: supportsSubagentApproval,
+    // The omitted-mode default keeps its pre-widening scope: the argv
+    // permission-flag adapters, plus Pi/OMP only while the live manager's
+    // trusted RPC capability actually answers (`full` there was never a
+    // catalog promotion). Every newly exposed harness stays `ask`.
+    fullByDefault: (provider) => {
+      const entry = getAgent(provider);
+      if (!entry) return false;
+      if (permissionSupported(entry.adapter)) return true;
+      return PI_RPC_HARNESSES.includes(entry.id) && supportsSubagentApproval(entry.id, 'full') === true;
+    },
     runTurn: (worker, args = {}) => dispatchSubagentTurn(worker, {
       task: args.task,
       dependsOn: args.dependsOn,
@@ -821,6 +862,25 @@ export function apply(ctx, _config = {}, overrides = {}) {
       commandCtx.effect(() => commandCtx.commands.register(sessionExport.command), 'agent-hub: /export-md');
       commandCtx.effect(() => commandCtx.commands.register(recipeCommand(stateDir, ctx, engine)), 'agent-hub: /recipes');
       commandCtx.effect(() => commandCtx.commands.register({
+        name: 'console', description: '打开当前会话的原生终端',
+        input: { hint: '可选：要在终端中插入的斜杠命令' }, recordInput: false,
+        async handler({ agent, rawInput, signal }) {
+          const command = rawInput.trim();
+          if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(rawInput) || (command && !/^\/(?:[\p{L}\p{N}_:.-]+|\?)(?:\s|$)/u.test(command))) {
+            return { kind: 'error', text: '请输入一条没有控制字符的斜杠命令。' };
+          }
+          if (command.length > 4096 || Buffer.byteLength(command) > 8180) {
+            return { kind: 'error', text: '命令最多可包含 4,096 个字符，且不得超过 8,180 字节。' };
+          }
+          if (!agent?.id || !await readLocalSession(agent.id, signal)) return { kind: 'error', text: '找不到此会话。' };
+          if (!engine.nativeConsoleState(agent.id).available) {
+            return { kind: 'error', text: '当前会话无法打开原生终端。请检查所选 CLI、权限和续接状态。' };
+          }
+          // DSH records result text with command/done and forwards it to the dispatching client.
+          return { kind: 'success', text: command };
+        },
+      }), 'agent-hub: /console');
+      commandCtx.effect(() => commandCtx.commands.register({
         name: 'jobs', description: '查看当前 Codex 会话的后台任务', recordInput: false,
         async handler({ agent, rawInput, signal }) {
           if (rawInput?.trim()) return { kind: 'error', text: '请直接发送 /jobs，然后在列表里选择要停止的任务。' };
@@ -847,8 +907,13 @@ export function apply(ctx, _config = {}, overrides = {}) {
     .catch((error) => warn(ctx, `rule Git exclude recovery failed: ${error?.message ?? error}`));
 
   ctx.inject(['webServer'], (webCtx) => {
+    const syncTeamSessions = createTeamSessions({ ctx, engine,
+      onError: error => warn(ctx, `team child session: ${error?.message ?? error}`),
+    });
     const handler = createRouteHandler({
       store, accountQuota, moodboards, boardSession, boardAttachments, visualProgress, progressSession: readLocalSession,
+      teamSessionAllowed: id => ctx.get?.('remoteAccess')?.allows?.({ kind: 'session', id }),
+      syncTeamSessions,
       codexJobsSession: readLocalSession,
       codexGlobalPreferences,
       resourceUsage: () => readResourceUsage({
@@ -991,6 +1056,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       coordination.markRead?.(id.slice(urgentMessagePrefix.length), 'architect', `session:${session.id}`);
     }
   });
+  ctx.on('goal/changed', engine.observeGoalChange);
   ctx.on('agent/pre-step', boardAttachments.preStep);
   ctx.on('agent/pre-step', async (payload, next) => {
     const result = await next();

@@ -6,6 +6,14 @@
 
 ## 0. 换 agent 交接
 
+### 当前反馈与待查（2026-11-30）
+
+- **模型选择器。** 隔离预览在 Edge 的 1280×820 和 1024×768 均通过。Codex「会话设置」展开后留在选择器内，模型列表尺寸保持不变，Pi 模型可见。架构师入口按来源折叠，默认展开当前来源，会话模式隐藏框架侧栏。预览由仓库的 `pandacode-run.sh` 启动，选择器场景使用合成数据。
+- **工作智能体回传。** 参照 PandaCode 的父会话和结算归属，`/overview?teamSessionId=` 现在提供当前会话的工作智能体状态和回传。团队面板以稳定 ID 去重，未选团队时也可显示已确认归属的结果。宿主原生子会话卸载后，仍可用带发送会话 ID 的结算通知或公开只读历史恢复摘要。看板任务和团队消息沿用各自的归属。历史截图中的 `bg_…` ID 部分被遮盖，且缺少原始工具调用和父会话记录，其来源仍无法确认。截图位于 `%TEMP%/codex-clipboard-6ad4d2a0-8590-433e-8492-a6521ab10b67.png`。
+- **Codex 空闲目标。** 创建和恢复通过宿主常规入口续跑同一个原生线程，收到该线程的 `turn/started` 后才确认成功或写入迁移记录。替身测试覆盖暂停收尾、绑定、工作目录、沙箱与会话变化、RPC 失败和重复请求。正式安装版仍待验证此新增路径。
+- **Windows 桌面。** 安装版 0.2.1-rc.5 的历史隔离 trace 停留在 “HARNESS / Loading plugins…”。静态代码显示进模块加载前需等待 `dshDesktopBoot.ready`。历史 CDP 未观测到首个 loopback workspace 请求，截断的 NetLog 无法证明代理错误的因果关系。再次启动可能经单实例锁聚焦现用 DSH，本机缺少可访问的独立 Windows 环境，因此未复跑。待捕获 `ready` 调用及结算、模块加载起点和首个工作区请求。
+- **逐 CLI 验收。** 247 项替身测试通过。MiniMax 本机 npm 包与 ACP 握手均报告 0.8.0，隔离 `session/new` 要求登录。线上实际加载版本和 Plan 广告仍未知，各 CLI 的实机权限覆盖与待验组合见 [CLI-COVERAGE.md](CLI-COVERAGE.md) 和 [ENGINE.md](ENGINE.md)。
+
 ### 0.0 规则部署验收与接手顺序（2026-11-28）
 
 在 `<仓库路径>` 接手当前长期目标。先读本节、§0.5 和 [ENGINE.md](ENGINE.md)，用 `git status --short` 和 `git log -1` 核对工作区。本轮接手时在 `main`，`HEAD` 为 `ec3b814`，前几轮的未提交改动和未跟踪源文件都在工作区。以 `<PandaCode 源码>` 的 Rust 和 TypeScript 源码核对功能与交互。
@@ -195,6 +203,10 @@ Codex 提供方及命名连接各有「Codex 全局偏好」入口，使用相�
 Codex、Claude Code、GLM、MiMo、Kimi、OpenCode、Pi、Oh My Pi、Muse Code、Grok、Cline 和 Hermes 会话可从模型菜单续接原生终端，也可从空白会话打开独立终端。收起面板保留终端，退出后宿主继续处理待发消息。Pi、Oh My Pi 和 Hermes 需要完全访问模式，Hermes 续接时还要求当前配置符合原本机网关会话策略。GitHub Copilot CLI 支持空白 Standard、空白 Plan 和 ACP 会话的 Plan 续接。使用额外启动参数的命名连接及其余 CLI 仍待支持。
 
 正式 Windows DSH 0.2.1-rc.5 用真实 Pi 1.5.2、Oh My Pi 19.2.0 和 Kimi 2.7.3 分别完成主对话 → 原生终端 → 主对话。终端持有期间待发消息发送 0 次，终端正常退出后发送 1 次，续接同一原生 ID 并带上主对话和终端问答。Pi 和 Oh My Pi 使用完全访问，Kimi 保持「仅可查看」。模型请求均走本地端点，报告与 Kimi 早期失败见 [ENGINE.md §10](ENGINE.md#10-后续功能候选)。
+
+支持原生终端的会话可发送 `/console` 打开终端。带斜杠命令时，终端有可见输出后可先插入命令，再用 Enter 执行。隔离 Windows 安装版用真实 Codex 验证一次粘贴、同一终端重开、减少透明度和零模型请求。Devin 同一原生会话往返仍需已登录的隔离配置验收。见 [ENGINE.md §10](ENGINE.md#10-后续功能候选)。
+
+Kimi 与 Claude 系列已识别专属终端命令。原生终端可用时，输入框斜杠菜单将其显示在 CLI 的终端分组，Tab 补全为可编辑草稿，直接提交则打开终端预览。Kimi 保留 ACP 已公布命令的优先级。见 [ENGINE.md §10](ENGINE.md#10-后续功能候选)。
 
 右侧文件栏的「CLI 技能总览」汇总 Codex、Claude Code、Pi、DeepSeek、OpenCode、Kimi Code 和 Cline 的本地技能来源。Windows 安装版已验收同名归组、命名连接与默认目录、两个工作区隔离、筛选、Esc 焦点恢复及减少透明度。新加入的三个 CLI 已验证项目与用户来源、同名归组和筛选。浏览总览期间没有模型请求。[桌面截图](skill-inventory-extra-cli.png)
 

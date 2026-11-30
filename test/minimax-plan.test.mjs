@@ -55,17 +55,22 @@ test('a MiniMax plan worker is admitted where the ACP driver runs its turn', asy
   assert.equal(calls[0].approval, 'plan');
 });
 
-test('MiniMax ask stays admitted and non-plan modes stay rejected', async (t) => {
+test('MiniMax ask and full stay admitted and non-plan permission modes stay rejected', async (t) => {
   const { dir, workers } = fixture();
   t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
   const asked = await workers.start({ agent: 'minimax', prompt: 'Ask first', approval: 'ask' });
   assert.equal(asked.approval, 'ask');
-  for (const mode of ['auto', 'review', 'full']) {
+  for (const mode of ['auto', 'review']) {
     await assert.rejects(
       () => workers.start({ agent: 'minimax', prompt: 'No', approval: mode }),
       /does not support approval mode/,
     );
   }
+  // Full access is the `permissionMode` config at `bypassPermissions`; the
+  // driver fails the run when mcode does not advertise it, so it is admitted.
+  const full = await workers.start({ agent: 'minimax', prompt: 'All in', approval: 'full' });
+  assert.equal(full.status, 'idle');
+  assert.equal(full.approval, 'full');
 });
 
 test('other adapters without permission flags still cannot run plan', async (t) => {

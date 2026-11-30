@@ -20,7 +20,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const PROTOCOL_VERSION = '2024-11-05';
 const MAX_BODY = 2 * 1024 * 1024;
 
@@ -113,6 +113,7 @@ async function callTool(tools, name, args, cwd, context) {
       ...(context?.signal ? { signal: context.signal } : {}),
       ...(context?.beginWorkerReview ? { beginWorkerReview: context.beginWorkerReview } : {}),
       ...(context?.architectScope ? { architectScope: context.architectScope } : {}),
+      ...(context?.teamProfileId !== undefined ? { teamProfileId: context.teamProfileId } : {}),
     };
     const value = await tool.execute(args, exec);
     const photo = name === 'pandacode_read_moodboard_image' ? moodboardImage(value) : null;
@@ -218,6 +219,7 @@ export function createMcp({
   turnAgent = null,
   beginWorkerReview = null,
   architectScope = null,
+  teamProfileId,
   calls = [],
 } = {}) {
   if (!(tools instanceof Map)) throw new Error('createMcp requires a tool Map');
@@ -229,7 +231,7 @@ export function createMcp({
     : tools);
   const infoFile = file ? path.resolve(file) : null;
   const lifetime = new AbortController();
-  const context = turnCwd === null ? null : { cwd: turnCwd, agent: turnAgent, beginWorkerReview, architectScope, signal: lifetime.signal };
+  const context = turnCwd === null ? null : { cwd: turnCwd, agent: turnAgent, beginWorkerReview, architectScope, teamProfileId, signal: lifetime.signal };
   let server = null;
   let info = null;
   let closed = false;

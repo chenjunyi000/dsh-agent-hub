@@ -241,24 +241,24 @@ test('mapLimit never exceeds its bound and preserves order', async () => {
 const MATRIX = {
   claude: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: true, systemInstructions: true },
   codex: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
-  kimi: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },
+  kimi: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   opencode: { headless: true, resume: null, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   glm: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: true, systemInstructions: true },
   antigravity: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },
   grok: { headless: true, resume: null, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   mimo: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: true, systemInstructions: true },
-  minimax: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: false, mcp: true, fullAccess: null, review: false, systemInstructions: false },
+  minimax: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   pi: { headless: true, resume: true, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: true },
   deepseek: { headless: true, resume: null, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
-  commandcode: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },
-  cline: { headless: true, resume: null, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },
+  commandcode: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
+  cline: { headless: true, resume: null, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   kilo: { headless: true, resume: null, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   omp: { headless: true, resume: true, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: true },
-  'github-copilot': { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },
+  'github-copilot': { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   muse: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
-  devin: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },
+  devin: { headless: true, resume: null, planMode: true, planModeNative: null, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   zcode: { headless: true, resume: true, planMode: true, planModeNative: true, effort: true, images: false, mcp: false, fullAccess: true, review: false, systemInstructions: false },
-  hermes: { headless: true, resume: null, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: null, review: false, systemInstructions: false },
+  hermes: { headless: true, resume: null, planMode: true, planModeNative: false, effort: true, images: true, mcp: true, fullAccess: true, review: false, systemInstructions: false },
   // Not in PandaCode's provider roster: nothing is claimed for it.
   harbor: { headless: null, resume: null, planMode: null, planModeNative: null, effort: null, images: null, mcp: null, fullAccess: null, review: null, systemInstructions: null },
 };
@@ -303,10 +303,12 @@ test('runtime-detected capabilities stay null instead of being guessed', () => {
   for (const id of ['kimi', 'opencode', 'antigravity', 'grok', 'deepseek', 'commandcode', 'cline', 'kilo', 'github-copilot', 'devin', 'hermes']) {
     assert.equal(capabilitiesOf(id).resume, null, `${id} resume is a run-time answer`);
   }
-  // Advertised session modes decide Full access on a generic ACP harness.
-  for (const id of ['kimi', 'antigravity', 'commandcode', 'cline', 'github-copilot', 'devin', 'hermes']) {
-    assert.equal(capabilitiesOf(id).fullAccess, null, `${id} full access is a run-time answer`);
+  // Full access is claimed where a native mechanism carries it, not guessed at run time.
+  for (const id of ['kimi', 'minimax', 'commandcode', 'cline', 'github-copilot', 'devin', 'hermes']) {
+    assert.equal(capabilitiesOf(id).fullAccess, true, `${id} carries a native full-access mechanism`);
   }
+  // Antigravity has no such mechanism, so it advertises no full access.
+  assert.equal(capabilitiesOf('antigravity').fullAccess, null, 'antigravity full access is not advertised');
   // Stated refusals, not unknowns.
   assert.equal(capabilitiesOf('zcode').images, false);
   assert.equal(capabilitiesOf('zcode').mcp, false);

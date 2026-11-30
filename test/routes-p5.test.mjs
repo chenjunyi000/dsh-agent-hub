@@ -602,7 +602,7 @@ test('queued full-access replies consume approval only when admitting the curren
   const f = fixture();
   const id = 'task-queue-approval';
   const queue = [{ id: 'first', prompt: 'First note' }, { id: 'next', prompt: 'Next note' }];
-  const task = { id, title: 'Queued review', stage: 'review', approval: 'ask', queue };
+  const task = { id, title: 'Queued review', stage: 'review', agent: 'claude', approval: 'ask', queue };
   f.tasks.seed(task);
   f.tasks.queuedReplyRequiresApproval = () => true;
   const sent = [];

@@ -175,17 +175,22 @@ function byProtocol(entry, id) {
  * argv can carry it, or when its turn runs through a protocol driver and the
  * CLI's own capability matrix does not refuse it: the driver then carries the
  * feature itself (the session's mode, a level, a resume id, images, its MCP
- * servers). `approval` in between (`ask`, `auto`, `review`) is an argv form's
- * own notion and stays with `supports()`.
+ * servers). Full access is stricter: only an explicit `true` is eligible;
+ * `null` means the native permission has not been confirmed.
+ * `approval` in between (`ask`, `auto`, `review`) is an argv form's own notion
+ * and stays with `supports()`.
  */
 export function capable(entry, feature, { version = null } = {}) {
-  if (supports(entry, feature, { version })) return true;
   const id = adapterIdOf(entry);
+  const capabilities = capabilitiesOf(harnessIdOf(entry, id), { version: version ?? versionOf(entry) });
+  // Unknown must never look like permission to bypass approvals in a UI or
+  // preflight. The protocol driver still verifies and applies the mode itself.
+  if (feature === 'fullAccess' && capabilities?.fullAccess !== true) return false;
+  if (supports(entry, feature, { version })) return true;
   if (typeof id !== 'string' || !byProtocol(entry, id)) return false;
   if (feature === 'headless') return true;
   const gated = feature === 'plan' ? 'planMode' : feature;
   if (!MATRIX_GATED_FEATURES.includes(feature)) return false;
-  const capabilities = capabilitiesOf(harnessIdOf(entry, id), { version: version ?? versionOf(entry) });
   return capabilityAllows(capabilities, gated);
 }
 

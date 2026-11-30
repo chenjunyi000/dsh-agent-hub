@@ -20,14 +20,15 @@
  * used to store `mode: cheap | balanced | best` and `minSuccess`; those read
  * as `cheapest`, `quality` and `minP` now.
  */
-import { CATALOG } from './catalog.js';
+import { CATALOG, getAgent, normalizeAgentId } from './catalog.js';
 import { createHeuristicRouter, resolveCard } from './keyword-router.js';
 import * as routing from './model-tiers.js';
 import * as modelHealth from './model-health.js';
-import { activeProfileOf, namedTeamOf } from './team.js';
+import { activeProfileOf, assertTeamRosterEnabled, namedTeamOf, resolveTeamScope } from './team.js';
 import { selectProvider } from './providers.js';
 import { GLM_KEY_ENV, MIMO_ENDPOINTS, MIMO_KEY_ENV } from './claude-family.js';
 import { claudePlanModels } from './model-discovery.js';
+import { attachRouteDiagnostic, namedTeamRouteDiagnostic } from './route-diagnostics.js';
 
 /** `panda_router.rs::Mode` (`:58-68`), as the Settings page spells the values. */
 export const ROUTING_MODES = routing.MODES;
@@ -62,6 +63,20 @@ export const validatePool = (pool) => routing.validatePool(pool, ROUTING_HARNESS
 export const modelRoutingTierModels = (pool, options = {}) => routing.modelRoutingTierModels(pool, { resolveCard, harnesses: ROUTING_HARNESSES, ...options });
 /** `tier_models` (`model_routing.rs:239-261`): one rankable model per tier key, in pool order. */
 export const tierModelsOf = (pool) => routing.tierModels(pool, resolveCard);
+
+/** Route-specific form of the existing roster guard, with safe typed evidence. */
+export function assertRouteTeamRosterEnabled(scope, detection = {}) {
+  try {
+    assertTeamRosterEnabled(scope);
+  } catch (error) {
+    if (!scope?.team) throw error;
+    throw attachRouteDiagnostic(error, namedTeamRouteDiagnostic({
+      state: scope.state,
+      team: scope.team,
+      detection,
+    }));
+  }
+}
 
 const router = createHeuristicRouter();
 
@@ -261,17 +276,86 @@ export function detectionOf(detector) {
   return map;
 }
 
+const ROUTE_DETECTION_FLIGHTS = new WeakMap();
+
+/** Normalize one installation snapshot for routing, respecting the executable launch uses. */
+export function routeDetectionOf(snapshot = {}, executableOverride = null) {
+  const source = snapshot && typeof snapshot === 'object' ? snapshot : {};
+  const byExecutable = new Map();
+  for (const agent of CATALOG) {
+    if (!agent.adapter) continue;
+    const executable = agent.aliasOf ?? agent.id;
+    if (byExecutable.has(executable)) continue;
+    const cached = source[executable] && typeof source[executable] === 'object' ? source[executable] : null;
+    let configured = null;
+    try {
+      const value = executableOverride?.(executable);
+      if (typeof value === 'string' && value.trim().length > 0) configured = value.trim();
+    } catch { /* an unreadable override is not evidence of an executable */ }
+    byExecutable.set(executable, configured
+      ? { ...(cached ?? {}), installed: true, path: configured, configuredExecutable: true }
+      : cached);
+  }
+
+  const map = {};
+  for (const agent of CATALOG) {
+    if (!agent.adapter) continue;
+    const found = byExecutable.get(agent.aliasOf ?? agent.id);
+    if (found) map[agent.id] = { ...found };
+  }
+  return map;
+}
+
+/** Read route installation data from the cache without probing the machine. */
+export function routeDetectionCached(detector, executableOverride = null) {
+  return routeDetectionOf(detectionOf(detector), executableOverride);
+}
+
+/** Share a single in-flight snapshot across concurrent route requests. */
+export async function routeDetectionSnapshot(detector, executableOverride = null) {
+  if (!detector || typeof detector.snapshot !== 'function') {
+    return routeDetectionCached(detector, executableOverride);
+  }
+  let flight = ROUTE_DETECTION_FLIGHTS.get(detector);
+  if (!flight) {
+    flight = Promise.resolve().then(() => detector.snapshot());
+    ROUTE_DETECTION_FLIGHTS.set(detector, flight);
+  }
+  try {
+    const snapshot = await flight;
+    // Some host adapters return only the rows they refreshed. Merge the result
+    // over the cache so a route sees both the fresh answer and still-valid rows.
+    return routeDetectionOf({ ...detectionOf(detector), ...(snapshot ?? {}) }, executableOverride);
+  } finally {
+    if (ROUTE_DETECTION_FLIGHTS.get(detector) === flight) ROUTE_DETECTION_FLIGHTS.delete(detector);
+  }
+}
+
 /** The applied setup's roster as pool entries, named as the catalog names their models. */
-function rosterEntries(state, profile) {
+function rosterEntries(state, profile, detection, { requireInstalled = false } = {}) {
   return (Array.isArray(profile?.workers) ? profile.workers : [])
-    .filter((worker) => typeof worker?.provider === 'string' && typeof worker?.model === 'string')
+    .filter((worker) => worker?.enabled !== false && typeof worker?.provider === 'string'
+      && typeof worker?.model === 'string' && worker.model.trim().length > 0
+      && Boolean(getAgent(worker.provider)?.adapter))
+    .filter((worker) => {
+      const entry = getAgent(worker.provider);
+      const executable = entry.aliasOf ?? entry.id;
+      const install = detection?.[executable] ?? detection?.[entry.id];
+      if (install?.installed === false || (requireInstalled && install?.installed !== true)) return false;
+      return !worker.providerId || Boolean(selectProvider(state, entry.id, worker.providerId));
+    })
     .map((worker) => ({
-      provider: worker.provider,
-      model: worker.model,
+      provider: normalizeAgentId(worker.provider),
+      model: worker.model.trim(),
+      rosterProviderId: worker.providerId ?? null,
       name: state?.modelCatalog?.agents?.[worker.provider]?.models?.some?.((row) => row?.id === worker.model)
         ? poolNameOf(state, worker.provider, worker.model)
         : clipBytes(`${worker.name ?? worker.model} · ${harnessName(worker.provider)}`, NAME_BYTES),
     }));
+}
+
+function routeEntryKey(entry) {
+  return JSON.stringify([entry.provider, entry.model, entry.name]);
 }
 
 /**
@@ -279,18 +363,38 @@ function rosterEntries(state, profile) {
  * own models, else every installed model, else the roster; without the models
  * the user switched off for teams (`allowed`, `model_routing.rs:308-314`).
  */
-export function routingPool({ state, detection = {}, secrets = null } = {}) {
-  const named = namedTeamOf(state);
+export function routingPool({ state, detection = {}, secrets = null, teamProfileId, includeRosterSelection = false } = {}) {
+  const scope = resolveTeamScope(state, teamProfileId);
+  state = scope.state;
+  const named = scope.team ?? namedTeamOf(state);
   let source;
   if (named) {
-    source = rosterEntries(state, named);
+    source = rosterEntries(state, named, detection, { requireInstalled: true });
   } else {
     const { catalog } = buildTeamCatalog(installedCatalog({ state, detection, secrets }));
     source = catalog.length > 0 ? catalog : rosterEntries(state, activeProfileOf(state));
   }
   const exclusions = routingExclusionsOf(state);
   const entries = source.filter((entry) => routing.allowed(exclusions, entry.provider, entry.model));
-  return routing.poolFrom(entries.map((entry) => [entry.provider, entry.model, entry.name]), resolveCard);
+  const pool = routing.poolFrom(entries.map((entry) => [entry.provider, entry.model, entry.name]), resolveCard);
+  if (!includeRosterSelection || !named) return pool;
+
+  // `PoolEntry` intentionally knows only about CLI/model/name. Keep the exact
+  // eligible roster row beside the route pool so dispatch can revalidate that
+  // provider choice (including null for the harness default) instead of
+  // selecting the first row with the same CLI/model later.
+  const remaining = new Map();
+  for (const candidate of entries) {
+    const key = routeEntryKey(candidate);
+    const queue = remaining.get(key) ?? [];
+    queue.push(candidate);
+    remaining.set(key, queue);
+  }
+  return pool.map((entry) => {
+    const candidate = remaining.get(routeEntryKey(entry))?.shift();
+    if (!candidate) return entry;
+    return { ...entry, rosterProviderId: candidate.rosterProviderId };
+  });
 }
 
 /**
@@ -303,8 +407,8 @@ export function availablePool(context) {
 }
 
 /** `routing.rs::rated` (`:50-52`): the rated models of the pool that are not paused after failures. */
-export function ratedPool({ state, detection = {}, secrets = null } = {}) {
-  const pool = routingPool({ state, detection, secrets });
+export function ratedPool({ state, detection = {}, secrets = null, teamProfileId } = {}) {
+  const pool = routingPool({ state, detection, secrets, teamProfileId });
   return routing.ratedCount(healthFilter(state)(pool), routingTiersOf(state), resolveCard);
 }
 
@@ -349,14 +453,21 @@ export function unhealthyModels(state, now = Date.now()) {
 /** `route_request` (`routing.rs:341-343`): failed models need a known harness and a model ID under 200 bytes. */
 function failedModels(failed, pool) {
   const list = Array.isArray(failed) ? failed : [];
-  const bad = list.some((entry) => (
+  for (const entry of list) {
+    if (typeof entry?.provider !== 'string') continue;
+    const harness = getAgent(entry.provider);
+    if (!harness) return { ok: false, error: `Unknown harness ${JSON.stringify(entry.provider)}.` };
+    if (!harness.adapter) return { ok: false, error: `${harness.name} is detected only and has no verified headless adapter.` };
+  }
+  const normalized = list.map((entry) => entry && ({ ...entry, provider: normalizeAgentId(entry.provider) }));
+  const bad = normalized.some((entry) => (
     !entry || typeof entry !== 'object' || !ROUTING_HARNESSES.includes(entry.provider)
     || typeof entry.model !== 'string' || entry.model.length === 0 || entry.model.length > 200 || entry.model.includes('\0')
   ));
   if (bad) return { ok: false, error: 'Failed models need a known harness and a model ID under 200 bytes.' };
   return {
     ok: true,
-    models: list.map((entry) => {
+    models: normalized.map((entry) => {
       const known = pool.find((model) => model.provider === entry.provider && model.model === entry.model);
       return { provider: entry.provider, model: entry.model, name: known ? known.name : entry.model };
     }),
@@ -378,8 +489,8 @@ export function routingJob(text, files, languages = [], failed = []) {
 }
 
 /** One routed model as the hub's tools and pages show it. */
-function routedOf(model) {
-  return {
+function routedOf(model, rosterSelections = new Map()) {
+  const routed = {
     providerId: model.provider,
     agent: model.provider,
     agentName: harnessName(model.provider),
@@ -397,11 +508,26 @@ function routedOf(model) {
     tier: model.tier ?? null,
     tierP: model.tierP ?? null,
   };
+  const rosterEntry = rosterSelections.get(routeEntryKey(model));
+  if (rosterEntry && Object.hasOwn(rosterEntry, 'rosterProviderId')) {
+    // Keep `providerId` above as the legacy CLI id. The exact Settings →
+    // Providers row is a separate routing detail, and null means default.
+    routed.rosterProviderId = rosterEntry.rosterProviderId;
+  }
+  return routed;
 }
 
 /** A `Route` (`panda_router.rs:114-137`) with the hub's older field names beside the reference's. */
-function routeResult(route, prefs) {
-  const picked = route.pick ? routedOf(route.pick) : null;
+function routeResult(route, prefs, pool) {
+  const rosterSelections = new Map();
+  for (const entry of pool) {
+    if (Object.hasOwn(entry, 'rosterProviderId')) {
+      const key = routeEntryKey(entry);
+      if (!rosterSelections.has(key)) rosterSelections.set(key, entry);
+    }
+  }
+  const routed = (model) => routedOf(model, rosterSelections);
+  const picked = route.pick ? routed(route.pick) : null;
   return {
     ok: true,
     mode: prefs.mode,
@@ -414,9 +540,9 @@ function routeResult(route, prefs) {
     // The reason of the pick, as the hub's tools reported it before.
     reason: route.decidedBy,
     pick: picked,
-    ranking: route.ranking.map(routedOf),
-    alternatives: route.ranking.filter((model) => !route.pick || model.cardId !== route.pick.cardId).map(routedOf),
-    ladder: route.ladder.map(routedOf),
+    ranking: route.ranking.map(routed),
+    alternatives: route.ranking.filter((model) => !route.pick || model.cardId !== route.pick.cardId).map(routed),
+    ladder: route.ladder.map(routed),
     unrated: route.unrated.map((model) => ({ provider: model.provider, model: model.model, name: model.name })),
     distribution: route.distribution,
     failed: route.failed.map((model) => ({ provider: model.provider, model: model.model, name: model.name })),
@@ -443,6 +569,7 @@ export function routeTask({
   languages = [],
   detection = {},
   secrets = null,
+  teamProfileId,
   mode = null,
   minP,
 } = {}) {
@@ -455,7 +582,34 @@ export function routeTask({
   if (source.trim().length === 0 || source.length > MAX_ROUTE_TEXT || source.includes('\0')) {
     return { ok: false, error: `Describe the task in 1-${MAX_ROUTE_TEXT / 1024} KB.` };
   }
-  const pool = routingPool({ state, detection, secrets });
+  const scope = resolveTeamScope(state, teamProfileId);
+  state = scope.state;
+  assertRouteTeamRosterEnabled(scope, detection);
+  const pool = routingPool({ state, detection, secrets, includeRosterSelection: Boolean(scope.team) });
+  if (scope.team && pool.length === 0) {
+    const diagnostic = namedTeamRouteDiagnostic({
+      state,
+      team: scope.team,
+      detection,
+      exclusions: routingExclusionsOf(state),
+      poolCount: 0,
+    });
+    const runnable = (scope.team.workers ?? []).filter((worker) => worker?.enabled !== false && getAgent(worker?.provider)?.adapter);
+    const installStates = runnable.map((worker) => {
+      const entry = getAgent(worker.provider);
+      const executable = entry.aliasOf ?? entry.id;
+      return detection?.[executable] ?? detection?.[entry.id] ?? null;
+    });
+    if (installStates.length > 0
+      && !installStates.some((install) => install?.installed === true)
+      && installStates.some((install) => !install || typeof install.installed !== 'boolean')) {
+      return { ok: false, error: 'Team CLI installation status is unknown. Refresh the agent list or configure an executable before routing.', diagnostic };
+    }
+    if (installStates.length > 0 && installStates.every((install) => install?.installed === false)) {
+      return { ok: false, error: 'No eligible team worker: every listed CLI is known to be unavailable. Install it or configure its executable in team settings.', diagnostic };
+    }
+    return { ok: false, error: 'No eligible team worker for routing. Check CLI installation, provider availability and routing exclusions in team settings.', diagnostic };
+  }
   const valid = routing.validatePool(pool, ROUTING_HARNESSES);
   if (!valid.ok) return { ok: false, error: valid.error };
   const past = failedModels(failed, pool);
@@ -479,7 +633,22 @@ export function routeTask({
   });
   if (routed === null) return { ok: false, off: true, error: ROUTING_OFF };
   if (!routed.ok) return { ok: false, error: routed.error };
-  return routeResult(routed.routes[0], prefs);
+  const result = routeResult(routed.routes[0], prefs, pool);
+  if (scope.team && !result.pick) {
+    return {
+      ok: false,
+      error: `No eligible team worker for routing (${result.decidedBy}). Check the roster and routing settings, or choose an enabled member explicitly.`,
+      diagnostic: namedTeamRouteDiagnostic({
+        state,
+        team: scope.team,
+        detection,
+        exclusions: routingExclusionsOf(state),
+        poolCount: pool.length,
+        reason: result.decidedBy,
+      }),
+    };
+  }
+  return result;
 }
 
 /** `model_routing.rs::repo_languages`: up to 3 languages of a checkout by tracked file count, cached per checkout. */

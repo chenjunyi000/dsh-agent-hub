@@ -207,12 +207,14 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 #### 账号与连接（Codex / Claude）
 
-![账号与连接](docs/agents-accounts.png)
+![账号与连接（个人账号已打码）](docs/agents-accounts.png)
 
 - **Codex**：读取 `CODEX_HOME`（默认 `~/.codex`）下的 `auth.json`，从 id_token 只提取 email / plan / account id，**不复制 token**；当前登录显示为 `trails...@... · plus plan`。
 - **Codex 额度与重置卡**：在「提供方 → Codex」查看每个登录账号的重置卡数、各额度窗口剩余百分比和重置时间。点「使用重置卡」并确认目标账号后，桌面通过该账号的 Codex CLI 提交一次请求并重新读取余额。独立登录目录的命名连接也能单独查看。 [查看桌面截图](docs/account-quota-light.png)
 - **Codex 全局偏好**：展开 Codex 提供方或命名连接，点击「Codex 全局偏好」可查看回复风格及本机 Codex 公布的可编辑开关。逐项保存后回读实际生效值。
 - **CLI 原生终端**。Codex、Claude Code、GLM、MiMo、Kimi、OpenCode、Pi、Oh My Pi、Muse Code、Grok、Cline 和 Hermes 可从模型菜单续接原生会话，也可从空白会话打开独立终端。终端可收起再打开。Pi、Oh My Pi 和 Hermes 需要完全访问模式，Hermes 续接时还会核对原本机网关会话的策略。GitHub Copilot CLI 可在空白会话打开 Standard 或 Plan，已有 ACP 会话通过 Plan 续接，工具审批遵循 Copilot 原生设置。
+- **`/console [命令]`**。在支持原生终端的会话中发送 `/console` 即可打开终端。发送 `/console /status` 时，终端有输出后可点「插入命令」。光标回到终端，审阅后按 Enter 执行。可选参数会随 DSH 的命令结果保存在当前会话中。
+- Kimi、Claude Code、GLM 和 MiMo 可在斜杠菜单的终端分组查找专属命令。Tab 补全为 `/console /命令` 草稿。也可直接提交命令，再在打开的终端里插入和执行。
 - **Claude**：读取 `CLAUDE_CONFIG_DIR`（默认 `~/.claude`），文件不可见时调用 `claude auth status` 判断登录态。
 - **导入当前账号**：把 CLI 现有登录注册为 Agent Hub 账号，`agent_hub_run` 通过 `CODEX_HOME` / `CLAUDE_CONFIG_DIR` 使用它。
 - **添加账号**：创建私有目录（`~/.codex-agent-hub-*` / `~/.claude-agent-hub-*`），运行 `codex login` / `claude auth login --claudeai`；面板显示等待浏览器、登录链接和代码输入框（Claude 需要时），完成后自动变为已登录。
@@ -459,7 +461,7 @@ cd dsh-agent-hub
 npm pack
 ```
 
-得到 `dsh-agent-hub-0.1.0.tgz`，在 DSH 的 **插件管理 → 本地安装** 选择它，启用后重启 DSH。
+得到 `dsh-agent-hub-0.2.0.tgz`，在 DSH 的 **插件管理 → 本地安装** 选择它，启用后重启 DSH。
 
 > `desktop` profile 由 Electron 专用管理，不要用 `dsh plugin --profile desktop add` 修改。
 
@@ -469,7 +471,7 @@ npm pack
 # 直接链接工作副本
 dsh plugin --profile web add link:<仓库路径>
 # 或安装打包产物
-dsh plugin --profile web add <仓库路径>\dsh-agent-hub-0.1.0.tgz
+dsh plugin --profile web add <仓库路径>\dsh-agent-hub-0.2.0.tgz
 ```
 
 重启该 profile 的 `dsh web`，浏览器刷新。
@@ -753,6 +755,8 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 - `node scripts/build-provider-logos.mjs`：从上游 `src/assets/providers` 重新生成品牌标记（幂等，19/19，254,848 字节）
 - 2026-11-28 Windows 规则部署快照的 `npm test` 共 **2,032 项，2,029 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 242 个文件语法检查与客户端 Hook 检查均通过，`git diff --check` 退出码为 0。
 - 2026-11-28 Windows 项目内搜索最终集成的 `npm test` 共 **2,048 项，2,045 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 242 个文件语法检查及客户端 Hook 检查均通过，`git diff --check` 日志为空。日志位于 `%TEMP%/dsh-search-final-PI273l/`。
-- `npm pack` → `dsh-agent-hub-0.1.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`tools/preview/vendor-deps/` 都不进包。
+- 原生终端斜杠入口集成的 `npm test` 共 **2,140 项，2,137 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 245 个文件语法检查及客户端 Hook 检查均通过。
+- 0.2.0 发布前的全量 `npm test` 共 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 255 个文件语法检查、客户端 Hook 检查与 `git diff --check` 均通过。
+- `npm pack` → `dsh-agent-hub-0.2.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`docs/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

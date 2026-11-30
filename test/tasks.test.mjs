@@ -6,14 +6,14 @@ import { TASK_STAGES, TASK_APPROVALS, normalizeTask, createTasks } from '../src/
 const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 
 /** Map-backed stand-in for the integration store's generic section methods. */
-function makeStore({ defaults = { agent: 'claude', model: 'claude-sonnet-4-5' }, sections } = {}) {
+function makeStore({ defaults = { agent: 'claude', model: 'claude-sonnet-4-5' }, sections, state } = {}) {
   const map = new Map(Object.entries(sections ?? {}));
   const writes = [];
   return {
     map,
     writes,
     get() {
-      return { defaults: { ...defaults } };
+      return state ? clone(state) : { defaults: { ...defaults } };
     },
     getSection(name) {
       return clone(map.get(name));
@@ -54,7 +54,10 @@ function makeWorkers() {
       if (state.throwStart) throw new Error(state.throwStart);
       if (state.gate) await state.gate;
       counter += 1;
-      const record = outcome(input, { id: `worker-${counter}`, cwd: input.cwd, status: 'running', lastOutput: '', error: null, sessionId: null });
+      const record = outcome(input, {
+        id: `worker-${counter}`, agent: input.agent, model: input.model, approval: input.approval,
+        cwd: input.cwd, status: 'running', lastOutput: '', error: null, sessionId: null,
+      });
       state.records.set(record.id, record);
       return { ...record };
     },
@@ -1090,6 +1093,33 @@ test('the saved default providerId is applied only when it fits the task agent',
   assert.equal(tasks.create({ title: 'default claude' }).providerId, 'glm');
   assert.equal(tasks.create({ title: 'explicit claude', agent: 'claude', providerId: 'mimo' }).providerId, 'mimo');
   assert.equal(tasks.create({ title: 'codex work', agent: 'codex' }).providerId, null, 'glm belongs to claude');
+});
+
+test('a named task keeps the roster default provider and requests exact-provider launch validation', async () => {
+  const state = {
+    defaults: { agent: 'claude', model: 'fallback-model', providerId: 'glm' },
+    activeProfileId: 'reviewers',
+    teamEnabled: true,
+    profiles: [{
+      id: 'reviewers',
+      name: 'Reviewers',
+      rosterOnly: true,
+      workers: [{ id: 'claude-default', name: 'Claude', provider: 'claude', model: 'approved-model', providerId: null, enabled: true }],
+    }],
+    providers: [{ id: 'glm', agent: 'claude', name: 'GLM', protocol: 'anthropic', keyEnv: 'ZAI_API_KEY', models: [], enabled: true }],
+  };
+  const { tasks, calls } = fixture({ state });
+  const task = tasks.create({ title: 'Bound task', description: 'Keep this assignment on its roster row', agent: 'claude', model: 'approved-model' }, {
+    teamProfileId: 'reviewers',
+  });
+
+  assert.equal(task.providerId, null, 'a global GLM default must not replace the roster entry’s default provider');
+  assert.equal(task.teamProfileId, 'reviewers');
+  await tasks.start(task.id);
+  assert.equal(calls.start.length, 1);
+  assert.equal(calls.start[0].providerId, null);
+  assert.equal(calls.start[0].exactProvider, true, 'the persisted named-team provider choice is rechecked at launch');
+  assert.equal(calls.start[0].exec.teamProfileId, 'reviewers');
 });
 
 test('start forwards the task providerId to a fresh worker', async () => {

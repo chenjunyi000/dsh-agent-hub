@@ -37,7 +37,7 @@ import { reserveKiloStartup } from './kilo-startup.js';
 import { familyDiscoverySettings } from './claude-family.js';
 import { normalizeProviders } from './providers.js';
 import { codexSkills } from './codex-skills.js';
-import { acpPromptCommands, claudePromptCommands, museSkillCommands, piPromptCommands, slashCommandNames } from './slash-catalog.js';
+import { acpPromptCommands, claudePromptCommands, claudeRecipeCommandNames, claudeTerminalSlashNames, museSkillCommands, piPromptCommands, slashCommandNames } from './slash-catalog.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1506,7 +1506,7 @@ export function createModelDiscovery(options = {}) {
     });
   }
 
-  async function readClaudeCommands({ cwd, connection, forCompletion = false, includeMcp = false }, harness = 'claude') {
+  async function readClaudeCommands({ cwd, connection, forCompletion = false, includeMcp = false, includeTerminal = false }, harness = 'claude') {
     if (!cwd || !['claude', 'glm', 'mimo'].includes(harness)) return null;
     const executable = connection?.executable ?? pathOfProbe(harness) ?? pathOfProbe('claude') ?? 'claude';
     const family = harness !== 'claude';
@@ -1519,12 +1519,18 @@ export function createModelDiscovery(options = {}) {
     const envRemove = ['CLAUDECODE'];
     if (family) envRemove.push('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'ZAI_API_KEY',
       'MIMO_API_KEY', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY');
-    const result = await probing.run({ harness, executable }, () => exchangeClaude(executable, args,
-      { cwd, env: connection?.env, envRemove }, (data) => {
+    const result = await probing.run({ harness, executable }, () => {
+      let terminals = [];
+      return exchangeClaude(executable, args, { cwd, env: connection?.env, envRemove }, data => {
         const entries = data?.commands ?? data?.slash_commands;
-        return Array.isArray(entries) ? { commands: forCompletion ? claudePromptCommands(data, { includeMcp: waitForMcp }) : slashCommandNames(entries) }
-          : { error: 'Missing command catalog' };
-      }, waitForMcp));
+        if (!Array.isArray(entries)) return { error: 'Missing command catalog' };
+        terminals = claudeTerminalSlashNames(data) ?? terminals;
+        const metadata = { ...data, terminal_slash_commands: terminals };
+        const commands = forCompletion ? claudePromptCommands(metadata, { includeMcp: waitForMcp, includeTerminal, harness })
+          : claudeRecipeCommandNames(metadata, { harness });
+        return { commands };
+      }, waitForMcp);
+    });
     return result.commands ?? null;
   }
 
@@ -1576,12 +1582,14 @@ export function createModelDiscovery(options = {}) {
   }
 
   function exchangeCodex(request, onReply, { command = 'codex', args = [], cwd, env, control } = {}) {
+    const goalRequest = typeof request.method === 'string' && request.method.startsWith('thread/goal/');
     const readGoal = request.method === 'thread/goal/get';
     const readSkills = request.method === 'skills/list';
-    const label = control?.label ?? (readGoal ? 'Codex goal refresh' : readSkills ? 'Codex skill discovery' : 'Codex model discovery');
+    const label = control?.label ?? (goalRequest ? (readGoal ? 'Codex goal refresh' : 'Codex goal control')
+      : readSkills ? 'Codex skill discovery' : 'Codex model discovery');
     let requested = false;
     let serverInfo;
-    return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(readGoal || request.method === 'thread/fork' ? ['--enable', 'goals'] : [])], {
+    return runCliExchange(spawnProcess, command, [...args, 'app-server', ...(goalRequest || request.method === 'thread/fork' ? ['--enable', 'goals'] : [])], {
       label,
       timeoutMs: CODEX_TIMEOUT_MS,
       ...(control ? { signal: control.signal, canCancel: control.canCancel ?? (() => !requested), expectedReply: 'a response' } : {}),
@@ -1592,7 +1600,7 @@ export function createModelDiscovery(options = {}) {
           id: 1,
           method: 'initialize',
           params: {
-            clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.1.0' },
+            clientInfo: { name: 'dsh-agent-hub', title: 'DSH Agent Hub', version: '0.2.0' },
             ...(control ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
           },
         }));
@@ -1604,7 +1612,7 @@ export function createModelDiscovery(options = {}) {
           if (control && (frame.error || !frame.result || typeof frame.result !== 'object' || Array.isArray(frame.result))) {
             return { error: `${label} could not initialize` };
           }
-          if (frame.error) return { error: readGoal ? 'Codex refused the goal refresh' : readSkills ? 'Codex refused skill discovery' : 'Codex refused model discovery' };
+          if (frame.error) return { error: goalRequest ? 'Codex refused the native goal operation' : readSkills ? 'Codex refused skill discovery' : 'Codex refused model discovery' };
           serverInfo = frame.result;
           if (!handle.write(jsonLine({ method: 'initialized', params: {} })) || control?.signal?.aborted) return undefined;
           const refusal = control?.beforeRequest?.();
@@ -1617,7 +1625,8 @@ export function createModelDiscovery(options = {}) {
         if (requested && frame.id === 2 && frame.method === undefined) {
           if (frame.error && control) return control.onRejected
             ? control.onRejected(frame.error, handle, serverInfo) : { error: `${label} was rejected` };
-          if (frame.error) return { error: readGoal ? 'Codex could not read the saved goal' : readSkills ? 'Codex could not list its skills' : 'Codex could not list its models' };
+          if (frame.error) return { error: goalRequest ? 'Codex could not complete the native goal operation'
+            : readSkills ? 'Codex could not list its skills' : 'Codex could not list its models' };
           return onReply(frame.result, handle);
         }
         if (requested && frame.id === 3 && frame.method === undefined) return control?.onNextReply?.(frame, serverInfo);
@@ -1815,6 +1824,55 @@ export function createModelDiscovery(options = {}) {
     const exchange = await probing.run({ harness: 'codex', executable }, () => exchangeCodex(
       { method: 'thread/goal/get', params: { threadId } },
       (result) => {
+        try {
+          return { goal: result?.goal === null ? null : readGoalState(result?.goal, threadId) };
+        } catch {
+          return { error: 'Codex returned an invalid goal snapshot.' };
+        }
+      },
+      { command: executable, args: connection?.args, cwd, env: connection?.env },
+    ));
+    return exchange.error ? { ok: false, error: exchange.error } : { ok: true, goal: exchange.goal };
+  }
+
+  /** Direct native goal RPCs for an already-bound thread; never submit a model prompt. */
+  async function manageSavedCodexGoal(threadId, action, { cwd, connection, objective, tokenBudget, status } = {}) {
+    if (typeof threadId !== 'string' || !threadId || Buffer.byteLength(threadId) > 200 || /\p{Cc}/u.test(threadId)) {
+      return { ok: false, error: 'Invalid Codex thread identifier.' };
+    }
+    const params = { threadId };
+    let method;
+    if (action === 'read') method = 'thread/goal/get';
+    else if (action === 'clear') method = 'thread/goal/clear';
+    else if (action === 'pause' || action === 'resume') {
+      method = 'thread/goal/set';
+      params.status = action === 'pause' ? 'paused' : 'active';
+    } else if (action === 'create') {
+      const name = typeof objective === 'string' ? objective.trim() : '';
+      if (!name || Buffer.byteLength(name) > 32 * 1024) return { ok: false, error: 'Enter a goal between 1 and 32,768 bytes.' };
+      if (tokenBudget != null && (!Number.isSafeInteger(tokenBudget) || tokenBudget <= 0)) {
+        return { ok: false, error: 'A goal token budget must be a positive whole number.' };
+      }
+      method = 'thread/goal/set';
+      Object.assign(params, { status: 'active', objective: name, tokenBudget: tokenBudget ?? null });
+    } else if (action === 'budget') {
+      const name = typeof objective === 'string' ? objective.trim() : '';
+      if (!name || Buffer.byteLength(name) > 32 * 1024) return { ok: false, error: 'The saved Codex goal is invalid.' };
+      if (tokenBudget !== null && (!Number.isSafeInteger(tokenBudget) || tokenBudget <= 0)) {
+        return { ok: false, error: 'A goal token budget must be a positive whole number.' };
+      }
+      if (!['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'].includes(status)) {
+        return { ok: false, error: 'The saved Codex goal status cannot be updated safely.' };
+      }
+      method = 'thread/goal/set';
+      Object.assign(params, { status, objective: name, tokenBudget });
+    } else return { ok: false, error: 'Unknown native Codex goal action.' };
+
+    const executable = connection?.executable ?? pathOfProbe('codex') ?? 'codex';
+    const exchange = await probing.run({ harness: 'codex', executable }, () => exchangeCodex(
+      { method, params },
+      (result) => {
+        if (action === 'clear') return { goal: null };
         try {
           return { goal: result?.goal === null ? null : readGoalState(result?.goal, threadId) };
         } catch {
@@ -2222,7 +2280,7 @@ export function createModelDiscovery(options = {}) {
       start(handle) {
         handle.write(jsonLine({
           jsonrpc: '2.0', id: 1, method: 'initialize',
-          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' } },
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' } },
         }));
       },
       onFrame(frame, handle) {
@@ -2445,7 +2503,7 @@ export function createModelDiscovery(options = {}) {
           params: {
             protocolVersion: 1,
             clientCapabilities: {},
-            clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' },
+            clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' },
           },
         }));
       },
@@ -2642,7 +2700,7 @@ export function createModelDiscovery(options = {}) {
       start: (handle) => {
         handle.write(jsonLine({
           jsonrpc: '2.0', id: 1, method: 'initialize',
-          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.1.0' } },
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-hub', version: '0.2.0' } },
         }));
       },
       onFrame: (frame, handle) => {
@@ -2989,5 +3047,5 @@ export function createModelDiscovery(options = {}) {
     return list();
   }
 
-  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexGlobalPreferences, writeCodexGlobalPreference, readCodexSkills, readSavedCodexGoal, forkSavedCodexThread, renameSavedCodexThread, setSavedCodexArchive, archiveForkedCodexThread, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands, rebindHermesConsoleMcp };
+  return { list, discoverProvider, discoverAgent, discoverAll, invalidateAgents, checkAntigravity, checkCodexPreference, readCodexGlobalPreferences, writeCodexGlobalPreference, readCodexSkills, readSavedCodexGoal, manageSavedCodexGoal, forkSavedCodexThread, renameSavedCodexThread, setSavedCodexArchive, archiveForkedCodexThread, readPiAvailableModels, readPiCommands, readMuseCommands, readAcpCommands, readClaudeCommands, rebindHermesConsoleMcp };
 }

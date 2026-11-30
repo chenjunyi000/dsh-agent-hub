@@ -131,6 +131,67 @@ test('architect starts Claude with MCP config and allowed tools', async () => {
   assert.equal(server.env.DSH_AGENT_HUB_MCP_FILE, mcp.file);
 });
 
+test('architect binds selected non-active team and standalone mode into real MCP calls', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-architect-team-context-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = createStore({ file: path.join(dir, 'state.json') });
+  const base = store.get().profiles[0];
+  const defaultTeam = { ...base, id: 'default', name: 'Default Team', rosterOnly: true };
+  const activeTeam = { ...base, id: 'team-b', name: 'Team B', rosterOnly: true };
+  store.saveProfiles([defaultTeam, activeTeam], 'team-b', true);
+
+  const contextTool = {
+    name: 'agent_hub_team_context',
+    description: 'report the trusted team context',
+    parameters: { type: 'object', properties: { teamProfileId: { type: 'string' } } },
+    async execute(args, exec) {
+      return JSON.stringify({ teamProfileId: exec.teamProfileId, suppliedProfileId: args.teamProfileId });
+    },
+  };
+  const workerStart = {
+    name: 'agent_hub_worker_start',
+    description: 'enable the per-turn Claude MCP bridge',
+    parameters: { type: 'object', properties: {} },
+    async execute() { return '{}'; },
+  };
+  const tools = new Map([[workerStart.name, workerStart], [contextTool.name, contextTool]]);
+  const calls = [];
+  const runner = {
+    async run(input) {
+      calls.push(input);
+      const response = await fetch(input.mcpServer.url, {
+        method: 'POST',
+        headers: { ...Object.fromEntries(input.mcpServer.headers.map(({ name, value }) => [name, value])), 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+          name: contextTool.name, arguments: { teamProfileId: 'model-supplied' },
+        } }),
+      });
+      const reply = await response.json();
+      return {
+        ok: true,
+        output: reply.result.content[0].text,
+        sessionId: null,
+      };
+    },
+  };
+  const architect = createArchitect({
+    store,
+    runner,
+    detector: { get() { return { installed: true, path: 'C:\\bin\\claude.cmd' }; } },
+    mcp: { ready: Promise.resolve({ url: 'http://127.0.0.1:1/mcp' }), tools, calls: [] },
+  });
+
+  const selected = await architect.start({ goal: 'use default team', profileId: 'default', agent: 'claude', cwd: dir });
+  assert.equal(selected.profileId, 'default');
+  assert.deepEqual(JSON.parse(selected.output), { teamProfileId: 'default', suppliedProfileId: 'model-supplied' });
+
+  store.saveProfiles([defaultTeam, activeTeam], 'team-b', false);
+  const standalone = await architect.start({ goal: 'work independently', agent: 'claude', cwd: dir });
+  assert.equal(standalone.profileId, 'team-b');
+  assert.deepEqual(JSON.parse(standalone.output), { teamProfileId: null, suppliedProfileId: 'model-supplied' });
+  assert.equal(calls.length, 2);
+});
+
 test('architect accepts any headless harness, refuses ZCode/detect-only agents and empty goals', async (t) => {
   // A private directory: the architect keeps its resume/stall sidecar next to
   // state.json, so a shared tmp dir would leak another store's stall chain.

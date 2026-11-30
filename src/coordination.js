@@ -264,11 +264,11 @@ export function createCoordination({ store, now = () => Date.now() } = {}) {
     writeList(MESSAGES_SECTION, messages);
   }
 
-  function listMessages({ to, limit = DEFAULT_LIMIT, scope } = {}) {
+  function listMessages({ to, limit = DEFAULT_LIMIT, scope, strictScope = false } = {}) {
     const filter = to === undefined || to === null || textOf(to).length === 0 ? null : addressOf(to);
     const messages = readMessages();
     const scoped = messages.filter((message) => (!filter || message.to === filter)
-      && (scope === undefined || !message.scope || message.scope === scope));
+      && (scope === undefined || message.scope === scope || (!strictScope && !message.scope)));
     return clone(newestFirst(scoped).slice(0, limitOf(limit)));
   }
 
@@ -303,9 +303,9 @@ export function createCoordination({ store, now = () => Date.now() } = {}) {
     return { messages: clone(batch), cursor: nextCursor, unread: unreadFor(messages, who) };
   }
 
-  function digest(agent) {
+  function digest(agent, scope) {
     const who = requireText(agent, 'agent', MAX_KEY);
-    const messages = readMessages();
+    const messages = readMessages().filter(message => scope === undefined || message.scope === scope);
     const latest = newestFirst(messages.filter((message) => message.to === who || message.to === BROADCAST))[0] ?? null;
     return { unread: unreadFor(messages, who), latest: clone(latest) };
   }

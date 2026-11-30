@@ -152,7 +152,7 @@ Installed detection (`where` + `--version`):
 Claude Code headless smoke:
 
 ```text
-entry: claude (C:\Users\30397\AppData\Roaming\npm\claude.cmd)
+entry: claude (%USERPROFILE%\AppData\Roaming\npm\claude.cmd)
 prompt: Reply with exactly the token AGENT_HUB_OK and nothing else.
 result: ok=true, exitCode=0, duration=9429ms, output="AGENT_HUB_OK"
 ```
@@ -206,7 +206,7 @@ Real temp git repo, created from the UI form:
 
 ```text
 branch: feat/ui-worktree
-path:   C:\Users\30397\AppData\Local\Temp\ah-ui-repo-worktrees\feat-ui-worktree
+path:   %USERPROFILE%\AppData\Local\Temp\ah-ui-repo-worktrees\feat-ui-worktree
 status: 干净
 ```
 
@@ -398,10 +398,10 @@ Screenshots: `docs/agents-framework.png`, `docs/agents-providers.png`,
 npm pack
 ```
 
-Produces `dsh-agent-hub-0.1.0.tgz`. Install into the desktop profile with:
+Produces `dsh-agent-hub-0.2.0.tgz`. Install into the desktop profile with:
 
 ```text
-dsh.cmd plugin --profile desktop add link:D:\aaa作业文件\yu\dsh-agent-hub
+dsh.cmd plugin --profile desktop add link:<仓库路径>
 ```
 
 ## Not verified / known gaps

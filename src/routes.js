@@ -19,14 +19,17 @@ import { validateSkillDeploymentSegment } from './skill-deployment.js';
 import { validateSkillRuleMarkdown, validateSkillRuleName } from './skill-rules.js';
 import { searchTaskFiles } from './task-file-search.js';
 import { canRefreshGithubIssue, GITHUB_PULL_TASK_ACTIONS, taskProjectPathKey } from './tasks.js';
-import { ROUTING_MODES, availablePool, modelRoutingTierModels, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
+import { resolveTeamScope } from './team.js';
+import { assertRouteTeamRosterEnabled, ROUTING_MODES, availablePool, modelRoutingTierModels, routeDetectionSnapshot, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
+import { routeDiagnosticFields } from './route-diagnostics.js';
+import { projectSessionWorkers } from './team-sessions.js';
 
 export { ROUTE_PREFIX };
 
 const JSON_LIMIT = 64 * 1024;
 // The 16 KiB Markdown limit can expand sixfold in JSON, plus room for the rule fields.
 const SKILL_RULE_JSON_LIMIT = 6 * 16 * 1024 + 4 * 1024;
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
 const TERMINAL_ROUTES = new Set(['tasks', 'projects'].flatMap(owner =>
   ['', '/output', '/activity', '/run-script', '/run-preview', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
@@ -57,8 +60,8 @@ function result(status, body) {
   return { status, body };
 }
 
-function fail(status, code, message) {
-  return result(status, { ok: false, error: { code, message } });
+function fail(status, code, message, extra = {}) {
+  return result(status, { ok: false, error: { code, message }, ...extra });
 }
 
 function messageOf(error) {
@@ -212,6 +215,8 @@ export function createRouteHandler({
   boardRunPreview,
   visualProgress,
   progressSession,
+  teamSessionAllowed,
+  syncTeamSessions,
   searchProjectContent,
   contentSearchRoot,
   skillInventory,
@@ -526,6 +531,13 @@ export function createRouteHandler({
   }
 
   async function overview(query = new URLSearchParams()) {
+    const teamSessionId = query.get('teamSessionId');
+    if (teamSessionId !== null && (!teamSessionId || teamSessionId.length > 200 || teamSessionId.includes('\0'))) {
+      return fail(400, 'INVALID_BODY', '请选择有效的会话。');
+    }
+    if (teamSessionId && teamSessionAllowed?.(teamSessionId) === false) {
+      return fail(404, 'NOT_FOUND', '找不到此会话。');
+    }
     const snapshot = await detector.snapshot();
     // Reconcile wait:false task turns before reporting. The worker settles on
     // its own; without this, a finished turn would stay "in_progress" until a
@@ -540,6 +552,43 @@ export function createRouteHandler({
     }
     const state = store.get();
     const active = state.profiles.find((profile) => profile.id === state.activeProfileId) ?? state.profiles[0];
+    const scope = teamSessionId === null ? undefined : `session:${teamSessionId}`;
+    const scopedWorkers = scope ? attempt(() => workers?.listForSession?.(teamSessionId, 60), null) : null;
+    // A session list is for display. Legacy tasks without workerId need their
+    // taskId owner checked against every retained worker to detect conflicts.
+    const ownershipWorkers = scope ? attempt(() => workers?.list?.(60), []) : null;
+    const allWorkers = Array.isArray(scopedWorkers)
+      ? scopedWorkers
+      : (workers?.list?.(scope ? 60 : 30) ?? []);
+    const teamWorkers = scope ? allWorkers.filter(worker => worker.leadSessionId === teamSessionId && !worker.architectScope) : allWorkers;
+    const workerIds = new Set(teamWorkers.map(worker => worker.id));
+    const teamTasks = attempt(() => tasks?.list({ limit: 100 }), []) ?? [];
+    const visibleTasks = scope ? teamTasks.filter(task => {
+      if (task.workerId) return workerIds.has(task.workerId);
+      // A pending board task may not have its workerId copied back yet. Include
+      // it only when exactly one persisted worker points to it, and that worker
+      // belongs to this session. Conflicting or missing links remain private.
+      const owners = (Array.isArray(ownershipWorkers) ? ownershipWorkers : []).filter(worker => worker.taskId === task.id);
+      return owners.length === 1 && workerIds.has(owners[0].id);
+    }) : teamTasks;
+    // Prune expired approvals before reading the scoped list, keeping the
+    // session badge consistent with the normal global pending count.
+    const globalPendingApprovals = attempt(() => approvals?.pendingCount(), 0);
+    const allApprovals = attempt(() => approvals?.list?.(), []);
+    const visibleTaskIds = new Set(visibleTasks.map(task => task.id));
+    const visibleApprovals = scope
+      ? allApprovals.filter(approval => visibleTaskIds.has(approval?.meta?.taskId))
+      : allApprovals;
+    const pendingApprovals = scope
+      ? visibleApprovals.filter(approval => approval?.status === 'pending').length
+      : globalPendingApprovals;
+    const childRoster = scope ? (subagents?.roster?.() ?? []).filter(row => row.parentId === scope || workerIds.has(row.parentId)) : [];
+    const nativeTeam = scope ? await syncTeamSessions?.(teamSessionId, teamWorkers, childRoster, ownershipWorkers) : null;
+    const sessionWorkers = scope
+      ? (Array.isArray(nativeTeam?.sessionWorkers) ? nativeTeam.sessionWorkers
+        : attempt(() => projectSessionWorkers({ rootId: teamSessionId, workers: teamWorkers, roster: childRoster,
+          ownershipWorkers, engine, addresses: nativeTeam?.addresses ?? {} }), []))
+      : undefined;
     return result(200, {
       ok: true,
       plugin: { id: PLUGIN_ID, version: VERSION },
@@ -561,30 +610,35 @@ export function createRouteHandler({
       accounts: accounts?.state?.() ?? { accounts: [], active: {}, pools: {}, runs: [] },
       accountPool: attempt(() => accounts?.snapshot?.(), null),
       usage: attempt(() => usage?.cached?.(), emptyUsage()),
-      workers: workers?.list?.(30) ?? [],
+      workers: teamWorkers,
+      ...(nativeTeam ? { nativeTeam } : {}),
       architectRuns: store.listArchitectRuns(10),
       runs: store.listRuns(20),
       stats: store.stats(),
-      tasks: attempt(() => tasks?.list({ limit: 100 }), []),
+      tasks: visibleTasks,
       worktrees: attempt(() => worktrees?.list(), []),
-      approvals: attempt(() => approvals?.list(), []),
-      pendingApprovals: attempt(() => approvals?.pendingCount(), 0),
+      approvals: visibleApprovals,
+      pendingApprovals,
       models: attempt(() => pickerCatalog(models?.list()), { updatedAt: 0, providers: {}, agents: {} }),
       // The session engine's provider routes; absent where no `llm` service is.
       engine: attempt(() => engine?.status?.() ?? null, null),
       // The cached release snapshot: a broken manager shows zeros, never a 500.
       updates: attempt(() => updates?.state?.(), emptyUpdates()),
       coordination: {
-        notes: attempt(() => coordination?.listNotes(), []).slice(0, 20),
-        messages: attempt(() => coordination?.listMessages({ limit: 20 }), []),
-        unread: attempt(() => coordination?.digest('architect'), { unread: 0, latest: null }),
+        notes: scope ? [] : attempt(() => coordination?.listNotes(), []).slice(0, 20),
+        messages: attempt(() => coordination?.listMessages({ limit: 20, scope, strictScope: Boolean(scope) }), []),
+        unread: attempt(() => coordination?.digest('architect', scope), { unread: 0, latest: null }),
       },
       // Sub-workers of the active parent: the architect unless ?parent_id= names
       // one direct worker. A broken roster shows zeros instead of hiding the page.
       subagents: attempt(
-        () => subagents.digest(subagentParent(query.get('parent_id'))),
+        () => subagents.digest(subagentParent(scope ?? query.get('parent_id'))),
         emptySubagentDigest(),
       ),
+      ...(teamSessionId === null ? {} : {
+        sessionWorkers,
+        sessionTeamProfileId: attempt(() => engine?.sessionTeamProfileId?.(teamSessionId), null),
+      }),
     });
   }
 
@@ -1071,6 +1125,53 @@ export function createRouteHandler({
         }
         return result(200, { ok: true, enabled: connectionPool.enabled(provider), members: connectionPool.status(provider) });
       }
+      if (pathname === '/session-goal') {
+        if (method !== 'GET' && method !== 'POST') return methodNotAllowed(method);
+        const sessionId = method === 'GET' ? query.get('sessionId') : body.sessionId;
+        if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) {
+          return fail(400, 'INVALID_BODY', 'Choose a session.');
+        }
+        if (!engine?.sessionGoalAction) throw missing('session goal control', false);
+        if (method === 'GET') {
+          const answer = await engine.sessionGoalAction(sessionId, 'read');
+          return answer.ok ? result(200, answer) : result(answer.supported === false ? 501 : 409, {
+            ...answer, error: { code: answer.supported === false ? 'UNSUPPORTED' : 'GOAL_CONFLICT',
+              message: answer.error ?? 'Could not read the session goal.' },
+          });
+        }
+        const allowed = ['sessionId', 'action', 'objective', 'tokenBudget', 'confirmMigration', 'migrationToken'];
+        if (Object.keys(body).some(key => !allowed.includes(key))
+          || !['create', 'pause', 'resume', 'clear', 'events', 'budget'].includes(body.action)
+          || (body.objective !== undefined && (typeof body.objective !== 'string' || Buffer.byteLength(body.objective) > 32 * 1024))
+          || (body.tokenBudget !== undefined && body.tokenBudget !== null
+            && (!Number.isSafeInteger(body.tokenBudget) || body.tokenBudget <= 0))
+          || (body.confirmMigration !== undefined && typeof body.confirmMigration !== 'boolean')
+          || (body.confirmMigration === true && (body.action !== 'create' || typeof body.migrationToken !== 'string'
+            || !/^[a-f0-9]{64}$/.test(body.migrationToken)))
+          || (body.migrationToken !== undefined && body.confirmMigration !== true)) {
+          return fail(400, 'INVALID_BODY', 'Choose a supported goal action and valid objective, budget, or migration confirmation.');
+        }
+        const answer = await engine.sessionGoalAction(sessionId, body.action, body);
+        if (answer.ok) return result(200, answer);
+        return result(answer.supported === false ? 501 : 409, {
+          ...answer, error: { code: answer.supported === false ? 'UNSUPPORTED' : 'GOAL_CONFLICT',
+            message: answer.error ?? 'The native goal changed before the operation completed.' },
+        });
+      }
+      if (pathname === '/session-team') {
+        if (method !== 'PUT') return methodNotAllowed(method);
+        const { sessionId, profileId } = body;
+        if (Object.keys(body).some(key => !['sessionId', 'profileId'].includes(key))
+          || typeof sessionId !== 'string' || !sessionId || sessionId.length > 200
+          || sessionId !== sessionId.trim() || sessionId.includes('\0')
+          || (profileId !== null && (typeof profileId !== 'string' || !profileId
+            || profileId.length > 200 || profileId !== profileId.trim() || profileId.includes('\0')))) {
+          return fail(400, 'INVALID_BODY', 'Choose a valid session and team profile, or null for a standalone session.');
+        }
+        if (teamSessionAllowed?.(sessionId) === false) return fail(404, 'NOT_FOUND', 'This session is unavailable.');
+        if (!engine?.setSessionTeamProfileId) throw missing('session team selection', false);
+        return result(200, { ok: true, sessionTeamProfileId: engine.setSessionTeamProfileId(sessionId, profileId) });
+      }
       if (pathname === '/codex-jobs') {
         if (method !== 'GET' && method !== 'DELETE') return methodNotAllowed(method);
         if (!codexJobsSession || !engine?.codexJobs) return missing('Codex background jobs', false);
@@ -1123,7 +1224,9 @@ export function createRouteHandler({
         if (!sessionId || sessionId.length > 128) return fail(400, 'INVALID_BODY', 'Unknown task.');
         if (!engine?.slashCompletions) throw missing('Slash command completion', false);
         if (pathname === '/codex-completions') return result(200, { ok: true, commands: await engine.codexCompletions(sessionId) });
-        return result(200, { ok: true, ...await engine.slashCompletions(sessionId) });
+        const completions = query.get('terminal') === '1'
+          ? await engine.slashCompletions(sessionId, null, { terminalOnly: true }) : await engine.slashCompletions(sessionId);
+        return result(200, { ok: true, ...completions });
       }
       if (pathname === '/models/session' || pathname === '/models/session/selection') {
         const selectionOnly = pathname === '/models/session/selection';
@@ -1248,13 +1351,13 @@ export function createRouteHandler({
           // installed pool; ranks saved under a model's own key move to its card's. Switched-off
           // models stay out of the list, as the reference's page hides them.
           const state = store.get();
-          const snapshot = await detector.snapshot();
-          const pool = routingPool({ state, detection: snapshot, secrets });
+          const detection = await routeDetectionSnapshot(detector, harnessSettings?.executableOverride);
+          const pool = routingPool({ state, detection, secrets });
           const answer = modelRoutingTierModels(pool, { tiers: store.getRoutingTiers() });
           if (!answer.ok) return fail(400, 'INVALID_BODY', answer.error);
           if (answer.json !== null) store.saveRoutingTiers(answer.tiers);
           // Switched-off and paused models stay out of the list (`model-tiers.ts` `setExclusions` / `setHealth`).
-          const shown = new Set(tierModelsOf(availablePool({ state, detection: snapshot, secrets })).map((model) => model.key));
+          const shown = new Set(tierModelsOf(availablePool({ state, detection, secrets })).map((model) => model.key));
           return result(200, { ok: true, tiers: answer.tiers, models: answer.models.filter((model) => shown.has(model.key)) });
         }
         if (pathname === '/accounts') {
@@ -2142,9 +2245,14 @@ export function createRouteHandler({
           return fail(409, 'CONFLICT', '此任务已有回复正在处理。');
         }
         if (reply && task.queue?.length) return fail(409, 'CONFLICT', '请先处理已排队的回复。');
+        // Validate the effective (possibly linked worker) mode before making
+        // an approval request or claiming a queued reply.
+        tasks.preflightStart?.(id, { isReply: reply || queued });
         // A full-access task is a real gate: nothing starts until a user has
         // approved (and the approval is redeemed exactly once).
-        const full = task.approval === 'full' || (queued && tasks.queuedReplyRequiresApproval?.(task.id));
+        const linked = task.workerId ? store.getWorker?.(task.workerId) : null;
+        const full = task.approval === 'full' || linked?.approval === 'full'
+          || (queued && tasks.queuedReplyRequiresApproval?.(id) === true);
         if (full) {
           if (!approvals) return missing('approvals');
           const dedupeKey = `task:${task.id}:full`;
@@ -2158,6 +2266,7 @@ export function createRouteHandler({
             });
             return result(200, { ok: true, task, pendingApproval });
           }
+          tasks.preflightStart?.(id, { isReply: reply || queued });
           approvals.consume(approved.id);
         }
         const options = {};
@@ -2503,17 +2612,19 @@ export function createRouteHandler({
         if (body.failed !== undefined && !Array.isArray(body.failed)) {
           return fail(400, 'INVALID_BODY', 'failed must be an array of { provider, model }');
         }
-        const snapshot = await detector.snapshot();
+        const scope = resolveTeamScope(store.get());
+        assertRouteTeamRosterEnabled(scope);
+        const detection = await routeDetectionSnapshot(detector, harnessSettings?.executableOverride);
         const route = routeTask({
-          state: store.get(),
+          state: scope.state,
           text: typeof body.text === 'string' ? body.text : '',
           files: Array.isArray(body.files) ? body.files.length : Number(body.files) || 0,
           failed: body.failed,
-          detection: snapshot,
+          detection,
           secrets,
           mode: body.mode,
         });
-        if (!route.ok && !route.off) return fail(400, 'INVALID_BODY', route.error);
+        if (!route.ok && !route.off) return fail(400, 'INVALID_BODY', route.error, routeDiagnosticFields(route));
         return result(route.ok ? 200 : 400, route);
       }
 
@@ -2524,7 +2635,7 @@ export function createRouteHandler({
       const code = typeof error?.code === 'string' && error.code.startsWith('AGENT_HUB')
         ? 'INVALID_BODY'
         : 'INTERNAL';
-      return fail(code === 'INVALID_BODY' ? 400 : 500, code, messageOf(error));
+      return fail(code === 'INVALID_BODY' ? 400 : 500, code, messageOf(error), routeDiagnosticFields(error));
     }
   };
 }

@@ -512,6 +512,8 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
     cwd: typeof input.cwd === 'string' ? input.cwd.slice(0, 1_000) : '',
     ...(typeof input.leadSessionId === 'string' && input.leadSessionId ? { leadSessionId: input.leadSessionId.slice(0, 300) } : {}),
     ...(typeof input.architectScope === 'string' && input.architectScope ? { architectScope: input.architectScope.slice(0, 100) } : {}),
+    ...(input.teamProfileId === null || typeof input.teamProfileId === 'string'
+      ? { teamProfileId: input.teamProfileId === null ? null : input.teamProfileId.slice(0, 64) } : {}),
     sessionId: typeof input.sessionId === 'string' ? input.sessionId.slice(0, 300) : null,
     // A persisted running worker has no live process after restart.
     status: recover && status === 'running' && input.failoverPending !== true
@@ -612,7 +614,8 @@ function atomicWrite(file, data) {
 /* ------------------------------- team switch and named agent teams */
 
 // The readers live in `src/team.js` (the router needs them without the store); they are re-exported here.
-export { teamEnabledOf, activeProfileOf, teamOf, namedTeamOf, ownModelOf, rosterNames, staffNamedTeam } from './team.js';
+export { teamEnabledOf, activeProfileOf, teamOf, namedTeamOf, ownModelOf, rosterNames, staffNamedTeam,
+  resolveTeamScope, assertTeamRosterEnabled } from './team.js';
 
 /**
  * `profiles.rs:190-196` `save_profile`: two team profiles may not share a
@@ -891,6 +894,13 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
     return clone(state.workers.slice(-count).reverse());
   }
 
+  /** List a lead session's workers before applying the page limit. */
+  function listWorkersForLead(sessionId, limit = 60) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return [];
+    const count = Math.max(1, Math.min(Number(limit) || 60, 60));
+    return clone(state.workers.filter((worker) => worker.leadSessionId === sessionId).slice(-count).reverse());
+  }
+
   function removeWorker(id) {
     const before = state.workers.length;
     state.workers = state.workers.filter((worker) => worker.id !== id);
@@ -1134,6 +1144,7 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
     upsertWorker,
     updateWorker,
     listWorkers,
+    listWorkersForLead,
     settledWorkersForLead,
     removeWorker,
     recordArchitectRun,

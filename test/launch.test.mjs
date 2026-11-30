@@ -320,6 +320,10 @@ test('an npm shim starts the entry its package declares: a native exe directly, 
   layout.files[win(root, 'node.exe')] = '';
   const disk = () => windowsDisk(layout.files);
   assert.deepEqual(resolveLaunch(shim, { platform: 'win32', env: { PATH: '' }, io: disk() }), { command: win(root, 'node.exe'), args: [script], env: null });
+  const minimax = layout.shim('mcode', '@minimax-ai/code', { declared: './cli.js', extra: { 'cli.js': '' } });
+  assert.deepEqual(resolveLaunch(minimax.shim, { platform: 'win32', env: { PATH: '' }, io: disk() }), {
+    command: win(root, 'node.exe'), args: [win(minimax.packageDir, 'cli.js')], env: null,
+  });
   const kimi = layout.shim('kimi', '@moonshot-ai/kimi-code', { declared: 'dist/main.mjs', extra: { 'dist/main.mjs': '' }, dotBin: true });
   assert.deepEqual(resolveLaunch(kimi.shim, { platform: 'win32', env: { PATH: win(F, 'kimi-bin') }, io: windowsDisk({
     ...layout.files, [win(F, 'kimi-bin/node.exe')]: '',

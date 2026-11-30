@@ -63,15 +63,11 @@ export function leadBriefing({
   /**
    * `architect.rs:712-714`: a named agent team is led by the task's own model
    * and uses only the models it lists (`rosterOnly`, with the lead's own
-   * `{ agent, model }`), and the routing note follows that sentence. The last
-   * clause is said only while the team lists the lead's model and nothing is
-   * routed (the reference's `own`). The plugin's tools name a model by agent
-   * and model, not `profileId`.
+   * `{ agent, model }`), and the routing note follows that sentence.
    */
   const said = (value) => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : '');
-  const ownListed = roster.some((worker) => worker?.provider === said(lead?.agent) && worker?.model === said(lead?.model));
   const named = rosterOnly
-    ? `You lead ${said(teamName) ? `the ${said(teamName)} team` : 'this agent team'} with your own model${said(lead?.model) && said(lead?.agent) ? ` (${said(lead.model)} via ${said(lead.agent)})` : ''}. Use only these models for workers, never any other.${note} To pick one, name the agent and model of one of these entries${ownListed && note === '' ? ', or omit them to use your own model' : ''}.`
+    ? `You lead ${said(teamName) ? `the ${said(teamName)} team` : 'this agent team'} with your own model${said(lead?.model) && said(lead?.agent) ? ` (${said(lead.model)} via ${said(lead.agent)})` : ''}. Use only these models for workers, never any other.${note} To pick one, name the agent and model of an enabled entry.`
     : '';
   const staffing = [
     named,

@@ -48,7 +48,7 @@
  * approval (`options.approve`, DSH's approval card; declined without one), and
  * the answer is written back as a control response.
  */
-import { claudePromptCommands, slashCommandNames } from './slash-catalog.js';
+import { claudePromptCommands, claudeRecipeCommandNames, claudeTerminalSlashNames } from './slash-catalog.js';
 import { createEngineEventParser } from './engine-events.js';
 import { createEventStream } from './engine-driver.js';
 import { planReadOnly } from './plan-reads.js';
@@ -730,6 +730,7 @@ export function startClaudeTurn(options = {}) {
   let graceTimer = null;
   let exitTimer = null;
   let mcpPromptTimer = null;
+  let terminalSlashNames;
   // A stdout line that is not complete yet.
   let pending = '';
   const finishGraceMs = Number.isFinite(options.finishGraceMs) && options.finishGraceMs > 0 ? options.finishGraceMs : FINISH_GRACE_MS;
@@ -845,7 +846,9 @@ export function startClaudeTurn(options = {}) {
       : frame.type === 'control_response' && frame.response?.subtype === 'success' ? frame.response.response : null;
     const entries = catalog?.commands ?? catalog?.slash_commands;
     if (Array.isArray(entries)) {
-      parser.state.slashCommands = slashCommandNames(entries);
+      terminalSlashNames = claudeTerminalSlashNames(catalog) ?? terminalSlashNames;
+      parser.state.slashCommands = claudeRecipeCommandNames({ ...catalog, terminal_slash_commands: terminalSlashNames },
+        { harness: options.harness });
     }
     // A permission question taken back is no longer waited for.
     if (frame.type === 'control_cancel_request') approvals.delete(frame.request_id);

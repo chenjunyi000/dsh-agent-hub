@@ -144,6 +144,10 @@ options: { runner, harness, entry, id, prompt, model, effort, cwd, resumeSession
 
 Pi 的沙箱映射走扩展的模式：`read-only`（含读不到）→ `plan`，`workspace-write` → `auto`，`danger-full-access` → `full`。omp 一律以 `--approval-mode yolo` 启动，因为这个扩展是它唯一的闸门（原版如此）。
 
+权限能力矩阵区分 `true`（已有明确的原生权限机制）、`false`（明确不支持）和 `null`（需由安装版本或协议能力确认）。界面和预检只有在 `fullAccess === true` 时才开放完全访问；未知值不会按真处理。Antigravity 当前没有原生全访问机制，Harbor Agent 仅用于检测。MiniMax Code 的 Plan 必须由 ACP 会话公布原生 Plan 模式；没有公布时驱动在发送 `session/prompt` 前失败。Pi / OMP 的计划或完全访问 worker 需要可信 RPC runner，裸 runner 不会绕过此限制。
+
+验收记录也区分证据类型：检测器的 `--version` 结果证明检测到的程序及版本；注入命令结果的单测是离线模拟，不证明机器已安装 CLI；ACP 替身帧只证明协议协商和“拒绝时不发提示词”的路径，不证明某个发行版本的真实行为。未安装、未验证和运行时尚未公布的能力分别保留为检测结果或 `null`，不据此推断支持。
+
 Claude 这一支的权限分两层。argv 那一层照上表（`--permission-mode plan` / `acceptEdits` / `bypassPermissions`）。对话回合还带 `--permission-prompt-tool stdio`，于是 Claude Code 在流上问“这个工具能不能跑”（`can_use_tool`，原版 `providers.rs` 2788–2818）：`AskUserQuestion` 一律谢绝并让它把问题写在回复里（一个布尔值不能代替结构化的回答）；只读会话（计划模式）里，只读工具在安全的路径上直接放行（原版 `plan_reads.rs`，移植在 `src/plan-reads.js`：解析 `~`、相对路径、`..`、符号链接，按组件不分大小写比较；可能碰到凭据、密钥、浏览器配置、应用数据的，以及从家目录或更上层开始的搜索，都交给用户）；其余的都交给 DSH 的审批卡片（`hostApproval`，卡片上显示的是命令本身，没有命令时是工具名），同意了原样放行并把它自己的输入带回去，拒绝了回 `Declined by the user`。没有宿主服务时一律拒绝——和沙箱已经允许的范围一致，不会更松。Claude 收回问题（`control_cancel_request`）或回合已结束时，迟到的回答不再写回去。别的控制请求一律回 `Control request unsupported`，不让它干等。**在真实的 Claude Code 2.1.325 上验过**：需要批准的 `node -e …` 命令，同意 → 跑了并答出输出；拒绝 → Claude 答说命令被拒绝了（§8.1）。持久 worker 有宿主审批时也通过此参数回传审批，独立运行保留 CLI 自身权限。
 
 ## 4. 各家 CLI 的协议归属（照 PandaCode）
@@ -250,6 +254,8 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 11. **每轮结束后检查项目**。开关连接宿主 shell 和会话权限。登记项目及其活动受管工作树可触发检查。插件团队及有队友的 DSH 原生团队跳过检查。DSH 会在队列里保留修复消息五秒，随后发送，期间可用原生控件编辑或删除。桌面验收见 §9。
 
 ## 8. 人来验证的清单
+
+当前插件支持、桌面探测、团队名单、权限、原生目标和验证方式见[逐 CLI 覆盖矩阵](./CLI-COVERAGE.md)。
 
 重启 `desktop` profile 后：
 
@@ -637,6 +643,12 @@ GLM 的端点在原版里是写死的 `https://api.z.ai/api/anthropic`（`glm.rs
 Windows 安装版从 npm 包加载插件，用两个隔离的 Codex 配置目录核对默认页面和命名连接页面。面板显示 69 个可编辑原生开关，可按名称或原生键筛选，列表在桌面视口内独立滚动。默认项从面板保存回复风格，命名连接经原生接口保存回复风格和一个功能开关。两个 TOML 文件及原生回读值分别验证，跨配置使用旧确认返回 409。全过程零模型请求。见 `dsh-codex-global-preferences-desktop-ZkkXb9/proof.json`。
 
 **Codex 原生终端续接**。根据 PandaCode 的 `task_controls.rs::start_harness_terminal` 和 `terminal.rs`，模型菜单可用当前目录、模型、推理强度、权限和绑定的 Codex 原生会话直接启动交互终端。它复用宿主 PTY 和看板终端组件，仅在本机开放。启动前读取原生目标并校验连接及会话配置。活动目标须先暂停。宿主维护期间保留待发消息，确认终端进程退出后才恢复投递。终端中的消息留在 Codex 原生历史中。未建立绑定的会话和带额外启动参数的命名连接仍待支持。
+
+**原生终端斜杠入口**。对照 PandaCode `slash_commands.rs`、`main.ts::openHarnessConsole` 和 `terminal.ts`，`/console [命令]` 从当前可见会话打开原生终端，可重新打开仍运行的同一终端。可选命令是单行斜杠文本，最多 4,096 个 UTF-16 代码单元，且需放进一次宿主 PTY 写入。终端显示可见文字并完成历史回放后才启用「插入命令」。插入通过一次括号粘贴写入，焦点回到终端，由用户按 Enter 执行。可选参数随宿主命令结果保存在当前会话。
+
+隔离 Windows 安装版从 npm 包加载插件，搭配 Codex 0.169.1 验证 `/console /status` 自动打开独立终端、双击仅写入一次括号粘贴、没有回车、插入后焦点回到终端。收起后发送不带参数的 `/console` 复用同一终端，整个过程只有一次启动、零模型请求。减少透明度时面板关闭模糊。见 `%TEMP%/dsh-codex-native-console-desktop-Ik97nl/report.json`。
+
+**CLI 专属终端命令**。对照 PandaCode `slash_commands.rs::apply_terminal_names`、`slash_commands/claude.rs` 和 `slash_commands/kimi.rs::terminal_commands`，Kimi 优先展示 ACP 公布的命令和别名，其余原生终端命令按终端分组。Claude Code、GLM 和 MiMo 按 CLI 公布的终端标记分类，Claude Code 还识别原版的兼容命令。宿主命令及技能保有同名优先级。精确的命令名排在描述命中之前。Tab 将选择写入 `/console /命令` 草稿。直接提交已识别的命令时通过宿主命令通道打开终端，保留参数中的空格。附件留在原草稿，换到另一 CLI 后旧提交需重新选择。流程预检排除专属终端命令。
 
 Windows 安装版使用隔离配置、Codex 0.169.1 和本地推理端点复验。终端读到主对话历史并完成一轮问答。收起再打开后终端标识相同，主对话等待期间新增模型请求为零。确认结束终端后，主对话沿用同一原生线程，待发消息只发出一次，请求包含终端问答。在终端执行 `/exit` 自然退出后，主对话也续接同一线程。Windows 原生终端避免 xterm 重复发送颜色与焦点回报，保留正常键盘和粘贴。复验中 152 个终端请求无服务错误，宿主保持连通。见 `dsh-codex-native-console-desktop-M1GsyQ/report.json` 和同目录的桌面截图。
 

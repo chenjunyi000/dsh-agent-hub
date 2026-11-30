@@ -41,9 +41,9 @@ import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file
 import { randomUUID } from 'node:crypto';
 import { getAgent } from './catalog.js';
 import { adapterSupports, normalizeConfiguredEffort, supportsResume } from './adapters.js';
-import { APPROVAL_MODES, permissionSupported } from './approvals.js';
+import { APPROVAL_MODES, approvalModeSupported } from './approvals.js';
 import { providerEnv, resolveProviderId } from './providers.js';
-import { namedTeamOf, ownModelOf, staffNamedTeam } from './store.js';
+import { namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam } from './store.js';
 import { DEFAULT_TIMEOUT_MS, MAX_PROMPT_CHARS, MAX_TIMEOUT_MS } from './constants.js';
 import { contextRecoveryPrompt } from './context-recovery.js';
 import { attachClaudeTurnMcp } from './hub-mcp.js';
@@ -336,6 +336,7 @@ export function createWorkers({
   turnChanges,
   children,
   failoverWorker,
+  engine,
   mailboxBrief,
   approveWorker,
   executableOverride,
@@ -457,6 +458,42 @@ export function createWorkers({
     return normalizeMcp(explicit) ?? normalizeMcp(worker.mcp) ?? mcpById.get(worker.id) ?? null;
   }
 
+  function latestWorkerTeamProfile(worker) {
+    const sessionId = worker?.leadSessionId;
+    if (!sessionId || typeof engine?.sessionTeamProfileId !== 'function') return worker?.teamProfileId;
+    let latest;
+    try { latest = engine.sessionTeamProfileId(sessionId); } catch {
+      throw fail('Could not verify the team setup linked to this worker.');
+    }
+    if (worker.teamProfileId === undefined) {
+      if (latest !== null) throw fail('The team setup linked to this worker changed. Start a new worker.');
+      return null;
+    }
+    if (latest !== worker.teamProfileId) {
+      throw fail('The team setup linked to this worker changed. Start a new worker.');
+    }
+    return worker.teamProfileId;
+  }
+
+  function stateForWorker(worker) {
+    const teamProfileId = latestWorkerTeamProfile(worker);
+    const scope = resolveTeamScope(store.get(), teamProfileId);
+    if (scope.team) {
+      const pick = staffNamedTeam(scope.team, {
+        agent: worker.agent,
+        model: worker.model,
+        providerId: worker.providerId,
+        exactProvider: true,
+        effort: worker.effort,
+        own: ownModelOf(scope.state, scope.team),
+      });
+      if (pick.provider !== worker.agent || pick.model !== worker.model) {
+        throw fail('This worker model no longer matches its team roster. Start a new worker.');
+      }
+    }
+    return scope.state;
+  }
+
   function accountFor(provider) {
     if (!provider || !accounts) return null;
     try {
@@ -475,8 +512,22 @@ export function createWorkers({
   function supportsSubagentApproval(agent, mode) {
     const entry = getAgent(agent);
     if (!entry || !APPROVAL_MODES.includes(mode)) return false;
-    if (mode === 'ask' || permissionSupported(entry.adapter)) return true;
-    return PI_RPC_HARNESSES.includes(entry.id) && runner.supportsSubagentApproval?.(entry, mode) === true;
+    if (mode === 'ask') return true;
+    // Pi RPC modes stay gated on the trusted runner capability. The roster
+    // bridge explicitly supports both its read-only Plan and Full policies.
+    if (PI_RPC_HARNESSES.includes(entry.id)) {
+      return runner.supportsSubagentApproval?.(entry, mode) === true;
+    }
+    return approvalModeSupported(entry.adapter, mode);
+  }
+
+  /** Modes available to ordinary worker starts/followups; Pi Plan stays roster-only. */
+  function supportsApprovalMode(agent, mode) {
+    const entry = getAgent(agent);
+    if (!entry || !APPROVAL_MODES.includes(mode)) return false;
+    const trustedRunner = PI_RPC_HARNESSES.includes(entry.id)
+      && runner.supportsSubagentApproval?.(entry, mode) === true;
+    return approvalModeSupported(entry.adapter, mode, { trustedRunner });
   }
 
   function isRosterTask(taskId) {
@@ -498,17 +549,20 @@ export function createWorkers({
       children?.stop(worker.id);
       return store.updateWorker(worker.id, { status: 'cancelled', runId: null, failoverPending: false });
     }
-    const state = store.get();
+    const state = stateForWorker(worker);
     const entry = entryFor(state, worker.agent);
     const mode = approvalOf(worker.approval);
     // Roster linkage also survives a restart when an interrupted turn is retried.
     const rosterTurn = requireSubagentApproval || isRosterTask(worker.taskId);
     if (rosterTurn) checkSubagentApproval(entry, mode);
+    else if (PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' && !supportsApprovalMode(entry.id, mode)) {
+      throw fail(`${entry.name} does not support approval mode "${mode}" on this runner`);
+    }
     const executableAgent = entry.aliasOf ?? entry.id;
     const detection = detector.get(executableAgent);
     const command = executableOverride?.(executableAgent) ?? (detection?.installed ? detection.path : null);
     const target = command ? { ...entry, command } : entry;
-    const provider = providerEnv(state, secrets, entry.id, worker.providerId);
+    const provider = providerEnv(state, secrets, entry.id, worker.providerId, { roster: Boolean(namedTeamOf(state)) });
     const connectionEpoch = connections?.contextEpoch(worker.id) ?? null;
     if (worker.failoverPending && (worker.connectionEpoch ?? null) !== connectionEpoch) {
       children?.stop(worker.id);
@@ -533,7 +587,7 @@ export function createWorkers({
       liveOutput: '',
       updatedAt: now(),
       accountId: account?.id ?? null,
-      providerId: provider.provider?.id ?? worker.providerId ?? null,
+      providerId: namedTeamOf(state) ? worker.providerId : provider.provider?.id ?? worker.providerId ?? null,
     });
     children?.starting(worker.id);
     let live = '';
@@ -578,6 +632,10 @@ export function createWorkers({
       if (extraArgs.length > 0 && acceptsExtraArgs(entry)) passthrough.push(...extraArgs);
       if (disposed) return null;
       if ((connections?.contextEpoch(worker.id) ?? null) !== connectionEpoch) throw fail('The worker connection changed before launch. Send the message again.');
+      const latestState = stateForWorker(store.getWorker(worker.id) ?? worker);
+      const roster = Boolean(namedTeamOf(latestState));
+      const latestProvider = providerEnv(latestState, secrets, entry.id, worker.providerId, { roster });
+      const launchEnv = roster ? { ...latestProvider.env, ...(managed ? null : accountEnv) } : env;
       const fileBrief = worker.files || worker.readOnly ? scopeInstruction(worker.files ?? [], worker.readOnly === true) : '';
       const request = [prompt, worker.failoverPending ? children?.existingBrief?.(worker.id) : ''].filter(Boolean).join('\n\n');
       const task = [fileBrief, mailboxBrief?.(worker), mcpServer?.tools?.includes(trackFiles) ? trackingInstruction : '', request].filter(Boolean).join('\n\n');
@@ -595,14 +653,14 @@ export function createWorkers({
         cwd: worker.cwd,
         timeoutMs,
         signal,
-        env,
+        env: launchEnv,
         resumeSessionId: recovering ? null : worker.sessionId,
         ...(pooled ? { connectionTaskId: worker.id } : {}),
         ...(managed && accountEnv ? { legacyAccountEnv: accountEnv } : {}),
         // The worker's stored mode is the only source: a follow-up turn must not
         // silently escalate access.
         approval: mode,
-        ...(rosterTurn && PI_RPC_HARNESSES.includes(entry.id) ? { requireSubagentApproval: true } : {}),
+        ...(PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' ? { requireSubagentApproval: true } : {}),
         ...(claude ? { liveInput: true, permissionPrompt: Boolean(approve), ...(approve ? { approve } : {}),
           hookEvents: detection?.path === command && detection.hookEvents === true, allowEmptyOutput: true } : {}),
         ...(mcpServer ? { mcpServer } : {}),
@@ -783,6 +841,7 @@ export function createWorkers({
     providerId,
     approval,
     requireSubagentApproval = false,
+    exactProvider = false,
     taskId,
     timeoutSeconds,
     wait = true,
@@ -796,7 +855,15 @@ export function createWorkers({
     architectScope,
   } = {}) {
     if (disposed) throw fail('workers are disposed');
-    const state = store.get();
+    const lead = leadSessionId ?? exec?.reviewAgent?.session?.id ?? exec?.agent?.session?.id;
+    let teamProfileId = exec?.teamProfileId;
+    if (teamProfileId === undefined && lead && typeof engine?.sessionTeamProfileId === 'function') {
+      try { teamProfileId = engine.sessionTeamProfileId(lead); } catch {
+        throw fail('Could not verify the team setup linked to this DSH session.');
+      }
+    }
+    if (teamProfileId === undefined) teamProfileId = namedTeamOf(store.get())?.id;
+    const state = resolveTeamScope(store.get(), teamProfileId).state;
     // A named agent team staffs only its listed models (`architect.rs:1590-1591`
     // `staff` -> `staff_from_roster`, 1628-1642): the roster entry supplies the
     // model, the provider row and the effort, unless the call names an effort.
@@ -805,6 +872,8 @@ export function createWorkers({
       ? staffNamedTeam(named, {
         agent: typeof agent === 'string' && agent.trim().length > 0 ? agent : undefined,
         model: typeof model === 'string' && model.trim().length > 0 && model.trim() !== 'auto' ? model : undefined,
+        providerId,
+        exactProvider: exactProvider === true && providerId !== undefined,
         effort,
         own: ownModelOf(state, named),
       })
@@ -820,22 +889,21 @@ export function createWorkers({
     const assignmentId = taskIdOf(taskId);
     const isChild = isRosterTask(assignmentId);
     if (requireSubagentApproval) checkSubagentApproval(entry, mode);
-    // MiniMax plan runs over the ACP driver (`minimaxPermissions` plus the
-    // plan session mode), so it is admitted beside the permission-flag
-    // adapters; every other mode still needs one of those.
-    else if (mode !== 'ask' && !permissionSupported(entry.adapter)
-      && !(entry.adapter === 'minimax' && mode === 'plan')) {
+    else if (!supportsApprovalMode(entry.id, mode)) {
       throw fail(`${entry.name} does not support approval mode "${mode}"; use ask or a Claude Code/Codex worker`);
     }
     const id = `worker-${randomUUID().slice(0, 10)}`;
     const account = pooled?.manages(entry.id, id) ? null : accountFor(providerOf(entry));
     const chosenProviderId = resolveProviderId(state, entry.id, pick ? pick.providerId : (providerId ?? state.defaults.providerId));
+    if (pick) providerEnv(state, secrets, entry.id, pick.providerId, { roster: true });
     // Validate argv before anything is persisted, so a bad array never creates
     // a half-configured worker.
     const passthrough = normalizeExtraArgs(extraArgs);
+    if (PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' && passthrough.length > 0) {
+      throw fail(`The ${entry.name} RPC permission bridge cannot enforce approval mode "${mode}" with extra CLI arguments.`);
+    }
     const timeoutMs = timeoutOf(timeoutSeconds);
     const preparedMcp = prepareMcp(id, normalizeMcp(mcp));
-    const lead = leadSessionId ?? exec?.reviewAgent?.session?.id ?? exec?.agent?.session?.id;
     const architectMailbox = architectScope ?? exec?.architectScope;
     const workRoot = cwdOf(cwd, exec);
     const queue = !isChild && startBlocker({ id, cwd: workRoot, files: fileScope, approval: mode, readOnly });
@@ -856,6 +924,7 @@ export function createWorkers({
       approval: mode,
       ...(lead ? { leadSessionId: lead } : {}),
       ...(architectMailbox ? { architectScope: architectMailbox } : {}),
+      ...(teamProfileId === undefined ? {} : { teamProfileId }),
       ...(fileScope ? { files: fileScope } : {}),
       ...(mode === 'plan' && (readOnly || fileScope) ? { readOnly: true } : {}),
       taskId: assignmentId,
@@ -896,14 +965,21 @@ export function createWorkers({
     if (typeof id !== 'string') throw fail('worker id is required');
     const worker = store.getWorker(id);
     if (!worker) throw fail('unknown worker');
+    stateForWorker(worker);
     if (['queued', 'running', 'parked'].includes(worker.status) || active.has(id)) throw fail('worker is still running');
     if (!worker.sessionId) throw fail('this worker has no resumable session');
     const mode = approvalOf(worker.approval);
+    const entry = entryFor(store.get(), worker.agent);
     if (requireSubagentApproval || isRosterTask(worker.taskId)) {
-      checkSubagentApproval(entryFor(store.get(), worker.agent), mode);
+      checkSubagentApproval(entry, mode);
+    } else if (PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' && !supportsApprovalMode(entry.id, mode)) {
+      throw fail(`${entry.name} does not support approval mode "${mode}" on this runner`);
     }
     const value = promptOf(prompt);
     const passthrough = normalizeExtraArgs(extraArgs);
+    if (PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' && passthrough.length > 0) {
+      throw fail(`The ${entry.name} RPC permission bridge cannot enforce approval mode "${mode}" with extra CLI arguments.`);
+    }
     const next = store.updateWorker(id, {
       status: 'running',
       failovers: 0,
@@ -956,6 +1032,11 @@ export function createWorkers({
     return store.listWorkers(limit).map((worker) => withMcp(worker));
   }
 
+  function listForSession(sessionId, limit = 60) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0 || typeof store.listWorkersForLead !== 'function') return [];
+    return store.listWorkersForLead(sessionId, limit).map((worker) => withMcp(worker));
+  }
+
   function dispose() {
     disposed = true;
     for (const cancel of cancellations.values()) cancel.abort();
@@ -976,6 +1057,7 @@ export function createWorkers({
     followup,
     cancel,
     supportsSubagentApproval,
+    supportsApprovalMode,
     hasRunningTurn,
     activeCount: () => active.size - queuedStarts.size,
     steer(id, message) {
@@ -999,6 +1081,7 @@ export function createWorkers({
     },
     read,
     list,
+    listForSession,
     notifyQueuedStarts: drainQueuedStarts,
     resumePending() {
       if (disposed) return;

@@ -17,7 +17,7 @@ import { CATALOG } from '../src/catalog.js';
 import { acpDiscoveryEnvironment } from '../src/acp-harnesses.js';
 import { createModelDiscovery } from '../src/model-discovery.js';
 import { reserveKiloStartup } from '../src/kilo-startup.js';
-import { acpPromptCommands } from '../src/slash-catalog.js';
+import { acpPromptCommands, kimiConsoleCommands } from '../src/slash-catalog.js';
 import { fakeClock } from './helpers.mjs';
 
 const START = 1_700_000_000_000;
@@ -701,8 +701,9 @@ test('cold Claude command discovery waits for its initialize reply and declines 
         response: { commands: [
           { name: 'project:brief', aliases: ['brief'], description: 'Write a brief. (project)' },
           { name: 'hidden', userInvocable: false }, { name: 'tty', aliases: ['also-tty'] }, { name: 'focus' },
-          { name: 'usage', aliases: ['cost'] },
-        ], terminal_slash_commands: ['tty'] } } });
+          { name: 'usage', aliases: ['cost', 'tty-cost'] }, { name: 'doctor', aliases: ['checkup'] },
+          { name: 'bad?name' },
+        ], terminal_slash_commands: ['tty', '/tty-cost', 'hidden', 'bad?name'] } } });
     }
   } }) });
   const models = makeDiscovery({ spawnProcess(command, args, opts) {
@@ -714,13 +715,47 @@ test('cold Claude command discovery waits for its initialize reply and declines 
     return script.spawnProcess(command, args, opts);
   } });
   const request = { cwd: '/project', connection: { executable: 'named-claude' } };
-  assert.deepEqual(await models.readClaudeCommands(request), ['/project:brief', '/brief', '/tty', '/also-tty', '/focus', '/usage', '/cost']);
-  assert.deepEqual(await models.readClaudeCommands({ ...request, forCompletion: true }), [
+  assert.deepEqual(await models.readClaudeCommands(request), ['/project:brief', '/brief', '/focus', '/usage', '/cost']);
+  const prompts = [
     { name: 'project:brief', description: 'Write a brief. (project)', skill: true, maintenance: false },
     { name: 'brief', description: 'Write a brief. (project)', skill: true, maintenance: false },
     { name: 'usage', description: '', skill: false, maintenance: true },
     { name: 'cost', description: '', skill: false, maintenance: true },
+  ];
+  assert.deepEqual(await models.readClaudeCommands({ ...request, forCompletion: true }), prompts);
+  const detailed = await models.readClaudeCommands({ ...request, forCompletion: true, includeTerminal: true });
+  assert.deepEqual(detailed.filter(row => !row.terminalOnly), prompts);
+  assert.deepEqual(detailed.filter(row => row.terminalOnly), [
+    { name: 'tty', description: '', terminalOnly: true },
+    { name: 'also-tty', description: '', terminalOnly: true },
+    { name: 'tty-cost', description: '', terminalOnly: true },
+    { name: 'doctor', description: '', terminalOnly: true },
+    { name: 'checkup', description: '', terminalOnly: true },
   ]);
+});
+
+test('Claude completion discovery retains terminal tags on metadata refresh until explicitly cleared', async () => {
+  for (const clear of [false, true]) {
+    let queried = false;
+    const commands = [{ name: 'interactive-local', aliases: ['local-alias'] }];
+    const script = scriptedSpawn({ claude: () => ({ onWrite(line, emit) {
+      const frame = JSON.parse(line);
+      const answer = response => emit({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response } });
+      if (frame.request.subtype === 'initialize') {
+        answer({ commands, terminal_slash_commands: ['interactive-local'] });
+      } else if (!queried) {
+        queried = true;
+        emit({ type: 'system', subtype: 'commands_changed', commands, ...(clear ? { terminal_slash_commands: [] } : {}) });
+      } else {
+        answer({ mcpServers: [] });
+      }
+    } }) });
+    const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+    const rows = await models.readClaudeCommands({ cwd: '/project', connection: { args: ['--mcp-config', 'example.json'] },
+      forCompletion: true, includeMcp: true, includeTerminal: true });
+    assert.deepEqual(rows.map(row => row.name), ['interactive-local', 'local-alias']);
+    assert.ok(rows.every(row => clear ? !row.terminalOnly : row.terminalOnly === true));
+  }
 });
 
 test('Claude waits for all configured MCP prompts, resolves native spelling and drops ambiguous commands', async () => {
@@ -1762,6 +1797,16 @@ for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
     }
   });
 }
+
+test('Kimi interactive fallbacks preserve advertised ACP names and aliases', () => {
+  const promptCatalog = acpPromptCommands([{ name: 'help', aliases: ['?'] }, { name: 'status' }], [], 'kimi');
+  const rows = kimiConsoleCommands(promptCatalog);
+  assert.ok(rows.every(row => row.terminalOnly === true));
+  for (const name of ['help', '?', 'status']) assert.ok(!rows.some(row => row.name === name));
+  assert.deepEqual(rows.filter(row => ['editor', 'undo', 'reload-tui', 'sessions'].includes(row.name)).map(row => row.name),
+    ['sessions', 'reload-tui', 'undo', 'editor']);
+  assert.ok(kimiConsoleCommands(null).some(row => row.name === '?'));
+});
 
 test('MiniMax discovery keeps its own models and drops custom-provider models', async () => {
   const calls = [];

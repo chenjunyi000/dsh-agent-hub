@@ -33,12 +33,8 @@ test('stored images are real image blocks for every harness that takes them', as
   assert.deepEqual(await loadImages('cline', [stored()]), [{ type: 'text', text: `Attached image: ${STORED} (open it with read_files to see it).\n\n` }]);
   // MSP `TurnInputPart`: an inline base64 image part.
   assert.deepEqual(await loadImages('muse', [stored()]), [{ type: 'image', mediaType: 'image/png', base64Data: PNG }]);
-  // `mcode acp` advertises `promptCapabilities.image: false`; the turn fails
-  // rather than dropping the attachment.
-  assert.equal(takesImages('minimax'), false);
-  await assert.rejects(loadImages('minimax', [stored()]), /does not support image attachments/);
   // ACP `ContentBlock::Image`, which Pi's RPC prompt takes as well.
-  for (const harness of [...ACP_HARNESSES.filter((id) => id !== 'cline' && id !== 'grok' && id !== 'minimax'), 'pi', 'omp']) {
+  for (const harness of [...ACP_HARNESSES.filter((id) => id !== 'cline' && id !== 'grok'), 'pi', 'omp']) {
     const blocks = await loadImages(harness, [stored()]);
     assert.deepEqual(blocks, [{ type: 'image', mimeType: 'image/png', data: PNG }], harness);
     assert.ok(takesImages(harness), `${harness} is given images`);
