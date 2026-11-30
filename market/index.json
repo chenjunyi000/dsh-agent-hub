@@ -1,0 +1,43 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Agent Deck",
+    "zh": "智能体指挥台"
+  },
+  "description": {
+    "en": "Self-hosted DSH plugin index for Agent Deck.",
+    "zh": "智能体指挥台的自托管 DSH 插件索引。"
+  },
+  "plugins": [
+    {
+      "name": "dsh-agent-deck",
+      "title": {
+        "en": "Agent Deck",
+        "zh": "智能体指挥台"
+      },
+      "description": {
+        "en": "CLI agent control deck for DeepSeek Harness: harnesses, providers, agent teams, kanban and model routing.",
+        "zh": "面向 DeepSeek Harness 的 CLI 智能体指挥台：框架、提供方、团队编排、任务看板与模型路由。"
+      },
+      "author": "Agent Deck contributors",
+      "homepage": "https://github.com/chenjunyi000/dsh-agent-hub#readme",
+      "repository": {
+        "url": "https://github.com/chenjunyi000/dsh-agent-hub"
+      },
+      "versions": [
+        {
+          "version": "0.3.0",
+          "publishTimestamp": 1796034723,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/chenjunyi000/dsh-agent-hub",
+            "commit": "caa08238235535b54aba86bfc539e5591c28baee"
+          },
+          "engines": {
+            "dsh": ">=0.2.0-rc.2"
+          }
+        }
+      ]
+    }
+  ]
+}
