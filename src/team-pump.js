@@ -19,6 +19,9 @@
  *    `reviewedRevision` advanced.
  *
  * Safety properties:
+ *  - Each tick first asks the injected worker manager to reconcile orphaned
+ *    runs, then drops an expired `pendingTurn` (> TTL), then decides. The sweep
+ *    makes a dead `running` row a real failed result before the review.
  *  - `inFlight` keeps one resume per scope at a time.
  *  - The snapshot's `generation` is captured before a turn and compared after
  *    the awaited launch; a restart/pause/resume in between means the old
@@ -264,12 +267,16 @@ function sameReservation(left, right) {
 
 /**
  * createTeamPump({ architect, teamState, store, intervalMs?, cooldownMs?,
- *                  pendingTurnTtlMs?, now?, timer?, isCrossTeamBlocked? }).
+ *                  pendingTurnTtlMs?, now?, timer?, isCrossTeamBlocked?,
+ *                  reconcileOrphans? }).
  *
- * `timer` is `{ setInterval, clearInterval }`; tests pass a fake one. The
- * default is the process timer, and its handle is always `unref`d so a loaded
- * plugin never keeps Node alive by itself. `isCrossTeamBlocked` is optional and
- * is forwarded to `nextAction` only when supplied.
+ * `reconcileOrphans` is the worker manager's orphan sweep, called once at the
+ * start of every tick when supplied. It must be safe to call repeatedly; its
+ * returned ids are reported as `reconciled` on that tick. `timer` is
+ * `{ setInterval, clearInterval }`; tests pass a fake one. The default is the
+ * process timer, and its handle is always `unref`d so a loaded plugin never
+ * keeps Node alive by itself. `isCrossTeamBlocked` is optional and is forwarded
+ * to `nextAction` only when supplied.
  */
 export function createTeamPump({
   architect,
@@ -281,6 +288,7 @@ export function createTeamPump({
   now = Date.now,
   timer = null,
   isCrossTeamBlocked = null,
+  reconcileOrphans = null,
 } = {}) {
   if (!architect || typeof architect.start !== 'function') {
     throw new Error('createTeamPump requires an architect with start()')
@@ -379,6 +387,26 @@ export function createTeamPump({
     // An unreadable stamp cannot prove expiry, so it is not clobbered.
     if (!Number.isFinite(reservedAt)) return true
     return at - reservedAt < ttl
+  }
+
+  /**
+   * Drop a reservation older than the TTL before the scheduler looks at the
+   * team. `nextAction` already hides an expired reservation, but clearing it
+   * here means the next tick starts from the persisted truth instead of
+   * carrying a dead turn forever. Returns the refreshed snapshot, or the input
+   * when nothing expired (an unreadable stamp is never cleared).
+   */
+  function clearExpiredPendingTurn(team, at) {
+    if (!isRecord(team) || !isRecord(team.pendingTurn)) return team
+    if (typeof team.scope !== 'string' || team.scope.length === 0) return team
+    const reservedAt = Number(team.pendingTurn.reservedAt ?? team.pendingTurn.at)
+    if (!Number.isFinite(reservedAt) || at - reservedAt < ttl) return team
+    try {
+      const saved = teamState.updateTeam(team.scope, { pendingTurn: null })
+      return isRecord(saved) ? saved : team
+    } catch {
+      return team
+    }
   }
 
   /** The saved architect run this team belongs to, for native-session resume. */
@@ -602,9 +630,27 @@ export function createTeamPump({
   /**
    * One pass over the persisted waiting teams. Returns a small report for
    * tests and diagnostics; it never rejects because of one bad scope.
+   *
+   * Order matters and is deliberate: reconcile orphaned worker runs first (so
+   * their failure is already visible), then drop expired lead reservations, then
+   * ask `nextAction`. The timer stays the single 5 s interval; this method does
+   * not start another one.
    */
   async function tick() {
     if (disposed) return { checked: 0, started: [], skipped: [], error: null }
+    let reconciled = []
+    let sweepError = null
+    if (typeof reconcileOrphans === 'function') {
+      try {
+        const ids = await reconcileOrphans()
+        if (Array.isArray(ids)) reconciled = ids.filter((id) => typeof id === 'string' && id.length > 0)
+      } catch (error) {
+        // A failing sweep must not stop the pump from waking a due team; the
+        // error stays visible on the pump and on this tick for diagnostics.
+        sweepError = messageOf(error)
+        lastTickError = sweepError
+      }
+    }
     let teams
     try {
       teams = listTeams()
@@ -621,15 +667,22 @@ export function createTeamPump({
       checked += 1
       let outcome
       try {
-        outcome = await processScope(teamFor(row.scope, row))
+        const current = clearExpiredPendingTurn(teamFor(row.scope, row), timeNow())
+        outcome = await processScope(current)
       } catch (error) {
         outcome = { scope: row.scope, skipped: 'error', error: messageOf(error) }
       }
       if (outcome?.started) started.push(row.scope)
       else if (outcome?.skipped) skipped.push(outcome)
     }
-    lastTickError = null
-    return { checked, started, skipped, error: null }
+    lastTickError = sweepError
+    return {
+      checked,
+      started,
+      skipped,
+      error: sweepError,
+      ...(reconciled.length > 0 ? { reconciled } : {}),
+    }
   }
 
   /** Start the interval; idempotent and inert after dispose. */

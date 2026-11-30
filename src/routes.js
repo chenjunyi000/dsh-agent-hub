@@ -2739,6 +2739,20 @@ export function createRouteHandler({
             ? teamState.updateTeam(scope, { status: 'running', generation: wholeNumber(team.generation) + 1, error: null })
             : null);
         if (!updated) return fail(409, 'CONFLICT', 'This team can no longer be controlled.');
+        // The snapshot requeued its stopped workers. Relaunch those rows through
+        // the existing turn/queue path; without this they would sit `queued`
+        // until an unrelated manager event drained them.
+        const requeued = teamControlWorkers(updated)
+          .filter((worker) => worker.status === 'queued')
+          .map((worker) => worker.id)
+          .filter((id) => typeof id === 'string' && id.length > 0);
+        if (requeued.length > 0 && typeof workers?.resumeQueued === 'function') {
+          try {
+            workers.resumeQueued(requeued);
+          } catch {
+            // The snapshot is already running; the pump/manager retries later.
+          }
+        }
         // Resume continues the saved architect turn when one can be found. The
         // route returns its acknowledgement immediately; the architect's own
         // snapshot writes report the turn as it runs. The next pump tick remains

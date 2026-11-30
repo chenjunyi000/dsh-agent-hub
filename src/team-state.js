@@ -11,6 +11,7 @@
  * Only one snapshot per scope is kept, and the section is capped at
  * `MAX_TEAMS`; a hand-edited state file is sanitized rather than rejected.
  */
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from './constants.js'
 import {
   TEAM_STATUS,
   WORKER_STATUS,
@@ -32,6 +33,12 @@ export const FINISH_UNSETTLED_ERROR = 'Every worker must complete or be explicit
 export const PAUSE_REASON = '团队已暂停'
 /** The error a team-level stop writes on the snapshot. */
 export const STOP_REASON = '团队已停止'
+/**
+ * Hub statuses a resume puts back in the queue. `cancelled` was the user's
+ * explicit stop, so it is retried without consuming an attempt; a failed or
+ * interrupted turn is a real retry and counts one.
+ */
+export const REQUEUE_WORKER_STATUS = new Set(['cancelled', 'failed', 'interrupted'])
 
 const ACTIVE_TEAM = new Set([TEAM_STATUS.running, TEAM_STATUS.waiting])
 const KNOWN_STATUS = new Set(Object.values(TEAM_STATUS))
@@ -54,6 +61,18 @@ function textOf(value, max) {
 function optionalText(value, max) {
   const text = textOf(value, max)
   return text.length > 0 ? text : null
+}
+
+/** Trimmed non-empty text clipped to `max`, or `null` (used to build scopes). */
+function trimmedText(value, max) {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  return text.length > 0 ? text.slice(0, max) : null
+}
+
+/** A worker's persisted attempt count, never below one. */
+function attemptOf(value) {
+  return Math.max(1, countOf(value, 1))
 }
 
 function countOf(value, fallback) {
@@ -120,8 +139,16 @@ export function stopTeam(team, reason = STOP_REASON) {
 }
 
 /**
- * Pure resume transition. `dispatchRevision` is deliberately kept: a resume is
- * a new generation of the same dispatch watermark, not a new round of work.
+ * Pure resume transition for the snapshot fields. It is the same shape the
+ * orchestrator's resume expects: one new generation, a fresh dispatch watermark
+ * (so the settled results are reviewed again), and none of the retry/pending
+ * state from the stopped round.
+ *
+ * `reviewedRevision` is deliberately **not** reset: the pump has already seen
+ * the old results, and leaving it where it was means the bumped
+ * `dispatchRevision` makes the new results due for review exactly once. The
+ * store-backed `createTeamState().resumeTeam(scope)` additionally requeues the
+ * scope's cancelled/failed/interrupted workers.
  */
 export function resumeTeam(team) {
   if (team?.status === TEAM_STATUS.completed) return team
@@ -129,7 +156,14 @@ export function resumeTeam(team) {
     ...team,
     status: TEAM_STATUS.running,
     generation: countOf(team?.generation, 0) + 1,
+    dispatchRevision: countOf(team?.dispatchRevision, 0) + 1,
+    summary: null,
     error: null,
+    pendingTurn: null,
+    stalledWakes: 0,
+    continuedRevision: null,
+    leadFailure: null,
+    timedOut: false,
   }
 }
 
@@ -179,6 +213,8 @@ export function normalizeTeam(scope, input, now = Date.now()) {
     pendingTurn: isRecord(raw.pendingTurn) ? raw.pendingTurn : null,
     lastTurnKind: typeof raw.lastTurnKind === 'string' ? raw.lastTurnKind : null,
     lastWakeAt: countOf(raw.lastWakeAt, base.lastWakeAt),
+    /** When a worker last settled; `markWorkerResult` advances it. */
+    lastResultAt: countOf(raw.lastResultAt, 0),
     leadFailure: isRecord(raw.leadFailure) ? raw.leadFailure : null,
     timedOut: raw.timedOut === true,
     workers: Array.isArray(raw.workers) ? raw.workers.slice(0, MAX_WORKERS) : [],
@@ -211,6 +247,28 @@ export function teamScopeOwner(scope) {
     else if (part.startsWith('lead:') && part.length > 'lead:'.length) owner.leadSessionId = part.slice('lead:'.length)
   }
   return owner
+}
+
+/**
+ * The dispatch scope one worker row belongs to, spelled the way
+ * `src/tools.js::dispatchScopeOf` spells it: `team:<profile>`, then the
+ * architect scope or the lead session. A row without either owner returns
+ * `null`, because a result that cannot name its team must not invent one (the
+ * task's "derive or do not write" rule). The worker id is deliberately not a
+ * fallback here.
+ */
+export function workerScopeOf(worker) {
+  if (!isRecord(worker)) return null
+  const parts = []
+  const teamProfileId = trimmedText(worker.teamProfileId, 64)
+  if (teamProfileId !== null) parts.push(`team:${teamProfileId}`)
+  const architectScope = trimmedText(worker.architectScope, 300)
+  if (architectScope !== null) parts.push(`architect:${architectScope}`)
+  else {
+    const leadSessionId = trimmedText(worker.leadSessionId, 300)
+    if (leadSessionId !== null) parts.push(`lead:${leadSessionId}`)
+  }
+  return parts.length > 0 ? parts.join('/') : null
 }
 
 /**
@@ -415,6 +473,56 @@ export function createTeamState({ store, now = Date.now } = {}) {
     return next
   }
 
+  /**
+   * Advance the scope's coordination watermark: a team note or message was just
+   * written, so an idle lead with running workers should get its one `update`
+   * wake. Only an existing snapshot is touched (a board nobody dispatched on has
+   * nothing to wake); `delta` 0 writes nothing and answers the current row.
+   */
+  function markCoordination(scope, { delta = 1 } = {}) {
+    const key = scopeKey(scope)
+    if (key.length === 0) return null
+    const requested = Number(delta)
+    const increment = Number.isFinite(requested) && requested > 0 ? Math.min(Math.trunc(requested), 1_000) : 0
+    const teams = readTeams()
+    const current = teams[key]
+    if (increment <= 0) return current ?? null
+    if (!current || current.status === TEAM_STATUS.completed) return null
+    const at = clock()
+    const next = normalizeTeam(key, {
+      ...current,
+      coordinationRevision: countOf(current.coordinationRevision, 0) + increment,
+      updatedAt: at,
+    }, at)
+    writeTeams({ ...teams, [key]: next })
+    return next
+  }
+
+  /**
+   * Advance the scope's dispatch watermark after one worker settled, failed or
+   * was cancelled, and record when it happened. `nextAction` compares this
+   * watermark (and each worker's `resultRevision`) with `reviewedRevision`, so a
+   * bumped snapshot is what actually turns a failure or a settled batch into a
+   * wake. Only an existing, unfinished snapshot is written; a scope with no
+   * snapshot never dispatched through the team path.
+   */
+  function markWorkerResult(scope) {
+    const key = scopeKey(scope)
+    if (key.length === 0) return null
+    const teams = readTeams()
+    const current = teams[key]
+    if (!current || current.status === TEAM_STATUS.completed) return null
+    const at = clock()
+    const next = normalizeTeam(key, {
+      ...current,
+      dispatchRevision: countOf(current.dispatchRevision, 0) + 1,
+      lastResultAt: at,
+      updatedAt: at,
+    }, at)
+    writeTeams({ ...teams, [key]: next })
+    return next
+  }
+
   /** The scope's snapshot, or `null` when it has never been created. */
   function getTeam(scope) {
     const key = scopeKey(scope)
@@ -600,13 +708,88 @@ export function createTeamState({ store, now = Date.now } = {}) {
     return controlTeam(scope, (team) => stopSnapshot(team, reason))
   }
 
+  /** The stored worker rows this scope owns, tolerant of a store without them. */
+  function workersForScope(key) {
+    try {
+      if (typeof store.listWorkers !== 'function') return []
+      const rows = store.listWorkers(60)
+      return selectTeamWorkers(Array.isArray(rows) ? rows : [], key)
+    } catch {
+      return []
+    }
+  }
+
   /**
-   * Resume a paused/failed/interrupted team. The status returns to `running`,
-   * the generation advances, the error clears, and the dispatch watermark is
-   * left for the next worker dispatch to move.
+   * Put the scope's stopped workers back in the queue. `failed`/`interrupted`
+   * consume one attempt (they are real retries); an explicit `cancelled` does
+   * not. Each requeued row drops its error, watchdog/nudge/failover markers and
+   * stale run id, and gets a `queuedStart` so the existing start/drain path can
+   * relaunch it without replaying per-turn argv.
+   */
+  function requeueWorkersForScope(key, at) {
+    const requeued = []
+    for (const worker of workersForScope(key)) {
+      if (!REQUEUE_WORKER_STATUS.has(worker.status)) continue
+      if (typeof worker.id !== 'string' || worker.id.length === 0) continue
+      const retry = worker.status === 'failed' || worker.status === 'interrupted'
+      const previousTimeout = Number(worker.queuedStart?.timeoutMs)
+      const timeoutMs = Number.isFinite(previousTimeout) && previousTimeout > 0
+        ? Math.min(Math.trunc(previousTimeout), MAX_TIMEOUT_MS)
+        : DEFAULT_TIMEOUT_MS
+      const patch = {
+        status: 'queued',
+        attempt: attemptOf(worker.attempt) + (retry ? 1 : 0),
+        abandoned: false,
+        error: null,
+        runId: null,
+        queuedStart: { timeoutMs, needsOriginalArgs: false },
+        failovers: 0,
+        failover: null,
+        failoverPending: false,
+        nudged: false,
+        resumePrompt: null,
+        timedOut: false,
+        updatedAt: at,
+      }
+      try {
+        const updated = typeof store.updateWorker === 'function'
+          ? store.updateWorker(worker.id, patch)
+          : null
+        if (updated) requeued.push(updated)
+      } catch {
+        // A store that refuses one row must not abort the resume of the others.
+      }
+    }
+    return requeued
+  }
+
+  /**
+   * Resume a paused/failed/interrupted team.
+   *
+   * Besides the snapshot transition (`running`, one new generation, a bumped
+   * dispatch watermark, cleared summary/error/pendingTurn/stalledWakes/
+   * continuedRevision/leadFailure), this reads the scope's workers and puts the
+   * `cancelled`/`failed`/`interrupted` ones back to `queued` so the existing
+   * start/drain path can relaunch them. `reviewedRevision` is kept on purpose:
+   * the bumped dispatch watermark then makes the new results due once, and the
+   * pump reviews them naturally. A completed team stays frozen.
    */
   function resumeTeam(scope) {
-    return controlTeam(scope, resumeSnapshot)
+    const key = scopeKey(scope)
+    if (key.length === 0) return null
+    const teams = readTeams()
+    const current = teams[key]
+    if (!current || current.status === TEAM_STATUS.completed) return null
+    const at = clock()
+    requeueWorkersForScope(key, at)
+    const next = normalizeTeam(key, {
+      ...resumeSnapshot(current),
+      scope: key,
+      createdAt: current.createdAt,
+      updatedAt: at,
+    }, at)
+    writeTeams({ ...teams, [key]: next })
+    return next
   }
 
   return {
@@ -616,6 +799,8 @@ export function createTeamState({ store, now = Date.now } = {}) {
     teamForSession,
     updateTeam,
     markDispatch,
+    markCoordination,
+    markWorkerResult,
     finishTeam,
     pauseTeam,
     stopTeam,

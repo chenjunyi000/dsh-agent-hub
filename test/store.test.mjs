@@ -141,6 +141,66 @@ test('worker records carry an optional normalized effort', () => {
   assert.equal(store.listWorkers(10).find((row) => row.id === 'worker-c').effort, null);
 });
 
+test('worker retry/settlement fields normalize, persist and tolerate old records', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 1000 });
+  const saved = store.upsertWorker({
+    id: 'worker-meta',
+    name: 'Builder',
+    agent: 'claude',
+    model: 'default',
+    status: 'failed',
+    attempt: 4,
+    abandoned: true,
+    parentWorker: 'P'.repeat(120),
+    resultRevision: 7,
+    timedOut: true,
+    nudged: true,
+    files: ['src/a.js'],
+    readOnly: false,
+    dependsOn: ['worker-a', 7, 'worker-b'],
+  });
+  assert.equal(saved.attempt, 4);
+  assert.equal(saved.abandoned, true);
+  assert.equal(saved.parentWorker.length, 80);
+  assert.equal(saved.resultRevision, 7);
+  assert.equal(saved.timedOut, true);
+  assert.equal(saved.nudged, true);
+  assert.deepEqual(saved.files, ['src/a.js']);
+  assert.deepEqual(saved.dependsOn, ['worker-a', 'worker-b']);
+  assert.equal(saved.readOnly, undefined, 'readOnly is kept only when true');
+
+  const reloaded = createStore({ file, now: () => 2000 }).getWorker('worker-meta');
+  assert.equal(reloaded.attempt, 4);
+  assert.equal(reloaded.abandoned, true);
+  assert.equal(reloaded.parentWorker.length, 80);
+  assert.equal(reloaded.resultRevision, 7);
+  assert.equal(reloaded.timedOut, true);
+  assert.equal(reloaded.nudged, true);
+  assert.deepEqual(reloaded.dependsOn, ['worker-a', 'worker-b']);
+
+  // An old record with none of the fields gains neutral defaults instead of
+  // failing to load.
+  const legacy = store.upsertWorker({ id: 'worker-legacy', name: 'Old', agent: 'claude', status: 'idle' });
+  assert.equal(legacy.attempt, 1);
+  assert.equal(legacy.abandoned, false);
+  assert.equal(legacy.parentWorker, null);
+  assert.equal(legacy.resultRevision, 0);
+  assert.equal(legacy.timedOut, false);
+  assert.equal(legacy.nudged, false);
+  assert.equal(legacy.dependsOn, undefined);
+
+  const clamped = store.updateWorker('worker-legacy', {
+    attempt: -3, resultRevision: -1, parentWorker: 7, abandoned: 'yes', timedOut: 'yes', nudged: 1,
+  });
+  assert.equal(clamped.attempt, 1, 'attempt is never below one');
+  assert.equal(clamped.resultRevision, 0);
+  assert.equal(clamped.parentWorker, null);
+  assert.equal(clamped.abandoned, false, 'only a real boolean true marks abandonment');
+  assert.equal(clamped.timedOut, false);
+  assert.equal(clamped.nudged, false);
+});
+
 test('session architect keeps optional agent, model and effort metadata', () => {
   const base = sampleProfile();
   const kept = normalizeProfile({

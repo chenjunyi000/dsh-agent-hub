@@ -14,6 +14,8 @@ import {
   mcpArgs,
   normalizeMcp,
   NO_REPORT_ERROR,
+  ORPHAN_RUN_ERROR,
+  ORPHAN_RUN_MS,
   silentWorkerError,
 } from '../src/workers.js';
 import { buildInvocation } from '../src/adapters.js';
@@ -1037,7 +1039,7 @@ test('a persisted empty-reply handoff resumes its recorded prompt on startup', a
   assert.equal(settled.lastOutput, 'first answer');
 });
 
-test('a watchdog failure is still failed/timedOut after a store reload drops the field', async (t) => {
+test('a watchdog failure keeps failed/timedOut across a store reload', async (t) => {
   const clock = fakeClock();
   const cancelled = [];
   let gate = null;
@@ -1061,9 +1063,12 @@ test('a watchdog failure is still failed/timedOut after a store reload drops the
   await waitFor(() => cancelled.length === 1, { timeoutMs: 1_000, label: 'silence watchdog cancel' });
   assert.equal((await settling).status, 'failed');
 
-  // `normalizeWorkerRecord` keeps only its whitelist, so `timedOut` is gone
-  // from the JSON. read() reconstructs it from the watchdog's error note.
+  // `normalizeWorkerRecord` now persists `timedOut`, so the field survives the
+  // JSON round trip itself; `read()` also reconstructs it from the error note.
   const reopenedStore = createStore({ file: store.file });
+  const persistedRow = reopenedStore.getWorker(worker.id);
+  assert.equal(persistedRow.timedOut, true, 'timedOut is persisted, not only in-process');
+  assert.equal(persistedRow.error, silentWorkerError(60));
   const reopened = createWorkers({ store: reopenedStore, detector, runner, now: () => 3000 });
   t.after(() => {
     reopened.dispose();
@@ -1116,7 +1121,7 @@ test('an open approval is not silence, and the watchdog resumes after it answers
   const settled = await workers.whenSettled(worker.id);
   assert.equal(settled.status, 'idle');
   assert.equal(settled.lastOutput, 'Approved and done');
-  assert.equal(settled.timedOut, undefined);
+  assert.equal(settled.timedOut, false);
   assert.deepEqual(cancelled, []);
 });
 
@@ -1139,8 +1144,8 @@ test('a normal worker turn and followup are unaffected by the reliability guards
   assert.equal(worker.turns, 1);
   assert.equal(worker.lastOutput, 'First report');
   assert.equal(worker.error, null);
-  assert.equal(worker.timedOut, undefined);
-  assert.equal(worker.nudged, undefined);
+  assert.equal(worker.timedOut, false);
+  assert.equal(worker.nudged, false);
   assert.equal(calls[0].prompt, 'Do the work');
 
   const followed = await workers.followup({ id: worker.id, prompt: 'Continue the work' });
@@ -1150,6 +1155,155 @@ test('a normal worker turn and followup are unaffected by the reliability guards
   assert.equal(followed.lastOutput, 'Second report');
   // A followup already marks the row running before runTurn persists `running`.
   assert.deepEqual(statuses, ['running', 'idle', 'running', 'running', 'idle']);
+});
+
+/* -------------------------------------------------- orphan reconciliation */
+
+test('reconcileOrphans fails only stale rows with no live turn and reports the result', async (t) => {
+  const clock = fakeClock();
+  const calls = [];
+  const released = [];
+  const results = [];
+  const runner = {
+    run(input) {
+      calls.push(input);
+      return new Promise(() => {});
+    },
+    cancel() { return true; },
+  };
+  const scopeRegistry = {
+    reserve({ ownerId }) { return { ownerId }; },
+    release(id) { released.push(id); return true; },
+    blockedBy() { return null; },
+  };
+  const { store, workers } = fixture({
+    runner,
+    clock: clock.now,
+    scopeRegistry,
+    onWorkerResult: (worker, info) => results.push([worker.id, info.reason, worker.status]),
+  });
+  t.after(() => { workers.dispose(); store.dispose(); });
+
+  const live = await workers.start({
+    agent: 'claude', prompt: 'Hang forever', cwd: process.cwd(), wait: false, files: ['src/live.js'],
+  });
+  await waitFor(() => calls.length === 1, { timeoutMs: 1_000, label: 'live worker run' });
+
+  store.upsertWorker({
+    id: 'worker-orphan', name: 'Orphan', agent: 'claude', model: 'default', cwd: process.cwd(),
+    status: 'running', runId: 'wrun-gone', updatedAt: 1000, files: ['src/a.js'], leadSessionId: 'lead-1',
+  });
+  store.upsertWorker({
+    id: 'worker-fresh', name: 'Fresh', agent: 'claude', model: 'default', cwd: process.cwd(),
+    status: 'running', runId: 'wrun-fresh', updatedAt: clock.now(),
+  });
+  store.upsertWorker({
+    id: 'worker-idle', name: 'Idle', agent: 'claude', model: 'default', cwd: process.cwd(), status: 'idle',
+  });
+
+  const handled = workers.reconcileOrphans({ now: clock.now() });
+  assert.deepEqual(handled, ['worker-orphan'], 'only the stale row without a live turn is settled');
+  const orphan = store.getWorker('worker-orphan');
+  assert.equal(orphan.status, 'failed');
+  assert.equal(orphan.error, ORPHAN_RUN_ERROR);
+  assert.equal(orphan.runId, null);
+  assert.equal(orphan.timedOut, false);
+  assert.equal(orphan.resultRevision, 1);
+  assert.equal(orphan.updatedAt, clock.now());
+  assert.equal(orphan.transcript.at(-1).text, ORPHAN_RUN_ERROR);
+  assert.ok(released.includes('worker-orphan'), 'the advisory file lease is released');
+  assert.deepEqual(results, [['worker-orphan', 'orphaned', 'failed']]);
+  assert.equal(store.getWorker('worker-fresh').status, 'running', 'a fresh stamp is not stale');
+  assert.equal(store.getWorker('worker-idle').status, 'idle');
+  assert.equal(workers.read(live.id).status, 'running', 'a live turn is never reconciled');
+  assert.deepEqual(workers.reconcileOrphans({ now: clock.now() }), [], 'the orphan is settled once');
+
+  // The stale window is honoured explicitly, including a zero budget.
+  store.updateWorker('worker-fresh', { status: 'running', runId: 'wrun-fresh', updatedAt: clock.now() - ORPHAN_RUN_MS - 1 });
+  assert.deepEqual(workers.reconcileOrphans({ now: clock.now(), staleMs: ORPHAN_RUN_MS }), ['worker-fresh']);
+  assert.equal(store.getWorker('worker-fresh').status, 'failed');
+});
+
+test('worker settlements and cancels advance resultRevision and notify the host once', async (t) => {
+  const results = [];
+  const { store, workers } = fixture({
+    onWorkerResult: (worker, info) => results.push([worker.id, info.reason, worker.resultRevision, worker.status]),
+  });
+  t.after(() => { workers.dispose(); store.dispose(); });
+
+  const worker = await workers.start({ agent: 'claude', prompt: 'Do the work', cwd: process.cwd() });
+  assert.equal(worker.resultRevision, 1, 'a settled turn is one result');
+  assert.deepEqual(results.at(-1).slice(1), ['idle', 1, 'idle']);
+
+  const followed = await workers.followup({ id: worker.id, prompt: 'Continue' });
+  assert.equal(followed.resultRevision, 2);
+  assert.deepEqual(results.at(-1).slice(1), ['idle', 2, 'idle']);
+
+  const cancelled = workers.cancel(worker.id);
+  assert.equal(cancelled.resultRevision, 3, 'an explicit cancel is a result too');
+  assert.deepEqual(results.at(-1).slice(1), ['cancelled', 3, 'cancelled']);
+  workers.cancel(worker.id);
+  assert.equal(store.getWorker(worker.id).resultRevision, 3, 'repeating a cancel is not a second result');
+  assert.equal(results.filter(([id, reason]) => id === worker.id && reason === 'cancelled').length, 1);
+});
+
+test('resumeQueued relaunches specific requeued rows through the normal turn path', async (t) => {
+  const { store, workers, calls } = fixture();
+  t.after(() => { workers.dispose(); store.dispose(); });
+  store.upsertWorker({
+    id: 'worker-requeued', name: 'Requeued', agent: 'claude', model: 'default', cwd: process.cwd(),
+    status: 'queued', leadSessionId: 'lead-1', queuedStart: { timeoutMs: 5_000 },
+    transcript: [{ role: 'user', text: 'Retry the failed assignment', at: 1 }],
+  });
+  store.upsertWorker({
+    id: 'worker-other', name: 'Other', agent: 'claude', model: 'default', cwd: process.cwd(),
+    status: 'queued', leadSessionId: 'lead-1',
+    transcript: [{ role: 'user', text: 'Do not start me', at: 1 }],
+  });
+
+  const started = workers.resumeQueued(['worker-requeued']);
+  assert.deepEqual(started, ['worker-requeued']);
+  const settled = await workers.whenSettled('worker-requeued');
+  assert.equal(settled.status, 'idle');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].prompt, 'Retry the failed assignment');
+  assert.deepEqual(workers.resumeQueued(['missing']), [], 'an unknown id starts nothing');
+  assert.equal(store.getWorker('worker-other').status, 'queued', 'only the named rows are relaunched');
+});
+
+test('resumeQueued waits out a stopping turn instead of losing the requeue', async (t) => {
+  const calls = [];
+  let gate = null;
+  const runner = {
+    run(input) {
+      calls.push(input);
+      if (calls.length === 1) {
+        gate = Promise.withResolvers();
+        return gate.promise;
+      }
+      return workerResult(input, { output: 'recovered' });
+    },
+    cancel(id) {
+      gate?.resolve({ id, ok: false, cancelled: true, error: 'cancelled' });
+      return true;
+    },
+  };
+  const { store, workers } = fixture({ runner });
+  t.after(() => { workers.dispose(); store.dispose(); });
+
+  const worker = await workers.start({ agent: 'claude', prompt: 'First attempt', cwd: process.cwd(), wait: false });
+  await waitFor(() => calls.length === 1, { timeoutMs: 1_000, label: 'first run' });
+  workers.cancel(worker.id);
+  // The team resume requeues the row while the aborted turn is still stopping.
+  store.updateWorker(worker.id, { status: 'queued', queuedStart: { timeoutMs: 5_000 } });
+  assert.deepEqual(workers.resumeQueued([worker.id]), [worker.id], 'the intent is accepted while the turn stops');
+
+  await waitFor(() => calls.length === 2, { timeoutMs: 2_000, label: 'relaunch after the stop' });
+  const settled = await workers.whenSettled(worker.id);
+  assert.equal(settled.status, 'idle', 'the late cancelled settlement did not overwrite the requeue');
+  assert.equal(settled.lastOutput, 'recovered');
+  assert.equal(settled.resultRevision, 3, 'the cancel, its late settlement and the retry are three results');
+  assert.equal(calls[1].prompt, 'First attempt');
 });
 
 /* ----------------------------------------- P13: sub-tool plumbing (argv/MCP) */

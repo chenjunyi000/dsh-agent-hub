@@ -531,6 +531,18 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
     ...(status === 'queued' && Number.isSafeInteger(launchTimeout) && launchTimeout > 0 && launchTimeout <= MAX_TIMEOUT_MS
       ? { queuedStart: { timeoutMs: launchTimeout, needsOriginalArgs: input.queuedStart.needsOriginalArgs === true } } : {}),
     turns: Number.isFinite(input.turns) ? Math.max(0, Math.trunc(input.turns)) : 0,
+    // Retry/settlement metadata (`src/orchestrator/scheduler.js`): an attempt is
+    // always at least one, and the older records that never stored these fields
+    // gain their neutral defaults instead of failing the load.
+    attempt: Number.isFinite(input.attempt) && input.attempt >= 1
+      ? Math.min(Math.trunc(input.attempt), 1_000_000) : 1,
+    abandoned: input.abandoned === true,
+    parentWorker: typeof input.parentWorker === 'string' && input.parentWorker.length > 0
+      ? input.parentWorker.slice(0, 80) : null,
+    resultRevision: Number.isFinite(input.resultRevision) && input.resultRevision >= 0
+      ? Math.trunc(input.resultRevision) : 0,
+    timedOut: input.timedOut === true,
+    nudged: input.nudged === true,
     ...(Number.isSafeInteger(input.failovers) && input.failovers > 0 ? { failovers: Math.min(input.failovers, WORKER_MAX_ATTEMPTS - 1) } : {}),
     ...(input.failoverPending === true ? { failoverPending: true } : {}),
     ...(typeof input.failover === 'string' && input.failover ? { failover: input.failover.slice(0, 1_024) } : {}),
@@ -544,6 +556,9 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
     runId: typeof input.runId === 'string' ? input.runId.slice(0, 80) : null,
     approval: WORKER_APPROVALS.includes(input.approval) ? input.approval : 'ask',
     ...(Array.isArray(input.files) ? { files: input.files.filter((file) => typeof file === 'string') } : {}),
+    ...(Array.isArray(input.dependsOn)
+      ? { dependsOn: input.dependsOn.filter((id) => typeof id === 'string' && id.length > 0).slice(0, 20) }
+      : {}),
     ...(input.readOnly === true ? { readOnly: true } : {}),
     taskId: typeof input.taskId === 'string' ? input.taskId.slice(0, 200) : null,
     // A worker may run with an MCP config (sub-worker tools). Only the file

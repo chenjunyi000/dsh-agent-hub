@@ -1460,6 +1460,124 @@ test('agent_hub_team_notes scopes notes to the calling dispatch scope and keeps 
   assert.equal(JSON.parse(await notes.execute({ action: 'get', key: 'plan' }, worker)).note, null);
 });
 
+test('agent_hub_team_notes pages by cursor and offset, signs the actor and hides objective', async () => {
+  const fixture = makeFixture({ makeCoordination: (store) => createCoordination({ store, now: () => 5000 }) });
+  const notes = tool(fixture, 'agent_hub_team_notes');
+  const lead = leadExec('lead-notes');
+
+  for (const key of ['a', 'b', 'c', 'd']) {
+    const saved = JSON.parse(await notes.execute({ action: 'set', key, value: 'v'.repeat(8_000) }, lead));
+    assert.equal(saved.ok, true, saved.error);
+    assert.equal(saved.note.author, 'architect');
+    assert.equal(typeof saved.note.rev, 'number');
+  }
+  const objective = JSON.parse(await notes.execute({ action: 'set', key: 'objective', value: 'the long goal' }, lead));
+  assert.equal(objective.note.author, 'architect');
+
+  const first = JSON.parse(await notes.execute({ action: 'list' }, lead));
+  assert.deepEqual(first.notes.map(({ key }) => key), ['a', 'b', 'c']);
+  assert.equal(first.nextCursor, 'c');
+  assert.equal(first.nextOffset, 3);
+  assert.equal(first.hasMore, true);
+  const second = JSON.parse(await notes.execute({ action: 'list', cursor: first.nextCursor }, lead));
+  assert.deepEqual(second.notes.map(({ key }) => key), ['d']);
+  assert.equal(second.hasMore, false);
+  const byOffset = JSON.parse(await notes.execute({ action: 'list', offset: first.nextOffset }, lead));
+  assert.deepEqual(byOffset.notes.map(({ key }) => key), ['d']);
+
+  const hidden = JSON.parse(await notes.execute({ action: 'list' }, lead));
+  assert.equal(hidden.notes.some(({ key }) => key === 'objective'), false);
+  assert.equal(JSON.parse(await notes.execute({ action: 'get', key: 'objective' }, lead)).note.value, 'the long goal');
+
+  const worker = { worker: { id: 'worker-aaaaaaaa', leadSessionId: 'lead-notes' } };
+  const signed = JSON.parse(await notes.execute({ action: 'set', key: 'worker-note', value: 'mine' }, worker));
+  assert.equal(signed.note.author, 'worker-aaaaaaaa');
+});
+
+test('agent_hub_team_messages accepts recipient, fans out all and forwards pagination', async () => {
+  const fixture = makeFixture({ makeCoordination: (store) => createCoordination({ store, now: () => 5000 }) });
+  fixture.store.upsertWorker({ id: 'worker-aaaaaaaa', status: 'running', leadSessionId: 'lead-msg' });
+  fixture.store.upsertWorker({ id: 'worker-bbbbbbbb', status: 'idle', leadSessionId: 'lead-msg' });
+  const messages = tool(fixture, 'agent_hub_team_messages');
+  const lead = leadExec('lead-msg');
+  const worker = { worker: { id: 'worker-aaaaaaaa', leadSessionId: 'lead-msg' } };
+
+  const alias = JSON.parse(await messages.execute({
+    action: 'send', recipient: 'worker-bbbbbbbb', to: 'user', text: 'alias wins',
+  }, lead));
+  assert.equal(alias.ok, true, alias.error);
+  assert.equal(alias.message.to, 'worker-bbbbbbbb');
+
+  const broadcast = JSON.parse(await messages.execute({ action: 'send', to: 'all', text: 'standup' }, lead));
+  assert.equal(broadcast.ok, true, broadcast.error);
+  assert.equal(broadcast.messageIds.length, 2, 'the two active workers');
+  assert.deepEqual(fixture.store.getSection('teamMessages')
+    .filter(({ text }) => text === 'standup').map(({ to }) => to).sort(),
+  ['worker-aaaaaaaa', 'worker-bbbbbbbb']);
+
+  const direct = JSON.parse(await messages.execute({
+    action: 'send', to: 'worker-aaaaaaaa', text: 'direct',
+  }, lead));
+  assert.equal(direct.ok, true, direct.error);
+
+  const page = JSON.parse(await messages.execute({
+    action: 'read', afterId: 0, limit: 1,
+  }, worker));
+  assert.equal(page.ok, true, page.error);
+  assert.equal(page.messages.length, 1);
+  assert.equal(typeof page.nextCursor, 'number');
+  assert.equal(page.hasMore, true);
+  assert.equal(page.nextOffset, null);
+  assert.equal(page.offsetId, null);
+  assert.equal(page.unread, 1, 'one of the two addressed messages remains unread');
+
+  const rest = JSON.parse(await messages.execute({ action: 'read', afterId: page.nextCursor }, worker));
+  assert.equal(rest.messages.length, 1);
+  assert.equal(rest.hasMore, false);
+  assert.equal(rest.unread, 0);
+});
+
+test('agent_hub_checkpoint_worker reports changed and raises the coordination watermark once', async () => {
+  const marks = [];
+  const teamState = {
+    markCoordination(scope, { delta = 1 } = {}) {
+      marks.push({ scope, delta });
+      return null;
+    },
+  };
+  const fixture = makeFixture({
+    teamState,
+    makeCoordination: (store) => createCoordination({ store, now: () => 5000 }),
+  });
+  fixture.store.upsertWorker({ id: 'worker-aaaaaaaa', status: 'running', leadSessionId: 'lead-change' });
+  const checkpoint = tool(fixture, 'agent_hub_checkpoint_worker');
+  const own = { worker: { id: 'worker-aaaaaaaa', leadSessionId: 'lead-change' } };
+
+  const first = JSON.parse(await checkpoint.execute({ summary: 'one', key: 'c1' }, own));
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.changed, false);
+  assert.deepEqual(marks, []);
+
+  const blocked = JSON.parse(await checkpoint.execute({ summary: 'two', blocker: 'api missing', key: 'c2' }, own));
+  assert.equal(blocked.ok, true, blocked.error);
+  assert.equal(blocked.changed, true);
+  assert.deepEqual(marks, [{ scope: 'lead:lead-change', delta: 1 }]);
+
+  const same = JSON.parse(await checkpoint.execute({ summary: 'three', blocker: 'api missing', key: 'c3' }, own));
+  assert.equal(same.changed, false);
+  assert.equal(marks.length, 1, 'the same blocker does not raise it twice');
+
+  const replay = JSON.parse(await checkpoint.execute({ summary: 'two', blocker: 'api missing', key: 'c2' }, own));
+  assert.equal(replay.ok, true, replay.error);
+  assert.equal(replay.changed, false, 'a keyed retry is a no-op');
+  assert.equal(marks.length, 1);
+
+  const moved = JSON.parse(await checkpoint.execute({ summary: 'four', blocker: 'api changed', key: 'c4' }, own));
+  assert.equal(moved.changed, true);
+  assert.deepEqual(marks.at(-1), { scope: 'lead:lead-change', delta: 1 });
+  assert.equal(marks.length, 2);
+});
+
 test('agent_hub_checkpoint_worker is idempotent per worker key and refuses another worker', async () => {
   let now = 10_000;
   const fixture = makeFixture({ makeCoordination: (store) => createCoordination({ store, now: () => now }) });

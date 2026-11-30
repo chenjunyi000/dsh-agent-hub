@@ -25,6 +25,7 @@ import {
   normalizeTeams,
   selectTeamWorkers,
   teamScopeOwner,
+  workerScopeOf,
 } from '../src/team-state.js';
 
 function tempFile() {
@@ -293,12 +294,12 @@ test('markDispatch raises the scope watermark and creates a missing lead snapsho
   assert.equal(f.state.getTeam('lead:zero'), null);
 });
 
-test('pauseTeam, stopTeam and resumeTeam advance one generation each and keep the dispatch watermark', () => {
+test('pauseTeam, stopTeam and resumeTeam advance one generation each and a resume bumps the dispatch watermark', () => {
   const f = fixture(1000);
   const scope = 'team:default/lead:session-1';
   f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'ship' });
   f.state.updateTeam(scope, {
-    status: 'waiting', round: 3, dispatchRevision: 4, reviewedRevision: 2,
+    status: 'waiting', round: 3, dispatchRevision: 4, reviewedRevision: 2, summary: 'old result',
     pendingTurn: { prompt: 'review the workers', reservedAt: 999 },
   });
 
@@ -332,14 +333,17 @@ test('pauseTeam, stopTeam and resumeTeam advance one generation each and keep th
   assert.equal(resumed.status, 'running');
   assert.equal(resumed.generation, 4);
   assert.equal(resumed.error, null);
-  assert.equal(resumed.dispatchRevision, 4, 'a resume does not reset the dispatch watermark');
+  assert.equal(resumed.summary, null, 'a resume clears the stopped round summary');
+  assert.equal(resumed.dispatchRevision, 5, 'a resume opens a new dispatch watermark so the pump reviews');
+  assert.equal(resumed.reviewedRevision, 2, 'reviewedRevision is kept, so the new dispatch is due exactly once');
+  assert.equal(resumed.pendingTurn, null);
   assert.equal(resumed.updatedAt, 5000);
 
   const stored = f.state.getTeam(scope);
   assert.equal(stored.status, 'running');
   assert.equal(stored.generation, 4);
   assert.equal(stored.error, null);
-  assert.equal(stored.dispatchRevision, 4);
+  assert.equal(stored.dispatchRevision, 5);
 });
 
 test('a completed team ignores pause, stop and resume; missing scopes have no transition', () => {
@@ -379,6 +383,147 @@ test('a failed or interrupted team can still be paused and resumed', () => {
   assert.equal(resumed.status, 'running');
   assert.equal(resumed.error, null);
   assert.equal(resumed.generation, 2);
+});
+
+test('resumeTeam requeues the scope workers and clears their settled state', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  const other = 'team:default/lead:session-2';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'ship' });
+  f.state.updateTeam(scope, {
+    status: 'paused',
+    dispatchRevision: 4,
+    reviewedRevision: 4,
+    coordinationRevision: 2,
+    reviewedCoordinationRevision: 1,
+    pendingTurn: { prompt: 'stale', reservedAt: 999 },
+    stalledWakes: 3,
+    continuedRevision: 2,
+    leadFailure: { error: 'lead failed' },
+    error: 'paused',
+    summary: 'old summary',
+  });
+  const seed = (id, status, extra = {}) => f.store.upsertWorker({
+    id,
+    name: id,
+    agent: 'claude',
+    model: 'default',
+    cwd: 'C:\\work',
+    status,
+    leadSessionId: 'session-1',
+    teamProfileId: 'default',
+    transcript: [{ role: 'user', text: `do ${id}`, at: 1 }],
+    ...extra,
+  });
+  seed('worker-failed', 'failed', {
+    attempt: 2, error: 'boom', nudged: true, timedOut: true, failovers: 2, resultRevision: 3,
+    files: ['src/a.js'], dependsOn: ['worker-base'],
+  });
+  seed('worker-cancelled', 'cancelled', { attempt: 4, error: 'stopped by user' });
+  seed('worker-interrupted', 'interrupted', { error: 'connection changed' });
+  seed('worker-idle', 'idle');
+  f.store.upsertWorker({
+    id: 'worker-foreign', name: 'foreign', agent: 'claude', model: 'default', cwd: 'C:\\other',
+    status: 'failed', leadSessionId: 'session-2', teamProfileId: 'default',
+  });
+
+  f.tick(2000);
+  const resumed = f.state.resumeTeam(scope);
+  assert.equal(resumed.status, 'running');
+  assert.equal(resumed.generation, 1);
+  assert.equal(resumed.dispatchRevision, 5);
+  assert.equal(resumed.reviewedRevision, 4, 'the review watermark stays put');
+  assert.equal(resumed.summary, null);
+  assert.equal(resumed.error, null);
+  assert.equal(resumed.pendingTurn, null);
+  assert.equal(resumed.stalledWakes, 0);
+  assert.equal(resumed.continuedRevision, null);
+  assert.equal(resumed.leadFailure, null);
+  assert.equal(resumed.updatedAt, 2000);
+
+  const failed = f.store.getWorker('worker-failed');
+  assert.equal(failed.status, 'queued');
+  assert.equal(failed.attempt, 3, 'a failed turn consumes one attempt');
+  assert.equal(failed.abandoned, false);
+  assert.equal(failed.error, null);
+  assert.equal(failed.nudged, false);
+  assert.equal(failed.timedOut, false);
+  assert.equal(failed.runId, null);
+  assert.equal('failoverPending' in failed, false, 'a requeued row is not a pending failover');
+  assert.equal('failovers' in failed, false, 'a fresh retry starts without a failover count');
+  assert.equal(failed.queuedStart.timeoutMs, 10 * 60 * 1000);
+  assert.deepEqual(failed.files, ['src/a.js'], 'the file scope is kept for the retry');
+  assert.deepEqual(failed.dependsOn, ['worker-base']);
+  assert.equal(failed.updatedAt, 2000);
+  assert.equal(failed.resultRevision, 3, 'a requeue is not a result');
+  assert.equal(failed.lastOutput, '', 'no stale report survives a requeue');
+
+  const cancelled = f.store.getWorker('worker-cancelled');
+  assert.equal(cancelled.status, 'queued');
+  assert.equal(cancelled.attempt, 4, 'an explicit cancel does not consume an attempt');
+  assert.equal(cancelled.error, null);
+  assert.equal(f.store.getWorker('worker-interrupted').attempt, 2, 'an interrupted run is retried once');
+  assert.equal(f.store.getWorker('worker-interrupted').status, 'queued');
+  assert.equal(f.store.getWorker('worker-idle').status, 'idle', 'settled work is not requeued');
+  assert.equal(f.store.getWorker('worker-foreign').status, 'failed', 'another lead row is untouched');
+  assert.equal(f.state.getTeam(other), null);
+
+  // A completed team is frozen and never requeues anything.
+  f.state.ensureTeam(other, { sessionId: 'session-2' });
+  f.state.finishTeam(other, 'done', [], { sessionId: 'session-2' });
+  f.store.updateWorker('worker-foreign', { status: 'failed' });
+  assert.equal(f.state.resumeTeam(other), null);
+  assert.equal(f.store.getWorker('worker-foreign').status, 'failed');
+});
+
+test('markWorkerResult and markCoordination advance only their own watermarks', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'ship' });
+  f.state.updateTeam(scope, {
+    status: 'waiting', dispatchRevision: 2, reviewedRevision: 2,
+    coordinationRevision: 1, reviewedCoordinationRevision: 0,
+  });
+
+  f.tick(2000);
+  const result = f.state.markWorkerResult(scope);
+  assert.equal(result.dispatchRevision, 3);
+  assert.equal(result.reviewedRevision, 2, 'the pump still has to review the new result');
+  assert.equal(result.lastResultAt, 2000);
+  assert.equal(result.coordinationRevision, 1);
+  assert.equal(result.status, 'waiting');
+  assert.equal(result.updatedAt, 2000);
+
+  f.tick(3000);
+  const coordination = f.state.markCoordination(scope);
+  assert.equal(coordination.coordinationRevision, 2);
+  assert.equal(coordination.dispatchRevision, 3, 'coordination is not a dispatch');
+  assert.equal(coordination.updatedAt, 3000);
+  assert.equal(f.state.markCoordination(scope, { delta: 3 }).coordinationRevision, 5);
+  assert.equal(f.state.markCoordination(scope, { delta: 0 }).coordinationRevision, 5, 'zero writes nothing');
+  assert.equal(f.state.markCoordination(scope, { delta: -2 }).coordinationRevision, 5);
+
+  assert.equal(f.state.markWorkerResult('team:missing'), null);
+  assert.equal(f.state.markCoordination('team:missing'), null);
+  assert.equal(f.state.markWorkerResult(''), null);
+  assert.equal(f.state.markCoordination(''), null);
+
+  f.state.updateTeam(scope, { status: 'completed', reviewedRevision: 5, reviewedCoordinationRevision: 5 });
+  assert.equal(f.state.markWorkerResult(scope), null, 'a completed snapshot stays frozen');
+  assert.equal(f.state.markCoordination(scope), null);
+});
+
+test('workerScopeOf derives the dispatch scope and never invents one', () => {
+  assert.equal(workerScopeOf({ teamProfileId: 'default', leadSessionId: 'lead-1' }), 'team:default/lead:lead-1');
+  assert.equal(workerScopeOf({ teamProfileId: 'default', architectScope: 'arch-1', leadSessionId: 'lead-1' }),
+    'team:default/architect:arch-1', 'the architect scope wins over the lead session');
+  assert.equal(workerScopeOf({ leadSessionId: 'lead-1' }), 'lead:lead-1');
+  assert.equal(workerScopeOf({ teamProfileId: 'default' }), 'team:default');
+  assert.equal(workerScopeOf({ architectScope: 'arch-1' }), 'architect:arch-1');
+  assert.equal(workerScopeOf({ id: 'worker-only', cwd: 'C:\\work' }), null, 'a worker id is not a scope');
+  assert.equal(workerScopeOf({ teamProfileId: '   ', leadSessionId: '' }), null);
+  assert.equal(workerScopeOf(null), null);
+  assert.equal(workerScopeOf('junk'), null);
 });
 
 test('recoverTeams interrupts only running and waiting teams and bumps generation', () => {

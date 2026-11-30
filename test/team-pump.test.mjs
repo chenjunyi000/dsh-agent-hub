@@ -124,6 +124,9 @@ function makeHarness(options = {}) {
     ...(typeof options.isCrossTeamBlocked === 'function'
       ? { isCrossTeamBlocked: options.isCrossTeamBlocked }
       : {}),
+    ...(typeof options.reconcileOrphans === 'function'
+      ? { reconcileOrphans: options.reconcileOrphans }
+      : {}),
   });
   return {
     pump,
@@ -506,6 +509,56 @@ test('a fresh pendingTurn is left alone; an expired one is replaced', async () =
   assert.equal(harness.calls.length, 1, 'a reservation at the TTL boundary is expired');
   assert.equal(harness.teamNow().pendingTurn, null);
   assert.equal(harness.teamNow().lastTurnKind, 'review');
+});
+
+test('a tick reconciles orphans, then clears an expired turn, then decides', async () => {
+  const order = [];
+  const harness = makeHarness({
+    team: { pendingTurn: { reserved: true, kind: 'user', prompt: 'stale', reservedAt: 1_000_000 - PENDING_TURN_TTL_MS } },
+    reconcileOrphans: async () => {
+      order.push('reconcile');
+      return ['worker-orphan'];
+    },
+  });
+  const update = harness.teamState.updateTeam.bind(harness.teamState);
+  harness.teamState.updateTeam = (scope, patch) => {
+    // The expiry sweep writes only `pendingTurn: null`; the later successful
+    // wake writes the consumed turn plus its bookkeeping.
+    if (patch?.pendingTurn === null && Object.keys(patch).length === 1) order.push('clear');
+    return update(scope, patch);
+  };
+  harness.setStart(async () => {
+    order.push('start');
+    return { ok: true, output: 'reviewed' };
+  });
+
+  const outcome = await harness.pump.tick();
+  assert.deepEqual(order, ['reconcile', 'clear', 'start']);
+  assert.deepEqual(outcome.reconciled, ['worker-orphan']);
+  assert.deepEqual(outcome.started, [harness.scope]);
+  assert.equal(harness.teamNow().pendingTurn, null);
+  assert.equal(harness.teamNow().lastTurnKind, 'review');
+});
+
+test('a failing orphan sweep does not stop the waiting team from waking', async () => {
+  const harness = makeHarness({
+    reconcileOrphans: () => { throw new Error('sweep failed'); },
+  });
+  const outcome = await harness.pump.tick();
+  assert.deepEqual(outcome.started, [harness.scope]);
+  assert.equal(harness.calls.length, 1);
+  assert.equal(outcome.error, 'sweep failed', 'the sweep error stays visible on the tick');
+  assert.equal(harness.pump.lastTickError(), 'sweep failed');
+  assert.equal(Object.hasOwn(outcome, 'reconciled'), false, 'no ids are reported when the sweep failed');
+});
+
+test('a fresh pending turn is never cleared by the sweep window', async () => {
+  const harness = makeHarness({
+    team: { pendingTurn: { reserved: true, kind: 'user', prompt: 'queued', reservedAt: 1_000_000 - 1_000 } },
+  });
+  await harness.pump.tick();
+  assert.equal(harness.updates.length, 0, 'the fresh reservation stays persisted untouched');
+  assert.equal(harness.teamNow().pendingTurn.prompt, 'queued');
 });
 
 test('a scope already running in the architect is skipped, then wakes after it stops', async () => {

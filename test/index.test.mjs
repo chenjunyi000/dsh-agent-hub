@@ -2877,6 +2877,109 @@ test('the plugin starts its resident team pump at activation and stops it on dis
   assert.equal(calls.stop, 1);
 });
 
+test('the resident pump uses the worker manager orphan sweep on each tick', async (t) => {
+  const fixture = makeFixture();
+  const root = path.dirname(fixture.store.file);
+  t.after(() => { fixture.events.get('dispose')?.(); fs.rmSync(root, { recursive: true, force: true }); });
+
+  const timerState = { handler: null };
+  const timer = {
+    setInterval(callback) { timerState.handler = callback; return { unref() {} }; },
+    clearInterval() { timerState.handler = null; },
+  };
+  const swept = [];
+  const workers = {
+    list() { return []; },
+    listForSession() { return []; },
+    reconcileOrphans() { swept.push(Date.now()); return []; },
+  };
+  const calls = [];
+  const architect = {
+    isRunning: () => false,
+    activeScopes: () => [],
+    hasPendingReview: () => false,
+    async start() { calls.push('start'); return { ok: true, output: 'reviewed' }; },
+  };
+  apply(fixture.ctx, {}, {
+    store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    harnessDrivers: { drivers: {}, harnesses: [] }, warm: false, workers, architect, teamPumpTimer: timer,
+  });
+  const scope = 'team:orphans/architect:architect:sweep';
+  fixture.store.setSection('teams', {
+    [scope]: {
+      scope, sessionId: 'arch-sweep', objective: 'sweep', status: 'waiting', generation: 1,
+      dispatchRevision: 1, reviewedRevision: 0, stalledWakes: 0, pendingTurn: null,
+      workers: [{ id: 'settled', status: 'idle' }], config: {}, createdAt: 1, updatedAt: 1,
+    },
+  });
+
+  await timerState.handler();
+  assert.equal(swept.length, 1, 'the pump calls the manager sweep once per tick');
+  assert.deepEqual(calls, ['start'], 'the sweep runs before the wake decision');
+});
+
+test('a settled worker advances the owning team snapshot through the index callback', async (t) => {
+  const fixture = makeFixture();
+  const root = path.dirname(fixture.store.file);
+  t.after(() => { fixture.events.get('dispose')?.(); fs.rmSync(root, { recursive: true, force: true }); });
+  fixture.detector.get = () => ({ installed: true, path: 'C:/bin/claude.exe' });
+  fixture.runner.run = async (input) => ({
+    id: input.id, ok: true, output: 'Done', sessionId: 'native-index', durationMs: 1,
+    timedOut: false, cancelled: false,
+  });
+  apply(fixture.ctx, {}, {
+    store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    harnessDrivers: { drivers: {}, harnesses: [] }, warm: false, teamPump: false,
+  });
+
+  const scope = 'lead:lead-index';
+  fixture.store.setSection('teams', {
+    [scope]: {
+      scope, sessionId: 'lead-index', objective: 'ship', status: 'waiting', generation: 0,
+      dispatchRevision: 1, reviewedRevision: 1, stalledWakes: 0, pendingTurn: null,
+      workers: [], config: {}, createdAt: 1, updatedAt: 1,
+    },
+  });
+  const start = fixture.tools.find(({ name }) => name === 'agent_hub_worker_start');
+  const lead = { session: { id: 'lead-index' } };
+  const answer = JSON.parse(await start.execute({ agent: 'claude', cwd: root, prompt: 'Work' }, { agent: lead }));
+  assert.ok(answer.worker, answer.error);
+  assert.equal(answer.worker.status, 'idle');
+  assert.equal(answer.worker.resultRevision, 1);
+
+  const team = fixture.store.getSection('teams')[scope];
+  assert.equal(team.dispatchRevision, 3, 'one dispatch plus one worker settlement');
+  assert.ok(team.lastResultAt >= 1, 'the settlement time is recorded');
+  assert.equal(team.reviewedRevision, 1, 'the pump still owns the review');
+});
+
+test('a team message advances the owning snapshot coordination watermark', async (t) => {
+  const fixture = makeFixture();
+  const root = path.dirname(fixture.store.file);
+  t.after(() => { fixture.events.get('dispose')?.(); fs.rmSync(root, { recursive: true, force: true }); });
+  apply(fixture.ctx, {}, {
+    store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    harnessDrivers: { drivers: {}, harnesses: [] }, warm: false, teamPump: false,
+  });
+
+  const scope = 'lead:lead-message';
+  fixture.store.setSection('teams', {
+    [scope]: {
+      scope, sessionId: 'lead-message', objective: 'talk', status: 'waiting', generation: 0,
+      dispatchRevision: 1, reviewedRevision: 1, coordinationRevision: 0,
+      reviewedCoordinationRevision: 0, stalledWakes: 0, pendingTurn: null,
+      workers: [], config: {}, createdAt: 1, updatedAt: 1,
+    },
+  });
+  const tool = fixture.tools.find(({ name }) => name === 'agent_hub_team_messages');
+  const lead = { session: { id: 'lead-message' } };
+  const sent = JSON.parse(await tool.execute({ action: 'send', to: 'architect', text: 'status?' }, { agent: lead }));
+  assert.equal(sent.ok, true);
+  assert.equal(fixture.store.getSection('teams')[scope].coordinationRevision, 1);
+  assert.equal(fixture.store.getSection('teams')[scope].dispatchRevision, 1,
+    'a message is coordination, not a dispatch');
+});
+
 test('the injected timer wakes a settled waiting team through the plugin pump', async (t) => {
   const fixture = makeFixture();
   const root = path.dirname(fixture.store.file);

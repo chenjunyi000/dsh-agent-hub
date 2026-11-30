@@ -14,7 +14,7 @@ import { PLUGIN_ID, ROUTE_PREFIX, WORKER_MAX_ATTEMPTS } from './constants.js';
 import { getAgent } from './catalog.js';
 import { supportsResume } from './adapters.js';
 import { createStore, defaultStateFile, namedTeamOf, resolveTeamScope, staffNamedTeam } from './store.js';
-import { createTeamState } from './team-state.js';
+import { createTeamState, workerScopeOf } from './team-state.js';
 import { createDetector } from './detect.js';
 import { createRunner } from './runner.js';
 import { createSecrets } from './secrets.js';
@@ -126,6 +126,37 @@ export function apply(ctx, _config = {}, overrides = {}) {
     }
   } catch (error) {
     warn(ctx, `team snapshot recovery failed: ${error?.message ?? error}`);
+  }
+
+  /** The dispatch scope of a tool exec: team, then architect scope or lead session. */
+  function teamScopeForExec(exec) {
+    const worker = exec?.worker;
+    const agent = exec?.reviewAgent ?? exec?.agent;
+    const teamProfileId = exec?.teamProfileId !== undefined ? exec.teamProfileId : worker?.teamProfileId;
+    const leadSessionId = typeof agent?.session?.id === 'string' && agent.session.id.length > 0
+      ? agent.session.id
+      : (typeof agent?.id === 'string' && agent.id.length > 0 ? agent.id : worker?.leadSessionId);
+    return workerScopeOf({
+      teamProfileId,
+      architectScope: typeof exec?.architectScope === 'string' ? exec.architectScope : worker?.architectScope,
+      leadSessionId,
+    });
+  }
+
+  /**
+   * A team message/note is coordination progress for the snapshot that owns the
+   * caller. Best effort: the blackboard write already happened and must never be
+   * turned into a failed tool call by a snapshot hiccup.
+   */
+  function markTeamCoordination(exec) {
+    if (typeof teamState.markCoordination !== 'function') return;
+    const scope = teamScopeForExec(exec);
+    if (scope === null) return;
+    try {
+      teamState.markCoordination(scope);
+    } catch {
+      // Advisory, like every other snapshot write.
+    }
   }
   // The per-harness settings: where a program is taken from when the user chose
   // one, and the environment every process of that harness starts with. The
@@ -325,6 +356,18 @@ export function apply(ctx, _config = {}, overrides = {}) {
     failoverWorker,
     mailboxBrief: (worker) => coordination.unreadBrief?.(worker.id, coordinationOwner({ worker }).scope),
     approveWorker: (sessionId, signal) => engine.workerApproval?.(sessionId, signal),
+    // Every settlement/cancel/orphan advances the snapshot's dispatch
+    // watermark, which is what nextAction compares before it wakes the lead.
+    onWorkerResult: (worker) => {
+      if (typeof teamState.markWorkerResult !== 'function') return;
+      const scope = workerScopeOf(worker);
+      if (scope === null) return;
+      try {
+        teamState.markWorkerResult(scope);
+      } catch {
+        // A snapshot write must never change a worker outcome.
+      }
+    },
     children: {
       hasPending: (id, except) => subagentScheduler?.hasPending(id, except),
       report: (id, rows) => subagentScheduler?.report(id, rows),
@@ -503,10 +546,14 @@ export function apply(ctx, _config = {}, overrides = {}) {
     const from = worker?.id ?? ((sessionId || architectScope) && !exec?.userAction ? 'architect' : input.from);
     const permitted = (recipient) => teammates.some((row) => row.id === recipient);
     if (scope && !['all', 'user', 'architect'].includes(to) && !permitted(to)) throw new Error('Recipient does not belong to this team.');
-    if (input.key === undefined && input.urgent !== true) return { message: coordination.send({ ...input, from, to }, { scope }) };
+    if (input.key === undefined && input.urgent !== true) {
+      const sent = { message: coordination.send({ ...input, from, to }, { scope }) };
+      markTeamCoordination(exec);
+      return sent;
+    }
     const recipients = scope ? teammates.filter((row) => ['running', 'parked'].includes(row.status)).map(({ id }) => id) : null;
     if (recipients && worker && (sessionId || architectScope)) recipients.push('architect');
-    return coordination.sendTracked({ ...input, from, to }, { scope, recipients,
+    const sent = coordination.sendTracked({ ...input, from, to }, { scope, recipients,
       deliver(message, text, onDelivered) {
         if (message.to === 'architect' && architectScope) return architect.notifyMailbox?.(architectScope) === true;
         if (message.to === 'architect' && sessionId) {
@@ -516,6 +563,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
         return permitted(message.to) && workers.steer?.(message.to, { id: message.id, text, onDelivered }) === true;
       },
     });
+    markTeamCoordination(exec);
+    return sent;
   }
   const prompt = createPrompt({ store });
 
@@ -780,6 +829,13 @@ export function apply(ctx, _config = {}, overrides = {}) {
       architect,
       teamState,
       store,
+      // The manager's orphan sweep is the pump's first action on every tick.
+      // A fake/injected manager without it simply has nothing to reconcile.
+      ...(typeof teamPumpOptions.reconcileOrphans === 'function'
+        ? {}
+        : typeof workers.reconcileOrphans === 'function'
+          ? { reconcileOrphans: (options) => workers.reconcileOrphans(options) }
+          : { reconcileOrphans: null }),
       ...(overrides.teamPumpTimer ? { timer: overrides.teamPumpTimer } : {}),
     });
   // The session engine: every harness whose output can be read becomes a DSH

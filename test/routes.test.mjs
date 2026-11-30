@@ -382,7 +382,8 @@ test('team control pauses, stops and resumes one team and cancels only its live 
   assert.equal(resumed.body.team.status, 'running');
   assert.equal(resumed.body.team.generation, 3);
   assert.equal(resumed.body.team.error, null);
-  assert.equal(resumed.body.team.dispatchRevision, 2, 'a resume keeps the dispatch watermark');
+  assert.equal(resumed.body.team.dispatchRevision, 3, 'a resume opens a new dispatch watermark');
+  assert.equal(resumed.body.team.reviewedRevision, 0, 'the review watermark is kept');
   assert.equal(starts.length, 1, 'resume continues the saved architect run');
   assert.equal(starts[0].options.goal, 'ship the hub');
   assert.equal(starts[0].options.force, true);
@@ -414,6 +415,46 @@ test('team control pauses, stops and resumes one team and cancels only its live 
   assert.equal(completedResume.status, 409);
   assert.equal(teamState.getTeam(scope).status, 'completed', 'a completed team stays completed');
   assert.deepEqual({ cancels: cancels.length, aborts: aborts.length }, beforeInvalid);
+});
+
+test('team resume requeues its stopped workers and asks the manager to relaunch them', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const teamState = createTeamState({ store });
+  const scope = 'team:alpha/architect:arch-2';
+  teamState.ensureTeam(scope, { sessionId: 'conversation-b', objective: 'resume the work' });
+  teamState.updateTeam(scope, { status: 'paused', dispatchRevision: 2, reviewedRevision: 2, error: 'paused' });
+  const seed = (id, status, extra = {}) => store.upsertWorker({
+    id, name: id, agent: 'claude', model: 'default', cwd: 'C:\\work', status,
+    architectScope: 'arch-2', teamProfileId: 'alpha',
+    transcript: [{ role: 'user', text: `do ${id}`, at: 1 }],
+    ...extra,
+  });
+  seed('worker-failed', 'failed', { attempt: 2, error: 'boom' });
+  seed('worker-cancelled', 'cancelled', { attempt: 1 });
+  seed('worker-other', 'failed', { architectScope: 'arch-other', attempt: 1 });
+
+  const resumedIds = [];
+  const workers = {
+    listForSession() { return store.listWorkers(200); },
+    list() { return store.listWorkers(200); },
+    resumeQueued(ids) { resumedIds.push(...ids); return ids; },
+  };
+  const handler = createRouteHandler({ store, detector, runner, teamState, workers });
+  const answer = await handler(request('POST', '/team/control', { action: 'resume', scope }));
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.team.status, 'running');
+  assert.equal(answer.body.team.dispatchRevision, 3);
+
+  assert.deepEqual(resumedIds.sort(), ['worker-cancelled', 'worker-failed'],
+    'the manager relaunches exactly the rows the snapshot requeued');
+  const failed = store.getWorker('worker-failed');
+  assert.equal(failed.status, 'queued');
+  assert.equal(failed.attempt, 3);
+  assert.equal(failed.error, null);
+  assert.equal(store.getWorker('worker-cancelled').status, 'queued');
+  assert.equal(store.getWorker('worker-cancelled').attempt, 1, 'a cancel does not consume an attempt');
+  assert.equal(store.getWorker('worker-other').status, 'failed', 'another architect scope is untouched');
 });
 
 test('coordination notes routes read and write one scope without leaking another', async (t) => {

@@ -73,6 +73,10 @@ export const WORKER_SILENCE_CHECK_MS = 30 * 1000;
 export const EMPTY_REPLY_PROMPT = 'You returned no final report. Continue the assignment and reply with your result.';
 export const EMPTY_REPLY_ERROR = 'The worker ended two runs with an empty reply and no final report. Check its changes in the checkout, or follow up with precise instructions or replace it.';
 export const NO_REPORT_ERROR = 'The worker ended two runs with no final report, though it ran tools, so its work may be in the checkout. Check its changes in the checkout, or follow up with precise instructions or replace it.';
+/** A persisted `running` row with no live turn for this long is an orphan. */
+export const ORPHAN_RUN_MS = 60_000;
+/** The failure an orphaned run is settled with (PandaCode's wording). */
+export const ORPHAN_RUN_ERROR = 'The run ended without reporting back.';
 
 function silenceDurationText(silenceMs) {
   if (silenceMs >= 60_000) {
@@ -407,8 +411,22 @@ function modelFor(state, entry, explicit) {
  * A successful turn whose final text is empty is re-queued once with
  * `EMPTY_REPLY_PROMPT` on the same native session; the second empty turn fails
  * with `EMPTY_REPLY_ERROR` (nothing ran) or `NO_REPORT_ERROR` (tools ran). The
- * transient `nudged`/`resumePrompt`/`timedOut` fields are mirrored in-process
- * because the real store's worker normalizer drops unknown fields.
+ * transient `nudged`/`resumePrompt`/`timedOut` fields are mirrored in-process,
+ * and `nudged`/`timedOut` are persisted too, so a reload keeps the watchdog and
+ * empty-reply state (`resumePrompt` stays in-process and is rebuilt from the
+ * continuation prompt).
+ *
+ * `onWorkerResult(worker, { reason })` is the settlement seam: it runs after a
+ * turn settles, a worker is cancelled, or an orphan is reconciled. Index wires
+ * it to the team snapshot's `markWorkerResult`, so the scope's dispatch
+ * watermark advances exactly when a result exists. The callback is advisory: a
+ * throwing callback never changes the worker outcome.
+ *
+ * `reconcileOrphans({ now, staleMs })` settles a persisted `running` row whose
+ * process is gone: no live turn or run id in this manager and an `updatedAt`
+ * older than `staleMs` (default one minute). It releases the row's advisory
+ * file lease and queue reservation, fails it with `ORPHAN_RUN_ERROR`, and
+ * reports the result through `onWorkerResult`.
  */
 export function createWorkers({
   store,
@@ -426,6 +444,7 @@ export function createWorkers({
   mailboxBrief,
   approveWorker,
   executableOverride,
+  onWorkerResult,
   now = () => Date.now(),
   clock,
   silenceMs,
@@ -468,6 +487,13 @@ export function createWorkers({
     ? Math.max(10, Math.min(WORKER_SILENCE_CHECK_MS, Math.floor(silenceBudget / 4) || 10))
     : Math.max(1, Math.trunc(configuredCheck));
   const active = new Map();
+  /** Run ids this manager currently has in `runner.run`. */
+  const activeRuns = new Set();
+  /**
+   * Worker ids an explicit `resumeQueued` asked to relaunch while their old turn
+   * was still stopping. `queueTurn`'s clear path consumes one intent.
+   */
+  const resumeIntents = new Set();
   const cancellations = new Map();
   const stoppingTurns = new Set();
   const queuedStarts = new Map();
@@ -505,6 +531,39 @@ export function createWorkers({
     } catch {
       return value;
     }
+  }
+
+  /** One past the row's stored result revision; the scheduler compares it. */
+  function nextResultRevision(id) {
+    let current = null;
+    try { current = store.getWorker(id); } catch { current = null; }
+    const value = Number(current?.resultRevision);
+    return (Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0) + 1;
+  }
+
+  /** Tell the host a worker produced a result; snapshot writes are advisory. */
+  function reportWorkerResult(worker, reason) {
+    if (typeof onWorkerResult !== 'function' || !worker) return;
+    try {
+      const row = (typeof worker.id === 'string' && store.getWorker(worker.id)) || worker;
+      onWorkerResult(row, { reason });
+    } catch {
+      // The settlement above already happened; a snapshot hiccup is not one.
+    }
+  }
+
+  /**
+   * Persist one settlement and report it. The caller may precompute
+   * `resultRevision` (runTurn does), otherwise each settlement advances it once.
+   */
+  function settleWorker(id, patch, reason = null) {
+    const update = patch && typeof patch === 'object' ? patch : {};
+    const next = store.updateWorker(id, {
+      ...update,
+      ...(Number.isFinite(update.resultRevision) ? {} : { resultRevision: nextResultRevision(id) }),
+    });
+    if (next) reportWorkerResult(next, reason ?? next.status ?? 'settled');
+    return next;
   }
 
   /** Add reliability state, the current blocker and known MCP config to a snapshot. */
@@ -821,7 +880,7 @@ export function createWorkers({
     nudgingTurns.delete(worker.id);
     if (signal?.aborted) {
       children?.stop(worker.id);
-      return store.updateWorker(worker.id, { status: 'cancelled', runId: null, failoverPending: false });
+      return settleWorker(worker.id, { status: 'cancelled', runId: null, failoverPending: false }, 'cancelled');
     }
     const state = stateForWorker(worker);
     const entry = entryFor(state, worker.agent);
@@ -840,7 +899,10 @@ export function createWorkers({
     const connectionEpoch = connections?.contextEpoch(worker.id) ?? null;
     if (worker.failoverPending && (worker.connectionEpoch ?? null) !== connectionEpoch) {
       children?.stop(worker.id);
-      return store.updateWorker(worker.id, { status: 'failed', runId: null, failoverPending: false, error: 'The worker connection changed before its retry.' });
+      return settleWorker(worker.id, {
+        status: 'failed', runId: null, failoverPending: false,
+        error: 'The worker connection changed before its retry.',
+      }, 'failed');
     }
     const recovering = Boolean(worker.sessionId && (worker.connectionEpoch ?? null) !== connectionEpoch);
     const managed = recovering || worker.connectionManaged || pooled?.manages(entry.id, worker.id);
@@ -852,6 +914,7 @@ export function createWorkers({
     const accountEnv = account ? accounts.envFor(account) : null;
     const env = managed || !accountEnv ? provider.env : { ...provider.env, ...accountEnv };
     const runId = `wrun-${randomUUID().slice(0, 12)}`;
+    activeRuns.add(runId);
     store.updateWorker(worker.id, {
       status: 'running',
       runId,
@@ -1026,6 +1089,7 @@ export function createWorkers({
         error: messageOf(error),
       };
     } finally {
+      activeRuns.delete(runId);
       if (watchdog) {
         clearInterval(watchdog);
         watchdogTimers.delete(watchdog);
@@ -1132,10 +1196,14 @@ export function createWorkers({
       // Record the one-shot prompt for the next run and for the worker card.
       ...(nudge ? [{ role: 'system', text: EMPTY_REPLY_PROMPT, at: now() }] : []),
     ].slice(-40);
+    // One settled logical turn is one scheduler-visible result; the nudge
+    // handoff and a failover retry are still the same turn.
+    const resultRevision = !retry && !nudge ? nextResultRevision(worker.id) : null;
     const next = store.updateWorker(worker.id, {
       status: retry ? 'running' : nudge ? 'queued' : status,
       runId: null,
       sessionId,
+      ...(resultRevision === null ? {} : { resultRevision }),
       ...(!recovering || recovered ? { connectionEpoch } : {}),
       ...(recovered ? { accountId: null, connectionManaged: true } : {}),
       ...(result.poolManaged ? { accountId: null, connectionManaged: true } : {}),
@@ -1166,6 +1234,7 @@ export function createWorkers({
     children?.notify();
     if (!nudge) drainQueuedStarts();
     const settled = next ?? store.getWorker(worker.id);
+    if (settled && !retry && !nudge) reportWorkerResult(settled, status);
     return nudge ? { ...settled, nudged: true, resumePrompt: EMPTY_REPLY_PROMPT } : settled;
   }
 
@@ -1205,13 +1274,16 @@ export function createWorkers({
       while (queueGate(worker)) {
         if (!await awaitStart(worker, options.signal)) {
           if (disposed) return null;
-          return store.updateWorker(worker.id, { status: 'cancelled', queuedStart: null });
+          return settleWorker(worker.id, { status: 'cancelled', queuedStart: null }, 'cancelled');
         }
       }
       if (disposed) return null;
-      if (options.signal.aborted) return store.updateWorker(worker.id, { status: 'cancelled', queuedStart: null });
+      if (options.signal.aborted) return settleWorker(worker.id, { status: 'cancelled', queuedStart: null }, 'cancelled');
       if ((worker.connectionEpoch ?? null) !== (connections?.contextEpoch(worker.id) ?? null)) {
-        return store.updateWorker(worker.id, { status: 'interrupted', queuedStart: null, error: 'The worker connection changed before launch.' });
+        return settleWorker(worker.id, {
+          status: 'interrupted', queuedStart: null,
+          error: 'The worker connection changed before launch.',
+        }, 'interrupted');
       }
     }
     let current = worker.status === 'parked' ? worker : await runAttempts(worker, prompt, options);
@@ -1221,12 +1293,15 @@ export function createWorkers({
         if (disposed) return null;
         if (options.signal.aborted) {
           children.stop(current.id);
-          return store.updateWorker(current.id, { status: 'cancelled' });
+          return settleWorker(current.id, { status: 'cancelled' }, 'cancelled');
         }
-        if (!review) return store.updateWorker(current.id, { status: 'idle' });
+        if (!review) return settleWorker(current.id, { status: 'idle' }, 'settled');
         if (!current.sessionId || (connections?.contextEpoch(current.id) ?? null) !== (current.connectionEpoch ?? null)) {
           children.stop(current.id);
-          return store.updateWorker(current.id, { status: 'failed', error: 'The original worker session is unavailable for its child reports.' });
+          return settleWorker(current.id, {
+            status: 'failed',
+            error: 'The original worker session is unavailable for its child reports.',
+          }, 'failed');
         }
         const checkpoint = current.childReviewPending ?? [];
         const sameReview = checkpoint.length === review.ids.length && checkpoint.every((id, index) => id === review.ids[index]);
@@ -1257,7 +1332,7 @@ export function createWorkers({
     const promise = runWithReviews(worker, prompt, { ...options, signal }).catch((error) => {
       if (disposed) return null;
       children?.stop(worker.id);
-      store.updateWorker(worker.id, {
+      settleWorker(worker.id, {
         status: 'failed',
         runId: null,
         queuedStart: null,
@@ -1266,7 +1341,7 @@ export function createWorkers({
         nudged: false,
         resumePrompt: null,
         updatedAt: now(),
-      });
+      }, 'failed');
       return store.getWorker(worker.id);
     });
     active.set(worker.id, promise);
@@ -1278,6 +1353,37 @@ export function createWorkers({
       nudgingTurns.delete(worker.id);
       nudgedById.delete(worker.id);
       releaseScope(worker.id);
+      if (resumeIntents.delete(worker.id)) {
+        // A team resume arrived while this turn was stopping. Its settlement
+        // may have overwritten the requeued row with `cancelled`/`failed`; the
+        // explicit resume wins over that late write, then the normal turn path
+        // starts it once.
+        try {
+          const current = store.getWorker(worker.id);
+          if (current && ['cancelled', 'failed', 'interrupted'].includes(current.status)) {
+            store.updateWorker(worker.id, {
+              status: 'queued',
+              runId: null,
+              error: null,
+              abandoned: false,
+              failoverPending: false,
+              nudged: false,
+              resumePrompt: null,
+              timedOut: false,
+              queuedStart: current.queuedStart ?? {
+                timeoutMs: DEFAULT_TIMEOUT_MS,
+                needsOriginalArgs: false,
+              },
+              updatedAt: now(),
+            });
+          }
+        } catch {
+          // A store that refuses the row leaves the resume to the next request.
+        }
+        queueMicrotask(() => {
+          if (!disposed) resumeQueued([worker.id]);
+        });
+      }
       children?.notify();
       drainQueuedStarts();
     };
@@ -1510,24 +1616,145 @@ export function createWorkers({
     if (worker.runId && cancellations.has(id)) stoppingTurns.add(id);
     cancellations.get(id)?.abort();
     if (worker.runId) runner.cancel(worker.runId);
-    const stopped = store.updateWorker(id, {
+    const patch = {
       status: 'cancelled',
       runId: null,
       queuedStart: null,
       failoverPending: false,
       liveOutput: '',
       updatedAt: now(),
-    });
+    };
+    // A repeated cancel is not a second result; the first one already advanced
+    // the task's wake watermark.
+    const stopped = worker.status === 'cancelled'
+      ? store.updateWorker(id, patch)
+      : settleWorker(id, patch, 'cancelled');
     children?.stop(id);
     slotReservations.delete(id);
     nudgingTurns.delete(id);
     nudgedById.delete(id);
     timedOutById.delete(id);
+    // A cancel after a resume cancels that intent too.
+    resumeIntents.delete(id);
     // A live turn keeps its scope until the runner settles (the `clear` path
     // releases it); a queued or dormant worker can free it immediately.
     if (!active.has(id) && !stoppingTurns.has(id)) releaseScope(id);
     drainQueuedStarts();
     return withMcp(stopped);
+  }
+
+  /**
+   * Settle persisted `running` rows whose process no longer exists.
+   *
+   * A row is live when this manager still has its turn (`active`) or its run id
+   * (`activeRuns`). Anything else that has been `running` since before
+   * `staleMs` is an orphan: the turn ended without a report, so it takes the
+   * failure settlement (same row shape as a runner failure), releases the file
+   * lease/queue reservation and wakes the team through `onWorkerResult`.
+   * Missing/unreadable `updatedAt` is treated as stale; a fresh stamp is not.
+   */
+  function reconcileOrphans({ now: at = undefined, staleMs = ORPHAN_RUN_MS } = {}) {
+    if (disposed) return [];
+    const requestedStamp = typeof at === 'function' ? at() : at;
+    const stampNumber = Number(requestedStamp);
+    const stamp = Number.isFinite(stampNumber) && stampNumber >= 0 ? Math.trunc(stampNumber) : now();
+    const staleNumber = Number(staleMs);
+    const stale = Number.isFinite(staleNumber) && staleNumber >= 0 ? Math.trunc(staleNumber) : ORPHAN_RUN_MS;
+    let rows = [];
+    try { rows = store.listWorkers(60); } catch { rows = []; }
+    const handled = [];
+    for (const worker of Array.isArray(rows) ? rows : []) {
+      if (!worker || worker.status !== 'running') continue;
+      if (typeof worker.id !== 'string' || worker.id.length === 0) continue;
+      if (active.has(worker.id)) continue;
+      if (typeof worker.runId === 'string' && worker.runId.length > 0 && activeRuns.has(worker.runId)) continue;
+      const updatedAt = Number(worker.updatedAt);
+      // An unreadable stamp cannot prove freshness, so it counts as stale.
+      if (Number.isFinite(updatedAt) && stamp - updatedAt <= stale) continue;
+      children?.stop(worker.id);
+      // Release the lease even when this process did not reserve it (a restart
+      // inherits the registry row, not the in-memory `scopeLeases` marker).
+      scopeLeases.delete(worker.id);
+      try { scopeRegistry.release(worker.id); } catch { /* advisory */ }
+      queuedStarts.delete(worker.id);
+      slotReservations.delete(worker.id);
+      nudgingTurns.delete(worker.id);
+      stoppingTurns.delete(worker.id);
+      nudgedById.delete(worker.id);
+      timedOutById.delete(worker.id);
+      const transcript = [
+        ...(Array.isArray(worker.transcript) ? worker.transcript : []),
+        { role: 'assistant', text: ORPHAN_RUN_ERROR, at: stamp },
+      ].slice(-40);
+      const settled = settleWorker(worker.id, {
+        status: 'failed',
+        runId: null,
+        queuedStart: null,
+        failoverPending: false,
+        liveOutput: '',
+        error: ORPHAN_RUN_ERROR,
+        nudged: false,
+        resumePrompt: null,
+        timedOut: false,
+        transcript,
+        updatedAt: stamp,
+      }, 'orphaned');
+      if (settled) handled.push(worker.id);
+    }
+    if (handled.length > 0) {
+      children?.notify();
+      drainQueuedStarts();
+    }
+    return handled;
+  }
+
+  /**
+   * Relaunch specific persisted `queued` rows through the normal turn path
+   * (the explicit-ids sibling of `resumePending`). A team resume uses it so the
+   * workers it just requeued really start again instead of waiting for an
+   * unrelated process event; without ids it considers every queued row.
+   */
+  function resumeQueued(ids = null) {
+    if (disposed) return [];
+    const wanted = Array.isArray(ids)
+      ? new Set(ids.filter((id) => typeof id === 'string' && id.length > 0))
+      : null;
+    let rows = [];
+    try { rows = store.listWorkers(60); } catch { rows = []; }
+    const started = [];
+    for (const worker of Array.isArray(rows) ? rows : []) {
+      if (!worker || worker.status !== 'queued') continue;
+      if (typeof worker.id !== 'string' || worker.id.length === 0) continue;
+      if (wanted !== null && !wanted.has(worker.id)) continue;
+      if (active.has(worker.id)) {
+        // The row was requeued while its aborted turn is still winding down; the
+        // clear path consumes this intent and starts the row once.
+        if (wanted !== null) {
+          resumeIntents.add(worker.id);
+          started.push(worker.id);
+        }
+        continue;
+      }
+      resumeIntents.delete(worker.id);
+      const prompt = Array.isArray(worker.transcript)
+        ? worker.transcript.findLast(({ role, internal }) => role === 'user' && !internal)?.text
+        : null;
+      if (typeof prompt !== 'string' || prompt.length === 0) {
+        settleWorker(worker.id, {
+          status: 'interrupted',
+          queuedStart: null,
+          error: 'Resubmit the worker to apply its original launch options.',
+        }, 'interrupted');
+        continue;
+      }
+      const requested = Number(worker.queuedStart?.timeoutMs);
+      const timeoutMs = Number.isFinite(requested) && requested > 0
+        ? Math.min(Math.trunc(requested), MAX_TIMEOUT_MS)
+        : DEFAULT_TIMEOUT_MS;
+      void queueTurn(worker, prompt, { timeoutMs, mcp: worker.mcp });
+      started.push(worker.id);
+    }
+    return started;
   }
 
   function read(id) {
@@ -1556,6 +1783,8 @@ export function createWorkers({
     }
     scopeLeases.clear();
     active.clear();
+    activeRuns.clear();
+    resumeIntents.clear();
     cancellations.clear();
     stoppingTurns.clear();
     queuedStarts.clear();
@@ -1601,6 +1830,8 @@ export function createWorkers({
     read,
     list,
     listForSession,
+    reconcileOrphans,
+    resumeQueued,
     notifyQueuedStarts: drainQueuedStarts,
     resumePending() {
       if (disposed) return;

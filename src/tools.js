@@ -2396,6 +2396,8 @@ export function registerTools(ctx, {
         action: { type: 'string', enum: ['list', 'get', 'set', 'delete'], description: 'Defaults to list.' },
         key: { type: 'string' },
         value: { type: 'string', description: 'Note body for set; empty deletes.' },
+        cursor: { type: 'string', description: 'list: the nextCursor of the previous page (a note key).' },
+        offset: { type: 'number', description: 'list: skip this many notes (or use nextOffset from the previous page).' },
       },
     },
     output: textOutput,
@@ -2404,22 +2406,58 @@ export function registerTools(ctx, {
         const action = actionOf(args, ['list', 'get', 'set', 'delete']);
         const team = need(coordination, 'coordination');
         const scope = notesScopeOf(exec);
-        // The global scope uses the pre-scope method shape, so an older
-        // coordination implementation (or a fake) keeps working unchanged.
-        const global = scope === 'global';
-        const notesOf = () => (global ? team.listNotes() : team.listNotes(scope));
-        if (action === 'list') return JSON.stringify({ ok: true, scope, notes: notesOf() });
+        // The author is the caller, never an argument: a worker signs with its
+        // id and every lead/architect call signs as `architect`.
+        const actor = typeof exec?.worker?.id === 'string' && exec.worker.id.trim().length > 0
+          ? exec.worker.id.trim()
+          : 'architect';
+        // The pre-scope API was `listNotes()`/`getNote(key)`; the current one is
+        // `listNotes(scope, options)`/`getNote(scope, key)`. The arity tells the
+        // two apart, so an old injected fake keeps working.
+        const modern = typeof team.getNote === 'function' && team.getNote.length >= 2;
+        const notesOf = (options = {}) => {
+          const raw = modern
+            ? team.listNotes(scope, options)
+            : (scope === 'global' ? team.listNotes() : team.listNotes(scope));
+          if (Array.isArray(raw)) {
+            return {
+              notes: Array.isArray(raw.notes) ? raw.notes : raw,
+              nextCursor: typeof raw.nextCursor === 'string' ? raw.nextCursor : null,
+              nextOffset: Number.isSafeInteger(raw.nextOffset) ? raw.nextOffset : null,
+              hasMore: raw.hasMore === true,
+            };
+          }
+          return {
+            notes: Array.isArray(raw?.notes) ? raw.notes : [],
+            nextCursor: typeof raw?.nextCursor === 'string' ? raw.nextCursor : null,
+            nextOffset: Number.isSafeInteger(raw?.nextOffset) ? raw.nextOffset : null,
+            hasMore: raw?.hasMore === true,
+          };
+        };
+        if (action === 'list') {
+          const page = notesOf({ cursor: args.cursor, offset: args.offset });
+          return JSON.stringify({ ok: true, scope, ...page });
+        }
         const key = typeof args.key === 'string' ? args.key.trim() : '';
         if (key.length === 0) throw new Error('key is required');
         if (action === 'get') {
-          return JSON.stringify({ ok: true, scope, note: global ? team.getNote(key) : team.getNote(scope, key) });
+          const note = modern
+            ? team.getNote(scope, key)
+            : (scope === 'global' ? team.getNote(key) : team.getNote(scope, key));
+          return JSON.stringify({ ok: true, scope, note });
         }
         if (action === 'set') {
-          const note = global ? team.setNote(key, args.value) : team.setNote(scope, key, args.value);
-          return JSON.stringify({ ok: true, scope, note, notes: notesOf() });
+          const note = modern
+            ? team.setNote(scope, key, args.value, actor)
+            : (scope === 'global' ? team.setNote(key, args.value) : team.setNote(scope, key, args.value));
+          const page = notesOf();
+          return JSON.stringify({ ok: true, scope, note, ...page });
         }
-        const deleted = global ? team.deleteNote(key) : team.deleteNote(scope, key);
-        return JSON.stringify({ ok: true, scope, deleted, notes: notesOf() });
+        const deleted = modern
+          ? team.deleteNote(scope, key)
+          : (scope === 'global' ? team.deleteNote(key) : team.deleteNote(scope, key));
+        const page = notesOf();
+        return JSON.stringify({ ok: true, scope, deleted, ...page });
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
       }
@@ -2436,13 +2474,18 @@ export function registerTools(ctx, {
       properties: {
         action: { type: 'string', enum: ['send', 'read', 'list'], description: 'Defaults to list.' },
         from: { type: 'string' },
-        to: { type: 'string' },
+        to: { type: 'string', description: 'Recipient: architect, user, all, a worker id or a teammate id.' },
+        recipient: { type: 'string', description: 'Alias of to; wins when both are present.' },
         text: { type: 'string' },
         key: { type: 'string', description: 'Stable send request key. Required for urgent delivery.' },
         urgent: { type: 'boolean', description: 'Notify an idle lead or steer a running worker, if supported.' },
         reply_to: { type: 'string', description: 'Id of the message being answered.' },
         agent: { type: 'string', description: 'Mailbox owner for read; defaults to architect.' },
-        cursor: { type: 'number', description: 'Last seen message time for read.' },
+        cursor: { type: 'number', description: 'Last seen message seq, or a legacy millisecond timestamp.' },
+        afterId: { type: 'number', description: 'read: start after this message seq (nextCursor).' },
+        afterSeq: { type: 'number', description: 'read: seq-only alias of afterId.' },
+        offset: { type: 'number', description: 'read: resume a cut message at this character offset.' },
+        offsetId: { type: 'string', description: 'read: the id returned beside nextOffset, naming the cut message.' },
         limit: { type: 'number', description: 'Batch size, 1..200.' },
       },
     },
@@ -2454,23 +2497,40 @@ export function registerTools(ctx, {
         const { worker, sessionId, architectScope, scope } = coordinationOwner(exec);
         const boundMailbox = worker?.id ?? ((sessionId || architectScope) ? 'architect' : null);
         if (action === 'send') {
+          // `recipient` is the PandaCode spelling; `to` stays as the legacy
+          // alias. When both are present recipient wins.
+          const target = args.recipient !== undefined && args.recipient !== null ? args.recipient : args.to;
           const input = {
             from: boundMailbox ?? args.from,
-            to: args.to,
+            to: target,
             text: args.text,
             replyTo: args.reply_to,
             key: args.key,
             urgent: args.urgent,
           };
           const saved = sendTeamMessage ? sendTeamMessage(input, exec)
-            : args.key === undefined && args.urgent !== true ? { message: team.send(input) } : team.sendTracked(input, { scope });
-          return JSON.stringify({ ok: true, ...saved });
+            : args.key === undefined && args.urgent !== true ? { message: team.send(input, { scope }) } : team.sendTracked(input, { scope });
+          // A keyless `all` send fans out inside coordination; surface the ids
+          // like sendTracked does so a caller can see every copy.
+          const messageIds = Array.isArray(saved?.messageIds)
+            ? saved.messageIds
+            : (Array.isArray(saved?.message?.messageIds) ? saved.message.messageIds : undefined);
+          return JSON.stringify({ ok: true, ...saved, ...(messageIds ? { messageIds } : {}) });
         }
         if (action === 'read') {
           const owner = boundMailbox ?? (typeof args.agent === 'string' && args.agent.trim().length > 0
             ? args.agent.trim()
             : (typeof args.to === 'string' && args.to.trim().length > 0 ? args.to.trim() : 'architect'));
-          const answer = team.readMailbox({ agent: owner, cursor: args.cursor, limit: args.limit, scope });
+          const answer = team.readMailbox({
+            agent: owner,
+            cursor: args.cursor,
+            afterId: args.afterId,
+            afterSeq: args.afterSeq,
+            offset: args.offset,
+            offsetId: args.offsetId,
+            limit: args.limit,
+            scope,
+          });
           return JSON.stringify({ ok: true, ...answer });
         }
         const options = scope ? { scope } : {};
@@ -2518,7 +2578,17 @@ export function registerTools(ctx, {
         const input = { summary: args.summary, next: args.next, blocker: args.blocker };
         if (key !== null) input.key = key;
         const checkpoint = team.checkpoint(workerId, input);
-        return JSON.stringify({ ok: true, checkpoint });
+        // A new or changed blocker is coordination progress. The team snapshot
+        // owns the revision counter; an older injected manager without
+        // `markCoordination` (or a minimal fake) simply skips it.
+        if (checkpoint?.changed === true) {
+          try {
+            teamSnapshots.markCoordination?.(notesScopeOf(exec), { delta: 1 });
+          } catch {
+            // The watermark is advisory: a checkpoint that was saved stays saved.
+          }
+        }
+        return JSON.stringify({ ok: true, checkpoint, changed: checkpoint?.changed === true });
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
       }
