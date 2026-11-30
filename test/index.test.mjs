@@ -1492,6 +1492,41 @@ test('an external architect uses its configured path with a cold detector', asyn
   assert.ok(calls[0].mcpServer);
 });
 
+test('the architect exposes its live scope while a turn runs and clears it afterwards', async (t) => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { architect, dir } = makeArchitect({
+    runner: {
+      async run() {
+        entered.resolve();
+        await release.promise;
+        return { ok: true, output: 'scope done', sessionId: 'native-scope', durationMs: 1 };
+      },
+      cancel() { return true; },
+      dispose() {},
+    },
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.deepEqual(architect.activeScopes(), []);
+  const operation = architect.start({ goal: 'track this scope', agent: 'claude' });
+  let scope = null;
+  try {
+    await entered.promise;
+    const active = architect.activeScopes();
+    assert.equal(active.length, 1);
+    scope = active[0];
+    assert.equal(architect.isRunning(scope), true);
+    assert.equal(architect.isRunning('architect:not-running'), false);
+  } finally {
+    release.resolve();
+  }
+  const result = await operation;
+  assert.equal(result.teamScope, scope);
+  assert.equal(architect.isRunning(scope), false);
+  assert.deepEqual(architect.activeScopes(), []);
+});
+
 test('the architect publishes a running team snapshot, then leaves it waiting rather than completed', async () => {
   let fixture;
   let during = null;
@@ -2771,4 +2806,88 @@ test('a failed run pauses its model and a good one clears it; a failed worker fa
   fixture.store.saveModelHealth(recordFailure(fixture.store.getModelHealth(), 'claude', 'claude-sonnet-5-5', 'again', Date.now()).registry);
   const reopened = createStore({ file: fixture.store.file, now: () => 2000 });
   assert.equal(reopened.getModelHealth().entries[0].reason, 'again');
+});
+
+test('the plugin starts its resident team pump at activation and stops it on dispose', async (t) => {
+  const fixture = makeFixture();
+  const root = path.dirname(fixture.store.file);
+  t.after(() => { fixture.events.get('dispose')?.(); fs.rmSync(root, { recursive: true, force: true }); });
+  const calls = { start: 0, stop: 0 };
+  const teamPump = {
+    start() { calls.start += 1; },
+    stop() { calls.stop += 1; },
+  };
+  apply(fixture.ctx, {}, {
+    store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    harnessDrivers: { drivers: {}, harnesses: [] }, warm: false, teamPump,
+  });
+  assert.equal(calls.start, 1);
+  assert.equal(calls.stop, 0);
+  fixture.events.get('dispose')?.();
+  assert.equal(calls.stop, 1);
+});
+
+test('the injected timer wakes a settled waiting team through the plugin pump', async (t) => {
+  const fixture = makeFixture();
+  const root = path.dirname(fixture.store.file);
+  t.after(() => { fixture.events.get('dispose')?.(); fs.rmSync(root, { recursive: true, force: true }); });
+
+  const timerState = { handler: null, cleared: 0, intervalMs: null, unrefed: false };
+  const timer = {
+    setInterval(callback, ms) {
+      timerState.handler = callback;
+      timerState.intervalMs = ms;
+      return { unref() { timerState.unrefed = true; } };
+    },
+    clearInterval() {
+      timerState.cleared += 1;
+      timerState.handler = null;
+    },
+  };
+  const calls = [];
+  const architect = {
+    isRunning: () => false,
+    activeScopes: () => [],
+    hasPendingReview: () => false,
+    async start(options, previous) {
+      calls.push({ options, previous });
+      return { ok: true, output: 'reviewed' };
+    },
+  };
+  apply(fixture.ctx, {}, {
+    store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    harnessDrivers: { drivers: {}, harnesses: [] }, warm: false, architect, teamPumpTimer: timer,
+  });
+
+  const scope = 'team:test/architect:architect:timer';
+  fixture.store.recordArchitectRun({
+    goal: 'ship the pump', sessionId: 'arch-session', agent: 'claude', model: 'default', paused: true,
+  });
+  fixture.store.setSection('teams', {
+    [scope]: {
+      scope, sessionId: 'arch-session', objective: 'ship the pump', status: 'waiting',
+      generation: 1, dispatchRevision: 1, reviewedRevision: 0, stalledWakes: 0,
+      pendingTurn: null, workers: [{ id: 'settled-worker', status: 'idle' }],
+      config: {}, createdAt: 1, updatedAt: 1,
+    },
+  });
+
+  assert.equal(timerState.intervalMs, 5000);
+  assert.equal(timerState.unrefed, true);
+  assert.equal(typeof timerState.handler, 'function');
+  await timerState.handler();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.goal, 'ship the pump');
+  assert.equal(calls[0].options.force, true);
+  assert.equal(calls[0].previous?.goal, 'ship the pump');
+  const team = fixture.store.getSection('teams')[scope];
+  assert.equal(team.pendingTurn, null);
+  assert.equal(team.lastTurnKind, 'review');
+  assert.equal(team.reviewedRevision, 1);
+  assert.equal(team.status, 'waiting');
+
+  fixture.events.get('dispose')?.();
+  assert.ok(timerState.cleared >= 1);
+  assert.equal(timerState.handler, null);
 });

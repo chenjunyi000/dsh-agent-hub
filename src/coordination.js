@@ -19,6 +19,18 @@ const MAX_VALUE = 8_000; // note value
 const MAX_TEXT = 4_000; // message text and checkpoint summary
 const MAX_NEXT = 2_000;
 const MAX_BLOCKER = 1_000;
+// A note scope is a dispatch identity (`team:<id>/lead:<session>`,
+// `architect:<scope>` or `global`), so it may combine several 300-char ids.
+const MAX_SCOPE = 512;
+const GLOBAL_SCOPE = 'global';
+const CHECKPOINT_KEY_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;
+const MAX_CHECKPOINT_KEYS = 50; // keyed checkpoints remembered per worker
+
+// Idempotency for keyed checkpoints. The worker record itself only persists
+// the checkpoint body (store.js normalizes away extra fields), so the ledger is
+// kept per store in memory: a retry in this process replays the prior result,
+// and a store that does preserve `checkpoint.key` is consulted as a fallback.
+const checkpointLedgers = new WeakMap();
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -114,10 +126,70 @@ function newestFirst(list) {
   return list.slice().reverse().sort((left, right) => (right.at - left.at) || (right.seq - left.seq));
 }
 
+/** A note scope: trimmed text, `global` for an omitted/blank one. */
+function noteScopeOf(value) {
+  if (value === undefined || value === null) return GLOBAL_SCOPE;
+  if (typeof value !== 'string') throw fail('scope must be a string');
+  const scope = value.trim();
+  if (scope.length === 0) return GLOBAL_SCOPE;
+  if (scope.length > MAX_SCOPE) throw fail(`scope must be at most ${MAX_SCOPE} characters`);
+  return scope;
+}
+
+/** Notes written before scopes existed are the global blackboard. */
+function storedNoteScope(note) {
+  const scope = typeof note?.scope === 'string' ? note.scope.trim() : '';
+  return scope.length > 0 ? scope : GLOBAL_SCOPE;
+}
+
+/** The public shape of one note, with legacy rows promoted to `global`. */
+function noteView(note) {
+  return {
+    scope: storedNoteScope(note),
+    key: typeof note.key === 'string' ? note.key : String(note.key ?? ''),
+    value: typeof note.value === 'string' ? note.value : String(note.value ?? ''),
+    updatedAt: Number.isFinite(Number(note.updatedAt)) ? Number(note.updatedAt) : 0,
+    ...(typeof note.author === 'string' && note.author.length > 0 ? { author: note.author } : {}),
+  };
+}
+
+/** The optional idempotency key of a checkpoint: a short dispatch-style id. */
+function checkpointKeyOf(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw fail('key must be a string');
+  const key = value.trim();
+  if (key.length === 0) throw fail('key must not be empty');
+  if (key.length > MAX_KEY) throw fail(`key must be at most ${MAX_KEY} characters`);
+  if (!CHECKPOINT_KEY_PATTERN.test(key)) {
+    throw fail(`key ${JSON.stringify(key)} must be letters, digits, - or _ only`);
+  }
+  return key;
+}
+
+/** The comparable body of a checkpoint; a missing blocker equals an empty one. */
+function checkpointContent(record) {
+  return JSON.stringify([
+    typeof record?.summary === 'string' ? record.summary : '',
+    typeof record?.next === 'string' ? record.next : '',
+    typeof record?.blocker === 'string' ? record.blocker : '',
+  ]);
+}
+
+function checkpointLedger(store) {
+  if (!store || (typeof store !== 'object' && typeof store !== 'function')) return new Map();
+  let ledger = checkpointLedgers.get(store);
+  if (!ledger) {
+    ledger = new Map();
+    checkpointLedgers.set(store, ledger);
+  }
+  return ledger;
+}
+
 export function createCoordination({ store, now = () => Date.now() } = {}) {
   if (!store) throw fail('createCoordination requires a store');
   const clock = typeof now === 'function' ? now : () => Date.now();
   const urgentSlots = new Map();
+  const keyedCheckpoints = checkpointLedger(store);
 
   function stamp() {
     const value = Number(clock());
@@ -137,12 +209,32 @@ export function createCoordination({ store, now = () => Date.now() } = {}) {
   }
 
   // ---- notes (team blackboard) -------------------------------------------
+  //
+  // A note is keyed by `(scope, key)`: the same key in two scopes is two
+  // independent records and neither list nor delete can see across them. The
+  // 3-arg form is the scoped API; the old 2-arg `setNote(key, value)` (and the
+  // 1-arg get/list/delete forms) keeps working on the `global` scope.
 
-  function setNote(key, value) {
-    const noteKey = requireText(key, 'note key', MAX_KEY);
-    const text = textOf(value);
+  function setNote(scope, key, value, author) {
+    let targetScope;
+    let noteKey;
+    let noteValue;
+    let noteAuthor;
+    if (arguments.length >= 3) {
+      targetScope = noteScopeOf(scope);
+      noteKey = key;
+      noteValue = value;
+      noteAuthor = author;
+    } else {
+      targetScope = GLOBAL_SCOPE;
+      noteKey = scope;
+      noteValue = key;
+    }
+    const keyText = requireText(noteKey, 'note key', MAX_KEY);
+    const text = textOf(noteValue);
+    const authorText = optionalText(noteAuthor, 'author', MAX_KEY);
     const notes = readList(NOTES_SECTION);
-    const index = notes.findIndex((note) => note.key === noteKey);
+    const index = notes.findIndex((note) => note.key === keyText && storedNoteScope(note) === targetScope);
     if (text.length === 0) {
       if (index < 0) return null;
       notes.splice(index, 1);
@@ -151,34 +243,43 @@ export function createCoordination({ store, now = () => Date.now() } = {}) {
     }
     if (text.length > MAX_VALUE) throw fail(`note value must be at most ${MAX_VALUE} characters`);
     const updatedAt = stamp();
-    if (index < 0) notes.push({ key: noteKey, value: text, updatedAt });
-    else notes[index] = { key: noteKey, value: text, updatedAt };
+    const record = {
+      scope: targetScope,
+      key: keyText,
+      value: text,
+      updatedAt,
+      ...(authorText === null ? {} : { author: authorText }),
+    };
+    if (index < 0) notes.push(record);
+    else notes[index] = record;
     const kept = notes.slice().sort((left, right) => left.updatedAt - right.updatedAt).slice(-MAX_NOTES);
     writeList(NOTES_SECTION, kept);
-    return clone(kept.find((note) => note.key === noteKey));
+    return clone(kept.find((note) => note.key === keyText && storedNoteScope(note) === targetScope));
   }
 
-  function getNote(key) {
-    const noteKey = requireText(key, 'note key', MAX_KEY);
-    const note = readList(NOTES_SECTION).find((entry) => entry.key === noteKey);
-    return note ? clone(note) : null;
+  function getNote(scope, key) {
+    const scoped = arguments.length >= 2;
+    const targetScope = scoped ? noteScopeOf(scope) : GLOBAL_SCOPE;
+    const noteKey = requireText(scoped ? key : scope, 'note key', MAX_KEY);
+    const note = readList(NOTES_SECTION)
+      .find((entry) => entry.key === noteKey && storedNoteScope(entry) === targetScope);
+    return note ? noteView(note) : null;
   }
 
-  function listNotes() {
-    const notes = readList(NOTES_SECTION).map((note) => ({
-      key: typeof note.key === 'string' ? note.key : String(note.key ?? ''),
-      value: typeof note.value === 'string' ? note.value : String(note.value ?? ''),
-      updatedAt: Number.isFinite(Number(note.updatedAt)) ? Number(note.updatedAt) : 0,
-    }));
-    return notes
-      .slice()
+  function listNotes(scope) {
+    const targetScope = arguments.length >= 1 ? noteScopeOf(scope) : GLOBAL_SCOPE;
+    return readList(NOTES_SECTION)
+      .filter((note) => storedNoteScope(note) === targetScope)
+      .map(noteView)
       .sort((left, right) => (right.updatedAt - left.updatedAt) || left.key.localeCompare(right.key));
   }
 
-  function deleteNote(key) {
-    const noteKey = requireText(key, 'note key', MAX_KEY);
+  function deleteNote(scope, key) {
+    const scoped = arguments.length >= 2;
+    const targetScope = scoped ? noteScopeOf(scope) : GLOBAL_SCOPE;
+    const noteKey = requireText(scoped ? key : scope, 'note key', MAX_KEY);
     const notes = readList(NOTES_SECTION);
-    const kept = notes.filter((note) => note.key !== noteKey);
+    const kept = notes.filter((note) => !(note.key === noteKey && storedNoteScope(note) === targetScope));
     if (kept.length === notes.length) return false;
     writeList(NOTES_SECTION, kept);
     return true;
@@ -377,15 +478,48 @@ export function createCoordination({ store, now = () => Date.now() } = {}) {
 
   // ---- worker checkpoints -------------------------------------------------
 
-  function checkpoint(workerId, { summary, next, blocker } = {}) {
+  function checkpoint(workerId, { summary, next, blocker, key } = {}) {
     const id = requireText(workerId, 'workerId', MAX_KEY);
     const text = requireText(summary, 'summary', MAX_TEXT);
     const nextStep = optionalText(next, 'next', MAX_NEXT) ?? '';
     const blockerText = optionalText(blocker, 'blocker', MAX_BLOCKER);
+    const checkpointKey = checkpointKeyOf(key);
     if (typeof store.updateWorker !== 'function') throw fail('store.updateWorker is required');
-    const record = { summary: text, next: nextStep, blocker: blockerText, at: stamp() };
+    // A keyed save is idempotent: the same key with the same body returns the
+    // previous record without touching the worker, and the same key with a
+    // different body is refused instead of silently overwriting. A later save
+    // with another key (or no key) does not resurrect an older key, so a stale
+    // retry cannot roll the worker back.
+    if (checkpointKey) {
+      const entries = keyedCheckpoints.get(id);
+      const current = typeof store.getWorker === 'function' ? store.getWorker(id) : null;
+      const stored = current?.checkpoint && current.checkpoint.key === checkpointKey ? current.checkpoint : null;
+      const previous = entries?.get(checkpointKey) ?? stored;
+      if (previous) {
+        if (checkpointContent(previous) !== checkpointContent({ summary: text, next: nextStep, blocker: blockerText })) {
+          throw fail(`checkpoint key ${JSON.stringify(checkpointKey)} already has different content for ${id}`);
+        }
+        return clone(previous);
+      }
+    }
+    const record = {
+      summary: text,
+      next: nextStep,
+      blocker: blockerText,
+      at: stamp(),
+      ...(checkpointKey === null ? {} : { key: checkpointKey }),
+    };
     const updated = store.updateWorker(id, { checkpoint: record });
     if (!updated) throw fail(`unknown worker: ${id}`);
+    if (checkpointKey !== null) {
+      let entries = keyedCheckpoints.get(id);
+      if (!entries) {
+        entries = new Map();
+        keyedCheckpoints.set(id, entries);
+      }
+      entries.set(checkpointKey, clone(record));
+      while (entries.size > MAX_CHECKPOINT_KEYS) entries.delete(entries.keys().next().value);
+    }
     return clone(record);
   }
 

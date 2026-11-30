@@ -11,10 +11,11 @@ import { routeTask } from '../src/router.js';
 import { createHarnessDrivers } from '../src/harness-drivers.js';
 import { withDrivers } from '../src/runner-drivers.js';
 import { WORKER_ALLOWED_TOOLS } from '../src/mcp.js';
+import { createCoordination } from '../src/coordination.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard, workers, teamState } = {}) {
+function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard, workers, teamState, makeCoordination } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-tools-'));
   const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
   const tools = [];
@@ -72,8 +73,9 @@ function makeFixture({ useDrivers = false, executableOverride, drivers, trustedP
     : useDrivers ? withDrivers(runner, createHarnessDrivers({ store, secrets })) : runner;
   const subagents = runSubagentTurn && createSubagents({ store, now: () => 5000, runTurn: runSubagentTurn, routeAssignment });
   const taskBoard = makeTaskBoard?.(store);
-  registerTools(ctx, { store, teamState, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, workers, now: () => 5000 });
-  return { store, tools, calls, runner, detector, secrets, taskBoard, get peak() { return peak; } };
+  const coordination = typeof makeCoordination === 'function' ? makeCoordination(store) : undefined;
+  registerTools(ctx, { store, teamState, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, workers, coordination, now: () => 5000 });
+  return { store, tools, calls, runner, detector, secrets, taskBoard, coordination, get peak() { return peak; } };
 }
 
 function tool(fixture, name) {
@@ -1137,4 +1139,89 @@ test('worker_start, worker_followup and run_parallel raise the team dispatch wat
   assert.equal(team.dispatchRevision, 4);
   assert.equal(team.status, 'running', 'dispatch never completes a team');
   assert.equal(team.sessionId, 'lead-session');
+});
+
+test('agent_hub_team_notes scopes notes to the calling dispatch scope and keeps legacy global', async () => {
+  const fixture = makeFixture({ makeCoordination: (store) => createCoordination({ store, now: () => 5000 }) });
+  const notes = tool(fixture, 'agent_hub_team_notes');
+  const leadA = leadExec('lead-a');
+  const leadB = leadExec('lead-b');
+
+  const saved = JSON.parse(await notes.execute({ action: 'set', key: 'plan', value: 'alpha plan' }, leadA));
+  assert.equal(saved.ok, true, saved.error);
+  assert.equal(saved.scope, 'lead:lead-a');
+  assert.equal(saved.note.scope, 'lead:lead-a');
+  assert.equal(fixture.store.getSection('teamNotes').find((note) => note.key === 'plan').scope, 'lead:lead-a');
+
+  const foreign = JSON.parse(await notes.execute({ action: 'get', key: 'plan' }, leadB));
+  assert.equal(foreign.ok, true);
+  assert.equal(foreign.note, null, 'another lead cannot read the note');
+  assert.deepEqual(JSON.parse(await notes.execute({ action: 'list' }, leadB)).notes, []);
+  assert.deepEqual(JSON.parse(await notes.execute({ action: 'list' }, leadA)).notes.map((note) => note.value), ['alpha plan']);
+
+  // A worker bridge call carries only the worker row; it resolves to the team
+  // that dispatched the worker, so teammates share the blackboard.
+  const worker = { worker: { id: 'worker-aaaaaaaa', leadSessionId: 'lead-a' } };
+  const workerView = JSON.parse(await notes.execute({ action: 'list' }, worker));
+  assert.equal(workerView.scope, 'lead:lead-a');
+  assert.deepEqual(workerView.notes.map((note) => note.value), ['alpha plan']);
+
+  // Architect scopes stay separate; an unscoped architect gets the global board.
+  const architect = JSON.parse(await notes.execute({ action: 'set', key: 'plan', value: 'arch plan' }, { architectScope: 'arch-1' }));
+  assert.equal(architect.scope, 'architect:arch-1');
+  const global = JSON.parse(await notes.execute({ action: 'set', key: 'plan', value: 'global plan' }, exec()));
+  assert.equal(global.scope, 'global');
+  assert.deepEqual(JSON.parse(await notes.execute({ action: 'list' }, exec())).notes.map((note) => note.value), ['global plan']);
+  assert.equal(JSON.parse(await notes.execute({ action: 'get', key: 'plan' }, leadB)).note, null);
+
+  const removed = JSON.parse(await notes.execute({ action: 'delete', key: 'plan' }, leadA));
+  assert.equal(removed.deleted, true);
+  assert.equal(JSON.parse(await notes.execute({ action: 'get', key: 'plan' }, worker)).note, null);
+});
+
+test('agent_hub_checkpoint_worker is idempotent per worker key and refuses another worker', async () => {
+  let now = 10_000;
+  const fixture = makeFixture({ makeCoordination: (store) => createCoordination({ store, now: () => now }) });
+  fixture.store.upsertWorker({ id: 'worker-aaaaaaaa', status: 'running', leadSessionId: 'lead-a' });
+  fixture.store.upsertWorker({ id: 'worker-bbbbbbbb', status: 'running', leadSessionId: 'lead-a' });
+  const checkpoint = tool(fixture, 'agent_hub_checkpoint_worker');
+  const own = { worker: { id: 'worker-aaaaaaaa', leadSessionId: 'lead-a' } };
+
+  const first = JSON.parse(await checkpoint.execute({ summary: 'step one', next: 'run tests', key: 'step-1' }, own));
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.checkpoint.key, 'step-1');
+  assert.equal(first.checkpoint.at, 10_000);
+
+  now = 11_000;
+  const replay = JSON.parse(await checkpoint.execute({ summary: 'step one', next: 'run tests', key: 'step-1' }, own));
+  assert.equal(replay.ok, true);
+  assert.deepEqual(replay.checkpoint, first.checkpoint, 'same key and body is a no-op');
+  assert.equal(fixture.store.getWorker('worker-aaaaaaaa').checkpoint.at, 10_000);
+
+  const conflict = JSON.parse(await checkpoint.execute({ summary: 'step two', key: 'step-1' }, own));
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.error, /different content/);
+  assert.equal(fixture.store.getWorker('worker-aaaaaaaa').checkpoint.summary, 'step one');
+
+  const foreign = JSON.parse(await checkpoint.execute({
+    id: 'worker-bbbbbbbb', summary: 'not mine', key: 'step-2',
+  }, own));
+  assert.equal(foreign.ok, false);
+  assert.match(foreign.error, /only checkpoint your own worker/);
+  assert.equal(fixture.store.getWorker('worker-bbbbbbbb').checkpoint, null);
+
+  const badKey = JSON.parse(await checkpoint.execute({ summary: 'step', key: 'not a key' }, own));
+  assert.equal(badKey.ok, false);
+  assert.match(badKey.error, /letters, digits/);
+
+  // Without a worker exec the architect keeps the legacy ability to checkpoint
+  // a known worker; omitting the key keeps the old overwrite behaviour.
+  const architectFirst = JSON.parse(await checkpoint.execute({ id: 'worker-bbbbbbbb', summary: 'arch one' }, exec()));
+  assert.equal(architectFirst.ok, true, architectFirst.error);
+  assert.equal(Object.hasOwn(architectFirst.checkpoint, 'key'), false);
+  now = 12_000;
+  const architectSecond = JSON.parse(await checkpoint.execute({ id: 'worker-bbbbbbbb', summary: 'arch two' }, exec()));
+  assert.equal(architectSecond.ok, true, architectSecond.error);
+  assert.equal(fixture.store.getWorker('worker-bbbbbbbb').checkpoint.summary, 'arch two');
+  assert.equal(fixture.store.getWorker('worker-bbbbbbbb').checkpoint.at, 12_000);
 });

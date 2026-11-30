@@ -451,3 +451,20 @@ test('the teams section is capped, tolerant and never throws', () => {
   assert.deepEqual(normalizeState({ teams: 'nope' }, 1000).teams, {});
   assert.deepEqual(normalizeState({}, 1000).teams, {});
 });
+
+test('a keyed checkpoint keeps its key across a reload', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 1000 });
+  store.upsertWorker({ id: 'worker-1', name: 'Builder', status: 'idle', provider: 'claude', model: 'default' });
+  store.updateWorker('worker-1', {
+    checkpoint: { summary: 's', next: 'n', blocker: '', at: 1000, key: 'k1' },
+  });
+  const reopened = createStore({ file, now: () => 2000 });
+  assert.equal(reopened.getWorker('worker-1').checkpoint.key, 'k1');
+  assert.equal(reopened.getWorker('worker-1').checkpoint.summary, 's');
+
+  reopened.updateWorker('worker-1', {
+    checkpoint: { summary: 's', next: 'n', blocker: '', at: 2000 },
+  });
+  assert.equal('key' in reopened.getWorker('worker-1').checkpoint, false);
+});

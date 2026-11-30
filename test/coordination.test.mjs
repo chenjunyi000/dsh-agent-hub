@@ -90,7 +90,7 @@ test('notes: set, get, list and delete round-trip through the store', () => {
   const coord = createCoordination({ store, now: clock.now });
 
   const note = coord.setNote('build', 'Windows first');
-  assert.deepEqual(note, { key: 'build', value: 'Windows first', updatedAt: clock.now() });
+  assert.deepEqual(note, { scope: 'global', key: 'build', value: 'Windows first', updatedAt: clock.now() });
   assert.deepEqual(coord.getNote('build'), note);
   assert.deepEqual(store.getSection('teamNotes'), [note]);
 
@@ -145,6 +145,54 @@ test('notes: the section is capped at 100 entries, oldest update evicted', () =>
   assert.equal(coord.getNote('key-5').value, 'value 5');
   assert.equal(coord.listNotes().length, 100);
   assert.equal(coord.listNotes()[0].key, 'key-104');
+});
+
+test('notes: scopes are isolated and legacy rows read as global', () => {
+  const store = makeStore({
+    teamNotes: [
+      { key: 'legacy', value: 'from before scopes', updatedAt: 1 },
+      { scope: 'team:alpha', key: 'plan', value: 'alpha plan', updatedAt: 2 },
+      { scope: 'team:beta', key: 'plan', value: 'beta plan', updatedAt: 3 },
+    ],
+  });
+  const clock = makeClock(10);
+  const coord = createCoordination({ store, now: clock.now });
+
+  assert.deepEqual(coord.getNote('legacy'), { scope: 'global', key: 'legacy', value: 'from before scopes', updatedAt: 1 });
+  assert.deepEqual(coord.listNotes().map((note) => [note.scope, note.key]), [['global', 'legacy']]);
+  assert.deepEqual(coord.listNotes('team:alpha').map((note) => [note.scope, note.key, note.value]),
+    [['team:alpha', 'plan', 'alpha plan']]);
+  assert.deepEqual(coord.listNotes('team:beta').map((note) => note.value), ['beta plan']);
+  assert.equal(coord.getNote('team:alpha', 'plan').value, 'alpha plan');
+  assert.equal(coord.getNote('team:beta', 'plan').value, 'beta plan');
+  assert.equal(coord.getNote('plan'), null);
+
+  clock.advance();
+  const alpha = coord.setNote('team:alpha', 'plan', 'alpha v2');
+  assert.deepEqual(alpha, { scope: 'team:alpha', key: 'plan', value: 'alpha v2', updatedAt: clock.now() });
+  assert.equal(coord.getNote('team:beta', 'plan').value, 'beta plan', 'the same key in another scope is untouched');
+  assert.equal(store.getSection('teamNotes').filter((note) => note.key === 'plan').length, 2);
+
+  // The legacy 2-arg form still writes the global scope.
+  const global = coord.setNote('legacy', 'updated globally');
+  assert.deepEqual(global, { scope: 'global', key: 'legacy', value: 'updated globally', updatedAt: clock.now() });
+  assert.equal(coord.getNote('legacy').value, 'updated globally');
+  assert.equal(coord.getNote('team:alpha', 'legacy'), null);
+
+  assert.equal(coord.deleteNote('team:alpha', 'plan'), true);
+  assert.equal(coord.deleteNote('team:alpha', 'plan'), false);
+  assert.equal(coord.getNote('team:beta', 'plan').value, 'beta plan', 'deleting one scope leaves the other');
+  assert.equal(coord.getNote('plan'), null);
+});
+
+test('notes: an optional author is recorded and scopes are validated', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  assert.equal(coord.setNote('team:alpha', 'decision', 'ship it', 'lead').author, 'lead');
+  assert.equal(coord.getNote('team:alpha', 'decision').author, 'lead');
+  assert.equal(Object.hasOwn(coord.setNote('team:alpha', 'plain', 'x'), 'author'), false);
+  assert.throws(() => coord.setNote(42, 'key', 'value'), /scope must be a string/);
+  assert.throws(() => coord.setNote('s'.repeat(513), 'key', 'value'), /at most 512/);
 });
 
 test('a store without section methods is tolerated: empty lists, writes rejected', () => {
@@ -494,7 +542,87 @@ test('checkpoint: unknown worker and bad input throw', () => {
   assert.equal(coord.checkpoint('worker-aaaaaaaa', { summary: 'x', next: 'y'.repeat(2_000), blocker: 'b'.repeat(1_000) }).next.length, 2_000);
 });
 
+test('checkpoint: the same key and content is a no-op, changed content is refused', () => {
+  const store = makeStore({}, { workers: ['worker-aaaaaaaa', 'worker-bbbbbbbb'] });
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+  const request = { summary: 'step one', next: 'run tests', blocker: 'none', key: 'step-1' };
+
+  const first = coord.checkpoint('worker-aaaaaaaa', request);
+  assert.deepEqual(first, { summary: 'step one', next: 'run tests', blocker: 'none', at: clock.now(), key: 'step-1' });
+  assert.equal(store.updateCalls.length, 1);
+
+  clock.advance();
+  assert.deepEqual(coord.checkpoint('worker-aaaaaaaa', request), first);
+  assert.equal(store.updateCalls.length, 1, 'the duplicate does not rewrite the worker');
+
+  // The ledger is per store, so rebuilding the coordinator still replays it.
+  const reopened = createCoordination({ store, now: clock.now });
+  assert.deepEqual(reopened.checkpoint('worker-aaaaaaaa', request), first);
+  assert.equal(store.updateCalls.length, 1);
+
+  clock.advance();
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', { ...request, summary: 'step two' }), /different content/);
+  assert.equal(store.updateCalls.length, 1, 'the conflicting duplicate does not rewrite the worker');
+
+  const next = coord.checkpoint('worker-aaaaaaaa', { ...request, summary: 'step two', key: 'step-2' });
+  assert.equal(next.key, 'step-2');
+  assert.equal(next.at, clock.now());
+  assert.equal(store.updateCalls.length, 2, 'a new key is a new checkpoint');
+
+  // Another worker may reuse the key; the ledger is per worker.
+  assert.equal(coord.checkpoint('worker-bbbbbbbb', request).key, 'step-1');
+  assert.equal(store.updateCalls.length, 3);
+});
+
+test('checkpoint: omitting the key keeps the old overwrite behaviour', () => {
+  const store = makeStore();
+  const clock = makeClock();
+  const coord = createCoordination({ store, now: clock.now });
+
+  const first = coord.checkpoint('worker-aaaaaaaa', { summary: 'one' });
+  assert.equal(Object.hasOwn(first, 'key'), false);
+  clock.advance();
+  const second = coord.checkpoint('worker-aaaaaaaa', { summary: 'one' });
+  assert.equal(second.at, clock.now());
+  assert.notEqual(second.at, first.at);
+  assert.equal(store.updateCalls.length, 2);
+});
+
+test('checkpoint: key must be a short dispatch-style id', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock().now });
+
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', { summary: 'x', key: '' }), /must not be empty/);
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', { summary: 'x', key: 'not a key' }), /letters, digits/);
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', { summary: 'x', key: 'k'.repeat(81) }), /at most 80/);
+  assert.throws(() => coord.checkpoint('worker-aaaaaaaa', { summary: 'x', key: 5 }), /key must be a string/);
+});
+
 test('createCoordination requires a store', () => {
   assert.throws(() => createCoordination(), /requires a store/);
   assert.throws(() => createCoordination({}), /requires a store/);
+});
+
+test('checkpoint: a persisted key replays after a restart without a ledger', () => {
+  const sections = new Map();
+  const worker = {
+    id: 'worker-aaaaaaaa',
+    status: 'idle',
+    checkpoint: { summary: 'done', next: '', blocker: '', at: 5, key: 'k1' },
+  };
+  let updates = 0;
+  const store = {
+    getSection: (name) => (sections.has(name) ? structuredClone(sections.get(name)) : undefined),
+    setSection: (name, value) => { sections.set(name, structuredClone(value)); return structuredClone(value); },
+    getWorker: () => structuredClone(worker),
+    updateWorker: () => { updates += 1; return structuredClone(worker); },
+  };
+  const coordination = createCoordination({ store });
+  const replay = coordination.checkpoint('worker-aaaaaaaa', { summary: 'done', next: '', blocker: '', key: 'k1' });
+  assert.equal(replay.key, 'k1');
+  assert.equal(updates, 0, 'the persisted checkpoint is replayed without writing');
+  assert.throws(
+    () => coordination.checkpoint('worker-aaaaaaaa', { summary: 'changed', key: 'k1' }),
+    /different content/,
+  );
 });

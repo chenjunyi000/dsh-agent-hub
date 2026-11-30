@@ -47,6 +47,7 @@ import { createConnections } from './connections.js';
 import { createConnectionPool } from './connection-pool.js';
 import { createArchitectDrafts } from './architect-drafts.js';
 import { createArchitect } from './architect.js';
+import { createTeamPump } from './team-pump.js';
 import { createSubagents, subagentApproval } from './subagents.js';
 import { createSubagentScheduler } from './subagent-scheduler.js';
 import { createTeamSessions } from './team-sessions.js';
@@ -763,6 +764,22 @@ export function apply(ctx, _config = {}, overrides = {}) {
     get info() { return mcpHolder.current.info; },
   };
   const architect = overrides.architect ?? createArchitect({ store, runner, detector, executableOverride, mcp: mcpProxy, connections, workers: toolWorkers, coordination, teamState });
+  // The resident pump: settled workers wake the waiting architect through the
+  // same resume path as the HTTP resume route. It is created after the store,
+  // team snapshots and architect exist, and started at the end of activation so
+  // it cannot tick against a half-wired host. Tests inject `teamPump`
+  // (a fake instance) or `teamPumpTimer` (a fake setInterval/clearInterval).
+  const teamPumpOptions = overrides.teamPumpOptions && typeof overrides.teamPumpOptions === 'object'
+    ? overrides.teamPumpOptions : {};
+  const teamPump = overrides.teamPump === false
+    ? null
+    : overrides.teamPump ?? createTeamPump({
+      ...teamPumpOptions,
+      architect,
+      teamState,
+      store,
+      ...(overrides.teamPumpTimer ? { timer: overrides.teamPumpTimer } : {}),
+    });
   // The session engine: every harness whose output can be read becomes a DSH
   // provider route, so the conversation itself can run on that CLI.
   const tokenSaver = createTokenSaver({ store });
@@ -927,7 +944,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
       onError: error => warn(ctx, `team child session: ${error?.message ?? error}`),
     });
     const handler = createRouteHandler({
-      store, accountQuota, moodboards, boardSession, boardAttachments, visualProgress, progressSession: readLocalSession,
+      store, teamState, accountQuota, moodboards, boardSession, boardAttachments, visualProgress, progressSession: readLocalSession,
       teamSessionAllowed: id => ctx.get?.('remoteAccess')?.allows?.({ kind: 'session', id }),
       syncTeamSessions,
       codexJobsSession: readLocalSession,
@@ -1128,6 +1145,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
     if (disposed) return;
     disposed = true;
     if (taskReplyTimer) clearInterval(taskReplyTimer);
+    try { teamPump?.stop?.(); } catch { /* ignore */ }
+    try { teamPump?.dispose?.(); } catch { /* ignore */ }
     void turnChanges.close?.().catch(error => warn(ctx, String(error)));
     architectDrafts.close();
     void moodboards.close();
@@ -1161,6 +1180,9 @@ export function apply(ctx, _config = {}, overrides = {}) {
   // auto-resumed, so this cannot start the same turn twice.
   if (subagentScheduler) {
     subagentScheduler.restore();
+  }
+  if (teamPump) {
+    try { teamPump.start(); } catch (error) { warn(ctx, `team pump could not start: ${error?.message ?? error}`); }
   }
   workers.resumePending?.();
 }

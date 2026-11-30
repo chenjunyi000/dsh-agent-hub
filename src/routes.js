@@ -7,6 +7,7 @@
  * socket.
  */
 import { architectDraftDestination } from './architect.js';
+import { resumeArchitectRun } from './team-pump.js';
 import { APPROVAL_MODES } from './approvals.js';
 import { PULL_MERGE_METHODS } from './board-github.js';
 import { CATALOG, getAgent, publicAgent } from './catalog.js';
@@ -204,7 +205,7 @@ function subagentParent(value) {
  * `pathname` is relative to ROUTE_PREFIX (serveHttp strips it).
  */
 export function createRouteHandler({
-  store, detector, runner, secrets, accounts, workers, architect,
+  store, detector, runner, secrets, accounts, workers, architect, teamState,
   tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, usage, usageActivity, updates, engine, harnessSettings, connections, connectionPool, taskLimits, btw, rewind, threadFind, sessionExport, conversationImport, recipes, turnChanges, changeReview, accountQuota, tokenSaver, tokenSaverUsage, rtk, architectDrafts, moodboards, boardSession, boardAttachments,
   isConnectionActive = engine?.isActive,
   workspaceRoots = () => [],
@@ -2548,10 +2549,15 @@ export function createRouteHandler({
         }
         resumingArchitectRuns.add(latest.id);
         try {
-          const answer = await architect.start({
-            goal: latest.goal, agent: latest.agent, model: latest.model, cwd: latest.cwd, force: true,
-          }, latest);
-          store.recordArchitectRun({ ...answer, goal: latest.goal });
+          // The same launch path the resident pump uses: previousRun + force +
+          // the saved goal, so native-session/review recovery cannot diverge.
+          const answer = await resumeArchitectRun({
+            store,
+            architect,
+            teamState,
+            scope: latest.teamScope ?? null,
+            run: latest,
+          });
           return result(200, { ok: true, architect: answer });
         } finally {
           resumingArchitectRuns.delete(latest.id);

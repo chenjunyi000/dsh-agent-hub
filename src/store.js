@@ -556,6 +556,11 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
       next: String(input.checkpoint.next ?? '').slice(0, 2_000),
       blocker: String(input.checkpoint.blocker ?? '').slice(0, 1_000),
       at: Number.isFinite(input.checkpoint.at) ? input.checkpoint.at : now,
+      // The idempotency key survives a reload so a retried checkpoint can be
+      // recognized after a restart; absent keys keep the old record shape.
+      ...(typeof input.checkpoint.key === 'string' && input.checkpoint.key.length > 0
+        ? { key: input.checkpoint.key.slice(0, 80) }
+        : {}),
     } : null,
     createdAt: Number.isFinite(input.createdAt) ? input.createdAt : now,
     updatedAt: Number.isFinite(input.updatedAt) ? input.updatedAt : now,

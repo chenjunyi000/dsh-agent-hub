@@ -42,7 +42,7 @@ import { resolveLeadGuidance } from './lead-guidance.js';
 import { routeDetectionCached, routingNote } from './router.js';
 import { teamEnabledOf } from './store.js';
 import { TEAM_STATUS } from './orchestrator/model.js';
-import { createTeamState } from './team-state.js';
+import { createTeamState, teamScopeOwner } from './team-state.js';
 import {
   ARCHITECT_MAX_RETRIES,
   ARCHITECT_MAX_STALLED_WAKES,
@@ -441,6 +441,10 @@ export function createArchitect({
     : sessionFile;
   const lifetime = new AbortController();
   const waitingMailboxes = new Map();
+  // The dispatch scopes with a live `start` on the stack. The pump reads this
+  // before waking a team, so a settled batch cannot start a second architect
+  // turn while one is still running for the same scope.
+  const runningScopes = new Map();
 
   function updateBook(update) {
     const book = readBook(sessionsFile);
@@ -468,7 +472,9 @@ export function createArchitect({
 
   // previousRun is the persisted record selected by the resume route. Ordinary
   // starts and explicit force requests continue to use their launch options.
-  async function start({
+  // `onScope` is the internal hook that marks the dispatch scope live as soon
+  // as this turn has derived it (before the first CLI process starts).
+  async function startRun({
     goal,
     images,
     agent,
@@ -484,7 +490,7 @@ export function createArchitect({
     force = false,
     signal: callerSignal,
     onDispatch,
-  } = {}, previousRun = null) {
+  } = {}, previousRun = null, onScope = null) {
     const signal = callerSignal ? AbortSignal.any([lifetime.signal, callerSignal]) : lifetime.signal;
     if (signal.aborted) throw fail('The architect was stopped.');
     const value = promptOf(goal);
@@ -639,6 +645,9 @@ export function createArchitect({
     // finish decision are one team. The snapshot is best effort: an older store
     // without the `teams` section must not fail an architect run.
     const teamScope = architectTeamScope(teamProfileId, architectScope);
+    // Register the live scope before the first CLI turn (and before the team
+    // snapshot is republished), so a concurrent pump sees it immediately.
+    onScope?.(teamScope);
     const teamSessionId = typeof previousRun?.sessionId === 'string' && previousRun.sessionId.length > 0
       ? previousRun.sessionId
       : (typeof resumeId === 'string' && resumeId.length > 0 ? resumeId : null);
@@ -1131,5 +1140,72 @@ export function createArchitect({
     };
   }
 
-  return { start, notifyMailbox: (scope) => waitingMailboxes.get(scope)?.() === true, dispose: () => lifetime.abort() };
+  /**
+   * Public start: reference-count the dispatch scope for the lifetime of the
+   * turn, then clean it up in `finally` even when launch validation throws.
+   */
+  async function start(options = {}, previousRun = null) {
+    let scope = null;
+    const onScope = (value) => {
+      scope = value;
+      runningScopes.set(value, (runningScopes.get(value) ?? 0) + 1);
+    };
+    try {
+      return await startRun(options, previousRun, onScope);
+    } finally {
+      if (scope !== null) {
+        const remaining = (runningScopes.get(scope) ?? 1) - 1;
+        if (remaining > 0) runningScopes.set(scope, remaining);
+        else runningScopes.delete(scope);
+      }
+    }
+  }
+
+  /** The dispatch scopes with an architect turn on the stack right now. */
+  function activeScopes() {
+    return [...runningScopes.keys()];
+  }
+
+  function isRunning(scope) {
+    return typeof scope === 'string' && scope.length > 0 && runningScopes.has(scope);
+  }
+
+  /**
+   * True when the sidecar still holds a review checkpoint for this team scope.
+   * The saved batch is what a resume has to deliver, even when the dispatch
+   * watermark was already advanced by an earlier attempt.
+   */
+  function hasPendingReview(scope, sessionId = null) {
+    const requested = typeof scope === 'string' ? scope.trim() : '';
+    if (requested.length === 0) return false;
+    const owner = teamScopeOwner(requested);
+    const candidates = new Set();
+    if (owner.architectScope) {
+      candidates.add(owner.architectScope);
+      candidates.add(`architect:${owner.architectScope}`);
+    }
+    if (requested.startsWith('architect:')) candidates.add(requested);
+    if (candidates.size === 0) return false;
+    const wantedSession = typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : null;
+    try {
+      for (const row of Object.values(readBook(sessionsFile).reviews)) {
+        if (!row || !candidates.has(row.architectScope)) continue;
+        if (!Array.isArray(row.workers) || row.workers.length === 0) continue;
+        if (wantedSession !== null && row.sessionId !== wantedSession) continue;
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  return {
+    start,
+    activeScopes,
+    isRunning,
+    hasPendingReview,
+    notifyMailbox: (scope) => waitingMailboxes.get(scope)?.() === true,
+    dispose: () => lifetime.abort(),
+  };
 }

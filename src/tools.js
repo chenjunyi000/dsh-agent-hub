@@ -689,6 +689,29 @@ function dispatchRecordScope(record) {
   return 'global';
 }
 
+/**
+ * The blackboard scope of one tool call: the trusted dispatch scope, except
+ * that a worker bridge call is aligned with the team that dispatched the
+ * worker. That bridge exec only carries the worker row (its agent session has
+ * no id), so plain dispatchScopeOf would put every worker in `global`.
+ */
+function notesScopeOf(exec) {
+  const worker = exec?.worker;
+  const teamProfileId = exec?.teamProfileId !== undefined
+    ? exec.teamProfileId
+    : worker && Object.hasOwn(worker, 'teamProfileId') ? worker.teamProfileId : undefined;
+  const direct = dispatchScopeOf(exec, teamProfileId);
+  if (!worker || direct !== 'global') return direct;
+  const parts = [];
+  if (typeof teamProfileId === 'string' && teamProfileId.length > 0) parts.push(`team:${teamProfileId}`);
+  const architectScope = typeof worker.architectScope === 'string' ? worker.architectScope.trim() : '';
+  const leadSessionId = typeof worker.leadSessionId === 'string' ? worker.leadSessionId.trim() : '';
+  if (architectScope.length > 0) parts.push(`architect:${architectScope}`);
+  else if (leadSessionId.length > 0) parts.push(`lead:${leadSessionId}`);
+  else if (typeof worker.id === 'string' && worker.id.trim().length > 0) parts.push(`worker:${worker.id.trim()}`);
+  return parts.length > 0 ? parts.join('/') : direct;
+}
+
 const TEAM_TEXT = 4_000;
 const TEAM_ERROR_CHARS = 2_000;
 const TEAM_FILES = 50;
@@ -2060,18 +2083,27 @@ export function registerTools(ctx, {
       },
     },
     output: textOutput,
-    async execute(args = {}) {
+    async execute(args = {}, exec) {
       try {
         const action = actionOf(args, ['list', 'get', 'set', 'delete']);
         const team = need(coordination, 'coordination');
-        if (action === 'list') return JSON.stringify({ ok: true, notes: team.listNotes() });
+        const scope = notesScopeOf(exec);
+        // The global scope uses the pre-scope method shape, so an older
+        // coordination implementation (or a fake) keeps working unchanged.
+        const global = scope === 'global';
+        const notesOf = () => (global ? team.listNotes() : team.listNotes(scope));
+        if (action === 'list') return JSON.stringify({ ok: true, scope, notes: notesOf() });
         const key = typeof args.key === 'string' ? args.key.trim() : '';
         if (key.length === 0) throw new Error('key is required');
-        if (action === 'get') return JSON.stringify({ ok: true, note: team.getNote(key) });
-        if (action === 'set') {
-          return JSON.stringify({ ok: true, note: team.setNote(key, args.value), notes: team.listNotes() });
+        if (action === 'get') {
+          return JSON.stringify({ ok: true, scope, note: global ? team.getNote(key) : team.getNote(scope, key) });
         }
-        return JSON.stringify({ ok: true, deleted: team.deleteNote(key), notes: team.listNotes() });
+        if (action === 'set') {
+          const note = global ? team.setNote(key, args.value) : team.setNote(scope, key, args.value);
+          return JSON.stringify({ ok: true, scope, note, notes: notesOf() });
+        }
+        const deleted = global ? team.deleteNote(key) : team.deleteNote(scope, key);
+        return JSON.stringify({ ok: true, scope, deleted, notes: notesOf() });
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
       }
@@ -2148,19 +2180,28 @@ export function registerTools(ctx, {
         summary: { type: 'string', description: 'What is done and verified so far.' },
         next: { type: 'string', description: 'What the next turn should do.' },
         blocker: { type: 'string', description: 'What blocks progress; empty clears it.' },
+        key: { type: 'string', description: 'Optional stable checkpoint key (letters, digits, - or _) for retry-safe saves. Repeating it with the same content is a no-op; different content is refused.' },
       },
     },
     output: textOutput,
     async execute(args = {}, exec) {
       try {
         const team = need(coordination, 'coordination');
-        const workerId = exec?.worker?.id;
-        if (workerId && args.id !== undefined && args.id !== workerId) throw new Error('You can only checkpoint your own worker.');
-        const checkpoint = team.checkpoint(workerId ?? requiredId(args), {
-          summary: args.summary,
-          next: args.next,
-          blocker: args.blocker,
-        });
+        const boundWorkerId = typeof exec?.worker?.id === 'string' && exec.worker.id.trim().length > 0
+          ? exec.worker.id.trim()
+          : null;
+        const requestedId = args.id === undefined ? null : requiredId(args);
+        // A worker bridge is bound to the worker it runs for: naming another
+        // worker is refused instead of writing someone else's checkpoint.
+        if (exec?.worker && !boundWorkerId) throw new Error('Your worker id is unavailable; cannot checkpoint.');
+        if (boundWorkerId && requestedId && requestedId !== boundWorkerId) {
+          throw new Error('You can only checkpoint your own worker.');
+        }
+        const workerId = boundWorkerId ?? (requestedId ?? requiredId(args));
+        const key = dispatchKeyOf(args.key);
+        const input = { summary: args.summary, next: args.next, blocker: args.blocker };
+        if (key !== null) input.key = key;
+        const checkpoint = team.checkpoint(workerId, input);
         return JSON.stringify({ ok: true, checkpoint });
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
