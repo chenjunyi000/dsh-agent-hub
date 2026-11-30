@@ -12,10 +12,11 @@ import { createHarnessDrivers } from '../src/harness-drivers.js';
 import { withDrivers } from '../src/runner-drivers.js';
 import { WORKER_ALLOWED_TOOLS } from '../src/mcp.js';
 import { createCoordination } from '../src/coordination.js';
+import { createScopeRegistry } from '../src/scope-registry.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard, workers, teamState, makeCoordination } = {}) {
+function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard, workers, teamState, makeCoordination, scopeRegistry, runner: runnerOverride } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-tools-'));
   const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
   const tools = [];
@@ -23,7 +24,7 @@ function makeFixture({ useDrivers = false, executableOverride, drivers, trustedP
   const calls = [];
   let active = 0;
   let peak = 0;
-  const runner = {
+  const runner = runnerOverride ?? {
     async run(input) {
       calls.push(input);
       active += 1;
@@ -74,7 +75,7 @@ function makeFixture({ useDrivers = false, executableOverride, drivers, trustedP
   const subagents = runSubagentTurn && createSubagents({ store, now: () => 5000, runTurn: runSubagentTurn, routeAssignment });
   const taskBoard = makeTaskBoard?.(store);
   const coordination = typeof makeCoordination === 'function' ? makeCoordination(store) : undefined;
-  registerTools(ctx, { store, teamState, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, workers, coordination, now: () => 5000 });
+  registerTools(ctx, { store, teamState, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, workers, coordination, scopeRegistry, now: () => 5000 });
   return { store, tools, calls, runner, detector, secrets, taskBoard, coordination, get peak() { return peak; } };
 }
 
@@ -613,6 +614,102 @@ test('run and run_parallel reject absolute, escaping and glob file scopes', asyn
   }, exec()));
   assert.equal(allowed.ok, true, allowed.error);
   assert.equal(fixture.calls.length, 1);
+});
+
+test('run_parallel queues cross-team-leased writable items and releases its own leases', async () => {
+  const registry = createScopeRegistry({ now: () => 1_000, ttlMs: 60_000 });
+  let notified = 0;
+  const fixture = makeFixture({
+    scopeRegistry: registry,
+    workers: { notifyQueuedStarts() { notified += 1; } },
+  });
+  const cwd = 'C:\\work';
+  const execute = async (tasks) => JSON.parse(await tool(fixture, 'agent_hub_run_parallel')
+    .execute({ tasks }, exec(cwd)));
+  registry.reserve({ root: cwd, ownerId: 'other-team', files: ['src'], label: 'other team' });
+
+  const blocked = await execute([{ key: 'w', name: 'Writer', prompt: 'blocked write', files: ['src/app.js'] }]);
+  assert.equal(blocked.ok, false);
+  assert.deepEqual(blocked.results, [], 'a queued item never starts');
+  assert.deepEqual(blocked.failed, []);
+  assert.deepEqual(blocked.pending.map((item) => item.key), ['w']);
+  assert.match(blocked.pending[0].reason, /cross-team file scope is reserved by other team/);
+  assert.equal(fixture.calls.length, 0);
+
+  // A dependent of the queued item waits too instead of taking a slot.
+  const waiting = await execute([
+    { key: 'a', prompt: 'blocked write', files: ['src/a.js'] },
+    { key: 'b', prompt: 'dependent', dependsOn: ['a'] },
+  ]);
+  assert.deepEqual(waiting.pending.map((item) => item.key), ['a', 'b']);
+  assert.match(waiting.pending[1].reason, /dependency "a" did not start/);
+  assert.equal(fixture.calls.length, 0);
+
+  // Read-only work and a disjoint writable scope run despite the lease.
+  const parallel = await execute([
+    { key: 'r', prompt: 'read src', files: ['src'], readOnly: true },
+    { key: 'd', prompt: 'write docs', files: ['docs'] },
+  ]);
+  assert.equal(parallel.ok, true, parallel.error);
+  assert.deepEqual(parallel.results.map((item) => item.key), ['r', 'd']);
+  assert.equal(fixture.calls.length, 2);
+  assert.deepEqual(registry.list().map((item) => item.ownerId), ['other-team'], 'the batch released its own scope');
+
+  registry.release('other-team');
+  const written = await execute([{ key: 'w2', prompt: 'write src', files: ['src/app.js'] }]);
+  assert.equal(written.ok, true, written.error);
+  assert.equal(fixture.calls.length, 3);
+  assert.deepEqual(registry.list(), [], 'the run released its lease');
+  assert.ok(notified >= 1, 'workers queued behind a released tool lease are woken');
+});
+
+test('agent_hub_run holds its writable scope for the run and refuses another team lease', async () => {
+  const registry = createScopeRegistry({ now: () => 1_000, ttlMs: 60_000 });
+  const calls = [];
+  let leasesDuringRun = null;
+  const fixture = makeFixture({
+    scopeRegistry: registry,
+    runner: {
+      async run(input) {
+        calls.push(input);
+        leasesDuringRun = registry.list();
+        return {
+          ok: true,
+          output: 'answer',
+          adapter: input.entry.adapter,
+          exitCode: 0,
+          stderr: '',
+          durationMs: 1,
+          truncated: false,
+          timedOut: false,
+          cancelled: false,
+          error: null,
+        };
+      },
+    },
+  });
+  const run = async (args) => JSON.parse(await tool(fixture, 'agent_hub_run').execute(args, exec()));
+  registry.reserve({ root: 'C:\\work', ownerId: 'other-team', files: ['src'], label: 'other team' });
+
+  const blocked = await run({ prompt: 'blocked write', files: ['src/app.js'] });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /cross-team file scope is reserved by other team/);
+  assert.equal(blocked.blockedBy.ownerId, 'other-team');
+  assert.equal(calls.length, 0);
+
+  const reader = await run({ prompt: 'read src', files: ['src'], readOnly: true });
+  assert.equal(reader.ok, true, reader.error);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(leasesDuringRun.map((item) => item.ownerId), ['other-team'], 'read-only runs take no lease');
+
+  registry.release('other-team');
+  const written = await run({ prompt: 'write src', files: ['src/app.js'] });
+  assert.equal(written.ok, true, written.error);
+  assert.equal(calls.length, 2);
+  assert.equal(leasesDuringRun.length, 1);
+  assert.match(leasesDuringRun[0].ownerId, /^run-/);
+  assert.deepEqual(leasesDuringRun[0].files, ['src/app.js']);
+  assert.deepEqual(registry.list(), [], 'the one-shot lease is released after the run');
 });
 
 test('same-model parallel failover preserves approval and the driver sandbox', async () => {

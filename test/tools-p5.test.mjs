@@ -1549,7 +1549,9 @@ test('dependsOn may name a key from an earlier call', async () => {
   }, exec());
   assert.equal(blocked.ok, false);
   assert.equal(failed.runnerCalls.length, 1, 'a failed earlier key never starts the dependent');
-  assert.deepEqual(blocked.pending.map((item) => item.key), ['next']);
+  assert.deepEqual(blocked.pending, []);
+  assert.deepEqual(blocked.failed.map((item) => item.key), ['next']);
+  assert.match(blocked.failed[0].error, /dependency "base" failed\/cancelled/);
 });
 
 test('dependsOn must name an earlier key in the same batch', async () => {
@@ -1656,24 +1658,60 @@ test('dependsOn runs a dependent after its dependency settles', async () => {
   assert.deepEqual(answer.pending, []);
 });
 
-test('a failed dependency leaves its dependents pending instead of running them', async () => {
+test('a failed dependency fails its dependents without starting or recording them', async () => {
   const f = makeDispatchFixture();
   const answer = await run(f, 'agent_hub_run_parallel', {
     tasks: [
       { key: 'a', prompt: 'work fail' },
       { key: 'b', prompt: 'dependent', dependsOn: ['a'] },
       { key: 'c', prompt: 'chain', dependsOn: ['b'] },
+      { key: 'd', prompt: 'independent', files: ['docs'] },
     ],
+    max_concurrency: 1,
   }, exec());
   assert.equal(answer.ok, false);
-  assert.deepEqual(f.runnerCalls.map((input) => input.prompt), ['work fail'], 'blocked work never starts');
-  assert.deepEqual(answer.results.map((item) => item.key), ['a']);
-  assert.deepEqual(answer.failed.map((item) => item.key), ['a']);
+  assert.deepEqual(f.runnerCalls.map((input) => input.prompt), ['work fail', 'independent'],
+    'failed and blocked work never starts');
+  assert.equal(f.peak, 1, 'a dependency failure never occupies a second slot');
+  assert.deepEqual(answer.results.map((item) => item.key), ['a', 'd'], 'settled results stay in batch order');
+  assert.deepEqual(answer.failed.map((item) => item.key), ['a', 'b', 'c']);
   assert.match(answer.failed[0].error, /boom/);
-  assert.deepEqual(answer.pending.map((item) => item.key), ['b', 'c']);
-  assert.match(answer.pending[0].reason, /dependency "a" did not complete/);
-  assert.match(answer.pending[1].reason, /dependency "b" did not complete/);
-  assert.deepEqual(f.ledger().map((record) => record.key), ['a'], 'blocked work is never recorded as an outcome');
+  assert.match(answer.failed[1].error, /dependency "a" failed\/cancelled/);
+  assert.match(answer.failed[2].error, /dependency "b" failed\/cancelled/);
+  assert.deepEqual(answer.pending, []);
+  assert.deepEqual(f.ledger().map((record) => record.key), ['a', 'd'],
+    'dependency-blocked work is never recorded as an outcome');
+});
+
+test('a cancelled dependency from an earlier call fails its dependent', async () => {
+  const f = makeDispatchFixture();
+  f.sectionMap.set('dispatches', [{
+    scope: 'global',
+    key: 'stopped',
+    id: 'run-stopped',
+    name: 'Stopped worker',
+    readOnly: false,
+    dependsOn: [],
+    status: 'cancelled',
+    ok: false,
+    error: 'the run was stopped',
+    attempts: 1,
+    root: 'stopped',
+    replaces: null,
+    replacedBy: null,
+    at: 1,
+    result: null,
+  }]);
+  const answer = await run(f, 'agent_hub_run_parallel', {
+    tasks: [{ key: 'next', prompt: 'dependent', dependsOn: ['stopped'] }],
+  }, exec());
+  assert.equal(answer.ok, false);
+  assert.equal(f.runnerCalls.length, 0, 'a cancelled dependency never starts its dependent');
+  assert.deepEqual(answer.results, []);
+  assert.deepEqual(answer.pending, []);
+  assert.deepEqual(answer.failed.map((item) => item.key), ['next']);
+  assert.match(answer.failed[0].error, /dependency "stopped" failed\/cancelled/);
+  assert.deepEqual(f.ledger().map((record) => record.key), ['stopped'], 'the cancelled record is not duplicated');
 });
 
 test('replaces re-runs a failed assignment, capped at two retries', async () => {

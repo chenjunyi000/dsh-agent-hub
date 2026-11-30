@@ -24,6 +24,7 @@ import { createWorkerReviews, recoverWorkerDispatch, workerDispatchOf } from '..
 import { createArchitect } from '../src/architect.js';
 import { createSubagents } from '../src/subagents.js';
 import { createSubagentScheduler } from '../src/subagent-scheduler.js';
+import { createScopeRegistry } from '../src/scope-registry.js';
 import { fakeClock, tick, waitFor } from './helpers.mjs';
 
 function fixture(options = {}) {
@@ -591,6 +592,162 @@ test('an implicit checkout scope conflicts with a running worker when either wri
   workers.cancel(explicit.id);
   await workers.whenSettled(implicitStart.id);
   assert.equal(calls.length, 2);
+});
+
+test('a cross-team lease queues a worker with a scope reason and releases it on settlement', async (t) => {
+  const calls = [];
+  const gates = [];
+  const runner = {
+    run(input) {
+      calls.push(input);
+      const gate = Promise.withResolvers();
+      gates.push(gate);
+      return gate.promise;
+    },
+    cancel() {},
+  };
+  const registry = createScopeRegistry({ now: () => 1_000, ttlMs: 60_000 });
+  const { dir, store, workers } = fixture({ runner, scopeRegistry: registry });
+  t.after(() => {
+    for (const gate of gates) gate.resolve({ ok: true, sessionId: 'late-session', output: 'late answer' });
+    workers.dispose();
+    store.dispose();
+  });
+
+  registry.reserve({ root: dir, ownerId: 'other-team', files: ['src'], label: 'other team' });
+  const worker = await workers.start({
+    agent: 'codex', cwd: dir, files: ['src/app.js'], prompt: 'Write app', wait: false,
+  });
+  assert.equal(worker.status, 'queued');
+  assert.deepEqual(worker.queueReason, { kind: 'scope', name: 'other team', detail: 'cross-team' });
+  assert.equal(worker.files[0], 'src/app.js');
+  assert.equal(calls.length, 0);
+  assert.equal(workers.activeCount(), 0);
+
+  registry.release('other-team');
+  workers.notifyQueuedStarts();
+  await waitFor(() => calls.length === 1, { label: 'worker start after the lease release' });
+  assert.equal(workers.read(worker.id).status, 'running');
+  assert.deepEqual(registry.list().map((lease) => [lease.ownerId, lease.files]), [[worker.id, ['src/app.js']]]);
+
+  gates[0].resolve({ ok: true, sessionId: 'native-cross-team', output: 'done' });
+  assert.equal((await workers.whenSettled(worker.id)).status, 'idle');
+  await waitFor(() => registry.list().length === 0, { label: 'worker lease release' });
+
+  // A follow-up is another write: it queues behind a lease that arrived after
+  // the first turn instead of starting unleased.
+  registry.reserve({ root: dir, ownerId: 'other-team', files: ['src'], label: 'other team' });
+  void workers.followup({ id: worker.id, prompt: 'Follow up', wait: false });
+  await waitFor(() => workers.read(worker.id)?.status === 'queued', { label: 'follow-up queue' });
+  assert.deepEqual(workers.read(worker.id).queueReason, { kind: 'scope', name: 'other team', detail: 'cross-team' });
+  assert.equal(calls.length, 1, 'the follow-up did not start unleased');
+  registry.release('other-team');
+  workers.notifyQueuedStarts();
+  await waitFor(() => calls.length === 2, { label: 'follow-up start after lease release' });
+  gates[1].resolve({ ok: true, sessionId: 'native-cross-team', output: 'followed' });
+  assert.equal((await workers.whenSettled(worker.id)).status, 'idle');
+  await waitFor(() => registry.list().length === 0, { label: 'follow-up lease release' });
+});
+
+test('tools and workers on one store share cross-team leases and wakes', async (t) => {
+  const calls = [];
+  const gates = [];
+  const runner = {
+    run(input) {
+      calls.push(input);
+      const gate = Promise.withResolvers();
+      gates.push(gate);
+      return gate.promise;
+    },
+    cancel() {},
+  };
+  const { dir, store, workers, detector } = fixture({ runner });
+  const tools = new Map();
+  registerTools({ tools: { register(definition) { tools.set(definition.name, definition); } } }, {
+    store, detector, runner, workers, now: () => 2_000,
+  });
+  t.after(() => {
+    for (const gate of gates) gate.resolve({ ok: true, sessionId: 'late-session', output: 'late answer' });
+    workers.dispose();
+    store.dispose();
+  });
+  const exec = { signal: new AbortController().signal, agent: { session: { header: { cwd: dir } } } };
+  const parallel = tools.get('agent_hub_run_parallel');
+
+  // A persistent worker's lease makes the tool wait instead of writing.
+  const holder = await workers.start({ agent: 'claude', cwd: dir, files: ['src'], prompt: 'Hold scope', wait: false });
+  await waitFor(() => calls.length === 1, { label: 'worker holder start' });
+  const blocked = JSON.parse(await parallel.execute({
+    tasks: [{ key: 'tool-blocked', prompt: 'Tool write', files: ['src/tool.js'] }],
+  }, exec));
+  assert.deepEqual(blocked.pending.map((item) => item.key), ['tool-blocked']);
+  assert.match(blocked.pending[0].reason, /cross-team file scope is reserved by/);
+  assert.equal(calls.length, 1, 'the tool did not run over the worker lease');
+
+  gates[0].resolve({ ok: true, sessionId: 'holder-native', output: 'holder done' });
+  await workers.whenSettled(holder.id);
+  await waitFor(() => workers.scopeRegistry.list().length === 0, { label: 'holder lease release' });
+
+  // The direction reverses: the tool holds the checkout while a worker
+  // starts, and the tool's release wakes the queued worker.
+  const pending = parallel.execute({
+    tasks: [{ key: 'tool-holder', prompt: 'Tool holds scope', files: ['src/tool.js'] }],
+  }, exec);
+  await waitFor(() => calls.length === 2, { label: 'tool holder start' });
+  const queued = await workers.start({ agent: 'claude', cwd: dir, files: ['src'], prompt: 'Worker waits', wait: false });
+  assert.equal(queued.status, 'queued');
+  assert.deepEqual(queued.queueReason, { kind: 'scope', name: 'tool-holder', detail: 'cross-team' });
+
+  gates[1].resolve({ ok: true, output: 'tool done', adapter: 'claude', sessionId: 'tool-native' });
+  const answer = JSON.parse(await pending);
+  assert.equal(answer.ok, true, answer.error);
+  await waitFor(() => calls.length === 3, { label: 'worker start after the tool release' });
+  gates[2].resolve({ ok: true, sessionId: 'worker-native', output: 'worker done' });
+  assert.equal((await workers.whenSettled(queued.id)).status, 'idle');
+  await waitFor(() => workers.scopeRegistry.list().length === 0, { label: 'final lease release' });
+});
+
+test('a failed worker and a cancelled worker both release their cross-team lease', async (t) => {
+  const registry = createScopeRegistry({ now: () => 1_000, ttlMs: 60_000 });
+  let first = true;
+  let resolveCancelled = null;
+  const runner = {
+    run() {
+      if (first) {
+        first = false;
+        return Promise.resolve({ ok: false, output: '', error: 'boom', sessionId: null, cancelled: false });
+      }
+      return new Promise((resolve) => { resolveCancelled = resolve; });
+    },
+    cancel() {
+      resolveCancelled?.({ ok: false, output: '', error: 'cancelled', sessionId: null, cancelled: true });
+      return true;
+    },
+  };
+  const { dir, store, workers } = fixture({ runner, scopeRegistry: registry });
+  t.after(() => { workers.dispose(); store.dispose(); });
+
+  registry.reserve({ root: dir, ownerId: 'other-team', files: ['src'], label: 'other team' });
+  const failedWorker = await workers.start({
+    agent: 'claude', cwd: dir, files: ['src/app.js'], prompt: 'Fail after the holder', wait: false,
+  });
+  assert.deepEqual(failedWorker.queueReason, { kind: 'scope', name: 'other team', detail: 'cross-team' });
+  registry.release('other-team');
+  workers.notifyQueuedStarts();
+  await waitFor(() => workers.read(failedWorker.id)?.status === 'failed', { label: 'failed worker' });
+  await waitFor(() => registry.list().length === 0, { label: 'failed worker lease release' });
+
+  registry.reserve({ root: dir, ownerId: 'other-team', files: ['src'], label: 'other team' });
+  const cancelledWorker = await workers.start({
+    agent: 'claude', cwd: dir, files: ['src/app.js'], prompt: 'Cancel after the holder', wait: false,
+  });
+  assert.deepEqual(cancelledWorker.queueReason, { kind: 'scope', name: 'other team', detail: 'cross-team' });
+  registry.release('other-team');
+  workers.notifyQueuedStarts();
+  await waitFor(() => workers.read(cancelledWorker.id)?.status === 'running', { label: 'cancelled worker start' });
+  workers.cancel(cancelledWorker.id);
+  assert.equal((await workers.whenSettled(cancelledWorker.id)).status, 'cancelled');
+  await waitFor(() => registry.list().length === 0, { label: 'cancelled worker lease release' });
 });
 
 test('cancelled writers retain their files until the runner drains for child admission and parked reviews', async (t) => {

@@ -121,6 +121,9 @@ function makeHarness(options = {}) {
     now: () => clock,
     intervalMs: options.intervalMs ?? TEAM_PUMP_INTERVAL_MS,
     cooldownMs: options.cooldownMs ?? TEAM_PUMP_COOLDOWN_MS,
+    ...(typeof options.isCrossTeamBlocked === 'function'
+      ? { isCrossTeamBlocked: options.isCrossTeamBlocked }
+      : {}),
   });
   return {
     pump,
@@ -175,20 +178,28 @@ test('settled workers wake the waiting architect once through the shared resume 
   assert.equal(harness.runs.at(-1).goal, 'ship it');
   assert.equal(harness.pump.lastWakeError(harness.scope), null);
 
-  // Same watermark: nothing wakes twice.
+  // Inside the wake cooldown the same snapshot is not re-entered.
   const second = await harness.pump.tick();
   assert.deepEqual(second.started, []);
   assert.equal(harness.calls.length, 1);
 });
 
-test('a live worker blocks the wake; idle, cancelled and failed are all settled', async () => {
-  for (const status of ['running', 'queued', 'parked', 'waiting', 'interrupted', 'unknown']) {
+test('live workers block the wake and launches stay with the dispatch path', async () => {
+  for (const status of ['running', 'waiting']) {
     const harness = makeHarness({
       team: { workers: [{ id: 'live', status }, { id: 'done', status: 'idle' }] },
     });
     const outcome = await harness.pump.tick();
-    assert.equal(harness.calls.length, 0, `${status} must not be settled`);
+    assert.equal(harness.calls.length, 0, `${status} must not wake`);
     assert.equal(outcome.skipped.find((row) => row.scope === harness.scope)?.skipped, 'workers-live');
+  }
+  for (const status of ['queued', 'parked']) {
+    const harness = makeHarness({
+      team: { workers: [{ id: 'pending', status }, { id: 'done', status: 'idle' }] },
+    });
+    const outcome = await harness.pump.tick();
+    assert.equal(harness.calls.length, 0, `${status} is started by the dispatch path, not the pump`);
+    assert.equal(outcome.skipped.find((row) => row.scope === harness.scope)?.skipped, 'launch');
   }
   const abandonedLive = makeHarness({
     team: { workers: [{ id: 'live', status: 'running', abandoned: true }] },
@@ -200,6 +211,186 @@ test('a live worker blocks the wake; idle, cancelled and failed are all settled'
   });
   await settled.pump.tick();
   assert.equal(settled.calls.length, 1);
+});
+
+test('an interrupted or unknown worker becomes a failed review, not a silent skip', async () => {
+  for (const status of ['interrupted', 'unknown']) {
+    const harness = makeHarness({ team: { workers: [{ id: 'dead', status }] } });
+    const outcome = await harness.pump.tick();
+    assert.deepEqual(outcome.started, [harness.scope], `${status} needs a lead review`);
+    assert.equal(harness.calls.length, 1);
+    assert.equal(harness.teamNow().lastTurnKind, 'review');
+  }
+});
+
+test('nextAction lead actions wake once with the matching turn kind and prompt', async () => {
+  const cases = [
+    { name: 'review', team: {}, prompt: /Review the settled workers/ },
+    {
+      name: 'failed',
+      team: {
+        workers: [
+          { id: 'work-a', status: 'running', sessionId: 'worker-session' },
+          { id: 'work-b', status: 'failed', resultRevision: 2 },
+        ],
+      },
+      prompt: /failed work/,
+    },
+    {
+      name: 'continue',
+      team: {
+        reviewedRevision: 2,
+        lastTurnKind: 'review',
+        continuedRevision: null,
+      },
+      prompt: /Continue the team's work/,
+    },
+  ];
+  for (const entry of cases) {
+    const harness = makeHarness({ team: entry.team });
+    let reserved = null;
+    harness.setStart(async () => {
+      reserved = harness.teamNow().pendingTurn;
+      return { ok: true, output: 'done' };
+    });
+    const outcome = await harness.pump.tick();
+    assert.deepEqual(outcome.started, [harness.scope], entry.name);
+    assert.equal(harness.calls.length, 1, entry.name);
+    assert.equal(reserved.kind, entry.name, entry.name);
+    assert.match(reserved.prompt, entry.prompt, entry.name);
+    assert.equal(harness.teamNow().lastTurnKind, entry.name, entry.name);
+  }
+});
+
+test('a coordination lead action wakes with the update kind and moves its watermark', async () => {
+  const harness = makeHarness({
+    team: {
+      workers: [{ id: 'work-a', status: 'running', sessionId: 'worker-session' }],
+      coordinationRevision: 3,
+      reviewedCoordinationRevision: 2,
+      lastWakeAt: 0,
+    },
+  });
+  let reserved = null;
+  harness.setStart(async () => {
+    reserved = harness.teamNow().pendingTurn;
+    return { ok: true, output: 'steered' };
+  });
+  const outcome = await harness.pump.tick();
+  assert.deepEqual(outcome.started, [harness.scope]);
+  assert.equal(reserved.kind, 'update');
+  assert.match(reserved.prompt, /team update/);
+  const after = harness.teamNow();
+  assert.equal(after.lastTurnKind, 'update');
+  assert.equal(after.lastWakeAt, 1_000_000);
+  assert.equal(after.reviewedCoordinationRevision, 3);
+});
+
+test('the optional cross-team guard is passed to nextAction only when supplied', async () => {
+  const open = makeHarness({ team: { workers: [{ id: 'queued', status: 'queued' }] } });
+  let outcome = await open.pump.tick();
+  assert.equal(outcome.skipped.find((row) => row.scope === open.scope)?.skipped, 'launch');
+
+  const probed = [];
+  const blocked = makeHarness({
+    team: { workers: [{ id: 'queued', status: 'queued' }] },
+    isCrossTeamBlocked(worker) {
+      probed.push(worker.id);
+      return true;
+    },
+  });
+  outcome = await blocked.pump.tick();
+  assert.deepEqual(probed, ['queued']);
+  assert.equal(blocked.calls.length, 0);
+  assert.equal(outcome.skipped.find((row) => row.scope === blocked.scope)?.skipped, 'workers-live');
+});
+
+test('hold, paused, ready and launch decisions never wake the architect', async () => {
+  const hold = makeHarness({
+    team: { workers: [{ id: 'live', status: 'running' }], stalledWakes: 8 },
+  });
+  let outcome = await hold.pump.tick();
+  assert.equal(hold.calls.length, 0);
+  assert.equal(outcome.skipped.find((row) => row.scope === hold.scope)?.skipped, 'hold');
+  assert.match(hold.pump.lastWakeError(hold.scope), /stalled/);
+
+  const paused = makeHarness({
+    team: {
+      workers: [{ id: 'done', status: 'idle' }],
+      reviewedRevision: 2,
+      lastTurnKind: 'continue',
+      continuedRevision: 2,
+    },
+  });
+  outcome = await paused.pump.tick();
+  assert.equal(paused.calls.length, 0);
+  assert.equal(outcome.skipped.find((row) => row.scope === paused.scope)?.skipped, 'paused');
+  assert.equal(paused.teamNow().status, 'paused');
+  assert.equal(paused.teamNow().generation, 1);
+
+  const ready = makeHarness({
+    team: { workers: [], dispatchRevision: 0, reviewedRevision: 0 },
+  });
+  outcome = await ready.pump.tick();
+  assert.equal(ready.calls.length, 0);
+  assert.equal(outcome.skipped.find((row) => row.scope === ready.scope)?.skipped, 'ready');
+  assert.equal(ready.teamNow().status, 'waiting');
+
+  const launch = makeHarness({
+    team: { workers: [{ id: 'queued', status: 'queued' }] },
+  });
+  outcome = await launch.pump.tick();
+  assert.equal(launch.calls.length, 0);
+  assert.equal(outcome.skipped.find((row) => row.scope === launch.scope)?.skipped, 'launch');
+  assert.equal(launch.teamNow().pendingTurn, null);
+});
+
+test('a stalled hold records lastWakeError and waits out the cooldown', async () => {
+  const harness = makeHarness({
+    team: { workers: [{ id: 'live', status: 'running' }], stalledWakes: 8 },
+  });
+  await harness.pump.tick();
+  assert.equal(harness.calls.length, 0);
+  assert.match(harness.pump.lastWakeError(harness.scope), /stalled/);
+  assert.equal(harness.pump.lastAttemptAt(harness.scope), 1_000_000);
+
+  harness.advance(TEAM_PUMP_COOLDOWN_MS - 1);
+  let outcome = await harness.pump.tick();
+  assert.equal(outcome.skipped.find((row) => row.scope === harness.scope)?.skipped, 'cooldown');
+  assert.equal(harness.calls.length, 0);
+
+  harness.advance(1);
+  outcome = await harness.pump.tick();
+  assert.equal(outcome.skipped.find((row) => row.scope === harness.scope)?.skipped, 'hold');
+  assert.equal(harness.pump.lastAttemptAt(harness.scope), 1_030_000);
+  assert.equal(harness.calls.length, 0);
+});
+
+test('a paused decision does not overwrite a changed generation', async () => {
+  const harness = makeHarness({
+    team: {
+      workers: [{ id: 'done', status: 'idle' }],
+      reviewedRevision: 2,
+      lastTurnKind: 'continue',
+      continuedRevision: 2,
+    },
+  });
+  const getTeam = harness.teamState.getTeam.bind(harness.teamState);
+  let reads = 0;
+  harness.teamState.getTeam = (scope) => {
+    reads += 1;
+    if (reads === 2) {
+      const row = harness.teams.get(scope);
+      row.generation = 9;
+    }
+    return getTeam(scope);
+  };
+  const outcome = await harness.pump.tick();
+  assert.equal(harness.calls.length, 0);
+  assert.equal(outcome.skipped.find((row) => row.scope === harness.scope)?.skipped, 'paused');
+  assert.equal(harness.teamNow().status, 'waiting');
+  assert.equal(harness.teamNow().generation, 9);
+  assert.equal(harness.updates.length, 0);
 });
 
 test('live store workers block the wake even when the snapshot has no member rows', async () => {

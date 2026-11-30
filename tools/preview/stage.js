@@ -90,7 +90,7 @@ async function main(params, note) {
     : { available: false, directory: { subscribe: () => () => {}, getSnapshot: () => null }, load: () => {}, select: async () => undefined });
   // The preview stands inside one session, the way the composer slots do.
   const sessionProps = { sessionId: 'sess-preview' };
-  if (params.has('model') || params.has('tree') || params.has('returns')) {
+  if (params.has('model') || params.has('tree') || params.has('returns') || params.has('team')) {
     installPreviewApiFixture({ directory, sessionId: sessionProps.sessionId });
   }
 
@@ -318,6 +318,35 @@ function installPreviewApiFixture({ directory, sessionId }) {
   const prefix = '/plugin/dsh-agent-deck/';
   const returnMode = new URLSearchParams(location.search).get('returns');
   const fixtureNow = Date.UTC(2026, 10, 30, 8, 30);
+  // The persisted team card this session would own (`?team=...` picks its state,
+  // so the same fixture can show the controls each state offers).
+  const teamStatusParam = new URLSearchParams(location.search).get('team');
+  const teamScope = 'team:preview/lead:preview';
+  let team = {
+    scope: teamScope,
+    status: ['running', 'waiting', 'paused', 'completed', 'failed'].includes(teamStatusParam) ? teamStatusParam : 'running',
+    round: 2,
+    generation: 1,
+    dispatchRevision: 5,
+    reviewedRevision: 3,
+    updatedAt: fixtureNow,
+    summary: '两名 worker 已结算，一名在运行',
+    error: null,
+  };
+  // Scoped notes for that team. The `global` blackboard keeps one note that a
+  // team-scoped panel must not show; `notesFor` is the only reader of either.
+  const noteFixtures = [
+    { scope: teamScope, key: '目标', value: '先确认团队状态行与控制按钮，再核对 scoped 便笺。', updatedAt: fixtureNow - 600_000 },
+    { scope: teamScope, key: '验收', value: '两名 worker 已结算，一名在运行；面板只显示本团队的两条便笺。', updatedAt: fixtureNow - 300_000 },
+    { scope: 'global', key: '全局备忘', value: '这条便笺属于 global blackboard，不应出现在团队面板中。', updatedAt: fixtureNow - 900_000 },
+  ];
+  const notesFor = (scope) => {
+    const wanted = typeof scope === 'string' && scope.trim().length > 0 ? scope.trim() : 'global';
+    return noteFixtures
+      .filter((note) => note.scope === wanted)
+      .map((note) => ({ ...note }))
+      .sort((left, right) => right.updatedAt - left.updatedAt);
+  };
   const codexModels = [{
     id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol',
     reasoningEfforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
@@ -399,9 +428,11 @@ function installPreviewApiFixture({ directory, sessionId }) {
     activeProfileId: 'preview-session-profile',
     sessionTeamProfileId: null,
     teamEnabled: false,
+    team,
+    teamScope,
     defaults: { agent: 'codex', providerId: null, model: 'gpt-6.2-sol', effort: 'high' },
     architectRuns: [], workers: [], tasks: [], subagents: [], dispatches: [], runs: [], worktrees: [], approvals: [],
-    coordination: { messages: [], unread: 0 },
+    coordination: { messages: [], unread: 0, notes: notesFor(teamScope) },
     ...(new URLSearchParams(location.search).get('returns') === '1' ? {
       workers: [{
         id: 'worker-shared', name: 'Persistent plugin worker', agent: 'codex',
@@ -434,7 +465,7 @@ function installPreviewApiFixture({ directory, sessionId }) {
         { id: 'preview-architect-failed', goal: '\u4fee\u590d\u9884\u89c8\u56fe\u6807\u52a0\u8f7d', status: 'failed', output: '', error: '\u9884\u89c8\u7f3a\u5c11\u6d4b\u8bd5\u56fe\u6807\u3002', sessionId, profileId: richProfile.id, model: 'default', agent: null, startedAt: fixtureNow - 600_000, endedAt: fixtureNow - 480_000, durationMs: 120_000, toolCalls: [] },
         { id: 'preview-architect-done', goal: '\u8865\u9f50\u767b\u5f55\u8868\u5355\u6821\u9a8c', status: 'done', output: '\u7a7a\u503c\u548c\u683c\u5f0f\u7528\u4f8b\u5747\u5df2\u901a\u8fc7\u3002', error: null, sessionId, profileId: richProfile.id, model: 'default', agent: null, startedAt: fixtureNow - 900_000, endedAt: fixtureNow - 780_000, durationMs: 120_000, toolCalls: [] },
       ],
-      coordination: { messages: richMessages, unread: { unread: 2, latest: richMessages[0] }, notes: [] },
+      coordination: { messages: richMessages, unread: { unread: 2, latest: richMessages[0] }, notes: notesFor(teamScope) },
     } : {}),
   };
   let codexSettings = { plan: false, fast: false };
@@ -460,6 +491,21 @@ function installPreviewApiFixture({ directory, sessionId }) {
     if (requestedSession && requestedSession !== sessionId) return blocked(method, route);
 
     if (route === 'overview' && method === 'GET') return json(overview);
+    if (route === 'coordination/notes' && method === 'GET') {
+      return json({ ok: true, notes: notesFor(url.searchParams.get('scope')) });
+    }
+    if (route === 'team/control' && method === 'POST') {
+      if (body.action !== 'pause' && body.action !== 'stop' && body.action !== 'resume') return blocked(method, route);
+      team = {
+        ...team,
+        status: body.action === 'resume' ? 'running' : 'paused',
+        generation: team.generation + 1,
+        error: body.action === 'stop' ? '团队已停止' : body.action === 'pause' ? '团队已暂停' : null,
+        updatedAt: Date.now(),
+      };
+      overview.team = team;
+      return json({ ok: true, team });
+    }
     if (route === 'architect/drafts' && method === 'GET') return json({ ok: true, drafts: [] });
     if (route === 'subagents' && method === 'GET') return json({
       ok: true, subagents: [], digest: { total: 0, running: 0, ready: 0, blocked: 0, done: 0, failed: 0 },

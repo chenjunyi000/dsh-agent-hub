@@ -15,6 +15,7 @@ import { reportFiles, trackingTool } from './turn-file-tools.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { normalizeConfiguredEffort, normalizeEffort } from './adapters.js';
 import { filesOf, scopesOverlap } from './file-scopes.js';
+import { scopeRegistryFor } from './scope-registry.js';
 import { CATALOG, getAgent, normalizeAgentId, publicAgent } from './catalog.js';
 import { approvalModeSupported } from './approvals.js';
 import { providerEnv, providerRows, resolveProviderId } from './providers.js';
@@ -1055,31 +1056,58 @@ function scopeConflict(units) {
 }
 
 /**
- * Run units as bounded waves: an item starts once every dependency settled
- * `done`, and a dependency that failed or never ran leaves the dependent
- * `pending` instead of starting it. `limit` is the batch concurrency.
+ * Run units as bounded waves. An item starts once every dependency settled
+ * `done`. A dependency that failed, was cancelled or is missing fails the
+ * dependent immediately (`dependency <key> failed/cancelled`): it is never
+ * started and never occupies a concurrency slot. A dependency that is still
+ * running, or that could not start because another team holds its file scope,
+ * leaves the dependent waiting; the final pass reports those as `pending` with
+ * the reason. `startGate` may hold a unit back before it takes a slot (the
+ * cross-team lease check). Results keep the batch's declared order.
  */
-async function runDispatchWaves(units, records, limit, runOne) {
+async function runDispatchWaves(units, records, limit, runOne, startGate = null) {
+  const byKey = new Map(units.map((unit) => [unit.key, unit]));
   const settled = (dep) => {
-    const unit = units.find((item) => item.key === dep);
+    const unit = byKey.get(dep);
     if (unit) return unit.status;
     const record = records.get(dep);
-    return record ? (record.ok ? 'done' : 'failed') : 'missing';
+    if (!record) return 'missing';
+    if (record.ok) return 'done';
+    return record.status === 'cancelled' || record.cancelled === true ? 'cancelled' : 'failed';
   };
   const active = new Map();
   for (;;) {
-    for (const unit of units) {
-      if (unit.status !== 'waiting') continue;
-      const blocked = unit.dependsOn.find((dep) => ['failed', 'pending'].includes(settled(dep)));
-      if (blocked !== undefined) {
-        unit.status = 'pending';
-        unit.reason = `dependency ${JSON.stringify(blocked)} did not complete`;
+    // Fail dependents of terminal outcomes. A dependency that itself failed
+    // because of its own dependency propagates in the same pass: dependencies
+    // must name an earlier key, and a unit's status is updated immediately.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const unit of units) {
+        if (unit.status !== 'waiting') continue;
+        const blocked = unit.dependsOn.find((dep) => ['failed', 'cancelled', 'missing'].includes(settled(dep)));
+        if (blocked === undefined) continue;
+        unit.status = 'failed';
+        unit.error = new Error(`dependency ${JSON.stringify(blocked)} failed/cancelled`);
+        unit.blockedByDependency = true;
+        // It never reached the runner: keep it out of the dispatch ledger and
+        // out of the "work was dispatched" watermark.
+        unit.neverStarted = true;
+        changed = true;
       }
     }
     for (const unit of units) {
       if (active.size >= limit) break;
       if (unit.status !== 'waiting') continue;
       if (unit.dependsOn.some((dep) => settled(dep) !== 'done')) continue;
+      if (startGate) {
+        const reason = startGate(unit);
+        if (reason) {
+          unit.status = 'queued';
+          unit.reason = reason;
+          continue;
+        }
+      }
       unit.status = 'running';
       const promise = (async () => {
         try {
@@ -1098,9 +1126,20 @@ async function runDispatchWaves(units, records, limit, runOne) {
     await Promise.race(active.values());
     for (const [key, promise] of [...active]) {
       void promise;
-      const unit = units.find((item) => item.key === key);
+      const unit = byKey.get(key);
       if (!unit || unit.status !== 'running') active.delete(key);
     }
+  }
+  // A queued dependency kept its dependents waiting; no wave can start them.
+  for (const unit of units) {
+    if (unit.status !== 'waiting') continue;
+    const dep = unit.dependsOn.find((dependency) => settled(dependency) !== 'done');
+    unit.status = 'pending';
+    unit.reason = dep === undefined
+      ? 'not started'
+      : ['queued', 'pending'].includes(settled(dep))
+        ? `dependency ${JSON.stringify(dep)} did not start`
+        : `dependency ${JSON.stringify(dep)} did not complete`;
   }
   return units;
 }
@@ -1115,9 +1154,13 @@ export function registerTools(ctx, {
   executableOverride, workerReviews, turnChanges, moodboards, visualProgress, designReview,
   health = null, repoLanguages = null,
   now = Date.now,
+  scopeRegistry: providedScopeRegistry = null,
 } = {}) {
   if (!ctx?.tools?.register) throw new Error('registerTools requires ctx.tools');
   if (!store || !detector || !runner) throw new Error('registerTools requires store, detector and runner');
+  // Share the checkout's advisory leases with `createWorkers` when both are
+  // built on this store; an explicit registry keeps a test isolated.
+  const fileLeases = providedScopeRegistry ?? scopeRegistryFor(store);
 
   const registry = new Map();
   const register = (definition) => {
@@ -1144,6 +1187,44 @@ export function registerTools(ctx, {
     const session = (exec?.reviewAgent ?? exec?.agent)?.session;
     return Boolean(session?.id && ctx.get?.('sandboxPolicy')?.resolve?.({ session })?.mode === 'read-only');
   };
+
+  /** A one-shot dispatch's advisory lease owner: unique per run/batch item. */
+  const scopeOwnerOf = (prefix) => `${prefix}-${randomUUID().slice(0, 12)}`;
+
+  /**
+   * The checkout scope a one-shot run must reserve: only a declared `files`
+   * array takes a lease (`[]` deliberately means the whole checkout), and a
+   * read-only run never takes one.
+   */
+  const runScopeOf = (task, exec, readOnly) => {
+    if (readOnly || !Array.isArray(task?.files)) return null;
+    return { root: cwdOf(task.cwd, exec), files: [...task.files] };
+  };
+
+  const scopeNameOf = (blocker) => blocker?.label || blocker?.ownerId || 'another team';
+  const scopeReasonOf = (blocker) => `cross-team file scope is reserved by ${scopeNameOf(blocker)}`;
+
+  /**
+   * Check then take one lease. The two calls are synchronous, so no other
+   * dispatch can slip between them; a `null` reservation is reported as a
+   * blocker instead of starting unleased work.
+   */
+  function acquireRunScope(target, ownerId, label) {
+    if (!target) return { ok: true };
+    const blocker = fileLeases.blockedBy({ ...target, readOnly: false, excludeOwner: ownerId });
+    if (blocker) return { ok: false, blocker };
+    const lease = fileLeases.reserve({ ...target, ownerId, readOnly: false, label });
+    return lease ? { ok: true } : { ok: false, blocker: null };
+  }
+
+  /** Release a one-shot lease and let workers queued behind it start. */
+  function releaseRunScope(ownerId) {
+    if (!ownerId) return false;
+    let released = false;
+    try { released = fileLeases.release(ownerId); } catch { /* advisory */ }
+    if (released) workers?.notifyQueuedStarts?.();
+    return released;
+  }
 
   async function runWorkerTool(run, args, exec) {
     const settled = args.wait === false && typeof workers?.whenSettled === 'function'
@@ -1242,7 +1323,9 @@ export function registerTools(ctx, {
         continue;
       }
       // Only work that actually ran is a reusable (or replaceable) outcome.
-      if (unit.kind !== 'run' || unit.autoKey || unit.status === 'pending') continue;
+      // A dependency-blocked or cross-team-queued unit never reached a runner.
+      if (unit.kind !== 'run' || unit.autoKey || unit.neverStarted
+        || ['pending', 'queued'].includes(unit.status)) continue;
       const scope = unit.ledgerScope ?? 'global';
       merged.set(dispatchLedgerKey(scope, unit.key), {
         scope,
@@ -1348,13 +1431,39 @@ export function registerTools(ctx, {
     },
     output: textOutput,
     async execute(args = {}, exec) {
+      const ownerId = scopeOwnerOf('run');
+      let reserved = false;
       try {
         const task = { ...args };
         if (args.files !== undefined && args.files !== null) task.files = filesOf(args.files);
         const approval = requestedRunApproval(task, parentIsReadOnly(exec)) ?? 'full';
+        // One-shot writes are short-lived but still cross-team: another lead's
+        // worker may already own the same checkout scope.
+        const target = runScopeOf(task, exec, approval === 'plan');
+        if (target) {
+          const acquired = acquireRunScope(target, ownerId, preview(task.prompt));
+          if (!acquired.ok) {
+            return JSON.stringify({
+              ok: false,
+              error: acquired.blocker
+                ? scopeReasonOf(acquired.blocker)
+                : 'cross-team file scope is already reserved',
+              ...(acquired.blocker ? {
+                blockedBy: {
+                  ownerId: acquired.blocker.ownerId,
+                  root: acquired.blocker.root,
+                  files: acquired.blocker.files,
+                },
+              } : {}),
+            });
+          }
+          reserved = true;
+        }
         return JSON.stringify(await executeTask(task, runDeps(exec), { approval }));
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error), ...routeDiagnosticFields(error) });
+      } finally {
+        if (reserved) releaseRunScope(ownerId);
       }
     },
   });
@@ -1411,6 +1520,9 @@ export function registerTools(ctx, {
         const ledger = readDispatches();
         const plan = planDispatch(args.tasks, ledger, parentIsReadOnly(exec), teamProfileId, ledgerScope);
         const { units, slots, records } = plan;
+        for (const unit of units) {
+          if (unit.kind === 'run') unit.scopeOwnerId = scopeOwnerOf('batch');
+        }
         const conflict = scopeConflict(units);
         if (conflict) {
           throw new Error(`write scopes of keys ${JSON.stringify(conflict.a)} and ${JSON.stringify(conflict.b)} overlap; use disjoint files or mark one readOnly`);
@@ -1442,31 +1554,54 @@ export function registerTools(ctx, {
           const unitExec = unit.teamProfileId === exec?.teamProfileId
             ? exec
             : { ...exec, teamProfileId: unit.teamProfileId };
-          let result = await executeTask(unit.runTask, runDeps(unitExec), { failed: unit.failed, approval: unit.approval });
-          // `architect.rs::fail_over` (`:2665-2705`): a run that failed on its harness is restaffed
-          // on another healthy harness of the pool that offers the same model, while attempts remain.
-          const restaff = failOverTarget(unit, result);
-          if (restaff) {
-            unit.attempts += 1;
-            const again = await executeTask(
-              {
-                ...unit.runTask,
-                agent: restaff.next.provider,
-                model: restaff.next.model,
-                ...(Object.hasOwn(restaff.next, 'rosterProviderId')
-                  ? { rosterProviderId: restaff.next.rosterProviderId } : {}),
-              },
-              runDeps(unitExec),
-              { approval: unit.approval },
-            );
-            // The reference's note (`:2690`): what failed where and why, and where it was retried.
-            const first = String(result.error ?? 'the run failed').slice(0, 200);
-            result = {
-              ...again,
-              failover: `Failover: ${restaff.failed.name} via ${restaff.failed.provider} failed (${first}); retried on ${restaff.next.provider}.`.slice(0, 1024),
-            };
+          try {
+            let result = await executeTask(unit.runTask, runDeps(unitExec), { failed: unit.failed, approval: unit.approval });
+            // `architect.rs::fail_over` (`:2665-2705`): a run that failed on its harness is restaffed
+            // on another healthy harness of the pool that offers the same model, while attempts remain.
+            const restaff = failOverTarget(unit, result);
+            if (restaff) {
+              unit.attempts += 1;
+              const again = await executeTask(
+                {
+                  ...unit.runTask,
+                  agent: restaff.next.provider,
+                  model: restaff.next.model,
+                  ...(Object.hasOwn(restaff.next, 'rosterProviderId')
+                    ? { rosterProviderId: restaff.next.rosterProviderId } : {}),
+                },
+                runDeps(unitExec),
+                { approval: unit.approval },
+              );
+              // The reference's note (`:2690`): what failed where and why, and where it was retried.
+              const first = String(result.error ?? 'the run failed').slice(0, 200);
+              result = {
+                ...again,
+                failover: `Failover: ${restaff.failed.name} via ${restaff.failed.provider} failed (${first}); retried on ${restaff.next.provider}.`.slice(0, 1024),
+              };
+            }
+            return { ...result, key: unit.key, name: unit.name, readOnly: unit.readOnly, dependsOn: [...unit.dependsOn] };
+          } finally {
+            // Every path, including a thrown runner or a restaff failure,
+            // returns the advisory cross-team lease.
+            if (unit.scopeReserved) {
+              unit.scopeReserved = false;
+              releaseRunScope(unit.scopeOwnerId);
+            }
           }
-          return { ...result, key: unit.key, name: unit.name, readOnly: unit.readOnly, dependsOn: [...unit.dependsOn] };
+        }, (unit) => {
+          // The batch's disjoint-scope rule is checked above; this is the
+          // cross-team gate. A held scope does not fail the item: it stays
+          // queued/pending with its reason and never takes a runner slot.
+          const target = runScopeOf(unit.runTask, exec, unit.readOnly);
+          if (!target) return null;
+          const acquired = acquireRunScope(target, unit.scopeOwnerId, unit.key);
+          if (acquired.ok) {
+            unit.scopeReserved = true;
+            return null;
+          }
+          return acquired.blocker
+            ? scopeReasonOf(acquired.blocker)
+            : 'cross-team file scope is already reserved';
         });
         const thrown = units.find((unit) => unit.error);
         if (legacy && thrown) throw thrown.error;
@@ -1483,7 +1618,7 @@ export function registerTools(ctx, {
             ...routeDiagnosticFields(unit.error),
           }));
         const pending = units
-          .filter((unit) => unit.status === 'pending')
+          .filter((unit) => unit.status === 'pending' || unit.status === 'queued')
           .map((unit) => ({ key: unit.key, reason: unit.reason }));
         // A repeated key is reported either as a duplicate of this batch or as the
         // worker an earlier call already returned (`architect.rs` 1883-1895).
@@ -1498,7 +1633,8 @@ export function registerTools(ctx, {
         recordDispatches(ledger, units);
         // Every assignment that actually ran is a new unit of work, including
         // one whose turn failed: the lead still has to settle or replace it.
-        markDispatched(ledgerScope, units.filter((unit) => unit.kind === 'run' && unit.status !== 'pending').length);
+        markDispatched(ledgerScope, units.filter((unit) => unit.kind === 'run'
+          && !unit.neverStarted && !['pending', 'queued'].includes(unit.status)).length);
         return JSON.stringify({
           ok: units.every((unit) => (unit.kind === 'reuse' ? unit.status === 'done' : unit.result?.ok === true))
             && pending.length === 0,

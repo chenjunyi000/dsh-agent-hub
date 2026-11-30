@@ -49,6 +49,7 @@ import { contextRecoveryPrompt } from './context-recovery.js';
 import { attachClaudeTurnMcp } from './hub-mcp.js';
 import { removeAgentTemp } from './acp-harnesses.js';
 import { filesOf, scopeInstruction, scopesOverlap, workerCheckoutKey } from './file-scopes.js';
+import { scopeRegistryFor } from './scope-registry.js';
 import { PI_RPC_HARNESSES } from './harness-drivers.js';
 
 /* ------------------------------------------------ worker reliability */
@@ -433,8 +434,14 @@ export function createWorkers({
   watchdogCheckMs,
   idleTimeoutMs,
   idleCheckMs,
+  scopeRegistry: providedScopeRegistry = null,
 } = {}) {
   if (!store || !detector || !runner) throw new Error('createWorkers requires store, detector and runner');
+  // Cross-team file leases are shared through the store, so a persistent
+  // worker and a one-shot dispatch in this process see the same checkout.
+  const scopeRegistry = providedScopeRegistry ?? scopeRegistryFor(store);
+  /** Worker ids whose advisory checkout lease this manager currently holds. */
+  const scopeLeases = new Set();
   // `clock` drives elapsed time when supplied; otherwise fall back to `now`
   // (the host's date source), so an injected fake clock works either way.
   const clockSource = typeof clock === 'function' ? clock : now;
@@ -521,6 +528,28 @@ export function createWorkers({
     return known ? { ...record, mcp: cloneJson(known) } : record;
   }
 
+  /**
+   * The lease held by a worker or one-shot dispatch from another team in the
+   * same checkout. This is advisory: it is checked here before a queue reason
+   * is reported and again (through `reserve`) just before the first run.
+   */
+  function crossTeamScopeBlocker(worker, root) {
+    const readOnly = worker.readOnly === true || worker.approval === 'plan';
+    if (readOnly) return null;
+    try {
+      return scopeRegistry.blockedBy({
+        root,
+        files: Array.isArray(worker.files) ? worker.files : [],
+        readOnly,
+        excludeOwner: worker.id,
+      });
+    } catch {
+      // A malformed legacy record must not wedge the queue; file scopes are
+      // validated at start time by `filesOf`.
+      return null;
+    }
+  }
+
   function startBlocker(worker) {
     if (worker.readOnly || worker.approval === 'plan') return null;
     const root = workerCheckoutKey(worker.cwd);
@@ -543,6 +572,14 @@ export function createWorkers({
       const files = Array.isArray(child.files) ? child.files.filter(file => typeof file === 'string') : undefined;
       if ((worker.files || files) && scopesOverlap(worker.files ?? [], files ?? [])) return child;
     }
+    const lease = crossTeamScopeBlocker(worker, root);
+    if (lease) {
+      return {
+        kind: 'scope',
+        ...(lease.label || lease.ownerId ? { name: lease.label ?? lease.ownerId } : {}),
+        detail: 'cross-team',
+      };
+    }
     return null;
   }
 
@@ -550,6 +587,45 @@ export function createWorkers({
     // Between the two runs of a nudged turn the row is `queued`, but its
     // process/session, files and parallel slot are still this turn's.
     return worker.status === 'running' || stoppingTurns.has(worker.id) || nudgingTurns.has(worker.id);
+  }
+
+  /**
+   * Take this turn's advisory lease just before the runner starts. An
+   * undeclared scope keeps the legacy behavior (no lease: two unscoped
+   * workers may run together), while `[]` deliberately reserves the whole
+   * checkout. A `null` from `reserve` is a race with another team: stay
+   * advisory and run, because `queueGate` already refused a known holder.
+   */
+  function holdScope(worker) {
+    // A roster child writes inside its parent's reserved scope; the parent
+    // already holds the cross-team lease, so the child takes none of its own.
+    if (isRosterTask(worker.taskId)) return;
+    if (worker.readOnly === true || worker.approval === 'plan') return;
+    if (!Array.isArray(worker.files)) return;
+    const root = workerCheckoutKey(worker.cwd);
+    if (!root) return;
+    try {
+      const lease = scopeRegistry.reserve({
+        root,
+        ownerId: worker.id,
+        files: worker.files,
+        readOnly: false,
+        label: typeof worker.name === 'string' ? worker.name : null,
+      });
+      // Re-reserving on every run renews the TTL; a `null` is a race with a
+      // newer holder, so never keep a stale marker for the release path.
+      if (lease) scopeLeases.add(worker.id);
+      else scopeLeases.delete(worker.id);
+    } catch {
+      // Advisory: an invalid stale record must not abort an otherwise valid turn.
+    }
+  }
+
+  /** Release a lease and wake anyone queued behind it. */
+  function releaseScope(id) {
+    if (!scopeLeases.delete(id)) return false;
+    try { scopeRegistry.release(id); } catch { /* advisory */ }
+    return true;
   }
 
   /** The active team profile's parallel limit; 0/unset means unlimited. */
@@ -583,7 +659,12 @@ export function createWorkers({
 
   function queueGate(worker) {
     const blocker = startBlocker(worker);
-    if (blocker) return { kind: 'files', ...(blocker.name ? { name: blocker.name } : {}) };
+    if (blocker) {
+      // Cross-team leases already carry their public queue reason; an
+      // in-process worker row keeps the historical `files` reason.
+      if (blocker.kind === 'scope' && blocker.detail === 'cross-team') return blocker;
+      return { kind: 'files', ...(blocker.name ? { name: blocker.name } : {}) };
+    }
     return slotBlocker(worker);
   }
 
@@ -1091,13 +1172,36 @@ export function createWorkers({
   async function runAttempts(worker, prompt, options) {
     let current = worker;
     do {
+      // The queue gate and the runner can be separated by an await; take (and
+      // on a nudge/failover retry renew) the cross-team lease immediately
+      // before each runner start.
+      holdScope(current);
       current = await runTurn(current, prompt, current.failoverPending ? { ...options, extraArgs: [] } : options);
     } while (current?.failoverPending);
     return current;
   }
 
   async function runWithReviews(worker, prompt, options) {
-    if (worker.status === 'queued') {
+    // Roster children bypass this queue on purpose: their scheduler admits
+    // them inside the parent's reserved scope (the parent may already be
+    // parked). They must never wait for the parent's own lease.
+    const rosterChild = isRosterTask(worker.taskId);
+    // A follow-up can arrive while another team holds this checkout scope.
+    // Persistent starts already persisted `queued`; for a follow-up (or a
+    // start that lost the check-then-run race) hold the turn in the same
+    // queue instead of running unleased.
+    const crossTeamHeld = !rosterChild && worker.status !== 'queued'
+      && Boolean(crossTeamScopeBlocker(worker, workerCheckoutKey(worker.cwd)));
+    if (crossTeamHeld) {
+      store.updateWorker(worker.id, {
+        status: 'queued',
+        queuedStart: worker.queuedStart ?? {
+          timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          needsOriginalArgs: false,
+        },
+      });
+    }
+    if (worker.status === 'queued' || crossTeamHeld) {
       while (queueGate(worker)) {
         if (!await awaitStart(worker, options.signal)) {
           if (disposed) return null;
@@ -1173,6 +1277,7 @@ export function createWorkers({
       slotReservations.delete(worker.id);
       nudgingTurns.delete(worker.id);
       nudgedById.delete(worker.id);
+      releaseScope(worker.id);
       children?.notify();
       drainQueuedStarts();
     };
@@ -1418,6 +1523,9 @@ export function createWorkers({
     nudgingTurns.delete(id);
     nudgedById.delete(id);
     timedOutById.delete(id);
+    // A live turn keeps its scope until the runner settles (the `clear` path
+    // releases it); a queued or dormant worker can free it immediately.
+    if (!active.has(id) && !stoppingTurns.has(id)) releaseScope(id);
     drainQueuedStarts();
     return withMcp(stopped);
   }
@@ -1443,6 +1551,10 @@ export function createWorkers({
         try { runner.cancel(worker.runId); } catch { /* ignore */ }
       }
     }
+    for (const id of [...scopeLeases]) {
+      try { scopeRegistry.release(id); } catch { /* advisory */ }
+    }
+    scopeLeases.clear();
     active.clear();
     cancellations.clear();
     stoppingTurns.clear();
@@ -1465,6 +1577,7 @@ export function createWorkers({
     supportsSubagentApproval,
     supportsApprovalMode,
     hasRunningTurn,
+    scopeRegistry,
     activeCount: () => active.size - queuedStarts.size,
     steer(id, message) {
       const worker = store.getWorker(id);
