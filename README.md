@@ -441,13 +441,13 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 > 0.3 系列改过两次名：`dsh-agent-hub` → `dsh-agent-deck` → **`dsh-command-deck`**（npm 认为 `dsh-agent-deck` 与已有的 `dsh-agentdeck` 过于相似，无法发布）。显示名仍是 **Agent Deck / 智能体指挥台**；插件行 id 仍是 `agent-hub`，状态目录仍是 `$DSH_HOME/agent-hub`。装过旧包的话，先移除旧包再安装新包。
 
-### 从 npm 安装（推荐）
+### 从 npm 安装
 
 ```powershell
 dsh plugin --profile web add dsh-command-deck
 ```
 
-若界面里用的是「中国大陆镜像源」，刚发布的版本可能要等镜像同步；切换成 **npm 官方源** 可立即安装。
+> 0.3.1 已提交 npm，但 npm 现在要求账号 2FA 才能批准发布；审核通过前这条命令会拿到 `0.0.0-stage` 占位包，请先用 GitHub 或本地安装。
 
 ### 从 GitHub 安装（Web / CLI profile）
 
@@ -469,7 +469,7 @@ dsh plugin --profile web add https://github.com/chenjunyi000/dsh-agent-hub.git
 
 | 输入 | 可用性 |
 | --- | --- |
-| `dsh-command-deck` | ✅ 已发布到 npm（0.3.1）；镜像源需等同步，建议选官方源 |
+| `dsh-command-deck` | ⏳ 已提交 npm，等待账号 2FA 审核；审核通过前请用下面两种方式 |
 | `github:chenjunyi000/dsh-agent-hub` | ✅ 已实测，安装为 `dsh-command-deck@0.3.1` |
 | `https://github.com/chenjunyi000/dsh-agent-hub` | ✅ |
 | 本机仓库目录的绝对路径，或 `.tgz` 的绝对路径 | ✅ 本地安装 |
