@@ -237,6 +237,118 @@ test('persistent starts respect maxParallel and drain the slot queue when a work
   assert.equal((await workers.whenSettled(second.id)).status, 'idle');
 });
 
+test('createQueued stores a durable queued row and pumpQueued starts a dependency chain in order', async (t) => {
+  const { store, workers, calls } = fixture();
+  t.after(() => workers.dispose());
+  const scope = 'global';
+
+  const first = workers.createQueued({
+    key: 'build', name: 'Build', prompt: 'First stage', agent: 'claude',
+    cwd: process.cwd(), files: ['src/a.js'], timeoutSeconds: 30,
+  });
+  const second = workers.createQueued({
+    key: 'test', name: 'Test', prompt: 'Second stage', agent: 'claude',
+    dependsOn: [first.id], readOnly: true,
+  });
+
+  assert.equal(first.status, 'queued');
+  assert.equal(first.key, 'build');
+  assert.equal(second.status, 'queued');
+  assert.equal(calls.length, 0, 'createQueued never starts a turn');
+  const storedFirst = store.getWorker(first.id);
+  assert.equal(storedFirst.status, 'queued');
+  assert.deepEqual(storedFirst.files, ['src/a.js']);
+  assert.equal(storedFirst.queuedStart.timeoutMs, 30_000);
+  const storedSecond = store.getWorker(second.id);
+  assert.deepEqual(storedSecond.dependsOn, [first.id]);
+  assert.equal(storedSecond.readOnly, true);
+  assert.equal(storedSecond.attempt, 1);
+
+  let report = workers.pumpQueued({ scope });
+  assert.deepEqual(report.started, [first.id]);
+  assert.deepEqual(report.queued.map((row) => row.id), [second.id]);
+  assert.deepEqual(report.queued[0].reason, { kind: 'dependency', name: first.id });
+  assert.deepEqual(store.getWorker(second.id).queueReason, { kind: 'dependency', name: first.id });
+  assert.equal(calls.length, 1);
+  assert.equal(store.getWorker(first.id).status, 'running');
+
+  await workers.whenSettled(first.id);
+  assert.equal(store.getWorker(first.id).status, 'idle');
+  assert.equal(store.getWorker(first.id).queueReason, undefined, 'the launch cleared the queue blocker');
+  report = workers.pumpQueued({ scope });
+  assert.deepEqual(report.started, [second.id]);
+  await workers.whenSettled(second.id);
+  assert.equal(store.getWorker(second.id).status, 'idle');
+  assert.deepEqual(calls.map((call) => call.prompt.split('\n\n').at(-1)), ['First stage', 'Second stage']);
+});
+
+test('a failed dependency fails the queued worker without starting it', async (t) => {
+  const { store, workers, calls } = fixture();
+  t.after(() => workers.dispose());
+
+  const broken = workers.createQueued({ key: 'broken', prompt: 'Never runs', agent: 'claude' });
+  const dependent = workers.createQueued({
+    key: 'dependent', prompt: 'Blocked behind it', agent: 'claude', dependsOn: [broken.id],
+  });
+  store.updateWorker(broken.id, { status: 'failed', error: 'the dependency exploded' });
+
+  const report = workers.pumpQueued({ scope: 'global' });
+  assert.deepEqual(report.started, []);
+  assert.deepEqual(report.failed, [{
+    id: dependent.id,
+    error: `dependency "${broken.id}" failed/cancelled`,
+  }]);
+  const stored = store.getWorker(dependent.id);
+  assert.equal(stored.status, 'failed');
+  assert.equal(stored.error, `dependency "${broken.id}" failed/cancelled`);
+  assert.equal(calls.length, 0);
+});
+
+test('pumpQueued waits for a team slot and for an overlapping file lease, then releases each', async (t) => {
+  const { store, workers, calls } = fixture();
+  t.after(() => workers.dispose());
+  const profile = store.get().profiles[0];
+  store.saveProfiles([{ ...profile, maxParallel: 1 }], profile.id);
+  const scope = 'global';
+
+  const first = workers.createQueued({ key: 'first', prompt: 'First', agent: 'claude', files: ['src/first.js'] });
+  const second = workers.createQueued({ key: 'second', prompt: 'Second', agent: 'claude', files: ['src/second.js'] });
+  let report = workers.pumpQueued({ scope });
+  assert.deepEqual(report.started, [first.id]);
+  assert.deepEqual(report.queued.map(({ id, reason }) => [id, reason]), [[second.id, { kind: 'slot' }]]);
+  assert.deepEqual(store.getWorker(second.id).queueReason, { kind: 'slot' });
+  assert.equal(calls.length, 1);
+
+  await workers.whenSettled(first.id);
+  report = workers.pumpQueued({ scope });
+  assert.deepEqual(report.started, [second.id]);
+  await workers.whenSettled(second.id);
+
+  const writer = workers.createQueued({ key: 'writer', prompt: 'Writer', agent: 'claude', files: ['src/shared.js'] });
+  const waiting = workers.createQueued({ key: 'waiting', prompt: 'Waiting writer', agent: 'claude', files: ['src/shared.js'] });
+  report = workers.pumpQueued({ scope });
+  assert.deepEqual(report.started, [writer.id]);
+  assert.equal(report.queued.length, 1);
+  assert.equal(report.queued[0].id, waiting.id);
+  assert.equal(report.queued[0].reason.kind, 'files');
+  assert.equal(typeof report.queued[0].reason.name, 'string');
+
+  await workers.whenSettled(writer.id);
+  report = workers.pumpQueued({ scope });
+  assert.deepEqual(report.started, [waiting.id]);
+  await workers.whenSettled(waiting.id);
+  assert.equal(calls.length, 4);
+});
+
+test('createQueued validates its durable queue fields', () => {
+  const { workers } = fixture();
+  assert.throws(() => workers.createQueued({ prompt: 'No key' }), /key is required/);
+  assert.throws(() => workers.createQueued({ key: 'bad key', prompt: 'Bad key' }), /letters, digits/);
+  assert.throws(() => workers.createQueued({ key: 'read', prompt: 'Read', readOnly: 'yes' }), /read_only must be a boolean/);
+  assert.throws(() => workers.createQueued({ key: 'deps', prompt: 'Deps', dependsOn: 'worker-a' }), /dependsOn must be an array/);
+  assert.throws(() => workers.createQueued({ key: 'boss', prompt: 'Boss', name: 42 }), /name must be a string/);
+});
+
 test('a worker sends the same native reasoning ID on the initial and resumed turns', async (t) => {
   const detector = { get: id => id === 'opencode' ? { installed: true, path: 'opencode' } : null };
   const { dir, workers, calls, store } = fixture({ detector });

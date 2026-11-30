@@ -127,6 +127,9 @@ function makeHarness(options = {}) {
     ...(typeof options.reconcileOrphans === 'function'
       ? { reconcileOrphans: options.reconcileOrphans }
       : {}),
+    ...(typeof options.pumpQueued === 'function'
+      ? { pumpQueued: options.pumpQueued }
+      : {}),
   });
   return {
     pump,
@@ -550,6 +553,38 @@ test('a failing orphan sweep does not stop the waiting team from waking', async 
   assert.equal(outcome.error, 'sweep failed', 'the sweep error stays visible on the tick');
   assert.equal(harness.pump.lastTickError(), 'sweep failed');
   assert.equal(Object.hasOwn(outcome, 'reconciled'), false, 'no ids are reported when the sweep failed');
+});
+
+test('a tick drains durable queued workers before deciding, then still wakes the lead', async () => {
+  const drained = [];
+  const harness = makeHarness({
+    pumpQueued: ({ scope }) => {
+      drained.push(scope);
+      return { started: ['worker-queued'], queued: [], failed: [], reasons: {} };
+    },
+  });
+  const order = [];
+  harness.setStart(async () => {
+    order.push('start');
+    return { ok: true, output: 'reviewed' };
+  });
+  const outcome = await harness.pump.tick();
+  assert.deepEqual(drained, [harness.scope]);
+  assert.deepEqual(outcome.pumped, ['worker-queued']);
+  assert.deepEqual(outcome.started, [harness.scope]);
+  assert.deepEqual(order, ['start']);
+});
+
+test('a failing queue drain does not block the waiting team from waking', async () => {
+  const harness = makeHarness({
+    pumpQueued: () => { throw new Error('drain failed'); },
+  });
+  const outcome = await harness.pump.tick();
+  assert.deepEqual(outcome.started, [harness.scope]);
+  assert.equal(harness.calls.length, 1);
+  assert.equal(outcome.pumpError, 'drain failed');
+  assert.equal(Object.hasOwn(outcome, 'pumped'), true);
+  assert.deepEqual(outcome.pumped, []);
 });
 
 test('a fresh pending turn is never cleared by the sweep window', async () => {

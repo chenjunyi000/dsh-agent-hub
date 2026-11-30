@@ -268,15 +268,18 @@ function sameReservation(left, right) {
 /**
  * createTeamPump({ architect, teamState, store, intervalMs?, cooldownMs?,
  *                  pendingTurnTtlMs?, now?, timer?, isCrossTeamBlocked?,
- *                  reconcileOrphans? }).
+ *                  reconcileOrphans?, pumpQueued? }).
  *
  * `reconcileOrphans` is the worker manager's orphan sweep, called once at the
  * start of every tick when supplied. It must be safe to call repeatedly; its
- * returned ids are reported as `reconciled` on that tick. `timer` is
- * `{ setInterval, clearInterval }`; tests pass a fake one. The default is the
- * process timer, and its handle is always `unref`d so a loaded plugin never
- * keeps Node alive by itself. `isCrossTeamBlocked` is optional and is forwarded
- * to `nextAction` only when supplied.
+ * returned ids are reported as `reconciled` on that tick. `pumpQueued` is the
+ * worker manager's durable-queue drain: it is called once per team scope
+ * before that team's `nextAction`, and its started ids are reported as
+ * `pumped`. Both are advisory, so a throwing sweep or queue drain never blocks
+ * a lead wake; `timer` is `{ setInterval, clearInterval }` and tests pass a fake
+ * one. The default is the process timer, and its handle is always `unref`d so a
+ * loaded plugin never keeps Node alive by itself. `isCrossTeamBlocked` is
+ * optional and is forwarded to `nextAction` only when supplied.
  */
 export function createTeamPump({
   architect,
@@ -289,6 +292,7 @@ export function createTeamPump({
   timer = null,
   isCrossTeamBlocked = null,
   reconcileOrphans = null,
+  pumpQueued = null,
 } = {}) {
   if (!architect || typeof architect.start !== 'function') {
     throw new Error('createTeamPump requires an architect with start()')
@@ -660,6 +664,9 @@ export function createTeamPump({
     }
     const started = []
     const skipped = []
+    const pumped = []
+    const pumpInjected = typeof pumpQueued === 'function'
+    let pumpError = null
     let checked = 0
     for (const row of teams) {
       if (disposed) break
@@ -668,6 +675,19 @@ export function createTeamPump({
       let outcome
       try {
         const current = clearExpiredPendingTurn(teamFor(row.scope, row), timeNow())
+        // Durable queued workers are launched before the scheduler decides, so
+        // nextAction sees them as live work. The drain is advisory: a failure
+        // is reported on this tick but never blocks a due lead wake.
+        if (pumpInjected) {
+          try {
+            const drained = pumpQueued({ scope: current.scope })
+            if (Array.isArray(drained?.started)) {
+              pumped.push(...drained.started.filter((id) => typeof id === 'string' && id.length > 0))
+            }
+          } catch (error) {
+            pumpError = messageOf(error)
+          }
+        }
         outcome = await processScope(current)
       } catch (error) {
         outcome = { scope: row.scope, skipped: 'error', error: messageOf(error) }
@@ -682,6 +702,7 @@ export function createTeamPump({
       skipped,
       error: sweepError,
       ...(reconciled.length > 0 ? { reconciled } : {}),
+      ...(pumpInjected ? { pumped, ...(pumpError ? { pumpError } : {}) } : {}),
     }
   }
 

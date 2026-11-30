@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createStore, defaultProfile } from '../src/store.js';
 import { registerTools, routedChoice } from '../src/tools.js';
+import { createWorkers } from '../src/workers.js';
 import { createSubagents } from '../src/subagents.js';
 import { createTasks } from '../src/tasks.js';
 import { routeTask } from '../src/router.js';
@@ -16,7 +17,7 @@ import { createScopeRegistry } from '../src/scope-registry.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard, workers, teamState, makeCoordination, scopeRegistry, runner: runnerOverride } = {}) {
+function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard, workers, makeWorkers, teamState, makeCoordination, scopeRegistry, runner: runnerOverride } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-tools-'));
   const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
   const tools = [];
@@ -75,8 +76,11 @@ function makeFixture({ useDrivers = false, executableOverride, drivers, trustedP
   const subagents = runSubagentTurn && createSubagents({ store, now: () => 5000, runTurn: runSubagentTurn, routeAssignment });
   const taskBoard = makeTaskBoard?.(store);
   const coordination = typeof makeCoordination === 'function' ? makeCoordination(store) : undefined;
-  registerTools(ctx, { store, teamState, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, workers, coordination, scopeRegistry, now: () => 5000 });
-  return { store, tools, calls, runner, detector, secrets, taskBoard, coordination, get peak() { return peak; } };
+  const workerManager = workers ?? (typeof makeWorkers === 'function'
+    ? makeWorkers({ store, detector, runner: routedRunner, secrets })
+    : undefined);
+  registerTools(ctx, { store, teamState, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, workers: workerManager, coordination, scopeRegistry, now: () => 5000 });
+  return { store, tools, calls, runner, detector, secrets, taskBoard, coordination, workers: workerManager, get peak() { return peak; } };
 }
 
 function tool(fixture, name) {
@@ -354,6 +358,7 @@ test('registerTools registers the documented tools with string output', () => {
     'agent_hub_team_state',
     'agent_hub_updates',
     'agent_hub_worker_cancel',
+    'agent_hub_worker_dispatch',
     'agent_hub_worker_followup',
     'agent_hub_worker_list',
     'agent_hub_worker_read',
@@ -1388,6 +1393,175 @@ test('agent_hub_team_directory bounds every member field and returns at most 50'
   assert.equal(first.queueReason.kind, 'slot');
   assert.equal(first.queueReason.detail.length, 300);
   assert.equal(first.updatedAt, 1234);
+});
+
+test('agent_hub_worker_dispatch returns queued ids immediately and the pump launches its dependency chain', async (t) => {
+  const gates = [];
+  const prompts = [];
+  const runner = {
+    run(input) {
+      prompts.push(input.prompt);
+      const gate = Promise.withResolvers();
+      gates.push(gate);
+      return gate.promise;
+    },
+    cancel() {},
+  };
+  const fixture = makeFixture({
+    runnerOverride: runner,
+    makeWorkers: ({ store, detector, secrets }) => createWorkers({ store, detector, runner, secrets, now: () => 5000 }),
+  });
+  t.after(() => {
+    for (const gate of gates) gate.resolve({ ok: true, output: 'late', sessionId: 'late-session' });
+    fixture.workers.dispose();
+  });
+
+  const answer = JSON.parse(await tool(fixture, 'agent_hub_worker_dispatch').execute({
+    assignments: [
+      { key: 'build', name: 'Build', prompt: 'Build the parser', agent: 'claude', files: ['src/parser.js'] },
+      { key: 'test', name: 'Test', prompt: 'Test the parser', agent: 'claude', dependsOn: ['build'], read_only: true },
+    ],
+  }, leadExec('lead-dispatch')));
+  assert.equal(answer.ok, true, answer.error);
+  assert.equal(answer.queued, true);
+  assert.equal(answer.workerIds.length, 2);
+  assert.deepEqual(answer.duplicates, []);
+  assert.deepEqual(answer.pump.started, [answer.workerIds[0]], 'the dispatch already asked the pump to start');
+  assert.equal(prompts.length, 1, 'the tool did not await the first turn');
+
+  const [buildId, testId] = answer.workerIds;
+  assert.equal(fixture.store.getWorker(buildId).status, 'running');
+  const queuedTest = fixture.store.getWorker(testId);
+  assert.equal(queuedTest.status, 'queued');
+  assert.deepEqual(queuedTest.dependsOn, [buildId]);
+  assert.equal(queuedTest.readOnly, true);
+
+  gates[0].resolve({ ok: true, output: 'built', sessionId: 'native-build' });
+  assert.equal((await fixture.workers.whenSettled(buildId)).status, 'idle');
+  assert.equal(fixture.store.getWorker(testId).status, 'queued', 'only the scheduler starts a dependent row');
+  const drained = fixture.workers.pumpQueued({ scope: 'lead:lead-dispatch' });
+  assert.deepEqual(drained.started, [testId]);
+  assert.equal(prompts.length, 2);
+  gates[1].resolve({ ok: true, output: 'tested', sessionId: 'native-test' });
+  assert.equal((await fixture.workers.whenSettled(testId)).status, 'idle');
+});
+
+test('agent_hub_worker_dispatch is idempotent per key and refuses different content', async (t) => {
+  const runner = {
+    async run(input) {
+      return { ok: true, output: `done:${input.prompt}`, sessionId: `native-${input.id}` };
+    },
+    cancel() {},
+  };
+  const fixture = makeFixture({
+    runnerOverride: runner,
+    makeWorkers: ({ store, detector, secrets }) => createWorkers({ store, detector, runner, secrets, now: () => 5000 }),
+  });
+  t.after(() => fixture.workers.dispose());
+  const dispatch = tool(fixture, 'agent_hub_worker_dispatch');
+  const execLead = leadExec('lead-idempotent');
+  const assignments = [
+    { key: 'prepare', prompt: 'Prepare the checkout', agent: 'claude' },
+    { key: 'verify', prompt: 'Verify the checkout', agent: 'claude', dependsOn: ['prepare'] },
+  ];
+
+  const first = JSON.parse(await dispatch.execute({ assignments }, execLead));
+  assert.equal(first.ok, true, first.error);
+  const workerCount = fixture.store.get().workers.length;
+  const second = JSON.parse(await dispatch.execute({ assignments }, execLead));
+  assert.equal(second.ok, true, second.error);
+  assert.deepEqual(second.workerIds, first.workerIds);
+  assert.equal(second.duplicates.length, 2);
+  assert.deepEqual(second.duplicates.map((duplicate) => duplicate.id), first.workerIds);
+  assert.equal(fixture.store.get().workers.length, workerCount, 'the repeated call creates no rows');
+
+  const conflict = JSON.parse(await dispatch.execute({
+    assignments: [{ key: 'prepare', prompt: 'A different request', agent: 'claude' }],
+  }, execLead));
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.error, /idempotency key was already used with different arguments/);
+  assert.equal(fixture.store.get().workers.length, workerCount);
+
+  // The same key twice in one batch is one worker answered twice.
+  const duplicateBatch = JSON.parse(await dispatch.execute({
+    assignments: [
+      { key: 'same-batch', prompt: 'One durable assignment', agent: 'claude' },
+      { key: 'same-batch', prompt: 'One durable assignment', agent: 'claude' },
+    ],
+  }, leadExec('lead-batch')));
+  assert.equal(duplicateBatch.ok, true, duplicateBatch.error);
+  assert.equal(duplicateBatch.workerIds[0], duplicateBatch.workerIds[1]);
+  assert.deepEqual(duplicateBatch.duplicates.map(({ index, key }) => [index, key]), [[1, 'same-batch']]);
+
+  // A forward dependency is refused before anything is created.
+  const before = fixture.store.get().workers.length;
+  const forward = JSON.parse(await dispatch.execute({
+    assignments: [
+      { key: 'early', prompt: 'Early', agent: 'claude', dependsOn: ['late'] },
+      { key: 'late', prompt: 'Late', agent: 'claude' },
+    ],
+  }, leadExec('lead-forward')));
+  assert.equal(forward.ok, false);
+  assert.match(forward.error, /unknown dependsOn/);
+  assert.equal(fixture.store.get().workers.length, before);
+
+  // A later invalid assignment rolls back the rows this batch already wrote.
+  const beforeRollback = fixture.store.get().workers.length;
+  const rollback = JSON.parse(await dispatch.execute({
+    assignments: [
+      { key: 'rollback-ok', prompt: 'Creates one row', agent: 'claude' },
+      { key: 'rollback-bad', prompt: 'Unknown agent', agent: 'not-a-real-agent' },
+    ],
+  }, leadExec('lead-rollback')));
+  assert.equal(rollback.ok, false);
+  assert.match(rollback.error, /unknown agent/);
+  assert.equal(fixture.store.get().workers.length, beforeRollback + 1, 'only the cancelled rollback row remains');
+  const abandoned = fixture.store.get().workers.filter(
+    (worker) => worker.error === 'The dispatch batch was refused; this worker never started.',
+  );
+  assert.equal(abandoned.length, 1);
+  assert.equal(abandoned[0].status, 'cancelled');
+});
+
+test('agent_hub_worker_dispatch replaces an existing worker with abandoned and a reason', async (t) => {
+  const runner = {
+    async run(input) { return { ok: true, output: 'done', sessionId: `native-${input.id}` }; },
+    cancel() {},
+  };
+  const fixture = makeFixture({
+    runnerOverride: runner,
+    makeWorkers: ({ store, detector, secrets }) => createWorkers({ store, detector, runner, secrets, now: () => 5000 }),
+  });
+  t.after(() => fixture.workers.dispose());
+  fixture.store.upsertWorker({
+    id: 'worker-old-one', name: 'Old attempt', agent: 'claude', status: 'idle',
+    cwd: 'C:\\work', approval: 'ask', resultRevision: 2,
+  });
+
+  const answer = JSON.parse(await tool(fixture, 'agent_hub_worker_dispatch').execute({
+    assignments: [{
+      key: 'retry-old', prompt: 'Do it again with tests', agent: 'claude',
+      replaces: 'worker-old-one', replaceReason: 'the result had no tests',
+    }],
+  }, leadExec('lead-replace')));
+  assert.equal(answer.ok, true, answer.error);
+  assert.notEqual(answer.workerIds[0], 'worker-old-one');
+  const old = fixture.store.getWorker('worker-old-one');
+  assert.equal(old.status, 'cancelled');
+  assert.equal(old.abandoned, true);
+  assert.equal(old.error, 'the result had no tests');
+  assert.equal(old.resultRevision, 3, 'the abandoned row advances its result revision');
+});
+
+test('agent_hub_worker_dispatch is lead/architect-only and absent from the worker catalog', async () => {
+  const fixture = makeFixture();
+  const refusal = JSON.parse(await tool(fixture, 'agent_hub_worker_dispatch').execute({
+    assignments: [{ key: 'nested', prompt: 'Should never run' }],
+  }, { ...leadExec('lead-worker-call'), worker: { id: 'worker-busy', leadSessionId: 'lead-worker-call' } }));
+  assert.equal(refusal.ok, false);
+  assert.match(refusal.error, /Only the architect\/lead/);
+  assert.equal(WORKER_ALLOWED_TOOLS.includes('agent_hub_worker_dispatch'), false, 'the worker bridge cannot list it');
+  assert.equal(fixture.store.get().workers.length, 0, 'the refusal writes nothing');
 });
 
 test('worker_start, worker_followup and run_parallel raise the team dispatch watermark', async () => {

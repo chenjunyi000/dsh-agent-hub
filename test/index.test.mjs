@@ -2918,6 +2918,51 @@ test('the resident pump uses the worker manager orphan sweep on each tick', asyn
   assert.deepEqual(calls, ['start'], 'the sweep runs before the wake decision');
 });
 
+test('the resident pump drains the worker manager durable queue on each tick', async (t) => {
+  const fixture = makeFixture();
+  const root = path.dirname(fixture.store.file);
+  t.after(() => { fixture.events.get('dispose')?.(); fs.rmSync(root, { recursive: true, force: true }); });
+
+  const timerState = { handler: null };
+  const timer = {
+    setInterval(callback) { timerState.handler = callback; return { unref() {} }; },
+    clearInterval() { timerState.handler = null; },
+  };
+  const pumped = [];
+  const workers = {
+    list() { return []; },
+    listForSession() { return []; },
+    reconcileOrphans() { return []; },
+    pumpQueued({ scope }) {
+      pumped.push(scope);
+      return { started: ['worker-queued'], queued: [], failed: [], reasons: {} };
+    },
+  };
+  const calls = [];
+  const architect = {
+    isRunning: () => false,
+    activeScopes: () => [],
+    hasPendingReview: () => false,
+    async start() { calls.push('start'); return { ok: true, output: 'reviewed' }; },
+  };
+  apply(fixture.ctx, {}, {
+    store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    harnessDrivers: { drivers: {}, harnesses: [] }, warm: false, workers, architect, teamPumpTimer: timer,
+  });
+  const scope = 'team:drain/architect:architect:drain';
+  fixture.store.setSection('teams', {
+    [scope]: {
+      scope, sessionId: 'arch-drain', objective: 'drain', status: 'waiting', generation: 1,
+      dispatchRevision: 1, reviewedRevision: 0, stalledWakes: 0, pendingTurn: null,
+      workers: [{ id: 'settled', status: 'idle' }], config: {}, createdAt: 1, updatedAt: 1,
+    },
+  });
+
+  await timerState.handler();
+  assert.deepEqual(pumped, [scope], 'the pump drains the team scope before deciding');
+  assert.deepEqual(calls, ['start'], 'the queue drain does not block the lead wake');
+});
+
 test('a settled worker advances the owning team snapshot through the index callback', async (t) => {
   const fixture = makeFixture();
   const root = path.dirname(fixture.store.file);

@@ -8,10 +8,13 @@
  *
  * Parity with PandaCode's `src-tauri/src/architect.rs`:
  *
- *  - harness breadth (`architect.rs:99-118`): every catalog harness with a
- *    verified headless adapter may lead, minus the source's documented ZCode
- *    exclusion. "Supports" is answered by the real matrix (`catalog.js`
- *    capabilities + `adapters.js` verified argv), never a second hardcoded list.
+ *  - harness breadth (`architect.rs:99-118`): every catalog harness that both
+ *    has a verified headless form and can carry the hub's turn MCP server may
+ *    lead, minus the source's documented ZCode exclusion. "Supports" is
+ *    answered by the real matrix (`catalog.js` capabilities + `adapters.js`
+ *    verified argv + `turn-mcp.js` transports), never a second hardcoded list:
+ *    a lead that could not call `agent_hub_*` would only plan, so it is not
+ *    offered.
  *  - lead guidance (`architect.rs:726-746`): the active setup's guidance is
  *    appended after the built-in rules and before the goal. It never replaces a
  *    rule, and empty guidance adds nothing.
@@ -99,8 +102,42 @@ const SILENCE_GRACE_MS = 60_000;
  * Not a capability guess: the source excludes it by name.
  */
 const EXCLUDED_HARNESSES = Object.freeze({
-  zcode: 'ZCode is excluded as the architect: its headless form cannot attach the agent-hub MCP server, so it could not dispatch or review work',
+  zcode: 'ZCode is excluded as the architect: its headless form cannot attach the agent-hub team tools, so it could not dispatch or review work; choose Claude Code, Codex, Muse Code, Pi, Oh My Pi, or another MCP-capable harness',
 });
+
+/**
+ * The CLIs whose architect turn can receive the hub's turn MCP server.
+ *
+ * Derived from the transports that already exist, never a second guess:
+ *
+ *  - `turn-mcp.js` `supportsTurnMcp()` opens the per-turn loopback server for
+ *    Codex, Muse, Pi, Oh My Pi and every ACP launch (`ACP_LAUNCH`);
+ *  - Claude Code takes the same catalog through `hub-mcp.js`
+ *    (`--mcp-config` / `--strict-mcp-config`), and GLM/MiMo run Claude Code's
+ *    binary with their own endpoint (`aliasOf: 'claude'`), so the family shares
+ *    that path;
+ *  - ZCode's app-server has no host MCP injection here, so a turn there could
+ *    only plan; it is deliberately absent.
+ *
+ * `architectHarnesses()` filters with this set, so a CLI that would run without
+ * the `agent_hub_*` tools is not offered in the first place.
+ */
+function attachesTurnMcp(entry) {
+  return Boolean(entry)
+    && (entry.id === 'claude' || entry.aliasOf === 'claude' || supportsTurnMcp(entry.id));
+}
+
+export const MCP_CAPABLE_ARCHITECTS = Object.freeze(
+  CATALOG.filter(attachesTurnMcp).map((entry) => entry.id),
+);
+
+const MCP_CAPABLE = new Set(MCP_CAPABLE_ARCHITECTS);
+
+/** The clear refusal for a selected harness that could not receive the team tools. */
+function mcpRefusal(entry) {
+  const name = typeof entry?.name === 'string' && entry.name.length > 0 ? entry.name : (entry?.id ?? 'This harness');
+  return `${name} cannot attach the agent-hub team tools; choose Claude Code, Codex, Muse Code, Pi, Oh My Pi, or another MCP-capable harness.`;
+}
 
 /** Tools whose successful call is progress: a dispatch, a checkpoint or a note. */
 const PROGRESS_TOOLS = Object.freeze(new Set([
@@ -218,7 +255,11 @@ ${goal}`;
 
 /* ------------------------------------------------------------- harnesses */
 
-/** Why this catalog row cannot lead, or null when it can. */
+/**
+ * Why this catalog row cannot run a lead turn at all, or null when it can.
+ * ZCode keeps the source's documented exclusion here; the MCP gate covers a
+ * runnable row whose turn could not carry the team tools.
+ */
 function refusalFor(entry) {
   if (!entry) return 'unknown harness';
   if (Object.prototype.hasOwnProperty.call(EXCLUDED_HARNESSES, entry.id)) return EXCLUDED_HARNESSES[entry.id];
@@ -236,20 +277,37 @@ function refusalFor(entry) {
   return null;
 }
 
-/** Every harness that may lead, derived from the catalog + adapter matrix. */
-export function architectHarnesses() {
-  return CATALOG.filter((entry) => refusalFor(entry) === null).map((entry) => entry.id);
+/**
+ * Every harness that may lead: it has a verified headless form *and* its turn
+ * can attach the hub's MCP server. A usable CLI without the team tools is not
+ * a usable architect: it could plan, but never dispatch or review.
+ */
+export function architectHarnesses(catalog = CATALOG) {
+  return catalog
+    .filter((entry) => refusalFor(entry) === null && MCP_CAPABLE.has(entry.id))
+    .map((entry) => entry.id);
+}
+
+/**
+ * Find a row by id, command or friendly alias in an injected catalog. The
+ * default catalog keeps `getAgent()`'s alias table; this mirror exists only so
+ * a caller can hand `createArchitect` a small catalog of its own.
+ */
+function findAgent(name, catalog) {
+  const wanted = name.trim().toLowerCase();
+  return catalog.find((entry) => [entry?.id, entry?.command, ...(Array.isArray(entry?.aliases) ? entry.aliases : [])]
+    .some((candidate) => typeof candidate === 'string' && candidate.toLowerCase() === wanted));
 }
 
 /**
  * Resolve the requested harness. Unknown names and detect-only rows are refused
  * with a short reason naming the harness, like `architect.rs:1600-1601`.
  */
-function harnessOf(value) {
+function harnessOf(value, catalog = CATALOG) {
   const name = typeof value === 'string' && value.trim().length > 0 ? value.trim() : 'claude';
-  const entry = getAgent(name);
+  const entry = catalog === CATALOG ? getAgent(name) : findAgent(name, catalog);
   if (!entry) {
-    throw fail(`unknown harness ${JSON.stringify(name)}. Use one of: ${architectHarnesses().join(', ')}`);
+    throw fail(`unknown harness ${JSON.stringify(name)}. Use one of: ${architectHarnesses(catalog).join(', ')}`);
   }
   const refusal = refusalFor(entry);
   if (refusal) throw fail(refusal);
@@ -392,9 +450,13 @@ function countOf(value, fallback, minimum) {
 }
 
 /**
- * createArchitect({ store, runner, detector, mcp, secrets?, bridgePath?, sessionFile?, now? }) →
+ * createArchitect({ store, runner, detector, mcp, catalog?, secrets?, bridgePath?, sessionFile?, now? }) →
  * start({ goal, agent?, profileId?, providerId?, model?, effort?, cwd?,
  *         timeout_seconds?, maxStalledWakes?, silenceMs?, maxRetries?, force? }).
+ *
+ * `catalog` defaults to the plugin catalog; a caller (or a test) may inject a
+ * smaller one, and the MCP gate still refuses an id it does not know as
+ * turn-MCP capable.
  *
  * `effort` is a reasoning level forwarded to `runner.run` (only claude and
  * codex carry a verified flag; the adapter refuses it elsewhere). `providerId`
@@ -412,6 +474,7 @@ export function createArchitect({
   detector,
   executableOverride,
   mcp,
+  catalog = CATALOG,
   secrets,
   connections,
   workers,
@@ -571,7 +634,12 @@ export function createArchitect({
       }
     }
     const fromLead = lead && (named === null || named === lead.agent) ? lead : null;
-    const entry = harnessOf(named ?? fromLead?.agent);
+    const entry = harnessOf(named ?? fromLead?.agent, catalog);
+    // A harness that cannot attach the turn MCP server would run to completion
+    // with only planning text: no agent_hub_* call, no dispatch, no review.
+    // Refuse it here, after the headless/adapter validation and before images,
+    // detection, the MCP server or any CLI process.
+    if (!MCP_CAPABLE.has(entry.id)) throw fail(mcpRefusal(entry));
     const leadImages = await prepareLeadImages(entry.id, images);
     signal.throwIfAborted();
     const chosenModel = typeof model === 'string' && model.trim().length > 0 ? model : (fromLead?.model ?? model);

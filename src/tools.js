@@ -1012,6 +1012,99 @@ function dispatchContentHash(task, approval, dependsOn) {
   })).digest('hex');
 }
 
+/**
+ * The request hash of one durable persistent-worker assignment. It reuses the
+ * one-shot dispatch hash for the work content and folds in the team setup,
+ * which changes the roster and the parallel limit the worker runs under.
+ */
+function workerDispatchHash(task, dependsOn) {
+  return createHash('sha256').update(JSON.stringify({
+    dispatch: dispatchContentHash(task, task.approval ?? null, dependsOn),
+    profileId: typeof task.profileId === 'string' && task.profileId.length > 0 ? task.profileId : null,
+  })).digest('hex');
+}
+
+/**
+ * Validate and normalize one `agent_hub_worker_dispatch` assignment. Nothing is
+ * created here: every refusal is a short thrown error, so a batch with a bad
+ * item never leaves half of its workers behind.
+ */
+function normalizeQueuedAssignment(task, index, { store }) {
+  if (!task || typeof task !== 'object' || Array.isArray(task)) {
+    throw new Error(`assignment ${index + 1} must be an object`);
+  }
+  const key = dispatchKeyOf(task.key);
+  if (key === null) throw new Error(`assignment ${index + 1} needs a key`);
+  const prompt = promptOf(task.prompt);
+  const name = dispatchNameOf(task.name, prompt);
+  if (task.read_only !== undefined && task.read_only !== null && typeof task.read_only !== 'boolean') {
+    throw new Error('read_only must be a boolean');
+  }
+  const readOnly = task.read_only === true;
+  if (task.files !== undefined && task.files !== null && !Array.isArray(task.files)) {
+    throw new Error('files must be an array of relative paths');
+  }
+  const files = task.files === undefined || task.files === null ? undefined : filesOf(task.files);
+  if (task.dependsOn !== undefined && task.dependsOn !== null && !Array.isArray(task.dependsOn)) {
+    throw new Error('dependsOn must be an array of earlier keys or worker ids');
+  }
+  const dependsOn = (task.dependsOn ?? []).map((dep) => {
+    if (typeof dep !== 'string' || dep.trim().length === 0) {
+      throw new Error('dependsOn must be an array of earlier keys or worker ids');
+    }
+    return dep.trim();
+  });
+  if (dependsOn.length > 20) throw new Error('dependsOn supports at most 20 entries');
+  if (task.replaces !== undefined && task.replaces !== null && typeof task.replaces !== 'string') {
+    throw new Error('replaces must be a string');
+  }
+  const replaces = typeof task.replaces === 'string' ? task.replaces.trim() : '';
+  if (task.replaceReason !== undefined && task.replaceReason !== null && typeof task.replaceReason !== 'string') {
+    throw new Error('replaceReason must be a string');
+  }
+  const replaceReason = typeof task.replaceReason === 'string' ? task.replaceReason.trim().slice(0, 2_000) : '';
+  if (replaceReason.length > 0 && replaces.length === 0) throw new Error('replaceReason needs replaces');
+  if (task.agent !== undefined && task.agent !== null && typeof task.agent !== 'string') {
+    throw new Error('agent must be a string');
+  }
+  if (task.model !== undefined && task.model !== null && typeof task.model !== 'string') {
+    throw new Error('model must be a string');
+  }
+  if (task.cwd !== undefined && task.cwd !== null && typeof task.cwd !== 'string') {
+    throw new Error('cwd must be a string');
+  }
+  const rawProfile = task.profileId ?? task.profile_id;
+  if (rawProfile !== undefined && rawProfile !== null && typeof rawProfile !== 'string') {
+    throw new Error('profileId must be a string');
+  }
+  const profileId = typeof rawProfile === 'string' && rawProfile.trim().length > 0 ? rawProfile.trim() : undefined;
+  const harness = getAgent(task.agent ?? store.get().defaults.agent)?.id;
+  const effort = effortOf(harness, task.effort);
+  const providerId = providerIdOf(task);
+  const timeoutSeconds = task.timeout_seconds === undefined || task.timeout_seconds === null
+    ? undefined
+    : timeoutOf(task.timeout_seconds) / 1_000;
+  const assignment = {
+    key,
+    name,
+    prompt,
+    agent: typeof task.agent === 'string' && task.agent.trim().length > 0 ? task.agent.trim() : undefined,
+    model: typeof task.model === 'string' && task.model.trim().length > 0 ? task.model.trim() : undefined,
+    effort,
+    providerId,
+    profileId,
+    files,
+    readOnly,
+    dependsOn,
+    replaces: replaces.length > 0 ? replaces : undefined,
+    replaceReason: replaceReason.length > 0 ? replaceReason : undefined,
+    cwd: task.cwd,
+    timeout_seconds: timeoutSeconds,
+  };
+  assignment.requestHash = workerDispatchHash({ ...assignment, readOnly }, dependsOn);
+  return assignment;
+}
+
 /** `replaces` needs a target that exists, failed, was not replaced and has retries left. */
 function checkReplacement(task, records) {
   const reason = task.replaceReason;
@@ -1502,10 +1595,14 @@ export function registerTools(ctx, {
         }
         continue;
       }
-      // Only work that actually ran is a reusable (or replaceable) outcome.
-      // A dependency-blocked or cross-team-queued unit never reached a runner.
-      if (unit.kind !== 'run' || unit.autoKey || unit.neverStarted
-        || ['pending', 'queued'].includes(unit.status)) continue;
+      // Only work that actually ran is a reusable (or replaceable) outcome,
+      // except a durable persistent-worker batch: its rows are the outcome even
+      // while they are still queued, so the same key answers with the same id.
+      // A dependency-blocked or cross-team-queued one-shot unit never reached a
+      // runner.
+      if (unit.kind !== 'run' || unit.autoKey
+        || (unit.neverStarted && !unit.persistentQueued)
+        || (['pending', 'queued'].includes(unit.status) && !unit.persistentQueued)) continue;
       const scope = unit.ledgerScope ?? 'global';
       merged.set(dispatchLedgerKey(scope, unit.key), {
         scope,
@@ -1515,9 +1612,9 @@ export function registerTools(ctx, {
         readOnly: unit.readOnly,
         approval: unit.approval,
         dependsOn: [...unit.dependsOn],
-        status: unit.result ? (unit.result.ok ? 'done' : 'failed') : 'failed',
-        ok: unit.result ? Boolean(unit.result.ok) : false,
-        error: unit.result ? unit.result.error ?? null : messageOf(unit.error),
+        status: unit.persistentQueued ? 'queued' : (unit.result ? (unit.result.ok ? 'done' : 'failed') : 'failed'),
+        ok: unit.persistentQueued ? true : (unit.result ? Boolean(unit.result.ok) : false),
+        error: unit.persistentQueued ? null : (unit.result ? unit.result.error ?? null : messageOf(unit.error)),
         attempts: unit.attempts,
         root: unit.root,
         replaces: unit.replaces,
@@ -1934,6 +2031,255 @@ export function registerTools(ctx, {
           exec,
         });
       }, args, exec);
+    },
+  });
+
+  register({
+    name: 'agent_hub_worker_dispatch',
+    description: 'Create a batch of durable persistent CLI workers without blocking: each assignment is validated and stored queued, this returns their worker ids immediately, and the resident scheduler launches them when dependencies, team slots and file scopes allow. A repeated key with the same content returns the earlier worker ids; different content is refused. replaces abandons one existing worker and records why. Lead/architect only; a worker call is refused.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['assignments'],
+      properties: {
+        assignments: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 24,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['key', 'prompt'],
+            properties: {
+              key: { type: 'string', description: 'Stable id for this assignment (≤80 of a-z A-Z 0-9 - _). A repeated key with the same content returns the earlier worker.' },
+              name: { type: 'string', description: 'Short label for this worker, at most 80 characters; defaults to the prompt preview.' },
+              prompt: { type: 'string', description: 'Complete self-contained assignment for the worker.' },
+              agent: { type: 'string', description: 'CLI agent id; defaults to the configured default agent.' },
+              model: { type: 'string' },
+              effort: EFFORT_PROPERTY,
+              provider_id: { type: 'string', description: 'Provider row from Settings → Providers (e.g. glm or mimo for Claude Code); it must belong to the chosen agent, otherwise it is ignored.' },
+              profileId: { type: 'string', description: 'Team setup for this worker; must match the current team when the caller is bound to one.' },
+              files: { type: 'array', items: { type: 'string' }, description: 'Advisory write scope. Queued workers with overlapping scopes start one at a time.' },
+              read_only: { type: 'boolean', description: 'Run the worker in read-only plan mode.' },
+              dependsOn: { type: 'array', items: { type: 'string' }, description: 'Earlier keys in this batch or ids of existing workers; the worker starts once all of them are completed or idle. A failed/cancelled dependency fails this worker.' },
+              replaces: { type: 'string', description: 'Id of an existing worker to abandon (the old row keeps an error and advances its result revision).' },
+              replaceReason: { type: 'string', description: 'Why the replaced worker is abandoned.' },
+              cwd: { type: 'string', description: 'Working directory; defaults to the current session cwd.' },
+              timeout_seconds: { type: 'number', description: 'Per-turn timeout, 1..1800 seconds; default 600.' },
+            },
+          },
+        },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      const created = [];
+      try {
+        // The worker bridge does not list this tool; the check still covers a
+        // worker that reaches the host registry directly.
+        if (exec?.worker) {
+          throw new Error('Only the architect/lead can dispatch persistent workers; a worker cannot dispatch more workers.');
+        }
+        if (!workers || typeof workers.createQueued !== 'function' || typeof workers.pumpQueued !== 'function') {
+          throw new Error('persistent worker dispatch is unavailable');
+        }
+        if (!Array.isArray(args.assignments) || args.assignments.length === 0) {
+          throw new Error('assignments must be a non-empty array');
+        }
+        if (args.assignments.length > 24) throw new Error('at most 24 assignments per batch');
+        const trustedTeam = typeof exec?.teamProfileId === 'string' && exec.teamProfileId.trim().length > 0
+          ? exec.teamProfileId.trim() : null;
+        const assignments = args.assignments.map((task, index) => normalizeQueuedAssignment(task, index, { store }));
+        if (trustedTeam !== null) {
+          const foreign = assignments.find((assignment) => assignment.profileId && assignment.profileId !== trustedTeam);
+          if (foreign) {
+            throw new Error(`profileId ${JSON.stringify(foreign.profileId)} does not match the current team setup.`);
+          }
+        }
+        const ledgerScope = dispatchScopeOf(exec, exec?.teamProfileId);
+        const ledger = readDispatches();
+        const records = new Map();
+        for (const record of ledger) {
+          if (!record || typeof record.key !== 'string') continue;
+          if (dispatchRecordScope(record) !== ledgerScope || records.has(record.key)) continue;
+          records.set(record.key, record);
+        }
+        // Validate the whole batch before creating one row, so a bad later
+        // assignment never leaves a half-created dispatch behind.
+        const plans = [];
+        const byKey = new Map();
+        for (let index = 0; index < assignments.length; index += 1) {
+          const assignment = assignments[index];
+          const earlier = byKey.get(assignment.key);
+          if (earlier) {
+            if (earlier.requestHash !== assignment.requestHash) {
+              throw new Error('idempotency key was already used with different arguments.');
+            }
+            plans.push({ index, key: assignment.key, unit: earlier, duplicate: true });
+            continue;
+          }
+          const known = records.get(assignment.key);
+          if (known) {
+            if (typeof known.requestHash === 'string' && known.requestHash !== assignment.requestHash) {
+              throw new Error('idempotency key was already used with different arguments.');
+            }
+            const id = typeof known.id === 'string' && known.id.length > 0
+              ? known.id
+              : (typeof known.workerId === 'string' && known.workerId.length > 0 ? known.workerId : null);
+            if (!id) throw new Error(`dispatch key ${JSON.stringify(assignment.key)} has no worker id to reuse`);
+            const unit = {
+              kind: 'reuse',
+              key: assignment.key,
+              id,
+              requestHash: typeof known.requestHash === 'string' ? known.requestHash : assignment.requestHash,
+              backfillHash: typeof known.requestHash !== 'string',
+              ledgerScope: dispatchRecordScope(known),
+            };
+            byKey.set(assignment.key, unit);
+            plans.push({ index, key: assignment.key, unit });
+            continue;
+          }
+          for (const dep of assignment.dependsOn) {
+            if (byKey.has(dep)) continue;
+            if (store.getWorker(dep)) continue;
+            throw new Error(`unknown dependsOn ${JSON.stringify(dep)}; name an earlier key in this batch or an existing worker id`);
+          }
+          let replaced = null;
+          if (assignment.replaces) {
+            replaced = store.getWorker(assignment.replaces);
+            if (!replaced) {
+              throw new Error(`replaces must name an existing worker; ${JSON.stringify(assignment.replaces)} is unknown`);
+            }
+          }
+          const unit = { kind: 'new', ...assignment, replaced };
+          byKey.set(assignment.key, unit);
+          plans.push({ index, key: assignment.key, unit });
+        }
+        const idByKey = new Map();
+        const workerIds = new Array(assignments.length);
+        const duplicates = [];
+        const units = [];
+        for (const entry of plans) {
+          const unit = entry.unit;
+          if (entry.duplicate) {
+            const id = idByKey.get(unit.key) ?? unit.id ?? unit.worker?.id ?? null;
+            if (!id) throw new Error(`dispatch key ${JSON.stringify(unit.key)} has no worker id to reuse`);
+            workerIds[entry.index] = id;
+            duplicates.push({ index: entry.index, key: unit.key, id });
+            continue;
+          }
+          if (unit.kind === 'reuse') {
+            idByKey.set(unit.key, unit.id);
+            workerIds[entry.index] = unit.id;
+            duplicates.push({ index: entry.index, key: unit.key, id: unit.id });
+            units.push(unit);
+            continue;
+          }
+          const dependsOn = unit.dependsOn.map((dep) => idByKey.get(dep) ?? dep);
+          // The index wrapper may await the worker MCP config before writing
+          // the row, so the dispatch accepts both a sync and an async manager.
+          const worker = await workers.createQueued({
+            key: unit.key,
+            name: unit.name,
+            prompt: unit.prompt,
+            agent: unit.agent,
+            model: unit.model,
+            effort: unit.effort,
+            providerId: unit.providerId,
+            profileId: unit.profileId,
+            cwd: unit.cwd,
+            timeoutSeconds: unit.timeout_seconds,
+            files: unit.files,
+            readOnly: unit.readOnly,
+            dependsOn,
+            attempt: unit.replaced ? (Number(unit.replaced.attempt) || 1) + 1 : undefined,
+            exec,
+          });
+          idByKey.set(unit.key, worker.id);
+          workerIds[entry.index] = worker.id;
+          unit.worker = worker;
+          unit.dependsOn = dependsOn;
+          unit.ledgerScope = ledgerScope;
+          created.push(worker);
+          units.push(unit);
+        }
+        // Abandon replacements only after every new row exists: a bad later
+        // assignment must not stop the old worker for nothing.
+        for (const unit of units) {
+          if (unit.kind !== 'new' || !unit.replaced) continue;
+          const target = unit.replaced;
+          const before = Number(target.resultRevision) || 0;
+          try { workers.cancel?.(target.id); } catch { /* the row is overwritten below */ }
+          const current = store.getWorker(target.id) ?? target;
+          store.updateWorker(target.id, {
+            status: 'cancelled',
+            abandoned: true,
+            error: unit.replaceReason || `replaced by ${unit.key}`,
+            queuedStart: null,
+            resultRevision: Math.max(before + 1, Number(current.resultRevision) || 0),
+            updatedAt: now(),
+          });
+        }
+        // Record the queued rows as this dispatch's outcome. A duplicate of an
+        // earlier call keeps the earlier ledger record; only new rows are
+        // written, and each one is immediately reusable by (scope, key).
+        for (const unit of units) {
+          if (unit.kind !== 'new') continue;
+          unit.kind = 'run';
+          unit.status = 'queued';
+          unit.persistentQueued = true;
+          unit.result = { id: unit.worker.id, ok: true, queued: true };
+          unit.neverStarted = false;
+          unit.attempts = Number(unit.worker.attempt) || 1;
+          unit.root = unit.key;
+          unit.replaces = null;
+          unit.approval = unit.readOnly ? 'plan' : 'ask';
+          unit.teamProfileId = unit.profileId ?? exec?.teamProfileId;
+          unit.order = 0;
+          unit.autoKey = false;
+        }
+        recordDispatches(ledger, units);
+        markDispatched(ledgerScope, units.filter((unit) => unit.kind === 'run').length);
+        // Best effort: a persisted queued row is the source of truth, so a
+        // failing drain only means the next resident tick launches it.
+        let pump = null;
+        try {
+          const drained = workers.pumpQueued({ scope: ledgerScope });
+          if (drained && typeof drained === 'object') {
+            pump = {
+              started: Array.isArray(drained.started) ? drained.started : [],
+              queued: Array.isArray(drained.queued) ? drained.queued.length : 0,
+            };
+          }
+        } catch {
+          // The dispatch already succeeded; the queue survives the failure.
+        }
+        return JSON.stringify({
+          ok: true,
+          workerIds,
+          queued: true,
+          duplicates,
+          ...(pump ? { pump } : {}),
+        });
+      } catch (error) {
+        // A batch refused halfway leaves no queued rows behind: the caller got
+        // an error, so these workers must never run as unattributed work.
+        for (const worker of created) {
+          try { workers.cancel?.(worker.id); } catch { /* overwritten below */ }
+          try {
+            store.updateWorker(worker.id, {
+              status: 'cancelled',
+              abandoned: true,
+              error: 'The dispatch batch was refused; this worker never started.',
+              queuedStart: null,
+              queueReason: null,
+            });
+          } catch {
+            // The store is already gone; the row cannot be used anyway.
+          }
+        }
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
     },
   });
 

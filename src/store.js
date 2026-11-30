@@ -501,12 +501,24 @@ function normalizeWorkerMcp(input) {
   return record;
 }
 
+/** A queued worker's advisory blocker, bounded like the status projections. */
+function normalizeQueueReason(input) {
+  if (typeof input === 'string') return input.trim().slice(0, 200) || null;
+  if (!isPlainObject(input)) return null;
+  const reason = {};
+  if (typeof input.kind === 'string' && input.kind.length > 0) reason.kind = input.kind.slice(0, 40);
+  if (typeof input.name === 'string' && input.name.length > 0) reason.name = input.name.slice(0, 200);
+  if (typeof input.detail === 'string' && input.detail.length > 0) reason.detail = input.detail.slice(0, 200);
+  return Object.keys(reason).length > 0 ? reason : null;
+}
+
 function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
   if (!input || typeof input !== 'object' || typeof input.id !== 'string') return null;
   const status = ['queued', 'running', 'parked', 'idle', 'failed', 'cancelled', 'interrupted'].includes(input.status)
     ? input.status
     : 'idle';
   const mcp = normalizeWorkerMcp(input.mcp);
+  const queueReason = normalizeQueueReason(input.queueReason);
   const launchTimeout = input.queuedStart?.timeoutMs;
   return {
     id: input.id.slice(0, 80),
@@ -559,6 +571,7 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
     ...(Array.isArray(input.dependsOn)
       ? { dependsOn: input.dependsOn.filter((id) => typeof id === 'string' && id.length > 0).slice(0, 20) }
       : {}),
+    ...(queueReason ? { queueReason } : {}),
     ...(input.readOnly === true ? { readOnly: true } : {}),
     taskId: typeof input.taskId === 'string' ? input.taskId.slice(0, 200) : null,
     // A worker may run with an MCP config (sub-worker tools). Only the file

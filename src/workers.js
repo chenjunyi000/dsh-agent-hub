@@ -50,6 +50,7 @@ import { attachClaudeTurnMcp } from './hub-mcp.js';
 import { removeAgentTemp } from './acp-harnesses.js';
 import { filesOf, scopeInstruction, scopesOverlap, workerCheckoutKey } from './file-scopes.js';
 import { scopeRegistryFor } from './scope-registry.js';
+import { selectTeamWorkers, teamScopeOwner } from './team-state.js';
 import { PI_RPC_HARNESSES } from './harness-drivers.js';
 
 /* ------------------------------------------------ worker reliability */
@@ -163,6 +164,39 @@ function followupContentHash({ prompt, timeoutMs, extraArgs, requireSubagentAppr
     extraArgs,
     requireSubagentApproval: requireSubagentApproval === true,
   })).digest('hex');
+}
+
+/**
+ * A durable dispatch key: the same bounds as `agent_hub_run_parallel`'s
+ * assignment keys. `createQueued` requires it because the caller's idempotency
+ * ledger is keyed by it.
+ */
+const QUEUED_KEY_MAX = 80;
+const QUEUED_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+function queuedKeyOf(value) {
+  if (value === undefined || value === null) throw fail('key is required');
+  if (typeof value !== 'string') throw fail('key must be a string');
+  const key = value.trim();
+  if (key.length === 0) throw fail('key must not be empty');
+  if (key.length > QUEUED_KEY_MAX) throw fail(`key must be at most ${QUEUED_KEY_MAX} characters`);
+  if (!QUEUED_KEY_PATTERN.test(key)) {
+    throw fail(`key ${JSON.stringify(key)} must be letters, digits, - or _ only`);
+  }
+  return key;
+}
+
+/** Worker ids a queued row waits for; at most the scheduler's 20-entry cap. */
+function dependsOnOf(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) throw fail('dependsOn must be an array of worker ids');
+  if (value.length > 20) throw fail('dependsOn supports at most 20 worker ids');
+  return value.map((id) => {
+    if (typeof id !== 'string' || id.trim().length === 0) {
+      throw fail('dependsOn must contain worker ids');
+    }
+    return id.trim();
+  });
 }
 
 /* ------------------------------------------------------ extra argv / MCP */
@@ -569,6 +603,12 @@ export function createWorkers({
   /** Add reliability state, the current blocker and known MCP config to a snapshot. */
   function withMcp(record) {
     if (!record || !record.id) return record;
+    // A blocker belongs to the queued state: never let a stored reason outlive
+    // the launch that cleared it.
+    if (record.status !== 'queued' && Object.hasOwn(record, 'queueReason')) {
+      const { queueReason: _stale, ...rest } = record;
+      record = rest;
+    }
     // Reconstruct what the store dropped: a watchdog note on a failed row, and
     // a nudge handoff whose queued row ends on the recorded system prompt.
     const timedOut = timedOutById.has(record.id)
@@ -919,6 +959,7 @@ export function createWorkers({
       status: 'running',
       runId,
       queuedStart: null,
+      queueReason: null,
       failoverPending: false,
       error: null,
       liveOutput: '',
@@ -1391,7 +1432,13 @@ export function createWorkers({
     return promise;
   }
 
-  async function start({
+  /**
+   * Resolve one persistent worker row without starting it. `start` and
+   * `createQueued` share this validation and team/roster selection path; only
+   * the launch differs. `forceQueued` keeps a dispatch-created row queued even
+   * when no gate currently blocks it, so the durable queue owns its launch.
+   */
+  function prepareWorkerRecord({
     agent,
     prompt,
     model,
@@ -1404,19 +1451,28 @@ export function createWorkers({
     exactProvider = false,
     taskId,
     timeoutSeconds,
-    wait = true,
-    signal,
+    timeout,
+    exec,
     extraArgs,
     mcp,
-    exec,
     files,
     readOnly = false,
     leadSessionId,
     architectScope,
+    profileId,
+    attempt: requestedAttempt,
+    dependsOn,
+    forceQueued = false,
   } = {}) {
-    if (disposed) throw fail('workers are disposed');
+    if (name !== undefined && name !== null && typeof name !== 'string') throw fail('name must be a string');
+    if (requestedAttempt !== undefined && requestedAttempt !== null
+      && (!Number.isFinite(requestedAttempt) || requestedAttempt < 1)) {
+      throw fail('attempt must be a positive integer');
+    }
     const lead = leadSessionId ?? exec?.reviewAgent?.session?.id ?? exec?.agent?.session?.id;
-    let teamProfileId = exec?.teamProfileId;
+    let teamProfileId = profileId !== undefined ? profileId : exec?.teamProfileId;
+    if (typeof teamProfileId === 'string') teamProfileId = teamProfileId.trim();
+    if (teamProfileId === '') throw fail('profile_id must not be empty');
     if (teamProfileId === undefined && lead && typeof engine?.sessionTeamProfileId === 'function') {
       try { teamProfileId = engine.sessionTeamProfileId(lead); } catch {
         throw fail('Could not verify the team setup linked to this DSH session.');
@@ -1453,6 +1509,9 @@ export function createWorkers({
       throw fail(`${entry.name} does not support approval mode "${mode}"; use ask or a Claude Code/Codex worker`);
     }
     const id = `worker-${randomUUID().slice(0, 10)}`;
+    if (Array.isArray(dependsOn) && dependsOn.includes(id)) {
+      throw fail('dependsOn cannot name the worker itself');
+    }
     const account = pooled?.manages(entry.id, id) ? null : accountFor(providerOf(entry));
     const chosenProviderId = resolveProviderId(state, entry.id, pick ? pick.providerId : (providerId ?? state.defaults.providerId));
     if (pick) providerEnv(state, secrets, entry.id, pick.providerId, { roster: true });
@@ -1462,15 +1521,15 @@ export function createWorkers({
     if (PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' && passthrough.length > 0) {
       throw fail(`The ${entry.name} RPC permission bridge cannot enforce approval mode "${mode}" with extra CLI arguments.`);
     }
-    const timeoutMs = timeoutOf(timeoutSeconds);
+    const timeoutMs = timeoutOf(timeoutSeconds ?? timeout);
     const preparedMcp = prepareMcp(id, normalizeMcp(mcp));
     const architectMailbox = architectScope ?? exec?.architectScope;
     const workRoot = cwdOf(cwd, exec);
     // Roster children are scheduled by `src/subagents.js`; direct persistent
     // starts wait for their file scope and for one free team slot.
-    const queue = !isChild && Boolean(queueGate({
+    const queue = forceQueued || (!isChild && Boolean(queueGate({
       id, cwd: workRoot, files: fileScope, approval: mode, readOnly, teamProfileId,
-    }));
+    })));
     const worker = store.upsertWorker({
       id,
       name: typeof name === 'string' && name.trim().length > 0 ? name.trim() : (pick ? pick.name : `${entry.name} worker`),
@@ -1491,6 +1550,9 @@ export function createWorkers({
       ...(teamProfileId === undefined ? {} : { teamProfileId }),
       ...(fileScope ? { files: fileScope } : {}),
       ...(mode === 'plan' && (readOnly || fileScope) ? { readOnly: true } : {}),
+      ...(Array.isArray(dependsOn) ? { dependsOn } : {}),
+      ...(requestedAttempt === undefined || requestedAttempt === null
+        ? {} : { attempt: Math.min(Math.trunc(requestedAttempt), 1_000_000) }),
       taskId: assignmentId,
       // A path, or the sanitized server definition — never `env`. Stores that
       // keep the field persist it; `rememberMcp` bridges the ones that do not.
@@ -1504,19 +1566,173 @@ export function createWorkers({
       updatedAt: now(),
     });
     const mcpRecord = rememberMcp(id, worker.mcp ?? preparedMcp);
+    return {
+      worker,
+      value,
+      timeoutMs,
+      passthrough,
+      mode,
+      assignmentId,
+      requireSubagentApproval,
+      mcpRecord,
+      queue,
+    };
+  }
+
+  async function start(spec = {}) {
+    if (disposed) throw fail('workers are disposed');
+    const prepared = prepareWorkerRecord(spec);
+    const {
+      worker, value, timeoutMs, passthrough, mode, assignmentId,
+      requireSubagentApproval, mcpRecord,
+    } = prepared;
     const promise = queueTurn(
       { ...worker, approval: mode, taskId: assignmentId, mcp: mcpRecord ?? worker.mcp ?? null },
       value,
       {
         timeoutMs,
-        signal,
+        signal: spec.signal,
         mcp: mcpRecord,
         extraArgs: passthrough,
         requireSubagentApproval,
       },
     );
-    if (wait) return withMcp(await promise);
+    if (spec.wait !== false) return withMcp(await promise);
     return withMcp(store.getWorker(worker.id));
+  }
+
+  /**
+   * Persist a worker in `queued` without starting a turn. The validated spec
+   * carries the same fields as `start` plus the durable queue metadata the
+   * scheduler needs (`dependsOn`, `attempt`); the row is returned immediately
+   * and `pumpQueued` owns its launch.
+   */
+  function createQueued(spec = {}) {
+    if (disposed) throw fail('workers are disposed');
+    const key = queuedKeyOf(spec.key);
+    const dependsOn = dependsOnOf(spec.dependsOn);
+    const prepared = prepareWorkerRecord({
+      ...spec,
+      dependsOn,
+      forceQueued: true,
+    });
+    // The key is in-memory only: the dispatch ledger, not the worker row, is
+    // the idempotency source. Returning it keeps the dispatch answer complete.
+    return withMcp({ ...prepared.worker, key });
+  }
+
+  /** The queued rows of one dispatch scope, including team-only rows. */
+  function queuedScopeRows(rows, scope) {
+    const selected = selectTeamWorkers(rows, scope);
+    const owner = teamScopeOwner(scope);
+    // A team-only scope has no caller identity to compare. `selectTeamWorkers`
+    // deliberately leaves wholly unowned rows out of it; a durable worker that
+    // carries only this team profile is still its queued work, not another
+    // team's.
+    if (owner.leadSessionId === null && owner.architectScope === null && owner.teamProfileId !== null) {
+      for (const row of rows) {
+        if (row?.teamProfileId !== owner.teamProfileId || row.leadSessionId || row.architectScope) continue;
+        if (!selected.includes(row)) selected.push(row);
+      }
+    }
+    return selected;
+  }
+
+  /**
+   * Start every eligible queued worker once. Eligibility is, in order:
+   * dependencies settled `idle`/`completed`, a free team slot, then the same
+   * file/scope lease `queueGate` applies to a direct start. A failed or
+   * cancelled dependency fails the dependent with `dependency "<id>"
+   * failed/cancelled` and never starts it. The rows that stay queued carry the
+   * blocking reason in the returned report (the store may drop the advisory
+   * field, in which case `withMcp` recomputes it on read).
+   */
+  function pumpQueued({ scope = null, now: at = undefined } = {}) {
+    const report = {
+      started: [],
+      queued: [],
+      failed: [],
+      reasons: { slot: 0, files: 0, scope: 0, dependency: 0, args: 0 },
+    };
+    if (disposed) return report;
+    let rows = [];
+    try { rows = store.listWorkers(60); } catch { rows = []; }
+    rows = Array.isArray(rows) ? rows.reverse() : [];
+    const byId = new Map(rows.filter((row) => row && typeof row.id === 'string').map((row) => [row.id, row]));
+    const scoped = scope === null || scope === undefined ? rows : queuedScopeRows(rows, scope);
+    const pending = scoped
+      .filter((worker) => worker?.status === 'queued' && typeof worker.id === 'string' && worker.id.length > 0)
+      .filter((worker) => !active.has(worker.id) && !stoppingTurns.has(worker.id) && !nudgingTurns.has(worker.id))
+      // Newest-first listing is reversed above; a stable sort keeps that
+      // creation order when timestamps are equal (a fake clock in tests).
+      .sort((left, right) => (Number(left.createdAt) || 0) - (Number(right.createdAt) || 0));
+    for (const snapshot of pending) {
+      const worker = store.getWorker(snapshot.id);
+      if (!worker || worker.status !== 'queued' || active.has(worker.id)) continue;
+      const dependsOn = Array.isArray(worker.dependsOn) ? worker.dependsOn : [];
+      const broken = dependsOn.find((id) => {
+        const dependency = byId.get(id);
+        return Boolean(dependency)
+          && (dependency.status === 'failed' || dependency.status === 'cancelled' || dependency.abandoned === true);
+      });
+      if (broken !== undefined) {
+        const error = `dependency "${broken}" failed/cancelled`;
+        const next = settleWorker(worker.id, {
+          status: 'failed',
+          queuedStart: null,
+          queueReason: null,
+          error,
+          ...(Number.isFinite(at) ? { updatedAt: at } : {}),
+        }, 'failed');
+        if (next) byId.set(worker.id, next);
+        report.failed.push({ id: worker.id, error });
+        continue;
+      }
+      const waiting = dependsOn.filter((id) => {
+        const dependency = byId.get(id);
+        return !dependency || !['idle', 'completed'].includes(dependency.status);
+      });
+      if (waiting.length > 0) {
+        const reason = { kind: 'dependency', name: waiting[0] };
+        store.updateWorker(worker.id, { queueReason: reason });
+        report.queued.push({ id: worker.id, reason });
+        report.reasons.dependency += 1;
+        continue;
+      }
+      const blocker = queueGate(worker);
+      if (blocker) {
+        const reason = blocker.kind === 'scope'
+          ? blocker
+          : blocker.kind === 'slot'
+            ? { kind: 'slot' }
+            : { kind: 'files', ...(blocker.name ? { name: blocker.name } : {}) };
+        store.updateWorker(worker.id, { queueReason: reason });
+        report.queued.push({ id: worker.id, reason });
+        if (reason.kind === 'scope') report.reasons.scope += 1;
+        else if (reason.kind === 'slot') report.reasons.slot += 1;
+        else report.reasons.files += 1;
+        continue;
+      }
+      // A row that needs per-start argv can only be launched by the process
+      // that still holds those arguments; a restart already settles it through
+      // `resumePending`. Leave it for that path.
+      if (worker.queuedStart?.needsOriginalArgs) {
+        const reason = { kind: 'args' };
+        store.updateWorker(worker.id, { queueReason: reason });
+        report.queued.push({ id: worker.id, reason });
+        report.reasons.args += 1;
+        continue;
+      }
+      slotReservations.add(worker.id);
+      if (!launchQueuedWorker(worker)) {
+        slotReservations.delete(worker.id);
+        const current = store.getWorker(worker.id);
+        if (current) byId.set(worker.id, current);
+        continue;
+      }
+      report.started.push(worker.id);
+    }
+    return report;
   }
 
   async function followup({
@@ -1620,6 +1836,7 @@ export function createWorkers({
       status: 'cancelled',
       runId: null,
       queuedStart: null,
+      queueReason: null,
       failoverPending: false,
       liveOutput: '',
       updatedAt: now(),
@@ -1736,25 +1953,35 @@ export function createWorkers({
         continue;
       }
       resumeIntents.delete(worker.id);
-      const prompt = Array.isArray(worker.transcript)
-        ? worker.transcript.findLast(({ role, internal }) => role === 'user' && !internal)?.text
-        : null;
-      if (typeof prompt !== 'string' || prompt.length === 0) {
-        settleWorker(worker.id, {
-          status: 'interrupted',
-          queuedStart: null,
-          error: 'Resubmit the worker to apply its original launch options.',
-        }, 'interrupted');
-        continue;
-      }
-      const requested = Number(worker.queuedStart?.timeoutMs);
-      const timeoutMs = Number.isFinite(requested) && requested > 0
-        ? Math.min(Math.trunc(requested), MAX_TIMEOUT_MS)
-        : DEFAULT_TIMEOUT_MS;
-      void queueTurn(worker, prompt, { timeoutMs, mcp: worker.mcp });
-      started.push(worker.id);
+      if (launchQueuedWorker(worker)) started.push(worker.id);
     }
     return started;
+  }
+
+  /**
+   * The one launch path for a persisted `queued` row: its recorded user prompt
+   * becomes the turn, its stored timeout is reused, and `queueTurn` still
+   * waits for the normal gate. Returns false when the row has no resumable
+   * request and was settled `interrupted` instead.
+   */
+  function launchQueuedWorker(worker) {
+    const prompt = Array.isArray(worker.transcript)
+      ? worker.transcript.findLast(({ role, internal }) => role === 'user' && !internal)?.text
+      : null;
+    if (typeof prompt !== 'string' || prompt.length === 0) {
+      settleWorker(worker.id, {
+        status: 'interrupted',
+        queuedStart: null,
+        error: 'Resubmit the worker to apply its original launch options.',
+      }, 'interrupted');
+      return false;
+    }
+    const requested = Number(worker.queuedStart?.timeoutMs);
+    const timeoutMs = Number.isFinite(requested) && requested > 0
+      ? Math.min(Math.trunc(requested), MAX_TIMEOUT_MS)
+      : DEFAULT_TIMEOUT_MS;
+    void queueTurn(worker, prompt, { timeoutMs, mcp: worker.mcp });
+    return true;
   }
 
   function read(id) {
@@ -1801,6 +2028,8 @@ export function createWorkers({
 
   return {
     start,
+    createQueued,
+    pumpQueued,
     followup,
     cancel,
     supportsSubagentApproval,
@@ -1849,6 +2078,14 @@ export function createWorkers({
             });
             continue;
           }
+          // A durable dispatch dependency is the scheduler's gate, not a
+          // launch option: leave the row for pumpQueued until every row it
+          // names is settled. Without this a restart would launch a dependent
+          // row before the work it waits for.
+          if (Array.isArray(worker.dependsOn) && worker.dependsOn.some((id) => {
+            const dependency = store.getWorker(id);
+            return !dependency || !['idle', 'completed'].includes(dependency.status);
+          })) continue;
           const prompt = worker.transcript.findLast(({ role, internal }) => role === 'user' && !internal)?.text;
           if (!prompt || !worker.queuedStart || worker.queuedStart.needsOriginalArgs) {
             store.updateWorker(worker.id, { status: 'interrupted', queuedStart: null, error: 'Resubmit the worker to apply its original launch options.' });

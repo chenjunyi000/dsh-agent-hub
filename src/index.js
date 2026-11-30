@@ -443,11 +443,12 @@ export function apply(ctx, _config = {}, overrides = {}) {
   }
 
   /**
-   * The seam: registerTools/tasks/routes get this manager, so a worker start or
-   * follow-up carries the hub MCP config unless the caller passed its own. Only
-   * `start`/`followup` are overridden; every other method is the same function,
-   * and the underlying manager is always called through the live property (so a
-   * caller that swaps a method still wins).
+   * The seam: registerTools/tasks/routes get this manager, so a worker start,
+   * queued dispatch or follow-up carries the hub MCP config unless the caller
+   * passed its own. Only `start`/`createQueued`/`followup` are overridden; every
+   * other method is the same function, and the underlying manager is always
+   * called through the live property (so a caller that swaps a method still
+   * wins).
    */
   function withWorkerMcp(manager) {
     if (!manager || typeof manager !== 'object') return manager;
@@ -462,6 +463,11 @@ export function apply(ctx, _config = {}, overrides = {}) {
     const wrapped = { ...manager };
     if (typeof manager.start === 'function') {
       wrapped.start = async (options) => manager.start(await inject(options));
+    }
+    if (typeof manager.createQueued === 'function') {
+      // A durable worker gets the same per-run bridge a direct start gets; the
+      // queue row is not written until the (cached) config is ready.
+      wrapped.createQueued = async (options) => manager.createQueued(await inject(options));
     }
     if (typeof manager.followup === 'function') {
       wrapped.followup = async (options) => manager.followup(await inject(options));
@@ -836,6 +842,13 @@ export function apply(ctx, _config = {}, overrides = {}) {
         : typeof workers.reconcileOrphans === 'function'
           ? { reconcileOrphans: (options) => workers.reconcileOrphans(options) }
           : { reconcileOrphans: null }),
+      // The durable queue drains on the same tick, before the wake decision.
+      // An injected manager without it simply has no queued rows to launch.
+      ...(typeof teamPumpOptions.pumpQueued === 'function'
+        ? {}
+        : typeof workers.pumpQueued === 'function'
+          ? { pumpQueued: (options) => workers.pumpQueued(options) }
+          : { pumpQueued: null }),
       ...(overrides.teamPumpTimer ? { timer: overrides.teamPumpTimer } : {}),
     });
   // The session engine: every harness whose output can be read becomes a DSH
