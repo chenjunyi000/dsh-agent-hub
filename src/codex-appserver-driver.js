@@ -85,7 +85,7 @@ const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 /** `providers.rs` `CODEX_NO_THREAD_LIMIT`: the old name on purpose, 0.144 and older refuse the new one. */
 export const CODEX_NO_THREAD_LIMIT = 'agents.max_threads=1024';
 
-const CLIENT_INFO = Object.freeze({ name: 'dsh-agent-deck', title: 'DSH Agent Deck', version: '0.3.0' });
+const CLIENT_INFO = Object.freeze({ name: 'dsh-agent-deck', title: 'DSH Agent Deck', version: '0.3.1' });
 
 /* ------------------------------------------------------------------ values */
 

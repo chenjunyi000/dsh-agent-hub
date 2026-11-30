@@ -1,4 +1,4 @@
-# dsh-agent-deck
+# dsh-command-deck
 
 面向 DeepSeek Harness（DSH）的 **CLI 智能体指挥台**（Agent Deck），把智能体框架、提供方、团队编排、任务看板和模型路由集中到一处：
 
@@ -439,7 +439,15 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 本仓库的 `package.json` 声明了 `dsh.bundle`（指向仓库根的 `cordis.patch.yml`），因此可以直接从源码安装。需要 Node.js ≥ 22.19.0 和 pnpm。
 
-> 0.3.0 起插件包名由 `dsh-agent-hub` 改为 `dsh-agent-deck`，避免与同名项目冲突；插件行 id 仍是 `agent-hub`，状态目录仍是 `$DSH_HOME/agent-hub`。装过旧包的话，先移除旧包再安装新包。
+> 0.3 系列改过两次名：`dsh-agent-hub` → `dsh-agent-deck` → **`dsh-command-deck`**（npm 认为 `dsh-agent-deck` 与已有的 `dsh-agentdeck` 过于相似，无法发布）。显示名仍是 **Agent Deck / 智能体指挥台**；插件行 id 仍是 `agent-hub`，状态目录仍是 `$DSH_HOME/agent-hub`。装过旧包的话，先移除旧包再安装新包。
+
+### 从 npm 安装（推荐）
+
+```powershell
+dsh plugin --profile web add dsh-command-deck
+```
+
+若界面里用的是「中国大陆镜像源」，刚发布的版本可能要等镜像同步；切换成 **npm 官方源** 可立即安装。
 
 ### 从 GitHub 安装（Web / CLI profile）
 
@@ -457,14 +465,14 @@ dsh plugin --profile web add https://github.com/chenjunyi000/dsh-agent-hub.git
 
 ### 在 DSH 界面里「添加插件」
 
-设置 → 插件 → 添加插件，输入框接受下面几种形式。**直接输入 `dsh-agent-deck` 会提示「未找到相关插件」**，因为该名字还不是 npm 上的包：
+设置 → 插件 → 添加插件，输入框接受下面几种形式：
 
 | 输入 | 可用性 |
 | --- | --- |
-| `github:chenjunyi000/dsh-agent-hub` | ✅ 已实测安装到 `dsh-agent-deck@0.3.0` |
+| `dsh-command-deck` | ✅ 已发布到 npm（0.3.1）；镜像源需等同步，建议选官方源 |
+| `github:chenjunyi000/dsh-agent-hub` | ✅ 已实测，安装为 `dsh-command-deck@0.3.1` |
 | `https://github.com/chenjunyi000/dsh-agent-hub` | ✅ |
 | 本机仓库目录的绝对路径，或 `.tgz` 的绝对路径 | ✅ 本地安装 |
-| `dsh-agent-deck` | ❌ 仅在该包发布到 npm 后才可用 |
 
 界面里的「安装源」只影响 npm 包名这一种形式；GitHub 与本地路径不经过 npm。
 
@@ -476,7 +484,7 @@ cd dsh-agent-hub
 npm pack
 ```
 
-得到 `dsh-agent-deck-0.3.0.tgz`，在 DSH 的 **插件管理 → 本地安装** 选择它，启用后重启 DSH。
+得到 `dsh-command-deck-0.3.1.tgz`，在 DSH 的 **插件管理 → 本地安装** 选择它，启用后重启 DSH。
 
 > `desktop` profile 由 Electron 专用管理，不要用 `dsh plugin --profile desktop add` 修改。
 
@@ -486,7 +494,7 @@ npm pack
 # 直接链接工作副本
 dsh plugin --profile web add link:<仓库路径>
 # 或安装打包产物
-dsh plugin --profile web add <仓库路径>\dsh-agent-deck-0.3.0.tgz
+dsh plugin --profile web add <仓库路径>\dsh-command-deck-0.3.1.tgz
 ```
 
 重启该 profile 的 `dsh web`，浏览器刷新。
@@ -783,6 +791,6 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 - 原生终端斜杠入口集成的 `npm test` 共 **2,140 项，2,137 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 245 个文件语法检查及客户端 Hook 检查均通过。
 - 0.2.0 发布前的全量 `npm test` 共 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 255 个文件语法检查、客户端 Hook 检查与 `git diff --check` 均通过。
 - 0.3.0 改名为 `dsh-agent-deck` 后重跑全量 `npm test`，同样 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**；`npm run check` 与 `git diff --check` 通过。
-- `npm pack` → `dsh-agent-deck-0.3.0.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`docs/`、`tools/preview/vendor-deps/` 都不进包。
+- `npm pack` → `dsh-command-deck-0.3.1.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`docs/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
 

@@ -10,7 +10,7 @@
   },
   "plugins": [
     {
-      "name": "dsh-agent-deck",
+      "name": "dsh-command-deck",
       "title": {
         "en": "Agent Deck",
         "zh": "智能体指挥台"
@@ -26,15 +26,10 @@
       },
       "versions": [
         {
-          "version": "0.3.0",
-          "publishTimestamp": 1796034723,
+          "version": "0.3.1",
+          "publishTimestamp": 1796036990,
           "source": {
-            "type": "git",
-            "url": "https://github.com/chenjunyi000/dsh-agent-hub",
-            "commit": "caa08238235535b54aba86bfc539e5591c28baee"
-          },
-          "engines": {
-            "dsh": ">=0.2.0-rc.2"
+            "type": "npm"
           }
         }
       ]

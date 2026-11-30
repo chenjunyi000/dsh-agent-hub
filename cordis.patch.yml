@@ -1,8 +1,8 @@
-# dsh-agent-deck bundle patch.
+# dsh-command-deck bundle patch.
 #
 # The host row registers the CLI harness catalog, detection, tools, prompt
 # section, and the /plugin/dsh-agent-deck routes. The browser half is discovered
 # from package.json `dsh.client` and mounted by the Web/Desktop client loader.
 - insert:
     - id: agent-hub
-      name: dsh-agent-deck
+      name: dsh-command-deck

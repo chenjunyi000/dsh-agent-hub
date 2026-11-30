@@ -20,7 +20,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const PROTOCOL_VERSION = '2024-11-05';
 const MAX_BODY = 2 * 1024 * 1024;
 

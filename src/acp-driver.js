@@ -52,7 +52,7 @@ import { ACP_LAUNCH, deepseekResumeId, deepseekSavedSession } from './acp-harnes
 /** `Protocol::initial`: ACP v1, and no client capability at all, so the agent runs its own tools. */
 const PROTOCOL_VERSION = 1;
 /** The reference sends `{ name: 'pandacode', version: '0.1.0' }`; this plugin names itself. */
-const DEFAULT_CLIENT_INFO = Object.freeze({ name: 'dsh-agent-deck', version: '0.3.0' });
+const DEFAULT_CLIENT_INFO = Object.freeze({ name: 'dsh-agent-deck', version: '0.3.1' });
 
 /** Time a harness has to answer each startup step; any frame renews it (`providers.rs` STARTUP_STEP). */
 const STARTUP_STEP_MS = 120 * 1000;
