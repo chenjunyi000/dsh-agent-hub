@@ -77,6 +77,54 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+const NOTE_SCOPE_MAX = 512;
+const GLOBAL_NOTE_SCOPE = 'global';
+const TEAM_REPORT_LIMIT = 1_000;
+
+/**
+ * The note scope a request named. An omitted or blank value is the legacy
+ * `global` blackboard; anything that cannot be a scope is `null` so the route
+ * can answer 400 instead of silently reading another team's notes.
+ */
+function noteScopeOf(value) {
+  if (value === undefined || value === null) return GLOBAL_NOTE_SCOPE;
+  if (typeof value !== 'string') return null;
+  const scope = value.trim();
+  if (scope.length === 0) return GLOBAL_NOTE_SCOPE;
+  return scope.length <= NOTE_SCOPE_MAX ? scope : null;
+}
+
+/** A persisted counter as a non-negative integer, never NaN. */
+function wholeNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? Math.trunc(number) : 0;
+}
+
+/** A bounded optional text field (the store already trims and caps these). */
+function limitedText(value, max) {
+  return typeof value === 'string' && value.length > 0 ? value.slice(0, max) : null;
+}
+
+/**
+ * The session-facing team card. The objective, config and worker transcripts
+ * stay in the store/team tools: the browser needs one status line, so the
+ * overview never ships the objective or anything unbounded.
+ */
+function publicTeamSnapshot(team) {
+  if (!isPlainObject(team)) return null;
+  return {
+    scope: typeof team.scope === 'string' && team.scope.length > 0 ? team.scope : null,
+    status: typeof team.status === 'string' && team.status.length > 0 ? team.status : null,
+    round: wholeNumber(team.round),
+    generation: wholeNumber(team.generation),
+    dispatchRevision: wholeNumber(team.dispatchRevision),
+    reviewedRevision: wholeNumber(team.reviewedRevision),
+    updatedAt: wholeNumber(team.updatedAt),
+    summary: limitedText(team.summary, TEAM_REPORT_LIMIT),
+    error: limitedText(team.error, TEAM_REPORT_LIMIT),
+  };
+}
+
 /** True only for a browser request that claims a different http(s) host. */
 export function isCrossSite({ origin, host } = {}) {
   if (typeof origin !== 'string' || origin.length === 0) return false;
@@ -554,6 +602,18 @@ export function createRouteHandler({
     const state = store.get();
     const active = state.profiles.find((profile) => profile.id === state.activeProfileId) ?? state.profiles[0];
     const scope = teamSessionId === null ? undefined : `session:${teamSessionId}`;
+    // The persisted team card of this host session. A session may own several
+    // scopes (a lead scope and an architect scope); teamForSession picks the
+    // newest write. Without a snapshot the card is null and the scope stays
+    // null, so a caller never guesses a blackboard another team owns.
+    const teamSnapshot = teamSessionId === null
+      ? null
+      : attempt(() => teamState?.teamForSession?.(teamSessionId) ?? null, null);
+    const teamView = publicTeamSnapshot(teamSnapshot);
+    const teamScope = teamView?.scope ?? null;
+    const coordinationNotes = teamScope !== null
+      ? attempt(() => coordination?.listNotes(teamScope), [])
+      : (scope ? [] : attempt(() => coordination?.listNotes(), []));
     const scopedWorkers = scope ? attempt(() => workers?.listForSession?.(teamSessionId, 60), null) : null;
     // A session list is for display. Legacy tasks without workerId need their
     // taskId owner checked against every retained worker to detect conflicts.
@@ -626,7 +686,9 @@ export function createRouteHandler({
       // The cached release snapshot: a broken manager shows zeros, never a 500.
       updates: attempt(() => updates?.state?.(), emptyUpdates()),
       coordination: {
-        notes: scope ? [] : attempt(() => coordination?.listNotes(), []).slice(0, 20),
+        // A scoped session sees its team's blackboard, never the global one and
+        // never another team's. No team snapshot keeps the former empty list.
+        notes: Array.isArray(coordinationNotes) ? coordinationNotes.slice(0, 20) : [],
         messages: attempt(() => coordination?.listMessages({ limit: 20, scope, strictScope: Boolean(scope) }), []),
         unread: attempt(() => coordination?.digest('architect', scope), { unread: 0, latest: null }),
       },
@@ -637,6 +699,8 @@ export function createRouteHandler({
         emptySubagentDigest(),
       ),
       ...(teamSessionId === null ? {} : {
+        team: teamView,
+        teamScope,
         sessionWorkers,
         sessionTeamProfileId: attempt(() => engine?.sessionTeamProfileId?.(teamSessionId), null),
       }),
@@ -1583,7 +1647,16 @@ export function createRouteHandler({
         }
         if (pathname === '/coordination/notes') {
           if (!coordination) return missing('coordination', false);
-          return result(200, { ok: true, notes: coordination.listNotes() });
+          const requested = query.get('scope');
+          const scope = noteScopeOf(requested);
+          if (scope === null) return fail(400, 'INVALID_BODY', `scope must be a string of at most ${NOTE_SCOPE_MAX} characters`);
+          // No scope keeps the legacy response shape; a scoped caller gets the
+          // normalized scope back so it can tell which blackboard it read.
+          return result(200, {
+            ok: true,
+            ...(requested === null ? {} : { scope }),
+            notes: requested === null ? coordination.listNotes() : coordination.listNotes(scope),
+          });
         }
         if (pathname === '/coordination/messages') {
           if (!coordination) return missing('coordination', false);
@@ -2391,16 +2464,24 @@ export function createRouteHandler({
 
       if (pathname === '/coordination/notes') {
         if (!coordination) return missing('coordination', false);
+        const requested = body.scope;
+        const scope = noteScopeOf(requested);
+        if (scope === null) return fail(400, 'INVALID_BODY', `scope must be a string of at most ${NOTE_SCOPE_MAX} characters`);
+        const scoped = requested !== undefined && requested !== null;
         if (method === 'DELETE') {
           if (typeof body.key !== 'string' || body.key.trim().length === 0) {
             return fail(400, 'INVALID_BODY', 'key is required');
           }
-          coordination.deleteNote(body.key.trim());
-          return result(200, { ok: true, notes: coordination.listNotes() });
+          if (scoped) coordination.deleteNote(scope, body.key.trim());
+          else coordination.deleteNote(body.key.trim());
+          return result(200, { ok: true, ...(scoped ? { scope } : {}),
+            notes: scoped ? coordination.listNotes(scope) : coordination.listNotes() });
         }
         if (method !== 'POST') return methodNotAllowed(method);
-        coordination.setNote(body.key, body.value);
-        return result(200, { ok: true, notes: coordination.listNotes() });
+        if (scoped) coordination.setNote(scope, body.key, body.value);
+        else coordination.setNote(body.key, body.value);
+        return result(200, { ok: true, ...(scoped ? { scope } : {}),
+          notes: scoped ? coordination.listNotes(scope) : coordination.listNotes() });
       }
 
       if (pathname === '/coordination/messages') {

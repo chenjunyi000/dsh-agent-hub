@@ -1814,7 +1814,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { TeamAction, api, routeDiagnosticOf, teamRoutingRecoveryAvailable, boardTeamSettingsTarget, AccountPanel, SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, CodexGlobalPreferences, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardCard, BoardDetail, taskWorkStatus, teamQueueCounts, TeamWorkSummary, BoardDialog, BoardTerminalPane, WorkerChildQueue, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, SessionGoalPanel, CodexTaskActivity, NativeConsole, NativeConsoleMenu, CodexJobsPanel, codexJobsActions, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, composerSettingsMaxHeight, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
+      'window.__probe = { TeamAction, TeamMessagesSection, api, routeDiagnosticOf, teamRoutingRecoveryAvailable, boardTeamSettingsTarget, AccountPanel, SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, CodexGlobalPreferences, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardCard, BoardDetail, taskWorkStatus, teamQueueCounts, TeamWorkSummary, BoardDialog, BoardTerminalPane, WorkerChildQueue, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, SessionGoalPanel, CodexTaskActivity, NativeConsole, NativeConsoleMenu, CodexJobsPanel, codexJobsActions, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, composerSettingsMaxHeight, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -2255,6 +2255,132 @@ test('team status uses task and approval fields, shows the configured team and p
   assert.doesNotMatch(text(), /Review team|Review specialist|model-with-a-long-provider-specific-name/);
   assert.equal(summary().find(node => node[1]['data-task-state'] === 'approval')[1]['aria-label'], '等待审批 0');
   assert.deepEqual(calls.map(({ url }) => new URL(url, 'http://localhost').searchParams.get('teamSessionId')), ['session-a', 'session-b']);
+});
+
+test('the team card renders the persisted team snapshot line and drops it without a team', async () => {
+  const statuses = [
+    ['running', '进行中'], ['waiting', '等待'], ['paused', '已暂停'],
+    ['completed', '已完成'], ['failed', '失败'], ['interrupted', '已中断'],
+  ];
+  for (const [status, label] of statuses) {
+    const runtime = hookRuntime();
+    const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify({
+      ok: true, agents: [], workers: [], tasks: [], profiles: [], activeProfileId: null, teamEnabled: false,
+      coordination: { messages: [], unread: 0 },
+      team: {
+        scope: 'team:alpha/lead:session-a', status, round: 2, generation: 1,
+        dispatchRevision: 5, reviewedRevision: 4, updatedAt: 7,
+        summary: `summary for ${status} `.repeat(30), error: `error for ${status} `.repeat(30),
+      },
+      teamScope: 'team:alpha/lead:session-a',
+    }) });
+    runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
+    await flushAsync();
+    const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+    nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+    const line = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot'));
+    assert.ok(line, `snapshot line for ${status}`);
+    assert.equal(line[1]['data-team-status'], status);
+    assert.equal(line[1]['data-round'], '2');
+    assert.equal(line[1]['data-dispatch-revision'], '5');
+    const text = textOfNode(line, runtime.run);
+    assert.match(text, new RegExp(label));
+    assert.match(text, /第 2 轮/);
+    assert.match(text, /派发 5/);
+    assert.match(text, /摘要：/);
+    assert.match(text, /错误：/);
+    const summary = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-summary'));
+    assert.ok(summary, 'summary line');
+    assert.ok(textOfNode(summary, runtime.run).length <= 170, 'the summary stays one clipped line');
+    assert.ok(textOfNode(summary, runtime.run).endsWith('…'));
+    runtime.unmount();
+  }
+
+  // No snapshot: no extra status row and the existing empty work state stays.
+  const runtime = hookRuntime();
+  const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify({
+    ok: true, agents: [], workers: [], tasks: [], profiles: [], activeProfileId: null, teamEnabled: false,
+    coordination: { messages: [], unread: 0 },
+  }) });
+  runtime.mount(probe.TeamAction, { sessionId: 'session-without-team' });
+  await flushAsync();
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot')), false);
+  assert.ok(nodes().some(node => classesOfNode(node).includes('ah-team-empty')));
+  assert.ok(nodes().some(node => classesOfNode(node).includes('ah-team-session')));
+  runtime.unmount();
+});
+
+test('team messages request notes in the overview team scope and omit it without one', async () => {
+  const scope = 'team:alpha/lead:session-a';
+  const respond = (url, init) => {
+    const target = String(url);
+    if (target.includes('/coordination/notes')) {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(init.body);
+        return JSON.stringify({ ok: true, scope: body.scope, notes: [{ scope: body.scope, key: body.key, value: body.value, updatedAt: 2 }] });
+      }
+      if (init?.method === 'DELETE') {
+        const body = JSON.parse(init.body);
+        return JSON.stringify({ ok: true, scope: body.scope, notes: [] });
+      }
+      return JSON.stringify({ ok: true, scope, notes: [{ scope, key: 'remote', value: 'remote note', updatedAt: 1 }] });
+    }
+    return JSON.stringify({ ok: true });
+  };
+
+  const runtime = hookRuntime();
+  const { probe, calls } = probeClient(runtime.hooks, { respond });
+  const reloads = [];
+  runtime.mount(probe.TeamMessagesSection, { overview: {
+    data: { teamScope: scope, coordination: { notes: [{ key: 'stale', value: 'stale note', updatedAt: 1 }], messages: [], unread: 0 } },
+    reload: async () => { reloads.push(1); }, loading: false,
+  } });
+  await flushAsync();
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  assert.ok(calls.some(call => String(call.url).endsWith(`/coordination/notes?scope=${encodeURIComponent(scope)}`)),
+    'the scoped notes read carries the team scope');
+  assert.match(textOfNode(runtime.tree, runtime.run), /remote note/);
+  assert.doesNotMatch(textOfNode(runtime.tree, runtime.run), /stale note/, 'the scoped read wins over the stale overview copy');
+
+  nodes().find(node => node[0] === 'input' && node[1]['aria-label'] === '笔记键')[1].onChange({ target: { value: 'goal' } });
+  nodes().find(node => node[0] === 'input' && node[1]['aria-label'] === '笔记内容')[1].onChange({ target: { value: 'land P5' } });
+  nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run) === '保存笔记')[1].onClick();
+  await flushAsync();
+  const post = calls.find(call => call.init.method === 'POST' && String(call.url).endsWith('/coordination/notes'));
+  assert.deepEqual(JSON.parse(post.init.body), { key: 'goal', value: 'land P5', scope });
+  assert.match(textOfNode(runtime.tree, runtime.run), /land P5/);
+  assert.equal(reloads.length, 1);
+
+  nodes().find(node => node[0] === 'button' && node[1]['aria-label'] === '删除笔记 goal')[1].onClick();
+  await flushAsync();
+  const removed = calls.find(call => call.init.method === 'DELETE' && String(call.url).endsWith('/coordination/notes'));
+  assert.deepEqual(JSON.parse(removed.init.body), { key: 'goal', scope });
+  assert.equal(reloads.length, 2);
+  runtime.unmount();
+
+  // Without a team scope the same panel sends its legacy global requests.
+  const plainRuntime = hookRuntime();
+  const plain = probeClient(plainRuntime.hooks, { respond });
+  const plainReloads = [];
+  plainRuntime.mount(plain.probe.TeamMessagesSection, { overview: {
+    data: { coordination: { notes: [{ key: 'legacy', value: 'legacy note', updatedAt: 1 }], messages: [], unread: 0 } },
+    reload: async () => { plainReloads.push(1); }, loading: false,
+  } });
+  await flushAsync();
+  const plainNodes = () => walkTree(plainRuntime.tree, plainRuntime.run).nodes;
+  assert.equal(plain.calls.some(call => String(call.url).includes('/coordination/notes')), false,
+    'no team scope sends no extra notes read');
+  assert.match(textOfNode(plainRuntime.tree, plainRuntime.run), /legacy note/);
+  plainNodes().find(node => node[0] === 'input' && node[1]['aria-label'] === '笔记键')[1].onChange({ target: { value: 'goal' } });
+  plainNodes().find(node => node[0] === 'input' && node[1]['aria-label'] === '笔记内容')[1].onChange({ target: { value: 'global' } });
+  plainNodes().find(node => node[0] === 'button' && textOfNode(node, plainRuntime.run) === '保存笔记')[1].onClick();
+  await flushAsync();
+  const plainPost = plain.calls.find(call => call.init.method === 'POST' && String(call.url).endsWith('/coordination/notes'));
+  assert.deepEqual(JSON.parse(plainPost.init.body), { key: 'goal', value: 'global' });
+  assert.equal(plainReloads.length, 1);
+  plainRuntime.unmount();
 });
 
 test('session team selection binds and unbinds the current DSH session without writing global profiles', async () => {

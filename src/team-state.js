@@ -363,6 +363,27 @@ export function createTeamState({ store, now = Date.now } = {}) {
     return readTeams()[key] ?? null
   }
 
+  /**
+   * Every stored snapshot, newest first. Ties on `updatedAt` fall back to the
+   * scope so a caller gets a stable order. The rows are fresh copies from
+   * `readTeams`, so a caller may keep or mutate its list safely.
+   */
+  function listTeams() {
+    return Object.values(readTeams())
+      .sort((left, right) => (right.updatedAt - left.updatedAt) || left.scope.localeCompare(right.scope))
+  }
+
+  /**
+   * The newest snapshot bound to one host session, or `null`. A team can be
+   * stored under several scopes for the same session (an older lead scope and
+   * a newer architect scope, say); `listTeams` already orders them, so the
+   * first match is the latest write.
+   */
+  function teamForSession(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return null
+    return listTeams().find((team) => team.sessionId === sessionId) ?? null
+  }
+
   /** Merge a patch into an existing snapshot; a missing scope is not created. */
   function updateTeam(scope, patch) {
     const key = scopeKey(scope)
@@ -491,6 +512,8 @@ export function createTeamState({ store, now = Date.now } = {}) {
   return {
     ensureTeam,
     getTeam,
+    listTeams,
+    teamForSession,
     updateTeam,
     markDispatch,
     finishTeam,

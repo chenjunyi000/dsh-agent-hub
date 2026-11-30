@@ -483,6 +483,15 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-team-body::-webkit-scrollbar-thumb,.ah-status-list::-webkit-scrollbar-thumb,.ah-msg-list::-webkit-scrollbar-thumb,.ah-team-task-list::-webkit-scrollbar-thumb{background:var(--ah-line-2);border-radius:3px}
 .ah-team-session{display:flex;align-items:center;gap:8px;min-width:0;margin:0 0 8px;color:var(--ah-faint);font-size:11px}
 .ah-team-session code{min-width:0;padding:2px 6px;border:1px solid var(--ah-line);border-radius:6px;background:var(--ah-card-inner);color:var(--ah-muted);font:inherit;overflow-wrap:anywhere}
+.ah-team-snapshot{display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px;min-width:0;margin:0 0 8px;padding:6px 9px;border:1px solid var(--ah-line);border-radius:9px;background:var(--ah-card-inner);font-size:11px}
+.ah-team-snapshot-state{flex:0 0 auto;font-weight:600}
+.ah-team-snapshot-state.is-running{color:var(--ah-info)}
+.ah-team-snapshot-state.is-ok{color:var(--ah-success)}
+.ah-team-snapshot-state.is-warn{color:var(--ah-warn)}
+.ah-team-snapshot-state.is-danger{color:var(--ah-danger)}
+.ah-team-snapshot-meta{flex:0 0 auto;color:var(--ah-muted);font-variant-numeric:tabular-nums}
+.ah-team-snapshot-summary,.ah-team-snapshot-error{min-width:0;flex:1 1 160px;overflow:hidden;color:var(--ah-faint);text-overflow:ellipsis;white-space:nowrap}
+.ah-team-snapshot-error{color:var(--ah-danger)}
 .ah-team-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 9px}
 .ah-team-actions .ah-btn{min-height:30px;font-size:12px}
 .ah-team-tabs{display:flex;align-items:center;gap:4px;margin:0 0 9px;padding:3px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
@@ -10538,7 +10547,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     }
 
     /** Full-page project board: four stages, a selected-task panel and the add dialog. */
-    function ProjectBoard({ overview, onClose, sessionId = null }) {
+    function ProjectBoard({ overview, onClose, sessionId = null, teamScope = null }) {
       const projectOverview = useOverview({ enabled: !overview });
       overview ??= projectOverview;
       const data = overview?.data ?? overview ?? null;
@@ -10665,13 +10674,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }, [overview]);
 
       // The drawer panels keep the existing section components; they read the
-      // same overview data and reload through the shared hook.
+      // same overview data and reload through the shared hook. The team scope
+      // rides along so the notes panel reads the same blackboard as the
+      // session's team without making the whole board session-only.
       const panelOverview = useMemo(() => ({
         ...(overview && typeof overview === 'object' ? overview : {}),
-        data,
+        data: teamScope && data ? { ...data, teamScope } : data,
         loading: Boolean(overview?.loading),
         reload: async () => { await reload(); },
-      }), [overview, data, reload]);
+      }), [overview, data, reload, teamScope]);
 
       const openPanel = useCallback((next) => {
         setSelectedId(null);
@@ -11507,14 +11518,50 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     function TeamMessagesSection({ overview }) {
       const data = overview.data;
       const coordination = data?.coordination ?? {};
-      const notes = Array.isArray(coordination.notes) ? coordination.notes : [];
       const messages = Array.isArray(coordination.messages) ? coordination.messages : [];
       const rawUnread = coordination.unread;
       const unread = Number.isFinite(rawUnread) ? rawUnread : Number(rawUnread?.unread ?? 0);
+      // Notes belong to the team's dispatch scope when the overview carries
+      // one; without it the panel keeps the legacy global blackboard and sends
+      // no `scope` parameter at all.
+      const teamScope = typeof data?.teamScope === 'string' && data.teamScope.trim().length > 0
+        ? data.teamScope.trim() : '';
+      const [remoteNotes, setRemoteNotes] = useState(null);
+      const [loadError, setLoadError] = useState('');
       const [draft, setDraft] = useState({ key: '', value: '' });
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
       const [messagesOpen, setMessagesOpen] = useState(true);
+      const notes = Array.isArray(remoteNotes)
+        ? remoteNotes
+        : (Array.isArray(coordination.notes) ? coordination.notes : []);
+
+      useEffect(() => {
+        if (!teamScope) {
+          setRemoteNotes(null);
+          setLoadError('');
+          return undefined;
+        }
+        let cancelled = false;
+        api(`/coordination/notes?scope=${encodeURIComponent(teamScope)}`).then(
+          (answer) => {
+            if (cancelled) return;
+            if (Array.isArray(answer?.notes)) setRemoteNotes(answer.notes);
+            setLoadError('');
+          },
+          (failure) => {
+            if (!cancelled) setLoadError(messageOf(failure));
+          },
+        );
+        return () => { cancelled = true; };
+      }, [teamScope]);
+
+      // The shared overview poll already carries the same scoped notes; keep
+      // the local copy current when a poll brings a newer list (another
+      // worker's write), without a second timer or a read per render.
+      useEffect(() => {
+        if (Array.isArray(coordination.notes)) setRemoteNotes(coordination.notes);
+      }, [coordination.notes]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -11532,13 +11579,19 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const key = draft.key.trim();
         const value = draft.value.trim();
         if (!key || !value) return;
-        await api('/coordination/notes', { method: 'POST', body: { key, value } });
+        const body = { key, value };
+        if (teamScope) body.scope = teamScope;
+        const answer = await api('/coordination/notes', { method: 'POST', body });
+        if (Array.isArray(answer?.notes)) setRemoteNotes(answer.notes);
         setDraft({ key: '', value: '' });
         await overview.reload();
       });
 
       const deleteNote = (note) => act(`note:${note.key}`, async () => {
-        await api('/coordination/notes', { method: 'DELETE', body: { key: note.key } });
+        const body = { key: note.key };
+        if (teamScope) body.scope = teamScope;
+        const answer = await api('/coordination/notes', { method: 'DELETE', body });
+        if (Array.isArray(answer?.notes)) setRemoteNotes(answer.notes);
         await overview.reload();
       });
 
@@ -11546,7 +11599,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('div', { className: 'ah-card-head' },
           h('h3', null, '团队消息'),
           h('span', null, `${notes.length} 条笔记 · ${unread > 0 ? `${unread} 条未读` : '没有未读'}`)),
-        errorBox(error),
+        errorBox(error || loadError),
         h('div', { className: 'ah-note-input' },
           h('input', {
             className: 'ah-input',
@@ -13580,6 +13633,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       completed: { text: '已完成', className: 'is-done' },
       failed: { text: '失败', className: 'is-warn' },
       cancelled: { text: '已取消', className: 'is-warn' },
+    });
+
+    /** The persisted team snapshot's state word (`overview.team`). */
+    const TEAM_SNAPSHOT_STATUS = Object.freeze({
+      running: { text: '进行中', className: 'is-running' },
+      waiting: { text: '等待', className: 'is-warn' },
+      paused: { text: '已暂停', className: 'is-warn' },
+      completed: { text: '已完成', className: 'is-ok' },
+      failed: { text: '失败', className: 'is-danger' },
+      interrupted: { text: '已中断', className: 'is-warn' },
     });
 
     function sessionWorkerSourceText(source) {
@@ -17528,6 +17591,16 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const triggerRef = useRef(null);
       const popRef = useRef(null);
       const data = overview.data;
+      // The persisted team card of this session (`overview.team`) and the note
+      // scope it implies (`overview.teamScope`): one compact line, never the
+      // objective or a worker transcript.
+      const team = data?.team && typeof data.team === 'object' && !Array.isArray(data.team) ? data.team : null;
+      const teamSnapshotStatus = team ? (TEAM_SNAPSHOT_STATUS[team.status] ?? { text: '未知', className: 'is-warn' }) : null;
+      const teamRound = Number.isFinite(Number(team?.round)) ? Math.max(0, Math.trunc(Number(team.round))) : 0;
+      const teamDispatchRevision = Number.isFinite(Number(team?.dispatchRevision))
+        ? Math.max(0, Math.trunc(Number(team.dispatchRevision))) : 0;
+      const teamSummary = typeof team?.summary === 'string' && team.summary.trim().length > 0 ? team.summary : '';
+      const teamError = typeof team?.error === 'string' && team.error.trim().length > 0 ? team.error : '';
       const agents = data?.agents ?? [];
       const workers = Array.isArray(data?.workers) ? data.workers : [];
       const sessionWorkers = (sessionId && Array.isArray(data?.sessionWorkers) ? data.sessionWorkers : [])
@@ -17671,6 +17744,18 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             h('button', { type: 'button', className: 'ah-icon-btn', onClick: () => setOpen(false), 'aria-label': '关闭' }, icons.close))),
         overview.error ? h('p', { className: 'ah-error', role: 'alert' }, overview.error) : null,
         h('div', { className: 'ah-team-body' },
+        team ? h('div', {
+          className: 'ah-team-snapshot',
+          role: 'status',
+          'data-team-status': typeof team.status === 'string' ? team.status : '',
+          'data-round': String(teamRound),
+          'data-dispatch-revision': String(teamDispatchRevision),
+          'aria-label': `团队状态：${teamSnapshotStatus.text}`,
+        },
+        h('span', { className: `ah-team-snapshot-state ${teamSnapshotStatus.className}` }, teamSnapshotStatus.text),
+        h('span', { className: 'ah-team-snapshot-meta' }, `第 ${teamRound} 轮 · 派发 ${teamDispatchRevision}`),
+        teamSummary ? h('span', { className: 'ah-team-snapshot-summary', title: teamSummary }, `摘要：${oneLineClip(teamSummary, 160)}`) : null,
+        teamError ? h('span', { className: 'ah-team-snapshot-error', title: teamError }, `错误：${oneLineClip(teamError, 160)}`) : null) : null,
         h('div', { className: 'ah-team-session' },
           h('span', null, sessionId ? '当前会话' : '全局团队视图'),
           h('code', null, sessionId || '所有会话')),
@@ -17748,6 +17833,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         }) : null,
         boardOpen ? h(ProjectBoard, {
           sessionId,
+          teamScope: data?.teamScope ?? null,
           onClose: () => setBoardOpen(false),
         }) : null,
         selectedWorker ? h('div', { className: 'ah-modal-backdrop ah-root', onClick: (event) => {
@@ -18536,7 +18622,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           onSaved: () => { void overview.reload(); },
           onBoard: () => { setTeamOpen(false); setBoardOpen(true); },
         }) : null,
-        boardOpen ? h(ProjectBoard, { sessionId, onClose: () => setBoardOpen(false) }) : null,
+        boardOpen ? h(ProjectBoard, { sessionId, teamScope: data?.teamScope ?? null, onClose: () => setBoardOpen(false) }) : null,
         sessionId ? h(PrivateQuestionPrompt, { key: sessionId, sessionId }) : null,
         picker ? h(ModelPicker, {
           data,

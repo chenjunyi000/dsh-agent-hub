@@ -13,6 +13,7 @@ import { createTasks } from '../src/tasks.js';
 import { createWorkers } from '../src/workers.js';
 import { createSubagents } from '../src/subagents.js';
 import { createCoordination } from '../src/coordination.js';
+import { createTeamState } from '../src/team-state.js';
 
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-routes-'));
@@ -246,6 +247,108 @@ test('scoped overview returns an empty worker projection when host services are 
   const answer = await handler(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: 'empty-session' })));
   assert.equal(answer.status, 200);
   assert.deepEqual(answer.body.sessionWorkers, []);
+});
+
+test('scoped overview exposes the latest team snapshot without its objective', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let clock = 1000;
+  const teamState = createTeamState({ store, now: () => clock });
+  const olderScope = 'team:alpha/lead:conversation-a';
+  const latestScope = 'team:alpha/architect:conversation-a';
+
+  teamState.ensureTeam(olderScope, { sessionId: 'conversation-a', objective: 'secret older objective' });
+  clock = 2000;
+  teamState.updateTeam(olderScope, { status: 'running', round: 2, dispatchRevision: 3, reviewedRevision: 2 });
+  clock = 3000;
+  teamState.ensureTeam(latestScope, { sessionId: 'conversation-a', objective: 'secret newest objective' });
+  teamState.updateTeam(latestScope, {
+    status: 'waiting', round: 4, generation: 1, dispatchRevision: 7, reviewedRevision: 6,
+    summary: 's'.repeat(1_200), error: 'e'.repeat(1_500),
+  });
+  clock = 4000;
+  teamState.ensureTeam('team:beta/lead:conversation-b', { sessionId: 'conversation-b', objective: 'another team' });
+
+  // The listing is newest first and one session may own several scopes.
+  assert.deepEqual(teamState.listTeams().map(row => row.scope), ['team:beta/lead:conversation-b', latestScope, olderScope]);
+  assert.equal(teamState.teamForSession('conversation-a').scope, latestScope, 'the newest snapshot of a session wins');
+  assert.equal(teamState.teamForSession('conversation-c'), null);
+  assert.equal(teamState.teamForSession(''), null);
+
+  const handler = createRouteHandler({ store, detector, runner, teamState });
+  const scoped = await handler(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: 'conversation-a' })));
+  assert.equal(scoped.status, 200);
+  assert.equal(scoped.body.teamScope, latestScope);
+  assert.deepEqual(scoped.body.team, {
+    scope: latestScope,
+    status: 'waiting',
+    round: 4,
+    generation: 1,
+    dispatchRevision: 7,
+    reviewedRevision: 6,
+    updatedAt: 3000,
+    summary: 's'.repeat(1000),
+    error: 'e'.repeat(1000),
+  });
+  assert.equal(Object.hasOwn(scoped.body.team, 'objective'), false, 'the objective never reaches the browser');
+  assert.equal(JSON.stringify(scoped.body).includes('secret newest objective'), false);
+  assert.equal(scoped.body.coordination.notes.length, 0, 'a team with no notes shows an empty blackboard');
+
+  const withoutTeam = await handler(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: 'conversation-c' })));
+  assert.equal(withoutTeam.body.team, null);
+  assert.equal(withoutTeam.body.teamScope, null);
+
+  const global = await handler(request('GET', '/overview'));
+  assert.equal(Object.hasOwn(global.body, 'team'), false, 'the global overview keeps its old shape');
+  assert.equal(Object.hasOwn(global.body, 'teamScope'), false);
+});
+
+test('coordination notes routes read and write one scope without leaking another', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const coordination = createCoordination({ store, now: () => 5000 });
+  const handler = createRouteHandler({ store, detector, runner, coordination });
+  const read = (scope) => handler(request('GET', '/coordination/notes', {},
+    scope === undefined ? new URLSearchParams() : new URLSearchParams({ scope })));
+
+  // A legacy call keeps its old body and its global blackboard.
+  assert.deepEqual((await read()).body, { ok: true, notes: [] });
+  assert.deepEqual((await read('team:alpha/lead:session-a')).body, { ok: true, scope: 'team:alpha/lead:session-a', notes: [] });
+
+  const globalSet = await handler(request('POST', '/coordination/notes', { key: 'status', value: 'global note' }));
+  assert.equal(Object.hasOwn(globalSet.body, 'scope'), false);
+  const scopedSet = await handler(request('POST', '/coordination/notes', {
+    key: 'status', value: 'alpha note', scope: 'team:alpha/lead:session-a',
+  }));
+  assert.deepEqual(scopedSet.body.scope, 'team:alpha/lead:session-a');
+  assert.deepEqual(scopedSet.body.notes.map(note => [note.scope, note.key, note.value]),
+    [['team:alpha/lead:session-a', 'status', 'alpha note']]);
+  await handler(request('POST', '/coordination/notes', { key: 'status', value: 'beta note', scope: 'team:beta/lead:session-b' }));
+
+  assert.deepEqual((await read()).body.notes.map(note => note.value), ['global note']);
+  assert.deepEqual((await read('team:alpha/lead:session-a')).body.notes.map(note => note.value), ['alpha note']);
+  assert.deepEqual((await read('team:beta/lead:session-b')).body.notes.map(note => note.value), ['beta note']);
+  assert.deepEqual((await read('  team:alpha/lead:session-a  ')).body.scope, 'team:alpha/lead:session-a',
+    'a scope is trimmed');
+  assert.deepEqual((await read('   ')).body.scope, 'global', 'a blank scope is the legacy global one');
+
+  // Removing one team's key leaves the same key in every other scope.
+  const removed = await handler(request('DELETE', '/coordination/notes', {
+    key: 'status', scope: 'team:alpha/lead:session-a',
+  }));
+  assert.deepEqual(removed.body.scope, 'team:alpha/lead:session-a');
+  assert.deepEqual(removed.body.notes, []);
+  assert.deepEqual((await read()).body.notes.map(note => note.value), ['global note']);
+  assert.deepEqual((await read('team:beta/lead:session-b')).body.notes.map(note => note.value), ['beta note']);
+
+  // Unusable scopes are refused before anything is read or written.
+  const tooLong = 'x'.repeat(513);
+  assert.equal((await read(tooLong)).status, 400);
+  assert.equal((await handler(request('POST', '/coordination/notes', { key: 'bad', value: 'v', scope: 7 }))).status, 400);
+  assert.equal((await handler(request('POST', '/coordination/notes', { key: 'bad', value: 'v', scope: tooLong }))).status, 400);
+  assert.equal((await handler(request('DELETE', '/coordination/notes', { key: 'status', scope: {} }))).status, 400);
+  assert.equal((await read()).body.notes.some(note => note.key === 'bad'), false, 'a refused write changes no scope');
+  assert.deepEqual((await read()).body.notes.map(note => note.value), ['global note']);
 });
 
 test('worker session listing filters ownership before applying the global page limit', async (t) => {

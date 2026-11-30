@@ -422,15 +422,17 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 | `agent_hub_worker_read` / `list` | 读取状态、turns、transcript、live output |
 | `agent_hub_worker_cancel` | 取消当前轮，保留 session |
 | `agent_hub_architect_start` | 外部 Claude 架构师 + MCP 工具桥，自己派发/审查 worker |
+| `agent_hub_team_state` | 读取当前派发 scope 的团队快照、成员状态与排队原因 |
+| `agent_hub_finish_team` | 显式完成团队：全部 worker 已结算或放弃后才允许，并写入 summary |
 | `agent_hub_plan` | 用当前 Architect（CLI 或默认 CLI）产出计划与 JSON 任务清单 |
 | `agent_hub_profile` | 读取当前团队配置、主导指导、Provider、已保存 profiles |
 | `agent_hub_tasks` | 任务板：list/get/create/update/start/sync/settle/reopen/stop |
 | `agent_hub_worktrees` | 工作树：list/create/status/remove/prune |
 | `agent_hub_approvals` | 审批队列：list/request/decide |
 | `agent_hub_models` | 模型发现：list/discover（Provider 或 CLI） |
-| `agent_hub_team_notes` | 团队共享黑板：list/get/set/delete |
-| `agent_hub_team_messages` | 团队邮箱：send/read/list（游标、未读、广播） |
-| `agent_hub_checkpoint_worker` | 保存 Worker 的 summary / next / blocker |
+| `agent_hub_team_notes` | 团队共享黑板：list/get/set/delete（按派发 scope 隔离） |
+| `agent_hub_team_messages` | 团队邮箱：send/read/list（单调 seq 游标、未读、广播） |
+| `agent_hub_checkpoint_worker` | 保存 Worker 的 summary / next / blocker（可选 key 幂等，重启后可识别重复） |
 | `agent_hub_subagents` | 子智能体：roster/spawn/assign/checkpoint/complete/cancel/next/digest（一层、带 dependsOn） |
 
 ---
