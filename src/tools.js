@@ -802,6 +802,186 @@ function teamSnapshotOf(team) {
   };
 }
 
+/**
+ * The teammate directory is a deliberately small projection: a worker's row
+ * ownership, the roster fields a teammate needs to claim work, and no
+ * transcript. It follows the same `(team, lead/architect)` scope rules as
+ * `dispatchScopeOf` and `selectTeamWorkers`.
+ */
+const DIRECTORY_MEMBERS = 50;
+const DIRECTORY_NAME = 80;
+const DIRECTORY_STATUS = 40;
+const DIRECTORY_PROVIDER = 64;
+const DIRECTORY_MODEL = 200;
+const DIRECTORY_TEAM = 64;
+const DIRECTORY_SESSION = 300;
+const DIRECTORY_QUEUE = 300;
+
+function isDirectoryRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** A non-empty string clipped to `max`, or null (the member shape never guesses). */
+function directoryText(value, max) {
+  return typeof value === 'string' && value.length > 0 ? value.slice(0, max) : null;
+}
+
+/** The ownership fields a dispatch scope is built from, taken from one worker row. */
+function directoryOwnerOf(row) {
+  return {
+    teamProfileId: directoryText(row?.teamProfileId, DIRECTORY_TEAM),
+    architectScope: directoryText(row?.architectScope, DIRECTORY_SESSION),
+    leadSessionId: directoryText(row?.leadSessionId, DIRECTORY_SESSION),
+  };
+}
+
+/** The same scope spelling `dispatchScopeOf` produces, with a worker-only fallback. */
+function directoryScopeOf(owner, fallbackWorkerId = null) {
+  const parts = [];
+  if (typeof owner?.teamProfileId === 'string' && owner.teamProfileId.length > 0) {
+    parts.push(`team:${owner.teamProfileId}`);
+  }
+  if (typeof owner?.architectScope === 'string' && owner.architectScope.length > 0) {
+    parts.push(`architect:${owner.architectScope}`);
+  } else if (typeof owner?.leadSessionId === 'string' && owner.leadSessionId.length > 0) {
+    parts.push(`lead:${owner.leadSessionId}`);
+  }
+  if (parts.length === 0 && typeof fallbackWorkerId === 'string' && fallbackWorkerId.length > 0) {
+    parts.push(`worker:${fallbackWorkerId}`);
+  }
+  return parts.length > 0 ? parts.join('/') : 'global';
+}
+
+/**
+ * Who is asking. A worker bridge exec carries the worker row (the host calls
+ * the tool with `{ ...exec, worker }`), while a lead/architect exec carries the
+ * host session or the external architect scope; the worker row wins only for
+ * fields the host binding leaves out, so a model cannot widen its own team.
+ */
+function directoryCallerOf(exec) {
+  const worker = isDirectoryRecord(exec?.worker) ? exec.worker : null;
+  const agent = exec?.reviewAgent ?? exec?.agent;
+  const teamProfileId = exec?.teamProfileId !== undefined
+    ? exec.teamProfileId
+    : worker && Object.hasOwn(worker, 'teamProfileId') ? worker.teamProfileId : undefined;
+  const architectScope = directoryText(exec?.architectScope, DIRECTORY_SESSION)
+    ?? directoryText(worker?.architectScope, DIRECTORY_SESSION);
+  const leadSessionId = directoryText(agent?.session?.id, DIRECTORY_SESSION)
+    ?? directoryText(worker?.leadSessionId, DIRECTORY_SESSION);
+  return {
+    worker,
+    self: directoryText(worker?.id, DIRECTORY_NAME),
+    owner: {
+      teamProfileId: typeof teamProfileId === 'string' && teamProfileId.length > 0 ? teamProfileId : null,
+      architectScope,
+      leadSessionId,
+    },
+  };
+}
+
+/**
+ * Whether an explicit `parent_id`/`session_id` stays inside the caller's own
+ * team. A bound lead cannot jump to another lead's session and a worker cannot
+ * leave its architect scope; a host architect may browse lead sessions in its
+ * own team, and an unscoped host caller may name any worker it already knows.
+ */
+function directoryRequestAllowed(caller, requested) {
+  if (caller.owner.teamProfileId && requested.teamProfileId
+    && caller.owner.teamProfileId !== requested.teamProfileId) return false;
+  if (caller.owner.architectScope) {
+    return !requested.architectScope || requested.architectScope === caller.owner.architectScope;
+  }
+  if (caller.owner.leadSessionId) {
+    return requested.leadSessionId === null || requested.leadSessionId === caller.owner.leadSessionId;
+  }
+  if (caller.self) return requested.leadSessionId === null && requested.architectScope === null;
+  return true;
+}
+
+/** A worker bound to a team/lead/architect only ever sees rows inside that binding. */
+function directoryRowVisibleToCaller(row, caller) {
+  const { teamProfileId, architectScope, leadSessionId } = caller.owner;
+  if (teamProfileId && typeof row?.teamProfileId === 'string' && row.teamProfileId !== teamProfileId) return false;
+  if (architectScope) return row?.architectScope === architectScope;
+  if (leadSessionId) return row?.leadSessionId === leadSessionId;
+  if (caller.self) return row?.id === caller.self;
+  return true;
+}
+
+/** Cancelled and replaced rows are abandoned; the live row can reveal a lost flag. */
+function directoryAbandoned(row, live, subagent) {
+  return row?.abandoned === true || live?.abandoned === true
+    || row?.status === 'cancelled' || row?.status === 'abandoned'
+    || live?.status === 'cancelled' || live?.status === 'abandoned'
+    || (typeof row?.replacedBy === 'string' && row.replacedBy.length > 0)
+    || subagent?.abandoned === true
+    || (typeof subagent?.replacedBy === 'string' && subagent.replacedBy.length > 0);
+}
+
+function directoryLiveRows(workers) {
+  if (typeof workers?.list !== 'function') return [];
+  try {
+    const rows = workers.list(TEAM_MEMBERS);
+    return Array.isArray(rows) ? rows.filter(isDirectoryRecord) : [];
+  } catch {
+    return [];
+  }
+}
+
+function directoryStateOf(store) {
+  try {
+    const state = typeof store?.get === 'function' ? store.get() : null;
+    return isDirectoryRecord(state) ? state : {};
+  } catch {
+    return {};
+  }
+}
+
+/** The queue blocker with the directory's own 300-character free-text cap. */
+function directoryQueueReasonOf(value) {
+  if (typeof value === 'string') return value.slice(0, DIRECTORY_QUEUE) || null;
+  if (!isDirectoryRecord(value)) return null;
+  const reason = {};
+  if (typeof value.kind === 'string' && value.kind.length > 0) reason.kind = value.kind.slice(0, 40);
+  if (typeof value.name === 'string' && value.name.length > 0) reason.name = value.name.slice(0, DIRECTORY_QUEUE);
+  if (typeof value.detail === 'string' && value.detail.length > 0) reason.detail = value.detail.slice(0, DIRECTORY_QUEUE);
+  return Object.keys(reason).length > 0 ? reason : null;
+}
+
+/**
+ * One directory entry. Every free-text field is bounded; a worker that ran a
+ * one-level sub-worker assignment also reports that assignment's parent and
+ * dependencies, which the durable worker row does not keep.
+ */
+function directoryMemberOf(row, live, subagent) {
+  // A stored null is a value (an explicitly unbound team), not "ask the live row".
+  const field = (key) => (row && Object.hasOwn(row, key) ? row[key] : live?.[key]);
+  const provider = [row?.agent, live?.agent, row?.provider, live?.provider, row?.providerId, live?.providerId]
+    .find((value) => typeof value === 'string' && value.length > 0);
+  return {
+    id: directoryText(row?.id, DIRECTORY_NAME),
+    name: directoryText(field('name'), DIRECTORY_NAME),
+    status: directoryText(field('status'), DIRECTORY_STATUS),
+    provider: directoryText(provider, DIRECTORY_PROVIDER),
+    model: directoryText(field('model'), DIRECTORY_MODEL),
+    readOnly: field('readOnly') === true || field('approval') === 'plan',
+    files: boundedList(row?.files ?? live?.files, TEAM_FILES, TEAM_FILE_CHARS),
+    dependsOn: boundedList(row?.dependsOn ?? live?.dependsOn ?? subagent?.dependsOn, TEAM_DEPENDS, TEAM_DEPEND_CHARS),
+    parentWorker: directoryText(
+      row?.parentWorker ?? row?.parentWorkerId ?? row?.parent_id
+        ?? live?.parentWorker ?? live?.parentWorkerId ?? live?.parent_id
+        ?? subagent?.parentId,
+      DIRECTORY_NAME,
+    ),
+    teamProfileId: directoryText(field('teamProfileId'), DIRECTORY_TEAM),
+    leadSessionId: directoryText(field('leadSessionId'), DIRECTORY_SESSION),
+    updatedAt: Number.isFinite(row?.updatedAt)
+      ? Math.trunc(row.updatedAt)
+      : Number.isFinite(live?.updatedAt) ? Math.trunc(live.updatedAt) : null,
+    queueReason: directoryQueueReasonOf(live?.queueReason ?? row?.queueReason),
+  };
+}
+
 const dispatchLedgerKey = (scope, key) => JSON.stringify([scope, key]);
 
 /**
@@ -2465,6 +2645,87 @@ export function registerTools(ctx, {
         });
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_team_directory',
+    description: 'Read-only teammate directory for the current team scope: at most 50 workers with id, name, status, provider, model, readOnly, files, dependsOn, parentWorker, team/lead ownership and queue state. An architect/lead or a direct worker may call it; a sub-worker keeps its existing tool set. parent_id reads that worker row\'s team scope and session_id reads one lead session; unknown arguments are ignored.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        parent_id: { type: 'string', description: 'Read the directory through this worker row\'s team, architect or lead scope.' },
+        session_id: { type: 'string', description: 'Read the directory of this lead session.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      const input = isDirectoryRecord(args) ? args : {};
+      const caller = directoryCallerOf(exec);
+      try {
+        const state = directoryStateOf(store);
+        const liveRows = directoryLiveRows(workers);
+        const storedRows = Array.isArray(state.workers) ? state.workers.filter(isDirectoryRecord) : [];
+        const rows = storedRows.length > 0 ? storedRows : liveRows;
+        const live = new Map(liveRows
+          .filter((row) => typeof row.id === 'string' && row.id.length > 0)
+          .map((row) => [row.id, row]));
+        const subagents = new Map();
+        try {
+          const roster = typeof store.getSection === 'function' ? store.getSection('subagents') : null;
+          if (Array.isArray(roster)) {
+            for (const row of roster) {
+              if (isDirectoryRecord(row) && typeof row.id === 'string' && row.id.length > 0) subagents.set(row.id, row);
+            }
+          }
+        } catch {
+          // A store without a subagent section still lists worker rows.
+        }
+        const requestedSession = directoryText(input.session_id, DIRECTORY_SESSION);
+        const requestedParent = directoryText(input.parent_id, DIRECTORY_NAME);
+        const callerScope = directoryScopeOf(caller.owner, caller.self);
+        let scope = callerScope;
+        let requested = null;
+        if (requestedSession) {
+          requested = {
+            teamProfileId: caller.owner.teamProfileId,
+            architectScope: null,
+            leadSessionId: requestedSession,
+          };
+          scope = directoryScopeOf(requested);
+        } else if (requestedParent) {
+          const parent = rows.find((row) => row.id === requestedParent) ?? live.get(requestedParent) ?? null;
+          if (parent) {
+            const owner = directoryOwnerOf(parent);
+            requested = {
+              // The trusted host team binding always wins over a row's claim.
+              teamProfileId: caller.owner.teamProfileId ?? owner.teamProfileId,
+              architectScope: owner.architectScope,
+              leadSessionId: owner.leadSessionId,
+            };
+            scope = directoryScopeOf(requested, parent.id);
+          }
+        }
+        if (requested && !directoryRequestAllowed(caller, requested)) {
+          return JSON.stringify({ ok: true, scope: callerScope, self: caller.self, members: [] });
+        }
+        const owner = teamScopeOwner(scope);
+        const workerOnly = owner.teamProfileId === null && owner.architectScope === null
+          && owner.leadSessionId === null && scope.startsWith('worker:')
+          ? scope.slice('worker:'.length)
+          : null;
+        const members = (workerOnly
+          ? rows.filter((row) => row.id === workerOnly)
+          : selectTeamWorkers(rows, scope))
+          .filter((row) => !directoryAbandoned(row, live.get(row.id), subagents.get(row.taskId)))
+          .filter((row) => !caller.worker || directoryRowVisibleToCaller(row, caller))
+          .slice(0, DIRECTORY_MEMBERS)
+          .map((row) => directoryMemberOf(row, live.get(row.id), subagents.get(row.taskId)));
+        return JSON.stringify({ ok: true, scope, self: caller.self, members });
+      } catch (error) {
+        return JSON.stringify({ ok: false, scope: null, self: caller.self, members: [], error: messageOf(error) });
       }
     },
   });

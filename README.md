@@ -760,7 +760,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
   - `src-tauri/src/providers.rs`：19 个 harness 与可执行文件映射。
   - `src-tauri/src/agent_updates.rs`：版本/更新源/缓存。
   - `src-tauri/src/architect.rs`、`src-tauri/src/architect/coordination.rs`：TeamConfig、dispatch、mailbox、watchdog。
-  - `docs/architect-workers.md`：Architect & workers 的产品契约。
+- 本插件的编排契约：[`docs/architect-workers.md`](docs/architect-workers.md)（Architect & workers，按当前实现）。
 - 本插件是独立实现，只借鉴架构与交互；代码为 MIT。
 
 ---

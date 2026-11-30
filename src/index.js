@@ -340,7 +340,9 @@ export function apply(ctx, _config = {}, overrides = {}) {
       const shared = workerMcpHolder.current;
       const catalog = [...moodboardToolNames, 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker'];
       const subWorker = worker.taskId && store.getSection?.('subagents')?.some((row) => row.id === worker.taskId);
-      if (!subWorker) catalog.unshift('agent_hub_subagents');
+      // The teammate directory is for the architect/lead and direct workers;
+      // a one-level sub-worker keeps the catalog it already had.
+      if (!subWorker) catalog.unshift('agent_hub_subagents', 'agent_hub_team_directory');
       const tools = new Map();
       for (const name of catalog) {
         const definition = shared?.tools?.get(name);

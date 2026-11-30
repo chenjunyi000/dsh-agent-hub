@@ -278,7 +278,8 @@ test('the worker MCP config matches the architect config shape and scopes the to
   ]) {
     assert.equal(config.allowedTools.includes(mcpToolName(forbidden)), false, `${forbidden} must stay out of a worker's list`);
   }
-  assert.equal(WORKER_ALLOWED_TOOLS.length, 11);
+  assert.equal(WORKER_ALLOWED_TOOLS.length, 12);
+  assert.equal(WORKER_ALLOWED_TOOLS.includes('agent_hub_team_directory'), true, 'the worker bridge may read the team directory');
 
   assert.equal(Object.isFrozen(WORKER_ALLOWED_TOOLS), true, 'the list is a constant');
   assert.throws(() => workerMcpConfig({ bridgePath: architectServer.args[0] }), /discovery file/);

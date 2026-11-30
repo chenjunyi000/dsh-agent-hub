@@ -2484,14 +2484,20 @@ test('Claude workers are bound to their live run and only dispatch within their 
       assert.equal(cwd, dir);
       assert.equal(approval, 'plan');
       assert.deepEqual(tools, ['pandacode_list_moodboards', 'pandacode_read_moodboard', 'pandacode_read_moodboard_image', 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
+      assert.equal(tools.includes('agent_hub_team_directory'), false, 'a sub-worker keeps its existing tool set');
       assert.match((await call('agent_hub_subagents', { action: 'roster' })).message, /not allowed/);
+      assert.match((await call('agent_hub_team_directory', {})).message, /not allowed/);
       return { ok: true, output: 'Child checked', sessionId: 'child-native' };
     }
     endpoint = post;
-    assert.deepEqual(tools, ['agent_hub_subagents', 'pandacode_list_moodboards', 'pandacode_read_moodboard', 'pandacode_read_moodboard_image', 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
+    assert.deepEqual(tools, ['agent_hub_subagents', 'agent_hub_team_directory', 'pandacode_list_moodboards', 'pandacode_read_moodboard', 'pandacode_read_moodboard_image', 'agent_hub_team_notes', 'agent_hub_team_messages', 'agent_hub_checkpoint_worker']);
     const own = (args) => call('agent_hub_subagents', args);
     assert.deepEqual((await own({ action: 'roster' })).subagents, []);
     assert.match((await own({ action: 'roster', parent_id: 'another-worker' })).error, /different worker/);
+    const directory = await call('agent_hub_team_directory', {});
+    assert.equal(directory.ok, true, directory.error);
+    assert.equal(directory.self, record.id);
+    assert.deepEqual(directory.members.map((member) => member.id), [record.id]);
     assert.match((await own({ action: 'cancel', id: foreign.subagent.id })).error, /your roster/);
     const spawned = await own({ action: 'spawn', name: 'My task', agent: 'claude', files: ['docs/'] });
     assert.equal(spawned.subagent.parentId, record.id);
@@ -2665,7 +2671,7 @@ test('every worker start and follow-up is handed the hub MCP config beside state
 
   // The allowlist is exactly the dispatch surface, in --allowedTools spelling.
   assert.deepEqual(injected.allowedTools, WORKER_ALLOWED_TOOLS.map((name) => `mcp__agent-hub__${name}`));
-  assert.equal(injected.allowedTools.length, 11);
+  assert.equal(injected.allowedTools.length, WORKER_ALLOWED_TOOLS.length);
   for (const name of POST_ARCHITECT) {
     assert.equal(injected.allowedTools.includes(`mcp__agent-hub__${name}`), false, `${name} is not a worker tool`);
   }

@@ -39,6 +39,7 @@ export const WORKER_ALLOWED_TOOLS = Object.freeze([
   'agent_hub_checkpoint_worker',
   'agent_hub_team_notes',
   'agent_hub_team_messages',
+  'agent_hub_team_directory',
   'agent_hub_tasks',
 ]);
 

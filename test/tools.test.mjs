@@ -348,6 +348,7 @@ test('registerTools registers the documented tools with string output', () => {
     'agent_hub_run_parallel',
     'agent_hub_subagents',
     'agent_hub_tasks',
+    'agent_hub_team_directory',
     'agent_hub_team_messages',
     'agent_hub_team_notes',
     'agent_hub_team_state',
@@ -1204,6 +1205,189 @@ test('agent_hub_team_state shows the scope snapshot and its member detail withou
   assert.equal(denied.ok, false);
   assert.match(denied.error, /Only the architect\/lead can read a team snapshot/);
   assert.equal(WORKER_ALLOWED_TOOLS.includes('agent_hub_team_state'), false, 'the worker bridge cannot list it');
+});
+
+test('agent_hub_team_directory lists teammates in the caller scope with self and hides other teams', async () => {
+  const workers = {
+    list() {
+      return [
+        { id: 'worker-a1', queueReason: { kind: 'files', name: 'N'.repeat(220), detail: 'D'.repeat(400) } },
+        {
+          id: 'worker-a2',
+          dependsOn: Array.from({ length: 25 }, (_, index) => `dep-${index}-${'d'.repeat(90)}`),
+          parentWorker: 'P'.repeat(120),
+        },
+        { id: 'worker-abandoned', abandoned: true },
+      ];
+    },
+  };
+  const fixture = makeFixture({ workers });
+  fixture.store.upsertWorker({
+    id: 'worker-a1', name: 'Builder A', agent: 'claude', model: 'm-a', status: 'running',
+    leadSessionId: 'lead-a', teamProfileId: 'team-a', files: ['src/a.js'], readOnly: true, updatedAt: 700,
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-a2', name: 'Builder B', agent: 'codex', model: 'm-b', status: 'idle',
+    leadSessionId: 'lead-a', teamProfileId: 'team-a',
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-abandoned', name: 'Gone', agent: 'claude', status: 'idle',
+    leadSessionId: 'lead-a', teamProfileId: 'team-a',
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-cancelled', name: 'Cancelled', agent: 'claude', status: 'cancelled',
+    leadSessionId: 'lead-a', teamProfileId: 'team-a',
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-b1', name: 'Foreign B', agent: 'claude', status: 'running',
+    leadSessionId: 'lead-b', teamProfileId: 'team-b',
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-lone', name: 'Solo', agent: 'claude', status: 'idle',
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-arch1', name: 'Architect worker 1', agent: 'claude', status: 'running',
+    architectScope: 'arch-1',
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-arch2', name: 'Architect worker 2', agent: 'codex', status: 'idle',
+    architectScope: 'arch-1',
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-arch-foreign', name: 'Other architect', agent: 'claude', status: 'idle',
+    architectScope: 'arch-2',
+  });
+  const directory = tool(fixture, 'agent_hub_team_directory');
+
+  const leadA = JSON.parse(await directory.execute({}, leadExec('lead-a')));
+  assert.equal(leadA.ok, true, leadA.error);
+  assert.equal(leadA.scope, 'lead:lead-a');
+  assert.equal(leadA.self, null);
+  assert.deepEqual(leadA.members.map((member) => member.id), ['worker-a1', 'worker-a2']);
+  const [first, second] = leadA.members;
+  assert.deepEqual(Object.keys(first), [
+    'id', 'name', 'status', 'provider', 'model', 'readOnly', 'files', 'dependsOn',
+    'parentWorker', 'teamProfileId', 'leadSessionId', 'updatedAt', 'queueReason',
+  ]);
+  assert.equal(first.provider, 'claude');
+  assert.equal(first.readOnly, true);
+  assert.deepEqual(first.files, ['src/a.js']);
+  assert.equal(first.updatedAt, 700);
+  assert.equal(first.queueReason.kind, 'files');
+  assert.ok(first.queueReason.name.length <= 300);
+  assert.equal(first.queueReason.detail.length, 300);
+  assert.deepEqual(second.files, []);
+  assert.equal(second.dependsOn.length, 20);
+  assert.ok(second.dependsOn.every((dep) => dep.length <= 80));
+  assert.equal(second.parentWorker.length, 80);
+
+  // The worker bridge is bound to its row: `self` is its id and its teammate
+  // rows are visible through the same team scope.
+  const own = JSON.parse(await directory.execute({}, {
+    ...leadExec('lead-a'),
+    worker: { id: 'worker-a1', leadSessionId: 'lead-a', teamProfileId: 'team-a' },
+  }));
+  assert.equal(own.self, 'worker-a1');
+  assert.equal(own.scope, 'team:team-a/lead:lead-a');
+  assert.deepEqual(own.members.map((member) => member.id), ['worker-a1', 'worker-a2']);
+
+  // Another lead, another team and an architect scope stay separate.
+  const leadB = JSON.parse(await directory.execute({}, leadExec('lead-b')));
+  assert.deepEqual(leadB.members.map((member) => member.id), ['worker-b1']);
+  assert.equal(leadB.self, null);
+  const architect = JSON.parse(await directory.execute({}, { architectScope: 'arch-1' }));
+  assert.equal(architect.scope, 'architect:arch-1');
+  assert.equal(architect.self, null);
+  assert.deepEqual(architect.members.map((member) => member.id), ['worker-arch1', 'worker-arch2']);
+
+  // A worker cannot name a foreign teammate or session to widen its view.
+  const workerA1 = { ...leadExec('lead-a'), worker: { id: 'worker-a1', leadSessionId: 'lead-a', teamProfileId: 'team-a' } };
+  const foreignParent = JSON.parse(await directory.execute({ parent_id: 'worker-b1' }, workerA1));
+  assert.deepEqual(foreignParent.members, []);
+  assert.equal(foreignParent.scope, 'team:team-a/lead:lead-a');
+  const foreignSession = JSON.parse(await directory.execute({ session_id: 'lead-b' }, workerA1));
+  assert.deepEqual(foreignSession.members, []);
+
+  // A worker with no owner sees only itself, never unrelated legacy rows.
+  const lone = JSON.parse(await directory.execute({}, { ...exec(), worker: { id: 'worker-lone' } }));
+  assert.equal(lone.self, 'worker-lone');
+  assert.deepEqual(lone.members.map((member) => member.id), ['worker-lone']);
+
+  // Explicit selectors work for an unscoped host caller.
+  const selected = JSON.parse(await directory.execute({ session_id: 'lead-b' }, exec()));
+  assert.equal(selected.scope, 'lead:lead-b');
+  assert.deepEqual(selected.members.map((member) => member.id), ['worker-b1']);
+  const byParent = JSON.parse(await directory.execute({ parent_id: 'worker-b1' }, exec()));
+  assert.equal(byParent.scope, 'team:team-b/lead:lead-b');
+  assert.deepEqual(byParent.members.map((member) => member.id), ['worker-b1']);
+
+  // Unknown arguments are ignored, exactly like the existing tools.
+  const ignored = JSON.parse(await directory.execute({ unrelated: 'x' }, leadExec('lead-a')));
+  assert.deepEqual(ignored.members.map((member) => member.id), ['worker-a1', 'worker-a2']);
+});
+
+test('agent_hub_team_directory keeps team profile rows apart for a bound lead', async () => {
+  const fixture = makeFixture();
+  fixture.store.upsertWorker({
+    id: 'worker-team-a', name: 'Team A worker', agent: 'claude', status: 'idle',
+    leadSessionId: 'lead-a', teamProfileId: 'team-a',
+  });
+  fixture.store.upsertWorker({
+    id: 'worker-team-x', name: 'Team X worker', agent: 'codex', status: 'idle',
+    leadSessionId: 'lead-a', teamProfileId: 'team-x',
+  });
+  const directory = tool(fixture, 'agent_hub_team_directory');
+  const bound = JSON.parse(await directory.execute({}, { ...leadExec('lead-a'), teamProfileId: 'team-a' }));
+  assert.equal(bound.ok, true, bound.error);
+  assert.equal(bound.scope, 'team:team-a/lead:lead-a');
+  assert.deepEqual(bound.members.map((member) => member.id), ['worker-team-a']);
+
+  const other = JSON.parse(await directory.execute({}, { ...leadExec('lead-a'), teamProfileId: 'team-x' }));
+  assert.equal(other.scope, 'team:team-x/lead:lead-a');
+  assert.deepEqual(other.members.map((member) => member.id), ['worker-team-x']);
+});
+
+test('agent_hub_team_directory bounds every member field and returns at most 50', async () => {
+  const live = {
+    list() {
+      return [{
+        id: 'row-0',
+        queueReason: { kind: 'slot', detail: 'Q'.repeat(500) },
+        dependsOn: Array.from({ length: 30 }, (_, index) => `dep-${index}-${'d'.repeat(100)}`),
+        parentWorker: 'P'.repeat(200),
+      }];
+    },
+  };
+  const fixture = makeFixture({ workers: live });
+  const state = fixture.store.get();
+  const rows = Array.from({ length: 55 }, (_, index) => ({
+    id: `row-${index}`,
+    name: index === 0 ? 'N'.repeat(200) : `Worker ${index}`,
+    agent: index === 0 ? 'A'.repeat(120) : 'claude',
+    model: index === 0 ? 'M'.repeat(400) : 'm',
+    status: 'running',
+    leadSessionId: 'lead-many',
+    teamProfileId: 'team-many',
+    files: index === 0 ? Array.from({ length: 60 }, (_, file) => `f-${file}-${'x'.repeat(400)}`) : [],
+    readOnly: index === 0,
+    updatedAt: 1234 + index,
+  }));
+  fixture.store.get = () => ({ ...state, workers: rows });
+  const result = JSON.parse(await tool(fixture, 'agent_hub_team_directory').execute({}, leadExec('lead-many')));
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.members.length, 50);
+  const first = result.members[0];
+  assert.equal(first.name.length, 80);
+  assert.equal(first.provider.length, 64);
+  assert.equal(first.model.length, 200);
+  assert.equal(first.files.length, 50);
+  assert.ok(first.files.every((file) => file.length === 300));
+  assert.equal(first.dependsOn.length, 20);
+  assert.ok(first.dependsOn.every((dep) => dep.length === 80));
+  assert.equal(first.parentWorker.length, 80);
+  assert.equal(first.queueReason.kind, 'slot');
+  assert.equal(first.queueReason.detail.length, 300);
+  assert.equal(first.updatedAt, 1234);
 });
 
 test('worker_start, worker_followup and run_parallel raise the team dispatch watermark', async () => {
