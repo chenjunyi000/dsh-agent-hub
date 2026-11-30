@@ -13,6 +13,7 @@ import { supportsResume } from '../src/adapters.js';
 import { createWorkers } from '../src/workers.js';
 import { createSkillRules } from '../src/skill-rules.js';
 import { createArchitect } from '../src/architect.js';
+import { createTeamState } from '../src/team-state.js';
 import { ROUTE_PREFIX } from '../src/constants.js';
 import { WORKER_ALLOWED_TOOLS } from '../src/mcp.js';
 import { registerTools } from '../src/tools.js';
@@ -1491,6 +1492,114 @@ test('an external architect uses its configured path with a cold detector', asyn
   assert.ok(calls[0].mcpServer);
 });
 
+test('the architect publishes a running team snapshot, then leaves it waiting rather than completed', async () => {
+  let fixture;
+  let during = null;
+  fixture = makeArchitect({ respond: async () => {
+    const teams = fixture.store.getSection('teams') ?? {};
+    during = Object.values(teams).find((team) => team.scope.startsWith('architect:'));
+    return { ok: true, output: 'plan', sessionId: 'arch-native' };
+  } });
+
+  const first = await fixture.architect.start({ goal: 'ship it', agent: 'claude' });
+  assert.equal(during.status, 'running', 'the turn starts with a running snapshot');
+  assert.equal(during.objective, 'ship it');
+  assert.equal(during.round, 1);
+  assert.equal(during.error, null);
+
+  let team = Object.values(fixture.store.getSection('teams')).find((row) => row.scope === first.teamScope);
+  assert.equal(team.status, 'waiting', 'a successful turn does not finish the team');
+  assert.equal(team.round, 1);
+  assert.equal(team.error, null);
+  assert.equal(team.sessionId, 'arch-native');
+  assert.equal(first.teamStatus, 'waiting');
+  assert.equal(first.teamCompleted, false);
+  assert.match(first.teamNotice, /not completed \(status: waiting\)/);
+  assert.equal(first.output, 'plan', 'a direct caller keeps its exact output');
+
+  // Resuming the same scope is a new round on the same snapshot.
+  const second = await fixture.architect.start({ goal: 'ship it', agent: 'claude' });
+  assert.equal(second.teamStatus, 'waiting');
+  team = Object.values(fixture.store.getSection('teams')).find((row) => row.scope === second.teamScope);
+  assert.equal(team.round, 2);
+});
+
+test('the architect records a failed team and a paused team honestly', async () => {
+  const failing = makeArchitect({
+    respond: async () => ({ ok: false, error: 'model exploded', output: '', sessionId: null, durationMs: 1 }),
+  });
+  const failed = await failing.architect.start({ goal: 'ship it', agent: 'claude', maxRetries: 0 });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.teamStatus, 'failed');
+  assert.equal(failed.teamCompleted, false);
+  let team = Object.values(failing.store.getSection('teams')).find((row) => row.scope === failed.teamScope);
+  assert.equal(team.status, 'failed');
+  assert.match(team.error, /model exploded/);
+
+  let controller;
+  const stopping = makeArchitect({
+    respond: async () => {
+      controller.abort();
+      return { ok: true, output: 'stopped half way', sessionId: 'arch-native' };
+    },
+  });
+  controller = new AbortController();
+  const paused = await stopping.architect.start({ goal: 'ship it', agent: 'claude', signal: controller.signal });
+  assert.equal(paused.paused, true);
+  assert.equal(paused.teamStatus, 'paused');
+  assert.equal(paused.teamCompleted, false);
+  team = Object.values(stopping.store.getSection('teams')).find((row) => row.scope === paused.teamScope);
+  assert.equal(team.status, 'paused');
+});
+
+test('finish_team inside the architect turn is the only path that marks the snapshot completed', async () => {
+  const fixture = makeArchitect({
+    respond: async (call) => {
+      const finished = await call.mcpServer.call({
+        callId: 'finish', tool: 'agent_hub_finish_team', arguments: { summary: 'shipped and verified' },
+      });
+      assert.equal(finished.ok, true, finished.error);
+      return { ok: true, output: 'shipped', sessionId: 'arch-native' };
+    },
+  });
+  registerTools({ tools: { register(definition) { fixture.mcp.tools.set(definition.name, definition); } } }, {
+    store: fixture.store, detector: {}, runner: {}, workers: { list() { return []; } },
+  });
+
+  const result = await fixture.architect.start({ goal: 'ship it', agent: 'codex' });
+  assert.equal(result.teamCompleted, true);
+  assert.equal(result.teamStatus, 'completed');
+  assert.equal(result.teamNotice, undefined);
+  const team = Object.values(fixture.store.getSection('teams')).find((row) => row.scope === result.teamScope);
+  assert.equal(team.status, 'completed');
+  assert.equal(team.summary, 'shipped and verified');
+});
+
+test('startup recovery interrupts a live team before the next architect start opens a fresh running round', async () => {
+  let fixture;
+  let during = null;
+  fixture = makeArchitect({ respond: async () => {
+    during = Object.values(fixture.store.getSection('teams')).find((row) => row.scope !== seedScope);
+    return { ok: true, output: 'plan', sessionId: 'arch-native' };
+  } });
+  const seedScope = 'architect:architect:previous-process';
+  fixture.store.setSection('teams', {
+    [seedScope]: { scope: seedScope, status: 'running', objective: 'old objective', round: 1, createdAt: 1000, updatedAt: 1000 },
+  });
+  const teamState = createTeamState({ store: fixture.store, now: () => 1000 });
+  const recovered = teamState.recoverTeams(1000);
+  assert.equal(recovered.count, 1);
+  assert.equal(teamState.getTeam(seedScope).status, 'interrupted');
+
+  const answer = await fixture.architect.start({ goal: 'new objective', agent: 'claude' });
+  assert.equal(during.status, 'running', 'start re-creates a running snapshot after recovery');
+  assert.equal(fixture.store.getSection('teams')[seedScope].status, 'interrupted');
+  assert.equal(answer.teamStatus, 'waiting');
+  const fresh = Object.values(fixture.store.getSection('teams')).find((row) => row.scope === answer.teamScope);
+  assert.equal(fresh.status, 'waiting');
+  assert.equal(fresh.objective, 'new objective');
+});
+
 test('an external architect waits for its background batch and reviews it in the same native session', async () => {
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
   for (const agent of ['codex', 'claude']) {
@@ -2061,7 +2170,7 @@ test('p16 architect: a turn the user started that answers without dispatching is
  * worker manager is an override, so nothing spawns a process; only the
  * worker-facing MCP bridge (a real loopback server) is exercised.
  */
-function makeWorkerMcpFixture(extra = {}) {
+function makeWorkerMcpFixture(extra = {}, prepare = null) {
   const fixture = makeFixture();
   const calls = { start: [], followup: [], disposed: 0 };
   const workers = {
@@ -2078,6 +2187,7 @@ function makeWorkerMcpFixture(extra = {}) {
     cancel(id) { return { id, status: 'cancelled' }; },
     dispose() { calls.disposed += 1; },
   };
+  prepare?.(fixture);
   apply(fixture.ctx, {}, {
     store: fixture.store,
     detector: fixture.detector,
@@ -2093,6 +2203,51 @@ function makeWorkerMcpFixture(extra = {}) {
   return { ...fixture, calls, workers, tool, stateDir: path.dirname(fixture.store.file) };
 }
 
+test('the host recovers live team snapshots before any architect start, and the next start opens a fresh round', async (t) => {
+  let during = null;
+  let f;
+  const runner = {
+    async run() {
+      during = Object.values(f.store.getSection('teams')).find((row) => row.scope !== 'lead:previous');
+      return { ok: true, output: 'plan', sessionId: 'arch-fresh', durationMs: 1 };
+    },
+    cancel() { return true; },
+    dispose() {},
+  };
+  f = makeWorkerMcpFixture({ runner }, (fixture) => {
+    fixture.store.setSection('teams', {
+      'lead:previous': {
+        scope: 'lead:previous', status: 'running', objective: 'old work', round: 1,
+        createdAt: 1000, updatedAt: 1000,
+      },
+    });
+    const installed = { installed: true, path: 'C:/bin/claude.exe', version: '2.1.0' };
+    fixture.detector.get = (id) => (id === 'claude' ? installed : undefined);
+    fixture.detector.snapshot = async () => ({ claude: installed });
+  });
+  t.after(() => {
+    f.events.get('dispose')?.();
+    fs.rmSync(path.dirname(f.store.file), { recursive: true, force: true });
+  });
+
+  // apply() recovered synchronously, before the architect tool could run.
+  assert.equal(f.store.getSection('teams')['lead:previous'].status, 'interrupted');
+  assert.ok(f.warnings.some((line) => /interrupted 1 team snapshot/.test(line)), 'recovery is reported before start');
+
+  const answer = JSON.parse(await f.tool('agent_hub_architect_start').execute({
+    goal: 'new work', agent: 'claude', cwd: path.dirname(f.store.file),
+  }, { signal: new AbortController().signal }));
+  assert.equal(answer.ok, true, answer.error);
+  assert.equal(during.status, 'running', 'the new architect start re-creates a running snapshot');
+  assert.equal(answer.teamStatus, 'waiting');
+  assert.equal(answer.teamCompleted, false);
+  assert.match(answer.output, /^plan\n\nThe team is not completed \(status: waiting\)\./);
+  const fresh = f.store.getSection('teams')[answer.teamScope];
+  assert.equal(fresh.status, 'waiting');
+  assert.equal(fresh.objective, 'new work');
+  assert.equal(f.store.getSection('teams')['lead:previous'].status, 'interrupted');
+});
+
 const POST_ARCHITECT = [
   'agent_hub_architect_start',
   'agent_hub_plan',
@@ -2104,6 +2259,7 @@ const POST_ARCHITECT = [
   'agent_hub_profile',
   'agent_hub_agents',
   'agent_hub_worker_followup',
+  'agent_hub_team_state',
 ];
 
 test('urgent team notices use the bound driver and idle host Agent with receipt-based reads', async (t) => {
@@ -2212,7 +2368,11 @@ test('urgent worker mail resumes the waiting standalone architect before its ord
   await Promise.race([coordinated.promise, run.then((value) => assert.fail(value.error ?? 'coordination was skipped'))]);
   finished.resolve({ ok: true, output: 'Check verified', sessionId: 'child-native' });
   const result = await run;
-  assert.equal(result.output, 'Reviewed', result.error);
+  // The host appends the honest unfinished-team line after the architect text.
+  assert.match(result.output, /^Reviewed\n\nThe team is not completed \(status: waiting\)\./);
+  assert.equal(result.teamStatus, 'waiting');
+  assert.equal(result.teamCompleted, false);
+  assert.match(result.teamNotice, /every worker must settle and agent_hub_finish_team must accept/);
   assert.equal(result.turns, 3);
   assert.deepEqual(f.store.getSection('teamMessages').map(({ readBy }) => readBy), [[], ['architect']]);
 });

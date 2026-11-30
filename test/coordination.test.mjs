@@ -232,12 +232,15 @@ test('mailbox: delivers direct and broadcast messages, marks readBy, reports unr
   clock.advance();
   coord.send({ from: 'architect', to: 'user', text: 'not for you' });
 
+  assert.equal(direct.seq, 1);
+  assert.equal(broadcast.seq, 2);
+
   assert.deepEqual(coord.digest(worker).latest.id, broadcast.id);
   assert.equal(coord.digest(worker).unread, 1);
 
   const first = coord.readMailbox({ agent: worker });
   assert.deepEqual(first.messages.map((message) => message.id), [broadcast.id, direct.id]);
-  assert.equal(first.cursor, broadcast.at);
+  assert.equal(first.cursor, broadcast.seq);
   assert.equal(first.unread, 0);
   assert.deepEqual(first.messages.find((message) => message.id === broadcast.id).readBy, [worker]);
 
@@ -273,17 +276,137 @@ test('mailbox: cursor paging never skips older messages and keeps unread honest'
 
   const page1 = coord.readMailbox({ agent: worker, limit: 2 });
   assert.deepEqual(page1.messages.map((message) => message.text), ['m2', 'm1']);
-  assert.equal(page1.cursor, sent[1].at);
+  assert.equal(page1.cursor, sent[1].seq);
   assert.equal(page1.unread, 1);
 
   const page2 = coord.readMailbox({ agent: worker, cursor: page1.cursor, limit: 2 });
   assert.deepEqual(page2.messages.map((message) => message.text), ['m3']);
-  assert.equal(page2.cursor, sent[2].at);
+  assert.equal(page2.cursor, sent[2].seq);
   assert.equal(page2.unread, 0);
 
   const rested = coord.readMailbox({ agent: worker, cursor: page2.cursor });
   assert.deepEqual(rested.messages, []);
-  assert.equal(rested.cursor, sent[2].at);
+  assert.equal(rested.cursor, sent[2].seq);
+});
+
+test('mailbox: messages sent in the same millisecond get distinct seq values and page without loss', () => {
+  const store = makeStore();
+  const clock = makeClock(1_700_000_000_000);
+  const coord = createCoordination({ store, now: clock.now });
+  const worker = 'worker-aaaaaaaa';
+
+  const sent = ['m1', 'm2', 'm3'].map((text) => coord.send({ from: 'architect', to: worker, text }));
+  assert.deepEqual(sent.map((message) => message.seq), [1, 2, 3]);
+  assert.deepEqual(sent.map((message) => message.at), [clock.now(), clock.now(), clock.now()]);
+
+  const page1 = coord.readMailbox({ agent: worker, limit: 2 });
+  assert.deepEqual(page1.messages.map((message) => message.text), ['m2', 'm1']);
+  assert.equal(page1.cursor, 2);
+  assert.equal(page1.unread, 1);
+
+  const page2 = coord.readMailbox({ agent: worker, cursor: page1.cursor, limit: 2 });
+  assert.deepEqual(page2.messages.map((message) => message.text), ['m3']);
+  assert.equal(page2.cursor, 3);
+  assert.equal(page2.unread, 0);
+
+  const rested = coord.readMailbox({ agent: worker, cursor: page2.cursor });
+  assert.deepEqual(rested.messages, []);
+  assert.equal(rested.cursor, 3);
+});
+
+test('mailbox: legacy rows without seq are numbered in array order without reordering id/at', () => {
+  const store = makeStore({
+    teamMessages: [
+      { id: 'msg-old-1', from: 'architect', to: 'worker-aaaaaaaa', text: 'old one', at: 1_000, readBy: [] },
+      { id: 'msg-old-2', from: 'architect', to: 'worker-aaaaaaaa', text: 'old two', at: 2_000, readBy: [] },
+      { id: 'msg-old-3', from: 'architect', to: 'all', text: 'old three', at: 2_000, readBy: [] },
+    ],
+  });
+  const coord = createCoordination({ store, now: makeClock(3_000).now });
+
+  const listed = coord.listMessages({ to: 'worker-aaaaaaaa' });
+  assert.deepEqual(listed.map(({ id, seq }) => [id, seq]), [['msg-old-2', 2], ['msg-old-1', 1]]);
+  const beforeRead = store.getSection('teamMessages');
+  assert.deepEqual(beforeRead.map(({ id }) => id), ['msg-old-1', 'msg-old-2', 'msg-old-3']);
+  assert.deepEqual(beforeRead.map(({ at }) => at), [1_000, 2_000, 2_000]);
+
+  const box = coord.readMailbox({ agent: 'worker-aaaaaaaa' });
+  assert.deepEqual(box.messages.map(({ id, seq }) => [id, seq]), [['msg-old-3', 3], ['msg-old-2', 2], ['msg-old-1', 1]]);
+  assert.equal(box.cursor, 3);
+
+  const stored = store.getSection('teamMessages');
+  assert.deepEqual(stored.map(({ id, seq, at }) => [id, seq, at]), [
+    ['msg-old-1', 1, 1_000],
+    ['msg-old-2', 2, 2_000],
+    ['msg-old-3', 3, 2_000],
+  ]);
+
+  const next = coord.send({ from: 'architect', to: 'worker-aaaaaaaa', text: 'new' });
+  assert.equal(next.seq, 4);
+  assert.deepEqual(store.getSection('teamMessages').map(({ seq }) => seq), [1, 2, 3, 4]);
+});
+
+test('mailbox: a legacy millisecond cursor filters by at and returns a seq watermark', () => {
+  const store = makeStore();
+  const clock = makeClock(1_700_000_000_000);
+  const coord = createCoordination({ store, now: clock.now });
+  const worker = 'worker-aaaaaaaa';
+
+  const first = coord.send({ from: 'architect', to: worker, text: 'first' });
+  clock.advance(1);
+  const second = coord.send({ from: 'architect', to: worker, text: 'second' });
+  clock.advance(1);
+  const third = coord.send({ from: 'architect', to: worker, text: 'third' });
+
+  const legacy = coord.readMailbox({ agent: worker, cursor: first.at });
+  assert.deepEqual(legacy.messages.map(({ text }) => text), ['third', 'second']);
+  assert.equal(legacy.cursor, third.seq);
+
+  const next = coord.readMailbox({ agent: worker, cursor: legacy.cursor });
+  assert.deepEqual(next.messages, []);
+  assert.equal(next.cursor, third.seq);
+
+  // A legacy cursor that yields nothing is echoed unchanged, so an old client
+  // cannot be rewound to the start of the mailbox.
+  const quiet = coord.readMailbox({ agent: worker, cursor: third.at });
+  assert.deepEqual(quiet.messages, []);
+  assert.equal(quiet.cursor, third.at);
+});
+
+test('mailbox: a legacy timestamp over same-ms rows pages forward through every seq', () => {
+  const store = makeStore();
+  const clock = makeClock(1_700_000_000_000);
+  const coord = createCoordination({ store, now: clock.now });
+  const worker = 'worker-aaaaaaaa';
+
+  const sent = ['a', 'b', 'c'].map((text) => coord.send({ from: 'architect', to: worker, text }));
+  assert.deepEqual(sent.map(({ seq }) => seq), [1, 2, 3]);
+  const legacyCursor = sent[0].at - 1;
+
+  const first = coord.readMailbox({ agent: worker, cursor: legacyCursor, limit: 1 });
+  assert.deepEqual(first.messages.map(({ text }) => text), ['a']);
+  assert.equal(first.cursor, 1);
+
+  // The response switched us to a seq cursor, so the other same-ms rows follow.
+  const second = coord.readMailbox({ agent: worker, cursor: first.cursor, limit: 1 });
+  assert.deepEqual(second.messages.map(({ text }) => text), ['b']);
+  assert.equal(second.cursor, 2);
+
+  const third = coord.readMailbox({ agent: worker, cursor: second.cursor, limit: 1 });
+  assert.deepEqual(third.messages.map(({ text }) => text), ['c']);
+  assert.equal(third.cursor, 3);
+});
+
+test('mailbox: afterSeq is an explicit seq cursor alias', () => {
+  const coord = createCoordination({ store: makeStore(), now: makeClock(1_700_000_000_000).now });
+  const worker = 'worker-aaaaaaaa';
+
+  ['one', 'two', 'three'].forEach((text) => coord.send({ from: 'architect', to: worker, text }));
+
+  const box = coord.readMailbox({ agent: worker, afterSeq: 1 });
+  assert.deepEqual(box.messages.map(({ text }) => text), ['three', 'two']);
+  assert.equal(box.cursor, 3);
+  assert.deepEqual(coord.readMailbox({ agent: worker, afterSeq: box.cursor }).messages, []);
 });
 
 test('mailbox: broadcasts reach every agent but do not inflate unread', () => {

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createStore, defaultProfile, defaultState, normalizeProfile, normalizeState } from '../src/store.js';
+import { MAX_TEAMS, TEAM_SECTION } from '../src/team-state.js';
 import { DEFAULT_PROVIDERS } from '../src/providers.js';
 
 function tempFile() {
@@ -367,4 +368,86 @@ test('profile architect and workers carry a validated providerId', () => {
   const reloaded = createStore({ file, now: () => 200 });
   assert.equal(reloaded.activeProfile().architect.providerId, 'glm');
   assert.equal(reloaded.activeProfile().workers[0].providerId, 'mimo', 'survives a reload');
+});
+
+/* ------------------------------------------------------------ team snapshots */
+
+test('the teams section defaults to an empty map and normalizes snapshots', () => {
+  const store = createStore({ file: tempFile(), now: () => 1000 });
+  assert.deepEqual(store.getSection(TEAM_SECTION), {});
+  assert.deepEqual(store.get().teams, {}, 'defaultState carries the section');
+
+  const scope = 'team:default/lead:session-1';
+  const saved = store.setSection(TEAM_SECTION, {
+    [scope]: {
+      sessionId: 'session-1',
+      status: 'running',
+      objective: 'ship it',
+      round: 2,
+      generation: 1,
+      dispatchRevision: 4,
+      reviewedRevision: 3,
+    },
+    junk: 'not a team',
+    orphan: null,
+  });
+  assert.deepEqual(Object.keys(saved), [scope], 'unknown rows are dropped');
+  assert.equal(saved[scope].scope, scope);
+  assert.equal(saved[scope].status, 'running');
+  assert.equal(saved[scope].summary, null);
+  assert.equal(saved[scope].error, null);
+  assert.equal(saved[scope].createdAt, 1000);
+  assert.equal(saved[scope].updatedAt, 1000);
+  assert.equal(saved[scope].round, 2);
+  assert.equal(saved[scope].generation, 1);
+  assert.equal(saved[scope].dispatchRevision, 4);
+  assert.equal(saved[scope].reviewedRevision, 3);
+  assert.deepEqual(saved[scope].config, {});
+  assert.equal(saved[scope].pendingTurn, null);
+});
+
+test('a legacy state gains the teams section and snapshots survive a reload', () => {
+  const file = tempFile();
+  fs.writeFileSync(file, JSON.stringify({ version: 1, workers: [] }), 'utf8');
+  const legacy = createStore({ file, now: () => 100 });
+  assert.deepEqual(legacy.getSection(TEAM_SECTION), {}, 'a legacy file gains the empty map');
+
+  const scope = 'team:default/lead:session-1';
+  legacy.setSection(TEAM_SECTION, { [scope]: { status: 'completed', summary: 'done', dispatchRevision: 2 } });
+  const reloaded = createStore({ file, now: () => 200 });
+  const team = reloaded.getSection(TEAM_SECTION)[scope];
+  assert.equal(team.status, 'completed');
+  assert.equal(team.summary, 'done');
+  assert.equal(team.dispatchRevision, 2);
+  assert.equal(team.round, 1, 'createTeam defaults fill a sparse stored row');
+  assert.equal(team.createdAt, 100, 'the write clock stamped the sparse row');
+
+  // A hand-written row with no timestamps is stamped by the load clock.
+  const rawFile = tempFile();
+  fs.writeFileSync(rawFile, JSON.stringify({
+    version: 1,
+    workers: [],
+    teams: { [scope]: { status: 'completed', summary: 'legacy', dispatchRevision: 2 } },
+  }), 'utf8');
+  const stamped = createStore({ file: rawFile, now: () => 300 });
+  assert.equal(stamped.getSection(TEAM_SECTION)[scope].createdAt, 300);
+  assert.equal(stamped.getSection(TEAM_SECTION)[scope].updatedAt, 300);
+});
+
+test('the teams section is capped, tolerant and never throws', () => {
+  const many = {};
+  for (let index = 0; index < MAX_TEAMS + 10; index += 1) {
+    many[`team:${index}/lead:s`] = { status: 'completed', updatedAt: index };
+  }
+  const normalized = normalizeState({ teams: many }, 1000);
+  assert.equal(Object.keys(normalized.teams).length, MAX_TEAMS);
+  assert.equal(normalized.teams['team:0/lead:s'], undefined, 'the oldest snapshots are evicted');
+  assert.ok(normalized.teams[`team:${MAX_TEAMS + 9}/lead:s`], 'the newest snapshots are kept');
+
+  const garbage = normalizeState({ teams: { good: { status: 'weird', round: -2 }, bad: 7, other: [] } }, 1000);
+  assert.deepEqual(Object.keys(garbage.teams), ['good']);
+  assert.equal(garbage.teams.good.status, 'running');
+  assert.equal(garbage.teams.good.round, 1);
+  assert.deepEqual(normalizeState({ teams: 'nope' }, 1000).teams, {});
+  assert.deepEqual(normalizeState({}, 1000).teams, {});
 });

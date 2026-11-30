@@ -744,6 +744,9 @@ test('run, worker, task and architect tools expose the effort parameter', () => 
 
   // Followup intentionally has no effort: the worker keeps its stored level.
   assert.equal(params('agent_hub_worker_followup').properties.effort, undefined);
+  // Idempotency is opt-in: the key is optional and the old fields are unchanged.
+  assert.equal(params('agent_hub_worker_followup').properties.key.type, 'string');
+  assert.deepEqual(params('agent_hub_worker_followup').required, ['id', 'prompt']);
 });
 
 test('agent_hub_run resolves effort from the task, then the saved default', async () => {
@@ -1452,6 +1455,84 @@ test('reusing a failed key returns that failure instead of running again', async
   assert.deepEqual(again.duplicates, [{ key: 'bad', id: first.results[0].id, status: 'failed' }]);
 });
 
+test('dispatch idempotency is scoped and checks the normalized request content', async () => {
+  const f = makeDispatchFixture();
+  const scoped = (architectScope) => ({ ...exec(), architectScope });
+  const first = await run(f, 'agent_hub_run_parallel', {
+    tasks: [{ key: 'scoped', prompt: 'one', files: ['a'] }],
+  }, scoped('one'));
+  assert.equal(first.ok, true);
+  assert.equal(first.results[0].reused, undefined);
+  assert.equal(f.runnerCalls.length, 1);
+  assert.equal(f.ledger().find((record) => record.key === 'scoped').scope, 'architect:one');
+  assert.equal(typeof f.ledger().find((record) => record.key === 'scoped').requestHash, 'string');
+
+  // The same key in another lead/architect scope is a different assignment.
+  const otherScope = await run(f, 'agent_hub_run_parallel', {
+    tasks: [{ key: 'scoped', prompt: 'two', files: ['a'] }],
+  }, scoped('two'));
+  assert.equal(otherScope.ok, true, otherScope.error);
+  assert.equal(otherScope.results[0].reused, undefined);
+  assert.equal(f.runnerCalls.length, 2);
+  assert.equal(f.ledger().filter((record) => record.key === 'scoped').length, 2);
+
+  const changed = await run(f, 'agent_hub_run_parallel', {
+    tasks: [{ key: 'scoped', prompt: 'different', files: ['b'] }],
+  }, scoped('one'));
+  assert.equal(changed.ok, false);
+  assert.equal(changed.error, 'idempotency key was already used with different arguments.');
+  assert.equal(f.runnerCalls.length, 2, 'different arguments never reuse or re-run the earlier key');
+
+  const same = await run(f, 'agent_hub_run_parallel', {
+    tasks: [{ key: 'scoped', prompt: 'one', files: ['a'] }],
+  }, scoped('one'));
+  assert.equal(same.ok, true);
+  assert.equal(same.results[0].reused, true);
+  assert.equal(f.runnerCalls.length, 2, 'the matching request reuses the earlier worker');
+});
+
+test('legacy dispatch records without a scope stay readable and reusable', async () => {
+  const f = makeDispatchFixture();
+  f.sectionMap.set('dispatches', [{
+    key: 'legacy',
+    id: 'run-old',
+    name: 'Old worker',
+    readOnly: false,
+    dependsOn: [],
+    status: 'done',
+    ok: true,
+    error: null,
+    attempts: 1,
+    root: 'legacy',
+    replaces: null,
+    replacedBy: null,
+    at: 1,
+    result: { id: 'run-old', ok: true, output: 'old answer' },
+  }]);
+  const fresh = await run(f, 'agent_hub_run_parallel', {
+    tasks: [{ key: 'fresh', prompt: 'new work' }],
+  }, exec());
+  assert.equal(fresh.ok, true);
+  assert.equal(f.ledger().find((record) => record.key === 'legacy').scope, 'global',
+    'an old record is upgraded in place, not dropped');
+
+  const reused = await run(f, 'agent_hub_run_parallel', {
+    tasks: [{ key: 'legacy', prompt: 'old work' }],
+  }, exec());
+  assert.equal(reused.ok, true, reused.error);
+  assert.equal(reused.results[0].reused, true);
+  assert.equal(reused.results[0].id, 'run-old');
+  assert.equal(f.runnerCalls.length, 1, 'the legacy record answers instead of running again');
+  const upgraded = f.ledger().find((record) => record.key === 'legacy');
+  assert.equal(typeof upgraded.requestHash, 'string', 'the reused legacy record gains a request hash');
+  const changed = await run(f, 'agent_hub_run_parallel', {
+    tasks: [{ key: 'legacy', prompt: 'a different request' }],
+  }, exec());
+  assert.equal(changed.ok, false);
+  assert.equal(changed.error, 'idempotency key was already used with different arguments.');
+  assert.equal(f.runnerCalls.length, 1);
+});
+
 test('dependsOn may name a key from an earlier call', async () => {
   const f = makeDispatchFixture();
   await run(f, 'agent_hub_run_parallel', { tasks: [{ key: 'base', prompt: 'first' }] }, exec());
@@ -1542,7 +1623,16 @@ test('writable scopes must be disjoint while readOnly scopes may overlap', async
     tasks: [{ key: 'a', prompt: 'one', files: 'src/a.js' }],
   }, exec());
   assert.equal(badScope.ok, false);
-  assert.match(badScope.error, /files must be an array of paths/);
+  assert.match(badScope.error, /files must be an array of relative paths/);
+  const beforeInvalid = f.runnerCalls.length;
+  for (const files of [['C:\\work\\src'], ['/etc/passwd'], ['src/../secret'], ['src\\app.js'], ['src/*.js']]) {
+    const refused = await run(f, 'agent_hub_run_parallel', {
+      tasks: [{ key: 'bad', prompt: 'one', files }],
+    }, exec());
+    assert.equal(refused.ok, false, files.join(','));
+    assert.match(refused.error, /File scopes must be normalized relative paths|Use relative file or directory scopes/);
+  }
+  assert.equal(f.runnerCalls.length, beforeInvalid, 'invalid scopes are refused before any runner starts');
 });
 
 test('dependsOn runs a dependent after its dependency settles', async () => {

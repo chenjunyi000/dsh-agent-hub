@@ -8,9 +8,13 @@ import {
   acceptsExtraArgs,
   acceptsMcpConfig,
   createWorkers,
+  EMPTY_REPLY_ERROR,
+  EMPTY_REPLY_PROMPT,
   EXTRA_ARG_ADAPTERS,
   mcpArgs,
   normalizeMcp,
+  NO_REPORT_ERROR,
+  silentWorkerError,
 } from '../src/workers.js';
 import { buildInvocation } from '../src/adapters.js';
 import { getAgent } from '../src/catalog.js';
@@ -20,6 +24,7 @@ import { createWorkerReviews, recoverWorkerDispatch, workerDispatchOf } from '..
 import { createArchitect } from '../src/architect.js';
 import { createSubagents } from '../src/subagents.js';
 import { createSubagentScheduler } from '../src/subagent-scheduler.js';
+import { fakeClock, tick, waitFor } from './helpers.mjs';
 
 function fixture(options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-workers-'));
@@ -68,6 +73,36 @@ function rosterProfile(id, provider, model) {
     rosterOnly: true,
     workers: [{ id: `${id}-worker`, name: provider, provider, model, enabled: true }],
   };
+}
+
+/** A complete successful `RunResult` for the reliability tests. */
+function workerResult(input, fields = {}) {
+  return {
+    id: input.id,
+    ok: true,
+    output: 'answer',
+    sessionId: 'native-session-1',
+    usage: null,
+    exitCode: 0,
+    stderr: '',
+    durationMs: 1,
+    truncated: false,
+    timedOut: false,
+    cancelled: false,
+    error: null,
+    ...fields,
+  };
+}
+
+/** Record every status a worker enters, to assert the queued nudge gap. */
+function statusRecorder(store) {
+  const statuses = [];
+  const update = store.updateWorker.bind(store);
+  store.updateWorker = (id, patch) => {
+    if (patch?.status) statuses.push(patch.status);
+    return update(id, patch);
+  };
+  return statuses;
 }
 
 test('a bound worker keeps its exact team and refuses a Pi outside the roster before launch', async () => {
@@ -128,6 +163,75 @@ test('start runs a turn, keeps the native session and followup resumes it', asyn
   assert.equal(persisted.sessionId, 'native-session-1');
   assert.equal(persisted.turns, 2);
   assert.equal(persisted.status, 'idle');
+});
+
+test('followup idempotency key returns the earlier turn and rejects different arguments', async () => {
+  const { workers, calls } = fixture();
+  const worker = await workers.start({ agent: 'claude', prompt: 'First task', cwd: process.cwd() });
+  assert.equal(calls.length, 1);
+
+  const first = await workers.followup({ id: worker.id, prompt: 'Second task', key: 'f-1' });
+  assert.equal(calls.length, 2);
+  assert.equal(first.turns, 2);
+  const again = await workers.followup({ id: worker.id, prompt: 'Second task', key: 'f-1' });
+  assert.equal(calls.length, 2, 'the repeated key never queues another turn');
+  assert.equal(again.turns, 2);
+  await assert.rejects(
+    workers.followup({ id: worker.id, prompt: 'Different task', key: 'f-1' }),
+    /idempotency key was already used with different arguments/,
+  );
+  assert.equal(calls.length, 2);
+
+  // A keyed duplicate while the first keyed turn is still running is answered
+  // by that turn instead of the "worker is still running" refusal.
+  const pending = workers.followup({ id: worker.id, prompt: 'Third task', key: 'f-2', wait: false });
+  const duplicate = await workers.followup({ id: worker.id, prompt: 'Third task', key: 'f-2', wait: false });
+  assert.equal(calls.length, 3, 'the duplicate key queues nothing');
+  assert.ok(['running', 'idle'].includes(duplicate.status));
+  await pending;
+  await workers.whenSettled(worker.id);
+  assert.equal(calls.length, 3);
+
+  // No key keeps the existing behavior: every call is another turn.
+  await workers.followup({ id: worker.id, prompt: 'Third task' });
+  assert.equal(calls.length, 4);
+});
+
+test('persistent starts respect maxParallel and drain the slot queue when a worker settles', async (t) => {
+  const calls = [];
+  const gates = [];
+  const runner = {
+    run(input) {
+      calls.push(input);
+      const gate = Promise.withResolvers();
+      gates.push(gate);
+      return gate.promise;
+    },
+    cancel() {},
+  };
+  const { store, workers } = fixture({ runner });
+  t.after(() => {
+    for (const gate of gates) gate.resolve({ ok: true, sessionId: 'late-session', output: 'late answer' });
+    workers.dispose();
+  });
+  const profile = store.get().profiles[0];
+  store.saveProfiles([{ ...profile, maxParallel: 1 }], profile.id);
+
+  const first = await workers.start({ agent: 'claude', prompt: 'First slot', wait: false });
+  const second = await workers.start({ agent: 'claude', prompt: 'Second slot', wait: false });
+  assert.equal(first.status, 'running');
+  assert.equal(second.status, 'queued');
+  assert.deepEqual(second.queueReason, { kind: 'slot' });
+  assert.equal(calls.length, 1, 'the queued start must not launch a turn yet');
+
+  gates[0].resolve({ ok: true, sessionId: 'first-native', output: 'first done' });
+  assert.equal((await workers.whenSettled(first.id)).status, 'idle');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2, 'the queued worker starts when the slot is released');
+  assert.match(calls[1].prompt, /Second slot$/);
+
+  gates[1].resolve({ ok: true, sessionId: 'second-native', output: 'second done' });
+  assert.equal((await workers.whenSettled(second.id)).status, 'idle');
 });
 
 test('a worker sends the same native reasoning ID on the initial and resumed turns', async (t) => {
@@ -381,7 +485,7 @@ test('fresh direct writes wait for parked writes across teams and existing work 
   };
   const { dir, store, workers } = fixture({ runner });
   t.after(() => {
-    for (const gate of gates) gate.resolve({ ok: true, sessionId: 'native-completed' });
+    for (const gate of gates) gate.resolve({ ok: true, sessionId: 'native-completed', output: 'completed answer' });
     workers.dispose();
     store.dispose();
   });
@@ -407,8 +511,8 @@ test('fresh direct writes wait for parked writes across teams and existing work 
   const reader = await workers.start({ ...spec, readOnly: true, prompt: 'Read-only check' });
   assert.equal(reader.status, 'running');
   assert.equal(calls[1].approval, 'plan');
-  gates[0].resolve({ ok: true, sessionId: 'unrelated-native' });
-  gates[1].resolve({ ok: true, sessionId: 'reader-native' });
+  gates[0].resolve({ ok: true, sessionId: 'unrelated-native', output: 'Unrelated answer' });
+  gates[1].resolve({ ok: true, sessionId: 'reader-native', output: 'Read-only answer' });
   await Promise.all([workers.whenSettled(unrelated.id), workers.whenSettled(reader.id)]);
   assert.equal(calls.length, 2);
 
@@ -425,7 +529,7 @@ test('fresh direct writes wait for parked writes across teams and existing work 
   assert.equal((await reviewed).lastOutput, 'First answer');
   await new Promise(resolve => setImmediate(resolve));
   assert.match(calls[3].prompt, /\n\nSecond writer$/);
-  gates[3].resolve({ ok: true, sessionId: 'second-native' });
+  gates[3].resolve({ ok: true, sessionId: 'second-native', output: 'Second answer' });
   assert.equal((await workers.whenSettled(second.id)).status, 'idle');
 });
 
@@ -610,6 +714,285 @@ test('an outstanding worker does not write late output or a result after the sto
   assert.doesNotThrow(() => emit({ type: 'stdout', text: 'Late output' }));
   complete({ ok: false, cancelled: true });
   assert.equal(await settled, null);
+});
+
+/* ------------------------------------- worker reliability (empty reply/watchdog) */
+
+test('an empty first reply is nudged once on the same session and the rerun succeeds', async (t) => {
+  const calls = [];
+  const runner = {
+    async run(input) {
+      calls.push(input);
+      return calls.length === 1
+        ? workerResult(input, { output: '   ' })
+        : workerResult(input, { output: 'Final report' });
+    },
+    cancel() { assert.fail('a normal empty reply must not reach the watchdog'); },
+  };
+  const { store, workers } = fixture({ runner });
+  t.after(() => { workers.dispose(); store.dispose(); });
+  const statuses = statusRecorder(store);
+
+  const worker = await workers.start({ agent: 'claude', prompt: 'Do the assignment', cwd: process.cwd() });
+
+  assert.equal(calls.length, 2, 'exactly one automatic continuation');
+  assert.equal(calls[0].prompt, 'Do the assignment');
+  assert.equal(calls[1].prompt, EMPTY_REPLY_PROMPT);
+  assert.equal(calls[1].resumeSessionId, 'native-session-1', 'the continuation resumes the same native session');
+  assert.deepEqual(statuses, ['running', 'queued', 'running', 'idle'], 'the empty turn is queued, never settled idle');
+  assert.equal(worker.status, 'idle');
+  assert.equal(worker.turns, 1, 'the continuation is the same logical turn');
+  assert.equal(worker.lastOutput, 'Final report');
+  assert.equal(worker.error, null);
+  assert.deepEqual(
+    worker.transcript.filter((entry) => entry.role === 'assistant').map((entry) => entry.text),
+    ['(no output)', 'Final report'],
+  );
+  assert.ok(worker.transcript.some((entry) => entry.role === 'system' && entry.text === EMPTY_REPLY_PROMPT),
+    'the one-shot prompt is recorded');
+});
+
+test('a second empty reply fails with the empty-reply error and runs no third turn', async (t) => {
+  const calls = [];
+  const runner = {
+    async run(input) {
+      calls.push(input);
+      return workerResult(input, { output: '' });
+    },
+    cancel() { assert.fail('an empty reply must be settled by the nudge, not the watchdog'); },
+  };
+  const { store, workers } = fixture({ runner });
+  t.after(() => { workers.dispose(); store.dispose(); });
+  const statuses = statusRecorder(store);
+
+  const worker = await workers.start({ agent: 'claude', prompt: 'Do the assignment', cwd: process.cwd() });
+  await tick(20);
+
+  assert.equal(calls.length, 2, 'the second silent run is final');
+  assert.equal(calls[1].prompt, EMPTY_REPLY_PROMPT);
+  assert.deepEqual(statuses, ['running', 'queued', 'running', 'failed']);
+  assert.equal(worker.status, 'failed');
+  assert.equal(worker.turns, 1);
+  assert.equal(worker.lastOutput, '');
+  assert.equal(worker.error, EMPTY_REPLY_ERROR);
+  assert.equal(worker.transcript.at(-1).text, EMPTY_REPLY_ERROR);
+});
+
+test('a silent worker that ran tools fails with the no-report error, not the empty-reply one', async (t) => {
+  const calls = [];
+  const runner = {
+    async run(input) {
+      calls.push(input);
+      assert.equal(typeof input.onToolActivity, 'function', 'tool frames are observable on every turn');
+      if (calls.length === 1) {
+        await input.onToolActivity({ type: 'tool-start', callId: 'write-1', name: 'Write', input: { file_path: 'a.txt' } });
+        await input.onToolActivity({ type: 'tool-end', callId: 'write-1' });
+      }
+      return workerResult(input, { output: '' });
+    },
+    cancel() { assert.fail('tool activity must not trip the silence watchdog'); },
+  };
+  const { store, workers } = fixture({ runner });
+  t.after(() => { workers.dispose(); store.dispose(); });
+
+  const worker = await workers.start({ agent: 'claude', prompt: 'Write the file', cwd: process.cwd() });
+
+  assert.equal(calls.length, 2);
+  assert.equal(worker.status, 'failed');
+  assert.equal(worker.error, NO_REPORT_ERROR);
+  assert.notEqual(worker.error, EMPTY_REPLY_ERROR);
+  assert.match(worker.error, /ran tools/);
+  assert.match(worker.error, /no final report/);
+});
+
+test('a silent worker turn is cancelled by the watchdog and settles failed with timedOut', async (t) => {
+  const calls = [];
+  const cancelled = [];
+  const clock = fakeClock();
+  let gate = null;
+  const runner = {
+    run(input) {
+      calls.push(input);
+      gate = Promise.withResolvers();
+      return gate.promise;
+    },
+    cancel(id) {
+      cancelled.push(id);
+      gate?.resolve({ id, ok: true, output: 'late success', sessionId: 'late-session', cancelled: true, timedOut: false });
+      return true;
+    },
+  };
+  const { store, workers } = fixture({
+    runner, clock: clock.now, silenceMs: 100, silenceCheckMs: 5,
+  });
+  t.after(() => { workers.dispose(); store.dispose(); });
+
+  const worker = await workers.start({ agent: 'claude', prompt: 'Hang forever', cwd: process.cwd(), wait: false });
+  const settling = workers.whenSettled(worker.id);
+  clock.advance(101);
+  await waitFor(() => cancelled.length === 1, { timeoutMs: 1_000, label: 'silence watchdog cancel' });
+
+  const settled = await settling;
+  assert.equal(calls.length, 1);
+  assert.deepEqual(cancelled, [calls[0].id], 'the live run id is the one cancelled');
+  assert.equal(settled.status, 'failed', 'the late ok:true result must not settle the worker idle');
+  assert.equal(settled.timedOut, true);
+  assert.equal(settled.runId, null);
+  assert.equal(settled.lastOutput, '', 'the late success text is not recorded');
+  assert.equal(settled.turns, 1);
+  assert.equal(settled.error, silentWorkerError(100));
+  assert.match(settled.error, /No output for/);
+
+  // The watchdog interval is cleared with the settlement: further clock jumps
+  // cannot cancel the same run a second time.
+  clock.advance(10_000);
+  await tick(30);
+  assert.deepEqual(cancelled, [calls[0].id]);
+});
+
+test('a persisted empty-reply handoff resumes its recorded prompt on startup', async (t) => {
+  const { store, workers, calls } = fixture();
+  t.after(() => { workers.dispose(); store.dispose(); });
+  const seeded = store.upsertWorker({
+    id: 'worker-nudged',
+    name: 'Nudged',
+    agent: 'claude',
+    model: 'default',
+    cwd: process.cwd(),
+    status: 'queued',
+    sessionId: 'native-old',
+    approval: 'ask',
+    transcript: [
+      { role: 'user', text: 'Original task', at: 1 },
+      { role: 'assistant', text: '(no output)', at: 2 },
+      { role: 'system', text: EMPTY_REPLY_PROMPT, at: 3 },
+    ],
+    turns: 0,
+  });
+
+  workers.resumePending();
+  await waitFor(() => calls.length === 1, { timeoutMs: 1_000, label: 'recovered nudge turn' });
+  assert.equal(calls[0].prompt, EMPTY_REPLY_PROMPT);
+  assert.equal(calls[0].resumeSessionId, 'native-old');
+  const settled = await workers.whenSettled(seeded.id);
+  assert.equal(settled.status, 'idle');
+  assert.equal(settled.turns, 1);
+  assert.equal(settled.lastOutput, 'first answer');
+});
+
+test('a watchdog failure is still failed/timedOut after a store reload drops the field', async (t) => {
+  const clock = fakeClock();
+  const cancelled = [];
+  let gate = null;
+  const runner = {
+    run() {
+      gate = Promise.withResolvers();
+      return gate.promise;
+    },
+    cancel(id) {
+      cancelled.push(id);
+      gate?.resolve({ ok: true, sessionId: 'late-session', cancelled: true });
+      return true;
+    },
+  };
+  const { store, workers, detector } = fixture({
+    runner, clock: clock.now, silenceMs: 60, silenceCheckMs: 5,
+  });
+  const worker = await workers.start({ agent: 'claude', prompt: 'Reload the failure', cwd: process.cwd(), wait: false });
+  const settling = workers.whenSettled(worker.id);
+  clock.advance(61);
+  await waitFor(() => cancelled.length === 1, { timeoutMs: 1_000, label: 'silence watchdog cancel' });
+  assert.equal((await settling).status, 'failed');
+
+  // `normalizeWorkerRecord` keeps only its whitelist, so `timedOut` is gone
+  // from the JSON. read() reconstructs it from the watchdog's error note.
+  const reopenedStore = createStore({ file: store.file });
+  const reopened = createWorkers({ store: reopenedStore, detector, runner, now: () => 3000 });
+  t.after(() => {
+    reopened.dispose();
+    reopenedStore.dispose();
+    workers.dispose();
+    store.dispose();
+  });
+  const row = reopened.read(worker.id);
+  assert.equal(row.status, 'failed');
+  assert.equal(row.timedOut, true);
+  assert.equal(row.error, silentWorkerError(60));
+});
+
+test('an open approval is not silence, and the watchdog resumes after it answers', async (t) => {
+  const calls = [];
+  const cancelled = [];
+  const clock = fakeClock();
+  const approval = Promise.withResolvers();
+  const runner = {
+    run(input) {
+      calls.push(input);
+      return (async () => {
+        assert.equal(await input.approve({ toolName: 'Bash', title: 'Bash', reason: 'Bash' }), true);
+        return workerResult(input, { output: 'Approved and done' });
+      })();
+    },
+    cancel(id) { cancelled.push(id); return true; },
+  };
+  const { store, workers } = fixture({
+    runner,
+    // `workerApproval` returns the host card callback, not the answer itself.
+    approveWorker: () => async () => approval.promise,
+    clock: clock.now,
+    silenceMs: 50,
+    silenceCheckMs: 5,
+  });
+  t.after(() => { workers.dispose(); store.dispose(); });
+
+  const worker = await workers.start({
+    agent: 'claude', prompt: 'Ask before writing', cwd: process.cwd(), leadSessionId: 'lead-1', wait: false,
+  });
+  await waitFor(() => calls.length === 1 && typeof calls[0].approve === 'function',
+    { timeoutMs: 500, label: 'approval callback' });
+  // Far past the silence budget while the user decides: no watchdog stop.
+  clock.advance(10_000);
+  await tick(30);
+  assert.deepEqual(cancelled, []);
+
+  approval.resolve(true);
+  const settled = await workers.whenSettled(worker.id);
+  assert.equal(settled.status, 'idle');
+  assert.equal(settled.lastOutput, 'Approved and done');
+  assert.equal(settled.timedOut, undefined);
+  assert.deepEqual(cancelled, []);
+});
+
+test('a normal worker turn and followup are unaffected by the reliability guards', async (t) => {
+  const calls = [];
+  const runner = {
+    async run(input) {
+      calls.push(input);
+      return workerResult(input, { output: calls.length === 1 ? 'First report' : 'Second report' });
+    },
+    cancel() { assert.fail('a reported turn must not be cancelled'); },
+  };
+  const { store, workers } = fixture({ runner });
+  t.after(() => { workers.dispose(); store.dispose(); });
+  const statuses = statusRecorder(store);
+
+  const worker = await workers.start({ agent: 'claude', prompt: 'Do the work', cwd: process.cwd() });
+  assert.equal(calls.length, 1);
+  assert.equal(worker.status, 'idle');
+  assert.equal(worker.turns, 1);
+  assert.equal(worker.lastOutput, 'First report');
+  assert.equal(worker.error, null);
+  assert.equal(worker.timedOut, undefined);
+  assert.equal(worker.nudged, undefined);
+  assert.equal(calls[0].prompt, 'Do the work');
+
+  const followed = await workers.followup({ id: worker.id, prompt: 'Continue the work' });
+  assert.equal(calls.length, 2);
+  assert.equal(followed.status, 'idle');
+  assert.equal(followed.turns, 2);
+  assert.equal(followed.lastOutput, 'Second report');
+  // A followup already marks the row running before runTurn persists `running`.
+  assert.deepEqual(statuses, ['running', 'idle', 'running', 'running', 'idle']);
 });
 
 /* ----------------------------------------- P13: sub-tool plumbing (argv/MCP) */

@@ -41,6 +41,8 @@ import { ARCHITECT_CLOSING, leadBriefing } from './lead-prompt.js';
 import { resolveLeadGuidance } from './lead-guidance.js';
 import { routeDetectionCached, routingNote } from './router.js';
 import { teamEnabledOf } from './store.js';
+import { TEAM_STATUS } from './orchestrator/model.js';
+import { createTeamState } from './team-state.js';
 import {
   ARCHITECT_MAX_RETRIES,
   ARCHITECT_MAX_STALLED_WAKES,
@@ -127,6 +129,28 @@ function fail(message) {
   const error = new Error(message);
   error.code = 'AGENT_HUB_INVALID';
   return error;
+}
+
+/**
+ * The team snapshot key of this architect turn. `src/tools.js::dispatchScopeOf`
+ * builds the same string from the exec the turn's MCP server passes: the
+ * trusted team binding plus the architect scope (`architect:<hash>`), with the
+ * same `architect:` prefix the dispatch tool adds. The double prefix is the
+ * existing contract (finish's `teamScopeOwner` strips exactly one), so this
+ * helper mirrors it instead of normalizing it a second way.
+ */
+export function architectTeamScope(teamProfileId, architectScope) {
+  const parts = [];
+  if (typeof teamProfileId === 'string' && teamProfileId.length > 0) parts.push(`team:${teamProfileId}`);
+  const scope = typeof architectScope === 'string' ? architectScope.trim() : '';
+  if (scope.length > 0) parts.push(`architect:${scope}`);
+  return parts.length > 0 ? parts.join('/') : 'global';
+}
+
+/** The honest end-of-turn line when the team did not finish. */
+function unfinishedNotice(status) {
+  const label = typeof status === 'string' && status.length > 0 ? status : 'unknown';
+  return `The team is not completed (status: ${label}). This turn did not finish the objective: every worker must settle and agent_hub_finish_team must accept before reporting completion.`;
 }
 
 function timeoutOf(seconds) {
@@ -392,6 +416,7 @@ export function createArchitect({
   connections,
   workers,
   coordination,
+  teamState = null,
   bridgePath = BRIDGE,
   sessionFile = null,
   now = () => Date.now(),
@@ -402,6 +427,14 @@ export function createArchitect({
   }),
 } = {}) {
   if (!store || !runner || !detector || !mcp) throw new Error('createArchitect requires store, runner, detector and mcp');
+  // One snapshot per dispatch scope, persisted in the store's `teams` section.
+  // An injected instance is shared with the host; a direct caller still gets
+  // the same lifecycle over the same store.
+  const teamSnapshots = teamState ?? createTeamState({ store, now });
+  // Appending the notice to `output` is only done for the host composition
+  // (which injects the team state), so a caller that owns the output text keeps
+  // it byte-identical; every caller still sees the additive `teamNotice` field.
+  const hostOwnedOutput = Boolean(teamState);
   // `null` means "beside state.json"; an empty string disables persistence.
   const sessionsFile = sessionFile === null
     ? (typeof store.file === 'string' && store.file.length > 0 ? path.join(path.dirname(store.file), SESSION_FILE) : '')
@@ -601,6 +634,36 @@ export function createArchitect({
     const timeoutMs = timeoutSeconds === undefined || timeoutSeconds === null
       ? Math.max(DEFAULT_TIMEOUT_MS, Math.min(silenceBudget + SILENCE_GRACE_MS, MAX_TIMEOUT_MS))
       : timeoutOf(timeoutSeconds);
+    // Publish the run before the first CLI turn starts: the same dispatch scope
+    // the worker tools and finish_team use, so a snapshot, its workers and its
+    // finish decision are one team. The snapshot is best effort: an older store
+    // without the `teams` section must not fail an architect run.
+    const teamScope = architectTeamScope(teamProfileId, architectScope);
+    const teamSessionId = typeof previousRun?.sessionId === 'string' && previousRun.sessionId.length > 0
+      ? previousRun.sessionId
+      : (typeof resumeId === 'string' && resumeId.length > 0 ? resumeId : null);
+    try {
+      const existing = typeof teamSnapshots.getTeam === 'function' ? teamSnapshots.getTeam(teamScope) : null;
+      const ensured = typeof teamSnapshots.ensureTeam === 'function'
+        ? teamSnapshots.ensureTeam(teamScope, {
+          objective: value,
+          ...(teamSessionId ? { sessionId: teamSessionId } : {}),
+        })
+        : existing;
+      if (typeof teamSnapshots.updateTeam === 'function') {
+        teamSnapshots.updateTeam(teamScope, {
+          status: TEAM_STATUS.running,
+          objective: value,
+          // A first run keeps createTeam's round 1; resuming the same scope is a
+          // new round on the same team.
+          round: existing ? countOf(existing.round, 1, 1) + 1 : countOf(ensured?.round, 1, 1),
+          error: null,
+          ...(teamSessionId ? { sessionId: teamSessionId } : {}),
+        });
+      }
+    } catch {
+      // A failed snapshot write leaves the architect turn itself intact.
+    }
     const turns = [];
     // The carried no-progress chain: turns in a row that changed nothing.
     let stalledWakes = countOf(chain?.stalledWakes, 0, 0);
@@ -846,6 +909,7 @@ export function createArchitect({
 
     let output = '';
     let last = null;
+    try {
     if (reviewBatch) {
       pendingWorkers = reviewBatch.workers.map((dispatch) => ({ dispatch, result: recoverWorkerDispatch(store, workers, dispatch) }));
       const recoveredPrompt = await reviewPrompt();
@@ -972,6 +1036,19 @@ export function createArchitect({
         break;
       }
     }
+    } catch (thrown) {
+      // A launch or turn that escaped the result path is a failed round, not a
+      // team left "running" forever. The original error still reaches the caller.
+      try {
+        const current = typeof teamSnapshots.getTeam === 'function' ? teamSnapshots.getTeam(teamScope) : null;
+        if (current && current.status !== TEAM_STATUS.completed && typeof teamSnapshots.updateTeam === 'function') {
+          teamSnapshots.updateTeam(teamScope, { status: TEAM_STATUS.failed, error: messageOf(thrown) });
+        }
+      } catch {
+        // Keep the original failure; the snapshot is advisory.
+      }
+      throw thrown;
+    }
 
     const ok = Boolean(last?.ok) && !paused;
     const error = paused
@@ -980,12 +1057,43 @@ export function createArchitect({
         ? null
         : (retried > 0 ? `The lead's turn failed after ${retried + 1} attempts: ${failure}` : `The lead's turn failed: ${failure ?? messageOf(last?.error ?? 'the harness reported no error')}`);
     const durationMs = turns.reduce((total, row) => total + row.durationMs, 0);
+    const sessionId = recovering ? resumeId : last?.sessionId ?? resumeId ?? null;
+    // Settle the snapshot honestly. A turn that succeeded did not finish the
+    // team: only finish_team may mark it completed. A paused/failed turn says
+    // so, while a team finished inside the turn keeps its completed state.
+    let teamStatus = null;
+    let teamNotice = null;
+    const readTeam = () => (typeof teamSnapshots.getTeam === 'function' ? teamSnapshots.getTeam(teamScope) : null);
+    try {
+      const current = readTeam();
+      if (current && current.status !== TEAM_STATUS.completed && typeof teamSnapshots.updateTeam === 'function') {
+        const nextStatus = paused ? TEAM_STATUS.paused : ok ? TEAM_STATUS.waiting : TEAM_STATUS.failed;
+        const nextError = nextStatus === TEAM_STATUS.waiting ? null : (error ?? pauseReason ?? current.error ?? null);
+        teamSnapshots.updateTeam(teamScope, {
+          status: nextStatus,
+          ...(nextError ? { error: nextError } : {}),
+          ...(typeof sessionId === 'string' && sessionId.length > 0 ? { sessionId } : {}),
+        });
+      }
+      const finalTeam = readTeam();
+      teamStatus = finalTeam?.status ?? null;
+      if (teamStatus !== null && teamStatus !== TEAM_STATUS.completed) teamNotice = unfinishedNotice(teamStatus);
+    } catch {
+      // The snapshot is advisory; never turn its failure into a start failure.
+    }
+    const baseOutput = typeof last?.output === 'string' && last.output.trim().length > 0 ? last.output.trim() : output;
+    // The host appends the line after the architect's own text so the report
+    // shown to the user cannot read as success; a direct caller keeps its exact
+    // output and reads the same sentence from `teamNotice`.
+    const text = hostOwnedOutput && teamNotice
+      ? [baseOutput, teamNotice].filter(Boolean).join('\n\n')
+      : baseOutput;
     return {
       ok,
-      output: typeof last?.output === 'string' && last.output.trim().length > 0 ? last.output.trim() : output,
+      output: text,
       error,
       durationMs,
-      sessionId: recovering ? resumeId : last?.sessionId ?? resumeId ?? null,
+      sessionId,
       cwd: reviewCwd,
       slotModel: legacySlot ? key.slice((setupId + '|' + entry.id + '|').length) : slotModel,
       selectedProviderId: chosenProviderId,
@@ -1000,6 +1108,11 @@ export function createArchitect({
       configFile,
       mcpAttached: attachMcp,
       profileId: profile?.id ?? null,
+      // The team snapshot this turn worked on (additive; see src/team-state.js).
+      teamScope,
+      teamStatus,
+      teamCompleted: teamStatus === TEAM_STATUS.completed,
+      ...(teamNotice ? { teamNotice } : {}),
       // Session continuity, as used by this start.
       resumeSupported,
       resumed,

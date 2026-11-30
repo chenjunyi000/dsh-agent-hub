@@ -12,8 +12,9 @@ import { registerDesignReviewTools } from './design-review-tools.js';
 import { registerVisualProgressTool } from './visual-progress-tool.js';
 import { activeStep } from './engine.js';
 import { reportFiles, trackingTool } from './turn-file-tools.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { normalizeConfiguredEffort, normalizeEffort } from './adapters.js';
+import { filesOf, scopesOverlap } from './file-scopes.js';
 import { CATALOG, getAgent, normalizeAgentId, publicAgent } from './catalog.js';
 import { approvalModeSupported } from './approvals.js';
 import { providerEnv, providerRows, resolveProviderId } from './providers.js';
@@ -25,6 +26,7 @@ import { PI_RPC_HARNESSES } from './harness-drivers.js';
 import { activeProfileOf, assertTeamRosterEnabled, namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam, teamEnabledOf, teamOf } from './store.js';
 import { TASK_APPROVALS, TASK_EFFORTS, TASK_STAGES } from './tasks.js';
 import { coordinationOwner } from './coordination.js';
+import { createTeamState, selectTeamWorkers, teamScopeOwner } from './team-state.js';
 import {
   DEFAULT_TIMEOUT_MS,
   MAX_PARALLEL,
@@ -656,28 +658,154 @@ function dispatchNameOf(value, prompt) {
 }
 
 /**
- * Declared write scope. `null` = the caller sent no `files` (a legacy call with
- * no scope bookkeeping), `[]` = the whole checkout (PandaCode `files: []`).
+ * The ledger is keyed by `(scope, key)`: a key is only idempotent inside the
+ * team/lead/architect context that first used it. The parts are the trusted
+ * team binding plus the lead's session (or the external architect's scope);
+ * with neither available the scope is `global`, which keeps legacy calls
+ * stable.
  */
-function writeScopeOf(files) {
-  if (files === undefined || files === null) return null;
-  if (!Array.isArray(files)) throw new Error('files must be an array of paths');
-  return files.map((file) => {
-    if (typeof file !== 'string' || file.trim().length === 0) {
-      throw new Error('files must be an array of paths');
-    }
-    return file.trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  });
+function dispatchScopeOf(exec, teamProfileId) {
+  const parts = [];
+  if (typeof teamProfileId === 'string' && teamProfileId.length > 0) parts.push(`team:${teamProfileId}`);
+  const architectScope = typeof exec?.architectScope === 'string' ? exec.architectScope.trim() : '';
+  if (architectScope.length > 0) {
+    parts.push(`architect:${architectScope}`);
+  } else {
+    const agent = exec?.reviewAgent ?? exec?.agent;
+    const lead = typeof agent?.session?.id === 'string' && agent.session.id.length > 0
+      ? agent.session.id
+      : (typeof agent?.id === 'string' && agent.id.length > 0 ? agent.id : '');
+    if (lead.length > 0) parts.push(`lead:${lead}`);
+  }
+  return parts.length > 0 ? parts.join('/') : 'global';
 }
 
-/** Component-wise, case-insensitive overlap; an empty scope holds everything. */
-function scopesOverlap(a, b) {
-  if (a.length === 0 || b.length === 0) return true;
-  return a.some((left) => b.some((right) => {
-    const one = left.toLowerCase();
-    const two = right.toLowerCase();
-    return one === two || one.startsWith(`${two}/`) || two.startsWith(`${one}/`);
-  }));
+/** The scope of a ledger record, including records written before scopes existed. */
+function dispatchRecordScope(record) {
+  if (typeof record?.scope === 'string' && record.scope.length > 0) return record.scope;
+  if (typeof record?.teamProfileId === 'string' && record.teamProfileId.length > 0) {
+    return `team:${record.teamProfileId}`;
+  }
+  return 'global';
+}
+
+const TEAM_TEXT = 4_000;
+const TEAM_ERROR_CHARS = 2_000;
+const TEAM_FILES = 50;
+const TEAM_FILE_CHARS = 300;
+const TEAM_DEPENDS = 20;
+const TEAM_DEPEND_CHARS = 80;
+const TEAM_QUEUE_CHARS = 200;
+const TEAM_MEMBERS = 60;
+
+function boundedText(value, max) {
+  return typeof value === 'string' ? value.slice(0, max) : null;
+}
+
+function boundedList(value, max, chars) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item) => typeof item === 'string' && item.length > 0)
+    .slice(0, max)
+    .map((item) => item.slice(0, chars));
+}
+
+/** A queued worker's blocker from the live manager or the stored row. */
+function queueReasonOf(value) {
+  if (typeof value === 'string') return value.slice(0, TEAM_QUEUE_CHARS) || null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const reason = {};
+  if (typeof value.kind === 'string' && value.kind.length > 0) reason.kind = value.kind.slice(0, 40);
+  if (typeof value.name === 'string' && value.name.length > 0) reason.name = value.name.slice(0, TEAM_QUEUE_CHARS);
+  if (typeof value.detail === 'string' && value.detail.length > 0) reason.detail = value.detail.slice(0, TEAM_QUEUE_CHARS);
+  return Object.keys(reason).length > 0 ? reason : null;
+}
+
+/** One team member: the store row plus the live queue blocker when there is one. */
+function teamMemberOf(worker, live) {
+  const checkpoint = live?.checkpoint ?? worker?.checkpoint ?? null;
+  const summary = worker?.lastOutput || checkpoint?.summary || '';
+  return {
+    id: boundedText(worker?.id, 80),
+    name: boundedText(worker?.name, 80),
+    status: boundedText(worker?.status, 40),
+    summary: boundedText(summary, TEAM_TEXT),
+    error: boundedText(worker?.error, TEAM_ERROR_CHARS),
+    checkpoint: checkpoint && typeof checkpoint === 'object' ? {
+      summary: boundedText(checkpoint.summary, TEAM_TEXT),
+      next: boundedText(checkpoint.next, 2_000),
+      blocker: boundedText(checkpoint.blocker, 1_000),
+      ...(Number.isFinite(checkpoint.at) ? { at: checkpoint.at } : {}),
+    } : null,
+    files: boundedList(worker?.files, TEAM_FILES, TEAM_FILE_CHARS),
+    readOnly: worker?.readOnly === true,
+    dependsOn: boundedList(worker?.dependsOn, TEAM_DEPENDS, TEAM_DEPEND_CHARS),
+    queueReason: queueReasonOf(live?.queueReason ?? worker?.queueReason),
+  };
+}
+
+/** The public half of a team snapshot, with every free-text field bounded. */
+function teamSnapshotOf(team) {
+  if (!team) return null;
+  return {
+    scope: team.scope,
+    sessionId: boundedText(team.sessionId, 300),
+    status: boundedText(team.status, 40),
+    objective: boundedText(team.objective, TEAM_TEXT),
+    summary: boundedText(team.summary, TEAM_TEXT),
+    error: boundedText(team.error, TEAM_ERROR_CHARS),
+    round: team.round,
+    generation: team.generation,
+    dispatchRevision: team.dispatchRevision,
+    reviewedRevision: team.reviewedRevision,
+    coordinationRevision: team.coordinationRevision,
+    reviewedCoordinationRevision: team.reviewedCoordinationRevision,
+    stalledWakes: team.stalledWakes,
+    continuedRevision: team.continuedRevision,
+    lastTurnKind: boundedText(team.lastTurnKind, 40),
+    lastWakeAt: team.lastWakeAt,
+    timedOut: team.timedOut === true,
+    createdAt: team.createdAt,
+    updatedAt: team.updatedAt,
+    workers: Array.isArray(team.workers)
+      ? team.workers.slice(0, 200).map((worker) => ({
+        id: boundedText(worker?.id, 80),
+        name: boundedText(worker?.name, 80),
+        status: boundedText(worker?.status, 40),
+        abandoned: worker?.abandoned === true,
+      }))
+      : [],
+  };
+}
+
+const dispatchLedgerKey = (scope, key) => JSON.stringify([scope, key]);
+
+/**
+ * Hash the normalized request of one assignment. `name` and `key` are labels,
+ * not request content, so two calls that only relabel an assignment are still
+ * the same request. Everything that changes what runs is part of the hash.
+ */
+function dispatchContentHash(task, approval, dependsOn) {
+  const text = (value) => (typeof value === 'string' ? value.trim() : null);
+  return createHash('sha256').update(JSON.stringify({
+    agent: text(task.agent),
+    prompt: promptOf(task.prompt),
+    model: text(task.model),
+    effort: text(task.effort),
+    providerId: providerIdOf(task) ?? null,
+    route: task.route === true,
+    route_mode: text(task.route_mode),
+    files: task.files === undefined || task.files === null ? null : filesOf(task.files),
+    cwd: text(task.cwd),
+    timeout_seconds: task.timeout_seconds === undefined || task.timeout_seconds === null
+      ? null : task.timeout_seconds,
+    approval: approval ?? null,
+    readOnly: task.readOnly === true,
+    dependsOn,
+    replaces: text(task.replaces),
+    replaceReason: text(task.replaceReason),
+    workerId: text(task.workerId),
+  })).digest('hex');
 }
 
 /** `replaces` needs a target that exists, failed, was not replaced and has retries left. */
@@ -716,6 +844,9 @@ function checkReplacement(task, records) {
     attempts: attempts + 1,
     failed: failedChain(records, requested),
     approval: target.readOnly ? 'plan' : target.approval,
+    // A retry stays in the original assignment's scope, even when the call
+    // arrives from another team-bound lead.
+    scope: dispatchRecordScope(target),
     ...(Object.hasOwn(target, 'teamProfileId') ? { teamProfileId: target.teamProfileId } : {}),
   };
 }
@@ -743,10 +874,14 @@ function failedChain(records, id) {
  * slot per input item, so duplicates can answer with the earlier result.
  * Nothing runs here; every refusal is a thrown short error.
  */
-function planDispatch(tasks, ledger, parentReadOnly, teamProfileId) {
+function planDispatch(tasks, ledger, parentReadOnly, teamProfileId, ledgerScope) {
   const records = new Map();
+  const allRecords = new Map();
   for (const record of ledger) {
-    if (record && typeof record.key === 'string' && !records.has(record.key)) records.set(record.key, record);
+    if (!record || typeof record.key !== 'string') continue;
+    if (!allRecords.has(record.key)) allRecords.set(record.key, record);
+    if (dispatchRecordScope(record) !== ledgerScope || records.has(record.key)) continue;
+    records.set(record.key, record);
   }
   const explicit = new Set();
   for (const task of tasks) {
@@ -764,26 +899,40 @@ function planDispatch(tasks, ledger, parentReadOnly, teamProfileId) {
     if (task.dependsOn !== undefined && task.dependsOn !== null && !Array.isArray(task.dependsOn)) {
       throw new Error('dependsOn must be an array of keys');
     }
+    const dependsOn = (task.dependsOn ?? []).map((dep) => {
+      if (typeof dep !== 'string' || dep.trim().length === 0) throw new Error('dependsOn must be an array of keys');
+      return dep.trim();
+    });
     const requestedApproval = requestedRunApproval(task, parentReadOnly);
+    const requestHash = dispatchContentHash(task, requestedApproval, dependsOn);
+    // Same `files` contract as `agent_hub_run`; `null` keeps the legacy
+    // "no scope declared" meaning and `[]` reserves the whole checkout.
+    const fileScope = task.files === undefined || task.files === null ? null : filesOf(task.files);
     const earlier = byKey.get(key) ?? null;
     if (earlier) {
+      if (earlier.requestHash !== requestHash) {
+        throw new Error('idempotency key was already used with different arguments.');
+      }
       slots.push({ index, unit: earlier });
       duplicates.push({ index, key, unit: earlier });
       return;
     }
     const name = dispatchNameOf(task.name, prompt);
-    const dependsOn = (task.dependsOn ?? []).map((dep) => {
-      if (typeof dep !== 'string' || dep.trim().length === 0) throw new Error('dependsOn must be an array of keys');
-      return dep.trim();
-    });
     // A generated key is a per-call label, never an idempotency key.
     const autoKey = dispatchKeyOf(task.key) === null;
     const known = autoKey ? undefined : records.get(key);
     if (known) {
-      if (known.teamProfileId !== teamProfileId) {
+      const knownTeam = known.teamProfileId ?? null;
+      const currentTeam = teamProfileId ?? null;
+      if (knownTeam !== currentTeam) {
         throw new Error(`key ${JSON.stringify(key)} belongs to a different team setup.`);
       }
-      // A key from an earlier call returns that worker: nothing new runs for it.
+      // A key from an earlier call returns that worker only when the request is
+      // byte-for-byte the same after normalization. Reusing a key for different
+      // arguments is an error instead of silently running the old work.
+      if (typeof known.requestHash === 'string' && known.requestHash !== requestHash) {
+        throw new Error('idempotency key was already used with different arguments.');
+      }
       const readOnly = known.readOnly === true;
       const unit = {
         key,
@@ -791,7 +940,12 @@ function planDispatch(tasks, ledger, parentReadOnly, teamProfileId) {
         name,
         readOnly,
         dependsOn,
-        scope: writeScopeOf(task.files),
+        scope: fileScope,
+        ledgerScope: dispatchRecordScope(known),
+        requestHash: typeof known.requestHash === 'string' ? known.requestHash : requestHash,
+        // A reused record from before request hashes existed gets the hash of
+        // the request that just proved itself, so later calls can be checked.
+        backfillHash: typeof known.requestHash !== 'string',
         runTask: null,
         kind: 'reuse',
         status: known.ok ? 'done' : 'failed',
@@ -817,7 +971,7 @@ function planDispatch(tasks, ledger, parentReadOnly, teamProfileId) {
       duplicates.push({ index, key, unit });
       return;
     }
-    const replacement = checkReplacement(task, records);
+    const replacement = checkReplacement(task, allRecords);
     // A replacement of a reader stays a reader. Other modes carry forward by default.
     const previousApproval = replacement?.approval;
     const approval = previousApproval === 'plan' ? 'plan' : requestedApproval ?? previousApproval ?? 'full';
@@ -828,7 +982,10 @@ function planDispatch(tasks, ledger, parentReadOnly, teamProfileId) {
       readOnly: approval === 'plan',
       approval,
       dependsOn,
-      scope: writeScopeOf(task.files),
+      scope: fileScope,
+      // A retry stays in the original assignment's ledger scope.
+      ledgerScope: replacement?.scope ?? ledgerScope,
+      requestHash,
       runTask: pickFields(task, RUN_FIELDS),
       kind: 'run',
       status: 'waiting',
@@ -838,6 +995,7 @@ function planDispatch(tasks, ledger, parentReadOnly, teamProfileId) {
       attempts: replacement ? replacement.attempts : 1,
       root: replacement ? replacement.root : key,
       replaces: replacement ? replacement.target : null,
+      replacesScope: replacement ? replacement.scope : null,
       teamProfileId: replacement && Object.hasOwn(replacement, 'teamProfileId')
         ? replacement.teamProfileId : teamProfileId,
       // The models this replacement steps past when it is routed.
@@ -857,7 +1015,7 @@ function planDispatch(tasks, ledger, parentReadOnly, teamProfileId) {
       if (!other && !records.has(dep)) throw new Error(`unknown dependsOn key ${JSON.stringify(dep)}`);
     }
   }
-  return { units, slots, duplicates };
+  return { units, slots, duplicates, records };
 }
 
 /** Writable assignments must not share a write scope; readOnly ones may overlap. */
@@ -929,7 +1087,7 @@ async function runDispatchWaves(units, records, limit, runOne) {
  * disposal; this function only registers.
  */
 export function registerTools(ctx, {
-  store, detector, runner, secrets, accounts, pooled, workers, architect, mcp,
+  store, teamState = null, detector, runner, secrets, accounts, pooled, workers, architect, mcp,
   tasks, worktrees, approvals, models, coordination, sendTeamMessage, subagents, subagentScheduler, updates,
   executableOverride, workerReviews, turnChanges, moodboards, visualProgress, designReview,
   health = null, repoLanguages = null,
@@ -973,6 +1131,9 @@ export function registerTools(ctx, {
         settled.started?.(worker);
         void Promise.resolve(workers.whenSettled(worker.id)).then(settled, () => settled(null));
       } else settled?.(null);
+      // A created or resumed worker is dispatch progress for the team that owns
+      // it; finish_team remains the only tool that can complete the team.
+      if (worker?.id) markDispatched(dispatchScopeOf(exec, exec?.teamProfileId), 1);
       return JSON.stringify({ ok: worker?.status !== 'failed', worker });
     } catch (error) {
       settled?.(null);
@@ -986,6 +1147,25 @@ export function registerTools(ctx, {
     return value;
   };
 
+  // Team snapshots (`src/team-state.js`) live in the store's `teams` section.
+  // A caller that injects none still gets the finish tool over the same store.
+  const teamSnapshots = teamState ?? createTeamState({ store, now });
+
+  /**
+   * Raise the scope's dispatch watermark after work was really created. A
+   * snapshot write is advisory: a store without the `teams` section must never
+   * turn a successful dispatch into a failed tool call.
+   */
+  const markDispatched = (scope, count = 1) => {
+    const amount = Number(count);
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    try {
+      teamSnapshots.markDispatch?.(scope, { count: Math.trunc(amount) });
+    } catch {
+      // The watermark is advisory, like the snapshot itself.
+    }
+  };
+
   /** Live, unused approval for one dedupe key (list is newest first). */
   const approvedFor = (queue, dedupeKey) => {
     const records = queue.list();
@@ -997,10 +1177,12 @@ export function registerTools(ctx, {
   };
 
   /**
-   * Dispatch ledger for `agent_hub_run_parallel` idempotency: `key → outcome`.
-   * The store's optional `dispatches` section owns it when the store accepts the
-   * section; otherwise it stays in this process for the life of the registration
-   * (the same degrade-to-memory rule `src/subagents.js` uses).
+   * Dispatch ledger for `agent_hub_run_parallel` idempotency: `(scope, key) →
+   * outcome`. The store's optional `dispatches` section owns it when the store
+   * accepts the section; otherwise it stays in this process for the life of the
+   * registration (the same degrade-to-memory rule `src/subagents.js` uses).
+   * Records written before scopes existed are read as `team:<teamProfileId>` or
+   * `global`, so an existing store keeps its keys usable.
    */
   let dispatchMemory = [];
   const readDispatches = () => {
@@ -1008,7 +1190,9 @@ export function registerTools(ctx, {
       try {
         const raw = store.getSection(DISPATCH_SECTION);
         if (Array.isArray(raw)) {
-          dispatchMemory = raw.filter((record) => record && typeof record.key === 'string');
+          dispatchMemory = raw
+            .filter((record) => record && typeof record.key === 'string')
+            .map((record) => ({ ...record, scope: dispatchRecordScope(record) }));
         }
       } catch {
         // No `dispatches` slot: keep the in-process ledger.
@@ -1020,12 +1204,25 @@ export function registerTools(ctx, {
   const recordDispatches = (ledger, units) => {
     const merged = new Map();
     for (const record of ledger) {
-      if (record && typeof record.key === 'string') merged.set(record.key, { ...record });
+      if (!record || typeof record.key !== 'string') continue;
+      const scope = dispatchRecordScope(record);
+      merged.set(dispatchLedgerKey(scope, record.key), { ...record, scope });
     }
     for (const unit of units) {
+      if (unit.kind === 'reuse' && unit.backfillHash) {
+        const scope = unit.ledgerScope ?? 'global';
+        const target = dispatchLedgerKey(scope, unit.key);
+        const existing = merged.get(target);
+        if (existing && typeof existing.requestHash !== 'string') {
+          merged.set(target, { ...existing, scope, requestHash: unit.requestHash });
+        }
+        continue;
+      }
       // Only work that actually ran is a reusable (or replaceable) outcome.
       if (unit.kind !== 'run' || unit.autoKey || unit.status === 'pending') continue;
-      merged.set(unit.key, {
+      const scope = unit.ledgerScope ?? 'global';
+      merged.set(dispatchLedgerKey(scope, unit.key), {
+        scope,
         key: unit.key,
         id: unit.result?.id ?? null,
         name: unit.name,
@@ -1039,6 +1236,7 @@ export function registerTools(ctx, {
         root: unit.root,
         replaces: unit.replaces,
         replacedBy: null,
+        requestHash: unit.requestHash ?? null,
         ...(unit.teamProfileId === undefined ? {} : { teamProfileId: unit.teamProfileId }),
         at: now(),
         result: unit.result
@@ -1051,8 +1249,15 @@ export function registerTools(ctx, {
           : null,
       });
       if (unit.replaces) {
-        const target = merged.get(unit.replaces);
-        if (target) merged.set(unit.replaces, { ...target, replacedBy: unit.key });
+        // Mark the exact record the retry replaced; fall back to the first key
+        // match for a legacy record without a stored scope.
+        let targetKey = unit.replacesScope
+          ? dispatchLedgerKey(unit.replacesScope, unit.replaces)
+          : null;
+        if (!targetKey || !merged.has(targetKey)) {
+          targetKey = [...merged.keys()].find((candidate) => merged.get(candidate).key === unit.replaces) ?? null;
+        }
+        if (targetKey) merged.set(targetKey, { ...merged.get(targetKey), replacedBy: unit.key });
       }
     }
     const kept = [...merged.values()].slice(-DISPATCH_MAX_RECORDS);
@@ -1121,8 +1326,10 @@ export function registerTools(ctx, {
     output: textOutput,
     async execute(args = {}, exec) {
       try {
-        const approval = requestedRunApproval(args, parentIsReadOnly(exec)) ?? 'full';
-        return JSON.stringify(await executeTask(args, runDeps(exec), { approval }));
+        const task = { ...args };
+        if (args.files !== undefined && args.files !== null) task.files = filesOf(args.files);
+        const approval = requestedRunApproval(task, parentIsReadOnly(exec)) ?? 'full';
+        return JSON.stringify(await executeTask(task, runDeps(exec), { approval }));
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error), ...routeDiagnosticFields(error) });
       }
@@ -1177,9 +1384,10 @@ export function registerTools(ctx, {
         const state = resolveTeamScope(store.get(), exec?.teamProfileId).state;
         const teamProfileId = exec?.teamProfileId !== undefined ? exec.teamProfileId : namedTeamOf(state)?.id;
         const limit = concurrentLimit(args, state);
+        const ledgerScope = dispatchScopeOf(exec, teamProfileId);
         const ledger = readDispatches();
-        const plan = planDispatch(args.tasks, ledger, parentIsReadOnly(exec), teamProfileId);
-        const { units, slots } = plan;
+        const plan = planDispatch(args.tasks, ledger, parentIsReadOnly(exec), teamProfileId, ledgerScope);
+        const { units, slots, records } = plan;
         const conflict = scopeConflict(units);
         if (conflict) {
           throw new Error(`write scopes of keys ${JSON.stringify(conflict.a)} and ${JSON.stringify(conflict.b)} overlap; use disjoint files or mark one readOnly`);
@@ -1190,10 +1398,6 @@ export function registerTools(ctx, {
           (typeof task.key === 'string' && task.key.trim().length > 0)
           || Array.isArray(task.dependsOn) || task.replaces !== undefined
         ));
-        const records = new Map();
-        for (const record of ledger) {
-          if (record && typeof record.key === 'string' && !records.has(record.key)) records.set(record.key, record);
-        }
         /**
          * Where a failed run of `unit` is restaffed (`fail_over`): the failed model and the
          * first healthy model of the pool on another harness that is the same one's
@@ -1269,6 +1473,9 @@ export function registerTools(ctx, {
             status: entry.unit.kind === 'reuse' ? entry.unit.status : 'duplicate',
           }));
         recordDispatches(ledger, units);
+        // Every assignment that actually ran is a new unit of work, including
+        // one whose turn failed: the lead still has to settle or replace it.
+        markDispatched(ledgerScope, units.filter((unit) => unit.kind === 'run' && unit.status !== 'pending').length);
         return JSON.stringify({
           ok: units.every((unit) => (unit.kind === 'reuse' ? unit.status === 'done' : unit.result?.ok === true))
             && pending.length === 0,
@@ -1401,6 +1608,7 @@ export function registerTools(ctx, {
       properties: {
         id: { type: 'string' },
         prompt: { type: 'string' },
+        key: { type: 'string', description: 'Optional idempotency key. Repeating the same prompt and timeout with this key returns the earlier turn instead of queueing another.' },
         timeout_seconds: { type: 'number' },
         wait: { type: 'boolean' },
       },
@@ -1954,6 +2162,130 @@ export function registerTools(ctx, {
           blocker: args.blocker,
         });
         return JSON.stringify({ ok: true, checkpoint });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_finish_team',
+    description: 'Finish the current team once every worker is completed, idle or explicitly cancelled. Records the summary on the team snapshot and advances its dispatch revision. Lead/architect only; worker calls are refused. A refusal names the workers that are unsettled or still stopping.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['summary'],
+      properties: {
+        summary: { type: 'string', description: 'What the team delivered, which checks ran, and what remains.' },
+        sessionId: { type: 'string', description: 'Optional lead session id; when given it must match the current session.' },
+      },
+    },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        // The worker bridge already hides this tool; the check also covers a
+        // worker that reaches the host tool registry directly.
+        if (exec?.worker) {
+          throw new Error('Only the architect/lead can finish a team; a worker cannot finish its own team or the team that started it.');
+        }
+        const summary = typeof args.summary === 'string' ? args.summary.trim() : '';
+        if (summary.length === 0) throw new Error('summary must be a non-empty string');
+        const teamProfileId = exec?.teamProfileId !== undefined
+          ? exec.teamProfileId
+          : exec?.worker && Object.hasOwn(exec.worker, 'teamProfileId') ? exec.worker.teamProfileId : undefined;
+        const requestScope = dispatchScopeOf(exec, teamProfileId);
+        const leadSessionId = coordinationOwner(exec).sessionId ?? null;
+        const requested = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+        if (requested.length > 0 && leadSessionId !== null && requested !== leadSessionId) {
+          throw new Error('sessionId does not match the current lead session.');
+        }
+        // A caller without a host session can still name the lead it is
+        // finishing; otherwise the dispatch scope is the team's identity.
+        const scopeOwner = teamScopeOwner(requestScope);
+        const scope = requested.length > 0
+          && scopeOwner.leadSessionId === null
+          && scopeOwner.architectScope === null
+          ? (requestScope === 'global' ? `lead:${requested}` : `${requestScope}/lead:${requested}`)
+          : requestScope;
+        const sessionId = requested.length > 0 ? requested : leadSessionId;
+        const state = typeof store.get === 'function' ? store.get() : {};
+        const members = selectTeamWorkers(Array.isArray(state?.workers) ? state.workers : [], scope);
+        const hasRunningTurn = typeof workers?.hasRunningTurn === 'function'
+          ? (member) => workers.hasRunningTurn(member) === true
+          : null;
+        const runningSessionIds = new Set();
+        if (hasRunningTurn) {
+          for (const member of members) {
+            if (typeof member.sessionId === 'string' && hasRunningTurn(member)) runningSessionIds.add(member.sessionId);
+          }
+        }
+        // Register the scope even when the finish is refused, so a restart
+        // leaves an interrupted snapshot to resume from instead of losing it.
+        teamSnapshots.ensureTeam(scope, sessionId === null ? {} : { sessionId });
+        const result = teamSnapshots.finishTeam(scope, summary, members, {
+          ...(sessionId === null ? {} : { sessionId }),
+          runningSessionIds,
+          ...(hasRunningTurn ? { hasRunningTurn } : {}),
+          now: now(),
+        });
+        if (!result.ok) {
+          return JSON.stringify({
+            ok: false,
+            completed: false,
+            scope,
+            error: result.errors.join(' '),
+            errors: result.errors,
+            unsettled: result.unsettled ?? [],
+          });
+        }
+        return JSON.stringify({ ok: true, completed: true, summary, scope });
+      } catch (error) {
+        return JSON.stringify({ ok: false, completed: false, error: messageOf(error) });
+      }
+    },
+  });
+
+  register({
+    name: 'agent_hub_team_state',
+    description: 'Read the current team: the persisted snapshot (status, objective, summary, error, revisions, timestamps) and its members with status, summary, error, checkpoint, files, readOnly, dependsOn and queueReason. Read-only; lead/architect only, and a worker call is refused.',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: textOutput,
+    async execute(args = {}, exec) {
+      try {
+        // The worker bridge already hides this tool; this covers a worker that
+        // reaches the host registry directly.
+        if (exec?.worker) {
+          throw new Error('Only the architect/lead can read a team snapshot; a worker cannot read the team that started it.');
+        }
+        const teamProfileId = exec?.teamProfileId !== undefined ? exec.teamProfileId : undefined;
+        const scope = dispatchScopeOf(exec, teamProfileId);
+        const team = teamSnapshots.getTeam(scope);
+        const state = typeof store.get === 'function' ? store.get() : {};
+        const rows = Array.isArray(state?.workers) ? state.workers : [];
+        // The live manager knows a queued worker's current blocker; the store
+        // row is the durable membership record.
+        const live = new Map();
+        if (typeof workers?.list === 'function') {
+          try {
+            for (const row of workers.list(TEAM_MEMBERS) ?? []) {
+              if (row?.id) live.set(row.id, row);
+            }
+          } catch {
+            // Without the live manager the stored rows still answer.
+          }
+        }
+        const members = selectTeamWorkers(rows, scope)
+          .slice(0, TEAM_MEMBERS)
+          .map((worker) => teamMemberOf(worker, live.get(worker.id)));
+        return JSON.stringify({
+          ok: true,
+          scope,
+          completed: team?.status === 'completed',
+          status: team?.status ?? null,
+          dispatchRevision: team?.dispatchRevision ?? 0,
+          team: teamSnapshotOf(team),
+          members,
+        });
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
       }

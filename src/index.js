@@ -14,6 +14,7 @@ import { PLUGIN_ID, ROUTE_PREFIX, WORKER_MAX_ATTEMPTS } from './constants.js';
 import { getAgent } from './catalog.js';
 import { supportsResume } from './adapters.js';
 import { createStore, defaultStateFile, namedTeamOf, resolveTeamScope, staffNamedTeam } from './store.js';
+import { createTeamState } from './team-state.js';
 import { createDetector } from './detect.js';
 import { createRunner } from './runner.js';
 import { createSecrets } from './secrets.js';
@@ -110,6 +111,21 @@ export function apply(ctx, _config = {}, overrides = {}) {
     : defaultStateFile();
 
   const store = overrides.store ?? createStore({ file: stateFile });
+  // Team snapshots (`src/team-state.js`): one per dispatch scope, persisted in
+  // the store's `teams` section so a restart can mark live teams interrupted.
+  const teamState = overrides.teamState ?? createTeamState({ store });
+  // Recover before the architect (or any dispatch path) exists: an active team
+  // from the previous process becomes `interrupted` instead of resurfacing as
+  // still running. A later architect start opens a fresh `running` round on the
+  // same scope; recovery never auto-resumes work.
+  try {
+    const recovered = typeof teamState.recoverTeams === 'function' ? teamState.recoverTeams() : { count: 0 };
+    if (recovered.count > 0) {
+      warn(ctx, `interrupted ${recovered.count} team snapshot(s); resume explicitly to continue`);
+    }
+  } catch (error) {
+    warn(ctx, `team snapshot recovery failed: ${error?.message ?? error}`);
+  }
   // The per-harness settings: where a program is taken from when the user chose
   // one, and the environment every process of that harness starts with. The
   // detector is told when a program moves; an injected detector is left alone.
@@ -746,7 +762,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     get calls() { return mcpHolder.current.calls; },
     get info() { return mcpHolder.current.info; },
   };
-  const architect = overrides.architect ?? createArchitect({ store, runner, detector, executableOverride, mcp: mcpProxy, connections, workers: toolWorkers, coordination });
+  const architect = overrides.architect ?? createArchitect({ store, runner, detector, executableOverride, mcp: mcpProxy, connections, workers: toolWorkers, coordination, teamState });
   // The session engine: every harness whose output can be read becomes a DSH
   // provider route, so the conversation itself can run on that CLI.
   const tokenSaver = createTokenSaver({ store });
@@ -801,7 +817,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const workerReviews = createWorkerReviews({ store, workers: toolWorkers,
     onError: (error) => warn(ctx, `worker review could not start: ${error?.message ?? error}`) });
   const toolRegistry = registerTools(ctx, {
-    store, turnChanges, moodboards, visualProgress, designReview,
+    store, teamState, turnChanges, moodboards, visualProgress, designReview,
     detector,
     runner,
     executableOverride,
@@ -1140,6 +1156,9 @@ export function apply(ctx, _config = {}, overrides = {}) {
     try { store.dispose(); } catch { /* ignore */ }
   };
   ctx.on('dispose', dispose);
+  // Team snapshot recovery already ran before the architect was created. The
+  // remaining recovery is queued worker starts: an interrupted team is never
+  // auto-resumed, so this cannot start the same turn twice.
   if (subagentScheduler) {
     subagentScheduler.restore();
   }

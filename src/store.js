@@ -30,6 +30,7 @@ import {
   STATE_FILE,
   WORKER_MAX_ATTEMPTS,
 } from './constants.js';
+import { MAX_TEAMS, TEAM_SECTION, normalizeTeams } from './team-state.js';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -101,6 +102,9 @@ export function defaultState(now = Date.now()) {
     // (`src/tools.js` readDispatches/recordDispatches): one record per
     // assignment key, oldest first.
     dispatches: [],
+    // Team snapshots (`src/team-state.js`): `{ [dispatchScope]: TeamSnapshot }`,
+    // keyed by the same identity as the dispatch ledger.
+    teams: {},
     modelCatalog: { updatedAt: 0, providers: {}, agents: {} },
     // Agent release snapshot (`src/updates.js`): an OBJECT section, not a list —
     // `{ checkedAt, agents: { [agentId]: { … } } }`.
@@ -139,6 +143,8 @@ export const SECTION_CAPS = Object.freeze({
   subagents: 200,
   // `DISPATCH_MAX_RECORDS` in `src/tools.js`: the ledger keeps the newest 200.
   dispatches: 200,
+  // `MAX_TEAMS` in `src/team-state.js`: the snapshot map keeps the newest 50.
+  teams: MAX_TEAMS,
 });
 
 function fail(message) {
@@ -344,7 +350,7 @@ export function normalizeState(input, now = Date.now()) {
     workers,
     architectRuns,
     runs,
-    ...normalizeSections(input),
+    ...normalizeSections(input, now),
   };
 }
 
@@ -375,13 +381,16 @@ function keepSubagents(value) {
 
 /**
  * Keep the `dispatches` ledger (`src/tools.js` `readDispatches` /
- * `recordDispatches`): one record per assignment key, shaped
- * `{ key, id, name, readOnly, dependsOn, status, ok, error, attempts, root,
- * replaces, replacedBy, at, result }`. Only the field the ledger is keyed on is
- * required — a non-empty string `key` — because every other field is read back
- * by `src/tools.js` itself, which tolerates a missing one. Legacy state files
- * without the section read as `[]`, garbage rows are dropped, and the newest
- * `SECTION_CAPS.dispatches` records win. Never throws.
+ * `recordDispatches`): one record per `(scope, key)`, shaped
+ * `{ scope, key, id, name, readOnly, dependsOn, status, ok, error, attempts,
+ * root, replaces, replacedBy, requestHash, at, result }`. Only the field the
+ * ledger is keyed on is required — a non-empty string `key` — because every
+ * other field is read back by `src/tools.js` itself, which tolerates a missing
+ * one. Records are kept verbatim, including records written before `scope` and
+ * `requestHash` existed: `src/tools.js` derives their scope (`team:<id>` or
+ * `global`) and reuses them, then writes the upgraded shape on the next run.
+ * Legacy state files without the section read as `[]`, garbage rows are
+ * dropped, and the newest `SECTION_CAPS.dispatches` records win. Never throws.
  */
 function keepDispatches(value) {
   return keepRecords(value, 'key', SECTION_CAPS.dispatches);
@@ -390,11 +399,11 @@ function keepDispatches(value) {
 /**
  * Light, non-throwing normalization of the P5 sections (`tasks`, `worktrees`,
  * `approvals`, `teamNotes`, `teamMessages`, `subagents`, `dispatches`,
- * `modelCatalog`, `updates`).
+ * `modelCatalog`, `updates`) plus the `teams` snapshot map.
  * Deliberately does not call `normalizeTask`: the owning managers validate
  * their own records.
  */
-export function normalizeSections(input = {}) {
+export function normalizeSections(input = {}, now = Date.now()) {
   const source = isPlainObject(input) ? input : {};
   const catalog = isPlainObject(source.modelCatalog) ? source.modelCatalog : {};
   return {
@@ -409,6 +418,7 @@ export function normalizeSections(input = {}) {
     teamMessages: keepRecords(source.teamMessages, 'id', SECTION_CAPS.teamMessages),
     subagents: keepSubagents(source.subagents),
     dispatches: keepDispatches(source.dispatches),
+    teams: normalizeTeams(source[TEAM_SECTION], now),
     modelCatalog: {
       updatedAt: Number.isFinite(catalog.updatedAt) ? catalog.updatedAt : 0,
       providers: isPlainObject(catalog.providers) ? catalog.providers : {},
@@ -616,6 +626,10 @@ function atomicWrite(file, data) {
 // The readers live in `src/team.js` (the router needs them without the store); they are re-exported here.
 export { teamEnabledOf, activeProfileOf, teamOf, namedTeamOf, ownModelOf, rosterNames, staffNamedTeam,
   resolveTeamScope, assertTeamRosterEnabled } from './team.js';
+
+// The team-snapshot shape and cap live in `src/team-state.js`; the store owns
+// the section, so its readers can import both from here.
+export { MAX_TEAMS, TEAM_SECTION, normalizeTeam, normalizeTeams } from './team-state.js';
 
 /**
  * `profiles.rs:190-196` `save_profile`: two team profiles may not share a
@@ -1070,16 +1084,21 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
   }
 
   function getSection(name) {
-    if (!SECTION_NAMES.includes(name)) return undefined;
+    // The team snapshots are their own map section, outside the P5 manager
+    // list; keeping `SECTION_NAMES` unchanged leaves older callers untouched.
+    if (name !== TEAM_SECTION && !SECTION_NAMES.includes(name)) return undefined;
     const value = state[name];
     return value === undefined ? undefined : clone(value);
   }
 
   function setSection(name, value) {
-    if (!SECTION_NAMES.includes(name)) {
+    if (name !== TEAM_SECTION && !SECTION_NAMES.includes(name)) {
       throw fail(`unknown state section ${JSON.stringify(name)}; expected one of ${SECTION_NAMES.join(', ')}`);
     }
-    const next = { ...state, [name]: value === undefined ? undefined : clone(value) };
+    const stored = value === undefined
+      ? undefined
+      : (name === TEAM_SECTION ? normalizeTeams(value, now()) : clone(value));
+    const next = { ...state, [name]: stored };
     persist(next);
     state = next;
     return value === undefined ? undefined : clone(state[name]);
@@ -1108,6 +1127,7 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
         : 0,
       teamNotes: Array.isArray(state.teamNotes) ? state.teamNotes.length : 0,
       teamMessages: Array.isArray(state.teamMessages) ? state.teamMessages.length : 0,
+      teams: Object.keys(state.teams ?? {}).length,
       referencedAgents: [...installed],
     };
   }

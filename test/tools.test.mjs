@@ -10,10 +10,11 @@ import { createTasks } from '../src/tasks.js';
 import { routeTask } from '../src/router.js';
 import { createHarnessDrivers } from '../src/harness-drivers.js';
 import { withDrivers } from '../src/runner-drivers.js';
+import { WORKER_ALLOWED_TOOLS } from '../src/mcp.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard } = {}) {
+function makeFixture({ useDrivers = false, executableOverride, drivers, trustedPiRpc = [], get, health, runSubagentTurn, routeAssignment, makeTaskBoard, workers, teamState } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-tools-'));
   const store = createStore({ file: path.join(dir, 'state.json'), now: () => 1000 });
   const tools = [];
@@ -71,7 +72,7 @@ function makeFixture({ useDrivers = false, executableOverride, drivers, trustedP
     : useDrivers ? withDrivers(runner, createHarnessDrivers({ store, secrets })) : runner;
   const subagents = runSubagentTurn && createSubagents({ store, now: () => 5000, runTurn: runSubagentTurn, routeAssignment });
   const taskBoard = makeTaskBoard?.(store);
-  registerTools(ctx, { store, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, now: () => 5000 });
+  registerTools(ctx, { store, teamState, detector, runner: routedRunner, executableOverride, secrets, health, subagents, tasks: taskBoard, workers, now: () => 5000 });
   return { store, tools, calls, runner, detector, secrets, taskBoard, get peak() { return peak; } };
 }
 
@@ -83,6 +84,10 @@ function tool(fixture, name) {
 
 function exec(cwd = 'C:\\work') {
   return { signal: new AbortController().signal, agent: { session: { header: { cwd } } } };
+}
+
+function leadExec(sessionId = 'lead-session', cwd = 'C:\\work') {
+  return { signal: new AbortController().signal, agent: { session: { id: sessionId, header: { cwd } } } };
 }
 
 function rosterProfile(base, id, provider, model) {
@@ -331,6 +336,7 @@ test('registerTools registers the documented tools with string output', () => {
     'agent_hub_approvals',
     'agent_hub_architect_start',
     'agent_hub_checkpoint_worker',
+    'agent_hub_finish_team',
     'agent_hub_models',
     'agent_hub_plan',
     'agent_hub_profile',
@@ -341,6 +347,7 @@ test('registerTools registers the documented tools with string output', () => {
     'agent_hub_tasks',
     'agent_hub_team_messages',
     'agent_hub_team_notes',
+    'agent_hub_team_state',
     'agent_hub_updates',
     'agent_hub_worker_cancel',
     'agent_hub_worker_followup',
@@ -551,9 +558,13 @@ test('parallel dispatch applies permissions before checking overlaps and keeps t
   ]);
   assert.deepEqual(fixture.calls.map(({ approval }) => approval), ['full', 'plan', 'plan', 'ask']);
 
-  const reused = await run([{ key: 'reader', prompt: 'again', approval: 'full' }]);
+  const reused = await run([{ key: 'reader', prompt: 'please throw', readOnly: true, approval: 'full', files: ['src/a'] }]);
   assert.equal(reused.results[0].reused, true);
   assert.equal(reused.results[0].readOnly, true);
+  const changed = await run([{ key: 'reader', prompt: 'again', approval: 'full' }]);
+  assert.equal(changed.ok, false);
+  assert.match(changed.error, /idempotency key was already used with different arguments/);
+  assert.equal(fixture.calls.length, 4, 'a changed request for the same key never runs');
   const overlapping = await run([
     { prompt: 'first writer', files: ['src'] },
     { prompt: 'second writer', approval: 'auto', files: ['src/a'] },
@@ -568,6 +579,38 @@ test('parallel dispatch applies permissions before checking overlaps and keeps t
   ]);
   assert.equal(retried.ok, true);
   assert.deepEqual(fixture.calls.slice(4).map(({ approval }) => approval), ['plan', 'ask']);
+});
+
+test('run and run_parallel reject absolute, escaping and glob file scopes', async () => {
+  const fixture = makeFixture();
+  const run = tool(fixture, 'agent_hub_run');
+  const parallel = tool(fixture, 'agent_hub_run_parallel');
+  const invalid = [
+    ['C:\\work\\src'],
+    ['C:/work/src'],
+    ['/etc/passwd'],
+    ['src/../secret'],
+    ['..\\secret'],
+    ['src\\app.js'],
+    ['src/*.js'],
+  ];
+  for (const files of invalid) {
+    const single = JSON.parse(await run.execute({ prompt: 'inspect', files }, exec()));
+    assert.equal(single.ok, false, files.join(','));
+    assert.match(single.error, /File scopes must be normalized relative paths|Use relative file or directory scopes/);
+    const batch = JSON.parse(await parallel.execute({
+      tasks: [{ key: 'bad', prompt: 'inspect', files }],
+    }, exec()));
+    assert.equal(batch.ok, false, files.join(','));
+    assert.match(batch.error, /File scopes must be normalized relative paths|Use relative file or directory scopes/);
+  }
+  assert.equal(fixture.calls.length, 0, 'an invalid scope never reaches a runner');
+
+  const allowed = JSON.parse(await parallel.execute({
+    tasks: [{ key: 'allowed', prompt: 'inspect', files: ['src/'] }],
+  }, exec()));
+  assert.equal(allowed.ok, true, allowed.error);
+  assert.equal(fixture.calls.length, 1);
 });
 
 test('same-model parallel failover preserves approval and the driver sandbox', async () => {
@@ -915,3 +958,183 @@ test('agent_hub_plan uses the configured CLI architect', async () => {
   assert.equal(fixture.calls[0].approval, undefined);
 });
 
+test('agent_hub_finish_team completes a settled team and records the summary', async () => {
+  const fixture = makeFixture();
+  const sessionId = 'lead-session';
+  const scope = `lead:${sessionId}`;
+  fixture.store.upsertWorker({ id: 'done-worker', name: 'Builder', agent: 'claude', status: 'idle', leadSessionId: sessionId });
+  fixture.store.upsertWorker({ id: 'cancelled-worker', name: 'Reviewer', agent: 'codex', status: 'cancelled', leadSessionId: sessionId });
+
+  const result = JSON.parse(await tool(fixture, 'agent_hub_finish_team').execute({
+    summary: '  shipped and verified  ',
+  }, leadExec(sessionId)));
+  assert.equal(result.ok, true);
+  assert.equal(result.completed, true);
+  assert.equal(result.summary, 'shipped and verified');
+  assert.equal(result.scope, scope);
+
+  const team = fixture.store.getSection('teams')[scope];
+  assert.equal(team.status, 'completed');
+  assert.equal(team.summary, 'shipped and verified');
+  assert.equal(team.error, null);
+  assert.equal(team.dispatchRevision, 1);
+  assert.deepEqual(team.workers.map((worker) => worker.id), ['done-worker', 'cancelled-worker']);
+  assert.deepEqual(team.workers.map((worker) => worker.status), ['completed', 'stopped']);
+});
+
+test('agent_hub_finish_team refuses unsettled workers and names only this team', async () => {
+  const fixture = makeFixture();
+  const sessionId = 'lead-session';
+  fixture.store.upsertWorker({ id: 'busy-worker', name: 'Builder', agent: 'claude', status: 'running', leadSessionId: sessionId });
+  fixture.store.upsertWorker({ id: 'other-worker', name: 'Other lead', agent: 'claude', status: 'running', leadSessionId: 'another-session' });
+
+  const result = JSON.parse(await tool(fixture, 'agent_hub_finish_team').execute({
+    summary: 'done',
+  }, leadExec(sessionId)));
+  assert.equal(result.ok, false);
+  assert.equal(result.completed, false);
+  assert.match(result.error, /Every worker must complete or be explicitly abandoned/);
+  assert.match(result.error, /Builder \(busy-worker\): running/);
+  assert.deepEqual(result.unsettled.map((worker) => worker.id), ['busy-worker']);
+  assert.doesNotMatch(result.error, /other-worker/, 'another lead\'s worker is not this team');
+
+  const team = fixture.store.getSection('teams')[`lead:${sessionId}`];
+  assert.equal(team.status, 'running', 'the refused finish left the snapshot open');
+  assert.equal(team.summary, null);
+});
+
+test('agent_hub_finish_team is lead-only and absent from the worker catalog', async () => {
+  const fixture = makeFixture();
+  const sessionId = 'lead-session';
+  fixture.store.upsertWorker({ id: 'busy-worker', status: 'running', leadSessionId: sessionId });
+  const workerExec = { ...leadExec(sessionId), worker: { id: 'busy-worker', leadSessionId: sessionId } };
+
+  const result = JSON.parse(await tool(fixture, 'agent_hub_finish_team').execute({ summary: 'done' }, workerExec));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Only the architect\/lead can finish a team/);
+  assert.deepEqual(fixture.store.getSection('teams'), {}, 'the refusal writes nothing');
+  assert.equal(WORKER_ALLOWED_TOOLS.includes('agent_hub_finish_team'), false, 'the worker bridge cannot list it');
+});
+
+test('agent_hub_finish_team validates summary and sessionId and can name the lead itself', async () => {
+  const fixture = makeFixture();
+  const finish = tool(fixture, 'agent_hub_finish_team');
+
+  const blank = JSON.parse(await finish.execute({}, leadExec('lead-session')));
+  assert.equal(blank.ok, false);
+  assert.match(blank.error, /summary must be a non-empty string/);
+
+  const mismatch = JSON.parse(await finish.execute({ summary: 'done', sessionId: 'other-session' }, leadExec('lead-session')));
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.error, /does not match the current lead session/);
+
+  // A host without a session id can still name the lead it finishes.
+  fixture.store.upsertWorker({ id: 'done-worker', status: 'idle', leadSessionId: 'solo-session' });
+  const named = JSON.parse(await finish.execute({ summary: 'done', sessionId: 'solo-session' }, exec()));
+  assert.equal(named.ok, true);
+  assert.equal(named.scope, 'lead:solo-session');
+  assert.equal(fixture.store.getSection('teams')['lead:solo-session'].status, 'completed');
+});
+
+test('agent_hub_team_state shows the scope snapshot and its member detail without faking completion', async () => {
+  const sessionId = 'lead-session';
+  const workers = {
+    list() {
+      return [{ id: 'busy-worker', status: 'running', queueReason: { kind: 'slot' } }];
+    },
+  };
+  const fixture = makeFixture({ workers });
+  fixture.store.upsertWorker({
+    id: 'busy-worker', name: 'Builder', agent: 'claude', status: 'running', leadSessionId: sessionId,
+    files: ['src/a.js'], readOnly: false, lastOutput: 'Editing the parser',
+    checkpoint: { summary: 'Parser half done', next: 'Wire the caller', blocker: '', at: 1 },
+  });
+  fixture.store.upsertWorker({
+    id: 'other-worker', name: 'Other', agent: 'claude', status: 'running', leadSessionId: 'another-session',
+  });
+  const stateTool = tool(fixture, 'agent_hub_team_state');
+
+  // Before any snapshot exists the read is still usable and says "not completed".
+  const empty = JSON.parse(await stateTool.execute({}, leadExec(sessionId)));
+  assert.equal(empty.ok, true);
+  assert.equal(empty.scope, `lead:${sessionId}`);
+  assert.equal(empty.completed, false);
+  assert.equal(empty.status, null);
+  assert.equal(empty.team, null);
+  assert.deepEqual(empty.members.map((member) => member.id), ['busy-worker'], 'another lead\'s worker stays out');
+  assert.equal(empty.members[0].status, 'running');
+  assert.equal(empty.members[0].summary, 'Editing the parser');
+  assert.equal(empty.members[0].error, null);
+  assert.deepEqual(empty.members[0].files, ['src/a.js']);
+  assert.equal(empty.members[0].readOnly, false);
+  assert.deepEqual(empty.members[0].dependsOn, []);
+  assert.deepEqual(empty.members[0].queueReason, { kind: 'slot' });
+  assert.deepEqual(empty.members[0].checkpoint, {
+    summary: 'Parser half done', next: 'Wire the caller', blocker: '', at: 1,
+  });
+
+  // A refused finish still publishes the running snapshot, which the read shows.
+  const refused = JSON.parse(await tool(fixture, 'agent_hub_finish_team').execute({
+    summary: 'not yet',
+  }, leadExec(sessionId)));
+  assert.equal(refused.ok, false);
+  const open = JSON.parse(await stateTool.execute({}, leadExec(sessionId)));
+  assert.equal(open.completed, false);
+  assert.equal(open.status, 'running');
+  assert.equal(open.team.status, 'running');
+  assert.equal(open.team.summary, null);
+  assert.equal(open.dispatchRevision, 0);
+
+  // finish_team is the only path to completed; the read reflects it.
+  fixture.store.updateWorker('busy-worker', { status: 'idle' });
+  const finished = JSON.parse(await tool(fixture, 'agent_hub_finish_team').execute({
+    summary: 'shipped',
+  }, leadExec(sessionId)));
+  assert.equal(finished.ok, true);
+  const done = JSON.parse(await stateTool.execute({}, leadExec(sessionId)));
+  assert.equal(done.completed, true);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.team.status, 'completed');
+  assert.equal(done.team.summary, 'shipped');
+  assert.equal(done.dispatchRevision, 1, 'finish advances the revision');
+
+  // Workers never see the team snapshot, even through the host registry.
+  const denied = JSON.parse(await stateTool.execute({}, {
+    ...leadExec(sessionId), worker: { id: 'busy-worker', leadSessionId: sessionId },
+  }));
+  assert.equal(denied.ok, false);
+  assert.match(denied.error, /Only the architect\/lead can read a team snapshot/);
+  assert.equal(WORKER_ALLOWED_TOOLS.includes('agent_hub_team_state'), false, 'the worker bridge cannot list it');
+});
+
+test('worker_start, worker_followup and run_parallel raise the team dispatch watermark', async () => {
+  const workers = {
+    async start() { return { id: 'worker-1', status: 'running' }; },
+    async followup(input) { return { id: input.id, status: 'running' }; },
+    list() { return []; },
+    whenSettled() { return Promise.resolve(null); },
+  };
+  const fixture = makeFixture({ workers });
+  const scope = 'lead:lead-session';
+
+  const batch = JSON.parse(await tool(fixture, 'agent_hub_run_parallel').execute({
+    tasks: [{ prompt: 'one' }, { prompt: 'two' }],
+  }, leadExec('lead-session')));
+  assert.equal(batch.ok, true);
+  assert.equal(fixture.store.getSection('teams')[scope].dispatchRevision, 2, 'two assignments ran');
+
+  const started = JSON.parse(await tool(fixture, 'agent_hub_worker_start').execute({
+    agent: 'claude', prompt: 'build it',
+  }, leadExec('lead-session')));
+  assert.equal(started.ok, true);
+  assert.equal(fixture.store.getSection('teams')[scope].dispatchRevision, 3);
+
+  const followed = JSON.parse(await tool(fixture, 'agent_hub_worker_followup').execute({
+    id: 'worker-1', prompt: 'more',
+  }, leadExec('lead-session')));
+  assert.equal(followed.ok, true);
+  const team = fixture.store.getSection('teams')[scope];
+  assert.equal(team.dispatchRevision, 4);
+  assert.equal(team.status, 'running', 'dispatch never completes a team');
+  assert.equal(team.sessionId, 'lead-session');
+});

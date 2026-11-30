@@ -1,0 +1,400 @@
+/**
+ * Team snapshot, explicit finish and restart-recovery tests.
+ *
+ * The finish invariant is PandaCode's `finish_team` as encoded by
+ * `src/orchestrator/model.js`: every worker is completed or explicitly
+ * abandoned, and a cancelled worker whose turn is still stopping gets its own
+ * refusal.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStore } from '../src/store.js';
+import {
+  FINISH_STOPPING_ERROR,
+  FINISH_UNSETTLED_ERROR,
+  MAX_TEAMS,
+  RESTART_ERROR,
+  TEAM_SECTION,
+  createTeamState,
+  mapWorkerForFinish,
+  normalizeTeams,
+  selectTeamWorkers,
+  teamScopeOwner,
+} from '../src/team-state.js';
+
+function tempFile() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-team-state-'));
+  return path.join(dir, 'state.json');
+}
+
+function fixture(start = 1000) {
+  let clock = start;
+  const file = tempFile();
+  const store = createStore({ file, now: () => clock });
+  const state = createTeamState({ store, now: () => clock });
+  return {
+    store,
+    state,
+    file,
+    tick(value) { clock = value; },
+  };
+}
+
+test('ensureTeam creates the snapshot shape and getTeam returns a copy', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  const team = f.state.ensureTeam(scope, {
+    sessionId: 'session-1',
+    objective: 'ship the hub',
+    config: { maxParallel: 2 },
+  });
+
+  assert.equal(team.scope, scope);
+  assert.equal(team.status, 'running');
+  assert.equal(team.sessionId, 'session-1');
+  assert.equal(team.objective, 'ship the hub');
+  assert.deepEqual(team.config, { maxParallel: 2 });
+  assert.equal(team.round, 1);
+  assert.equal(team.generation, 0);
+  assert.equal(team.dispatchRevision, 0);
+  assert.equal(team.reviewedRevision, 0);
+  assert.equal(team.pendingTurn, null);
+  assert.equal(team.summary, null);
+  assert.equal(team.error, null);
+  assert.equal(team.createdAt, 1000);
+  assert.equal(team.updatedAt, 1000);
+
+  assert.deepEqual(f.state.getTeam(scope), team);
+  team.objective = 'mutated by the caller';
+  assert.equal(f.state.getTeam(scope).objective, 'ship the hub', 'getTeam is isolated from callers');
+  assert.equal(f.state.getTeam('team:missing'), null);
+  assert.equal(f.state.getTeam(42), null, 'an unusable scope reads as no team');
+});
+
+test('ensureTeam refreshes supplied fields without resetting revisions or createdAt', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'first' });
+  f.state.updateTeam(scope, { dispatchRevision: 3, reviewedRevision: 2, round: 4 });
+
+  f.tick(2000);
+  const untouched = f.state.ensureTeam(scope, {});
+  assert.equal(untouched.updatedAt, 1000, 'an empty ensure does not touch the snapshot');
+  assert.equal(untouched.objective, 'first');
+
+  const next = f.state.ensureTeam(scope, { objective: 'second' });
+  assert.equal(next.objective, 'second');
+  assert.equal(next.createdAt, 1000);
+  assert.equal(next.updatedAt, 2000);
+  assert.equal(next.dispatchRevision, 3, 'ensure keeps the revision counters');
+  assert.equal(next.round, 4);
+  assert.equal(f.state.getTeam(scope).objective, 'second', 'the change was persisted');
+});
+
+test('the snapshot survives a fresh store and team-state instance', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'persist me' });
+
+  const reloadedStore = createStore({ file: f.file, now: () => 5000 });
+  const reloaded = createTeamState({ store: reloadedStore, now: () => 5000 });
+  const team = reloaded.getTeam(scope);
+  assert.equal(team.objective, 'persist me');
+  assert.equal(team.createdAt, 1000);
+  assert.equal(team.updatedAt, 1000);
+  assert.deepEqual(Object.keys(reloadedStore.get()[TEAM_SECTION]), [scope]);
+});
+
+test('finishTeam completes an empty team and advances dispatchRevision', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'ship' });
+  f.tick(2000);
+
+  const result = f.state.finishTeam(scope, '  shipped and tested  ', []);
+  assert.equal(result.ok, true);
+  assert.equal(result.team.status, 'completed');
+  assert.equal(result.team.summary, 'shipped and tested');
+  assert.equal(result.team.error, null);
+  assert.equal(result.team.dispatchRevision, 1);
+  assert.equal(result.team.updatedAt, 2000);
+  assert.equal(result.team.generation, 0, 'finish is not a new generation');
+  assert.equal(f.state.getTeam(scope).status, 'completed');
+  assert.equal(f.state.getTeam(scope).summary, 'shipped and tested');
+});
+
+test('finishTeam creates the snapshot when the scope was never ensured', () => {
+  const f = fixture(4000);
+  const result = f.state.finishTeam('team:new/lead:session-2', 'done', [], { sessionId: 'session-2' });
+  assert.equal(result.ok, true);
+  assert.equal(result.team.scope, 'team:new/lead:session-2');
+  assert.equal(result.team.sessionId, 'session-2');
+  assert.equal(result.team.createdAt, 4000);
+  assert.equal(result.team.dispatchRevision, 1);
+});
+
+test('finishTeam refuses every unsettled hub status and names the workers', () => {
+  for (const status of ['running', 'queued', 'parked', 'failed', 'interrupted', 'weird']) {
+    const f = fixture(1000);
+    const scope = `team:default/lead:${status}`;
+    f.state.ensureTeam(scope, { sessionId: status });
+    const result = f.state.finishTeam(scope, 'done', [{ id: 'worker-a', name: 'Builder', status }]);
+
+    assert.equal(result.ok, false, status);
+    assert.equal(result.errors[0], FINISH_UNSETTLED_ERROR, status);
+    assert.match(result.errors.join(' '), /Still unsettled: Builder \(worker-a\): (running|queued|parked|failed|interrupted)/, status);
+    assert.equal(result.unsettled[0].id, 'worker-a', status);
+    assert.equal(f.state.getTeam(scope).status, 'running', `${status} leaves the team unfinished`);
+    assert.equal(f.state.getTeam(scope).summary, null);
+  }
+});
+
+test('finishTeam treats idle as completed, cancelled as abandoned and keeps a failed worker blocking', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1' });
+
+  const blocked = f.state.finishTeam(scope, 'done', [
+    { id: 'done', status: 'idle' },
+    { id: 'cancelled', status: 'cancelled' },
+    { id: 'failed', status: 'failed' },
+  ]);
+  assert.equal(blocked.ok, false);
+  assert.deepEqual(blocked.unsettled.map((worker) => worker.id), ['failed']);
+
+  const abandoned = f.state.finishTeam(scope, 'done', [
+    { id: 'done', status: 'idle' },
+    { id: 'cancelled', status: 'cancelled' },
+    { id: 'failed', status: 'failed', abandoned: true },
+  ]);
+  assert.equal(abandoned.ok, true);
+  assert.deepEqual(abandoned.team.workers.map((worker) => [worker.id, worker.status, worker.abandoned]), [
+    ['done', 'completed', false],
+    ['cancelled', 'stopped', true],
+    ['failed', 'failed', true],
+  ]);
+});
+
+test('finishTeam refuses a cancelled worker whose session is still stopping', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1' });
+
+  const result = f.state.finishTeam(scope, 'done', [
+    { id: 'worker-a', status: 'cancelled', sessionId: 'worker-session' },
+  ], { runningSessionIds: new Set(['worker-session']) });
+  assert.equal(result.ok, false);
+  assert.equal(result.errors[0], FINISH_STOPPING_ERROR);
+  assert.match(result.errors.join(' '), /Still stopping: worker-a: stopped/);
+  assert.equal(f.state.getTeam(scope).status, 'running');
+
+  // Once the live session is gone the explicit cancel is a finishable abandonment.
+  const settled = f.state.finishTeam(scope, 'done', [
+    { id: 'worker-a', status: 'cancelled', sessionId: 'worker-session' },
+  ], { runningSessionIds: new Set() });
+  assert.equal(settled.ok, true);
+});
+
+test('finishTeam refuses a running worker in the stopping-turn set', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1' });
+
+  const result = f.state.finishTeam(scope, 'done', [{ id: 'worker-a', status: 'running' }], {
+    stoppingTurns: new Set(['worker-a']),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.errors[0], FINISH_STOPPING_ERROR);
+});
+
+test('finishTeam uses the live-turn callback for a cancelled worker still winding down', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1' });
+  const running = [{ id: 'worker-a', status: 'cancelled' }];
+
+  const stopping = f.state.finishTeam(scope, 'done', running, { hasRunningTurn: (worker) => worker.id === 'worker-a' });
+  assert.equal(stopping.ok, false);
+  assert.equal(stopping.errors[0], FINISH_STOPPING_ERROR);
+
+  const stopped = f.state.finishTeam(scope, 'done', running, { hasRunningTurn: () => false });
+  assert.equal(stopped.ok, true);
+});
+
+test('finishTeam requires a non-empty summary and a usable scope', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1' });
+
+  assert.deepEqual(f.state.finishTeam(scope, '   ', []), {
+    ok: false,
+    errors: ['summary must be a non-empty string'],
+    unsettled: [],
+  });
+  assert.deepEqual(f.state.finishTeam('', 'done', []), {
+    ok: false,
+    errors: ['team scope must be a non-empty string'],
+    unsettled: [],
+  });
+  assert.equal(f.state.getTeam(scope).status, 'running', 'a refused finish does not complete the team');
+});
+
+test('mapWorkerForFinish states the hub-to-model invariant explicitly', () => {
+  const mapped = (status, patch = {}) => mapWorkerForFinish({ id: 'w', name: 'Worker', status, ...patch });
+  assert.equal(mapped('idle').status, 'completed');
+  assert.equal(mapped('completed').status, 'completed');
+  assert.deepEqual(
+    (({ status, abandoned }) => ({ status, abandoned }))(mapped('cancelled')),
+    { status: 'stopped', abandoned: true },
+  );
+  assert.equal(mapped('failed').status, 'failed');
+  assert.equal(mapped('failed', { abandoned: true }).abandoned, true);
+  assert.equal(mapped('running').status, 'running');
+  assert.equal(mapped('queued').status, 'queued');
+  assert.equal(mapped('parked').status, 'parked');
+  assert.equal(mapped('interrupted').status, 'failed');
+  assert.equal(mapped('weird').status, 'failed');
+  assert.equal(mapped('idle', { sessionId: 'session-9' }).sessionId, 'session-9');
+  assert.equal(mapped('idle', { session_id: 'legacy' }).sessionId, 'legacy');
+});
+
+test('markDispatch raises the scope watermark and creates a missing lead snapshot', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-9';
+
+  f.state.markDispatch(scope, { count: 2 });
+  let team = f.state.getTeam(scope);
+  assert.equal(team.status, 'running');
+  assert.equal(team.sessionId, 'session-9', 'the lead part of the scope names the session');
+  assert.equal(team.dispatchRevision, 2);
+  assert.equal(team.round, 1);
+  assert.equal(team.updatedAt, 1000);
+
+  f.tick(2000);
+  f.state.markDispatch(scope);
+  assert.equal(f.state.getTeam(scope).dispatchRevision, 3, 'a default count is one dispatch');
+  assert.equal(f.state.getTeam(scope).updatedAt, 2000);
+
+  const existing = f.state.ensureTeam('team:default/lead:kept', { sessionId: 'kept' });
+  f.state.updateTeam(existing.scope, { status: 'waiting', objective: 'still working' });
+  f.state.markDispatch(existing.scope, { count: 4 });
+  const kept = f.state.getTeam(existing.scope);
+  assert.equal(kept.dispatchRevision, 4);
+  assert.equal(kept.status, 'waiting', 'a dispatch does not decide the team status');
+  assert.equal(kept.objective, 'still working');
+
+  assert.equal(f.state.markDispatch(''), null, 'an unusable scope records nothing');
+  assert.equal(f.state.markDispatch('lead:zero', { count: 0 }), null, 'zero does not create a snapshot');
+  assert.equal(f.state.getTeam('lead:zero'), null);
+});
+
+test('recoverTeams interrupts only running and waiting teams and bumps generation', () => {
+  const f = fixture(1000);
+  const scopes = {
+    running: 'team:default/lead:running',
+    waiting: 'team:default/lead:waiting',
+    ready: 'team:default/lead:ready',
+    paused: 'team:default/lead:paused',
+    completed: 'team:default/lead:completed',
+    failed: 'team:default/lead:failed',
+  };
+  for (const [key, scope] of Object.entries(scopes)) {
+    f.state.ensureTeam(scope, { sessionId: key, objective: key });
+    if (key !== 'running') f.state.updateTeam(scope, { status: key });
+  }
+  f.state.updateTeam(scopes.waiting, { pendingTurn: { prompt: 'continue', reserved: true } });
+
+  f.tick(5000);
+  const result = f.state.recoverTeams(5000);
+  assert.equal(result.count, 2);
+  assert.deepEqual(result.scopes.sort(), [scopes.running, scopes.waiting].sort());
+
+  for (const scope of [scopes.running, scopes.waiting]) {
+    const team = f.state.getTeam(scope);
+    assert.equal(team.status, 'interrupted', scope);
+    assert.equal(team.generation, 1, scope);
+    assert.equal(team.pendingTurn, null, scope);
+    assert.equal(team.error, RESTART_ERROR, scope);
+    assert.equal(team.updatedAt, 5000, scope);
+  }
+  for (const [key, scope] of Object.entries(scopes)) {
+    if (key === 'running' || key === 'waiting') continue;
+    const team = f.state.getTeam(scope);
+    assert.equal(team.status, key, `${scope} keeps its status`);
+    assert.equal(team.generation, 0, `${scope} keeps its generation`);
+    assert.equal(team.updatedAt, 1000, `${scope} was not touched`);
+  }
+
+  const second = f.state.recoverTeams(6000);
+  assert.equal(second.count, 0, 'an interrupted team is not interrupted twice');
+  assert.equal(f.state.getTeam(scopes.running).generation, 1);
+});
+
+test('recoverTeams defaults to the injected clock', () => {
+  const f = fixture(1000);
+  f.state.ensureTeam('team:default/lead:s', { sessionId: 's' });
+  f.tick(3000);
+  const result = f.state.recoverTeams();
+  assert.equal(result.count, 1);
+  assert.equal(f.state.getTeam('team:default/lead:s').updatedAt, 3000);
+});
+
+test('clearTeam drops one snapshot and reports whether it existed', () => {
+  const f = fixture(1000);
+  f.state.ensureTeam('team:default/lead:s', { sessionId: 's' });
+  assert.equal(f.state.clearTeam('team:default/lead:s'), true);
+  assert.equal(f.state.getTeam('team:default/lead:s'), null);
+  assert.equal(f.state.clearTeam('team:default/lead:s'), false);
+  assert.equal(f.state.clearTeam(''), false);
+});
+
+test('selectTeamWorkers matches the lead/architect owner and the team binding', () => {
+  const workers = [
+    { id: 'a', leadSessionId: 'lead-1', teamProfileId: 'team-1' },
+    { id: 'b', leadSessionId: 'lead-2', teamProfileId: 'team-1' },
+    { id: 'c', architectScope: 'arch-1', teamProfileId: 'team-1' },
+    { id: 'd', leadSessionId: 'lead-1', teamProfileId: 'team-2' },
+    { id: 'e' },
+    { id: 'f', leadSessionId: 'lead-1' },
+    null,
+    'junk',
+  ];
+  const ids = (scope) => selectTeamWorkers(workers, scope).map((worker) => worker.id);
+
+  assert.deepEqual(ids('team:team-1/lead:lead-1'), ['a', 'f']);
+  assert.deepEqual(ids('team:team-1/architect:arch-1'), ['c']);
+  assert.deepEqual(ids('lead:lead-1'), ['a', 'd', 'f']);
+  assert.deepEqual(ids('global'), ['e'], 'a global scope only sees unowned rows');
+  assert.deepEqual(ids('team:team-1'), ['a', 'b', 'c', 'f']);
+  assert.deepEqual(teamScopeOwner('team:t/architect:a'), { teamProfileId: 't', architectScope: 'a', leadSessionId: null });
+  assert.deepEqual(teamScopeOwner('global'), { teamProfileId: null, architectScope: null, leadSessionId: null });
+});
+
+test('normalizeTeams tolerates unknown shapes and caps the map', () => {
+  const many = {};
+  for (let index = 0; index < MAX_TEAMS + 3; index += 1) {
+    many[`team:${index}`] = { status: 'completed', updatedAt: 100 + index };
+  }
+  const capped = normalizeTeams(many, 42);
+  assert.equal(Object.keys(capped).length, MAX_TEAMS);
+  assert.equal(capped['team:0'], undefined, 'the oldest snapshot is evicted');
+  assert.ok(capped[`team:${MAX_TEAMS + 2}`], 'the newest snapshot is kept');
+
+  const junk = normalizeTeams({
+    'team:ok': { status: 'weird', round: -4, generation: 'nope', createdAt: 'bad' },
+    bad: null,
+    'team:empty': {},
+  }, 42);
+  assert.deepEqual(Object.keys(junk).sort(), ['team:empty', 'team:ok']);
+  assert.equal(junk['team:ok'].status, 'running', 'an unknown status keeps createTeam\'s running default');
+  assert.equal(junk['team:ok'].round, 1);
+  assert.equal(junk['team:ok'].generation, 0);
+  assert.equal(junk['team:ok'].createdAt, 42);
+  assert.equal(junk['team:empty'].status, 'running');
+  assert.equal(junk['team:empty'].createdAt, 42);
+  assert.deepEqual(normalizeTeams(null, 42), {});
+  assert.deepEqual(normalizeTeams('not a map', 42), {});
+});

@@ -38,18 +38,63 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createTurnTracking, trackFiles, trackingInstruction } from './turn-file-tools.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getAgent } from './catalog.js';
 import { adapterSupports, normalizeConfiguredEffort, supportsResume } from './adapters.js';
 import { APPROVAL_MODES, approvalModeSupported } from './approvals.js';
 import { providerEnv, resolveProviderId } from './providers.js';
-import { namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam } from './store.js';
+import { namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam, teamOf } from './store.js';
 import { DEFAULT_TIMEOUT_MS, MAX_PROMPT_CHARS, MAX_TIMEOUT_MS } from './constants.js';
 import { contextRecoveryPrompt } from './context-recovery.js';
 import { attachClaudeTurnMcp } from './hub-mcp.js';
 import { removeAgentTemp } from './acp-harnesses.js';
 import { filesOf, scopeInstruction, scopesOverlap, workerCheckoutKey } from './file-scopes.js';
 import { PI_RPC_HARNESSES } from './harness-drivers.js';
+
+/* ------------------------------------------------ worker reliability */
+
+/**
+ * PandaCode's two worker reliability guards, ported to the hub:
+ *
+ *  - an empty final reply is nudged once on the same native session, then
+ *    failed with a reason that says whether the worker ran tools;
+ *  - a worker turn with no runner event for 20 minutes is cancelled by a
+ *    silence watchdog and settled as failed (`timedOut`).
+ *
+ * `EMPTY_REPLY_ERROR` / `NO_REPORT_ERROR` keep the reference's distinction
+ * (empty reply vs. ran tools); `EMPTY_REPLY_PROMPT` is the one continuation
+ * prompt sent in between.
+ */
+export const WORKER_SILENCE_MINUTES = 20;
+export const WORKER_SILENCE_MS = WORKER_SILENCE_MINUTES * 60 * 1000;
+/** How often the watchdog looks (the reference's `CHECK_EVERY`); small budgets tick faster. */
+export const WORKER_SILENCE_CHECK_MS = 30 * 1000;
+export const EMPTY_REPLY_PROMPT = 'You returned no final report. Continue the assignment and reply with your result.';
+export const EMPTY_REPLY_ERROR = 'The worker ended two runs with an empty reply and no final report. Check its changes in the checkout, or follow up with precise instructions or replace it.';
+export const NO_REPORT_ERROR = 'The worker ended two runs with no final report, though it ran tools, so its work may be in the checkout. Check its changes in the checkout, or follow up with precise instructions or replace it.';
+
+function silenceDurationText(silenceMs) {
+  if (silenceMs >= 60_000) {
+    const minutes = Math.max(1, Math.round(silenceMs / 60_000));
+    return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+  }
+  if (silenceMs >= 1_000) {
+    const seconds = Math.max(1, Math.round(silenceMs / 1_000));
+    return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  }
+  const millis = Math.max(1, Math.round(silenceMs));
+  return `${millis} millisecond${millis === 1 ? '' : 's'}`;
+}
+
+/** The error a silence-watchdog stop writes on the worker row. */
+export function silentWorkerError(silenceMs = WORKER_SILENCE_MS) {
+  return `No output for ${silenceDurationText(silenceMs)}, so the silent-run watchdog stopped this worker. Check its changes in the checkout, or follow up.`;
+}
+
+/** The production (20-minute) wording; small test budgets use `silentWorkerError(ms)`. */
+export const SILENT_WORKER_ERROR = silentWorkerError();
+/** Identifies a watchdog failure after a reload, when `timedOut` itself was dropped. */
+const SILENT_FAILURE_PATTERN = /^No output for .*silent-run watchdog stopped this worker/;
 
 function messageOf(error) {
   if (!error) return 'unknown error';
@@ -87,6 +132,32 @@ function cwdOf(value, exec) {
     ? value.trim()
     : (typeof inherited === 'string' && inherited.length > 0 ? inherited : process.cwd());
   return path.isAbsolute(chosen) ? chosen : path.resolve(process.cwd(), chosen);
+}
+
+/** Optional follow-up idempotency key: the same bounds as a dispatch key. */
+const FOLLOWUP_KEY_MAX = 80;
+const FOLLOWUP_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
+const FOLLOWUP_CACHE_MAX = 200;
+
+function followupKeyOf(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw fail('key must be a string');
+  const key = value.trim();
+  if (key.length === 0) throw fail('key must not be empty');
+  if (key.length > FOLLOWUP_KEY_MAX) throw fail(`key must be at most ${FOLLOWUP_KEY_MAX} characters`);
+  if (!FOLLOWUP_KEY_PATTERN.test(key)) {
+    throw fail(`key ${JSON.stringify(key)} must be letters, digits, - or _ only`);
+  }
+  return key;
+}
+
+function followupContentHash({ prompt, timeoutMs, extraArgs, requireSubagentApproval }) {
+  return createHash('sha256').update(JSON.stringify({
+    prompt,
+    timeoutMs,
+    extraArgs,
+    requireSubagentApproval: requireSubagentApproval === true,
+  })).digest('hex');
 }
 
 /* ------------------------------------------------------ extra argv / MCP */
@@ -323,6 +394,20 @@ function modelFor(state, entry, explicit) {
  * beside `state.json` and only that path is kept, so argv and the record never
  * carry a secret. Only `claude` can express it (`mcpArgs`); codex and the rest
  * keep the record without forwarding a flag.
+ *
+ * Reliability options (small values make the guards testable offline):
+ *  - `silenceMs` — no runner event for this long cancels the turn
+ *    (`WORKER_SILENCE_MS`, 20 minutes); `0` disables the watchdog.
+ *  - `silenceCheckMs` — watchdog tick (`WORKER_SILENCE_CHECK_MS`, or a faster
+ *    quarter of a small budget). `watchdogMs`/`idleTimeoutMs` and
+ *    `watchdogCheckMs`/`idleCheckMs` are accepted aliases; `clock` injects the
+ *    elapsed-time source.
+ *
+ * A successful turn whose final text is empty is re-queued once with
+ * `EMPTY_REPLY_PROMPT` on the same native session; the second empty turn fails
+ * with `EMPTY_REPLY_ERROR` (nothing ran) or `NO_REPORT_ERROR` (tools ran). The
+ * transient `nudged`/`resumePrompt`/`timedOut` fields are mirrored in-process
+ * because the real store's worker normalizer drops unknown fields.
  */
 export function createWorkers({
   store,
@@ -341,12 +426,63 @@ export function createWorkers({
   approveWorker,
   executableOverride,
   now = () => Date.now(),
+  clock,
+  silenceMs,
+  silenceCheckMs,
+  watchdogMs,
+  watchdogCheckMs,
+  idleTimeoutMs,
+  idleCheckMs,
 } = {}) {
   if (!store || !detector || !runner) throw new Error('createWorkers requires store, detector and runner');
+  // `clock` drives elapsed time when supplied; otherwise fall back to `now`
+  // (the host's date source), so an injected fake clock works either way.
+  const clockSource = typeof clock === 'function' ? clock : now;
+  const clockNow = typeof clockSource === 'function'
+    ? () => {
+      try {
+        const value = clockSource();
+        return Number.isFinite(value) ? value : Date.now();
+      } catch {
+        return Date.now();
+      }
+    }
+    : () => Date.now();
+  // `silenceMs` is the documented option; the others are accepted aliases so a
+  // caller coming from the architect/runner wording can inject a small budget.
+  const configuredSilence = [silenceMs, watchdogMs, idleTimeoutMs]
+    .find((value) => typeof value === 'number' && Number.isFinite(value));
+  const silenceBudget = configuredSilence === undefined
+    ? WORKER_SILENCE_MS
+    : Math.max(0, Math.trunc(configuredSilence));
+  const configuredCheck = [silenceCheckMs, watchdogCheckMs, idleCheckMs]
+    .find((value) => typeof value === 'number' && Number.isFinite(value) && value > 0);
+  const silenceEvery = configuredCheck === undefined
+    ? Math.max(10, Math.min(WORKER_SILENCE_CHECK_MS, Math.floor(silenceBudget / 4) || 10))
+    : Math.max(1, Math.trunc(configuredCheck));
   const active = new Map();
   const cancellations = new Map();
   const stoppingTurns = new Set();
   const queuedStarts = new Map();
+  /** Workers released through the parallel-slot gate, before `runTurn` marks them running. */
+  const slotReservations = new Set();
+  /** Workers between an empty reply and their one automatic continuation turn. */
+  const nudgingTurns = new Set();
+  /** `(workerId, key) → { hash, promise }` for `agent_hub_worker_followup` idempotency. */
+  const followupKeys = new Map();
+  /**
+   * In-process fields `store.normalizeWorkerRecord` does not persist yet (it
+   * keeps only a whitelist). `nudged`/`resumePrompt` span the two runs of one
+   * empty-reply turn; `timedOut` marks the settled watchdog failure. The store
+   * keeps the fields when it accepts them (the in-memory test store does), so
+   * every read is tolerant of either shape.
+   */
+  const nudgedById = new Set();
+  const timedOutById = new Set();
+  /** A worker that used tools stays a "ran tools, no report" case on later silent turns. */
+  const toolActivityById = new Set();
+  /** Live watchdog intervals, so `dispose()` also clears a runner that never settles. */
+  const watchdogTimers = new Set();
   /**
    * worker id -> normalized MCP record. A bridge for stores whose
    * `normalizeWorkerRecord` does not keep `mcp` yet: `read()`/`list()` decorate
@@ -364,11 +500,22 @@ export function createWorkers({
     }
   }
 
-  /** Add the current blocker and known MCP config to a worker snapshot. */
+  /** Add reliability state, the current blocker and known MCP config to a snapshot. */
   function withMcp(record) {
     if (!record || !record.id) return record;
-    const blocker = record.status === 'queued' ? startBlocker(record) : null;
-    if (blocker) record = { ...record, queueReason: { kind: 'files', ...(blocker.name ? { name: blocker.name } : {}) } };
+    // Reconstruct what the store dropped: a watchdog note on a failed row, and
+    // a nudge handoff whose queued row ends on the recorded system prompt.
+    const timedOut = timedOutById.has(record.id)
+      || (record.status === 'failed' && typeof record.error === 'string' && SILENT_FAILURE_PATTERN.test(record.error));
+    if (timedOut && record.timedOut !== true) record = { ...record, timedOut: true };
+    const lastEntry = Array.isArray(record.transcript) ? record.transcript.at(-1) : null;
+    const nudged = nudgedById.has(record.id)
+      || (record.status === 'queued' && lastEntry?.role === 'system' && lastEntry.text === EMPTY_REPLY_PROMPT);
+    if (nudged && record.nudged !== true) {
+      record = { ...record, nudged: true, resumePrompt: EMPTY_REPLY_PROMPT };
+    }
+    const blocker = record.status === 'queued' ? queueGate(record) : null;
+    if (blocker) record = { ...record, queueReason: blocker };
     if (record.mcp) return record;
     const known = mcpById.get(record.id);
     return known ? { ...record, mcp: cloneJson(known) } : record;
@@ -383,7 +530,10 @@ export function createWorkers({
       if (other.id === worker.id || other.readOnly || other.approval === 'plan'
         || workerCheckoutKey(other.cwd) !== root) return false;
       if (other.status === 'parked') return scopesOverlap(worker.files ?? [], other.files ?? []);
-      return hasRunningTurn(other) && (worker.files || other.files) && scopesOverlap(worker.files ?? [], other.files ?? []);
+      // A worker released from one queue is about to run: its files are
+      // reserved even before `runTurn` persists `running`.
+      return (hasRunningTurn(other) || slotReservations.has(other.id))
+        && (worker.files || other.files) && scopesOverlap(worker.files ?? [], other.files ?? []);
     });
     if (holder) return holder;
     const rows = store.getSection?.('subagents');
@@ -397,14 +547,53 @@ export function createWorkers({
   }
 
   function hasRunningTurn(worker) {
-    return worker.status === 'running' || stoppingTurns.has(worker.id);
+    // Between the two runs of a nudged turn the row is `queued`, but its
+    // process/session, files and parallel slot are still this turn's.
+    return worker.status === 'running' || stoppingTurns.has(worker.id) || nudgingTurns.has(worker.id);
+  }
+
+  /** The active team profile's parallel limit; 0/unset means unlimited. */
+  function teamLimitFor(worker) {
+    try {
+      const state = resolveTeamScope(store.get(), worker.teamProfileId).state;
+      const limit = Number(teamOf(state)?.maxParallel ?? 0);
+      return Number.isFinite(limit) && limit > 0 ? Math.trunc(limit) : Infinity;
+    } catch {
+      // A deleted/stale team binding must not wedge an old queued worker.
+      return Infinity;
+    }
+  }
+
+  /**
+   * A persistent worker start occupies one team slot while its turn runs.
+   * `slotReservations` closes the gap between releasing a queued start and
+   * `runTurn` persisting `running`, so a drain can never over-release.
+   */
+  function slotBlocker(worker) {
+    const limit = teamLimitFor(worker);
+    if (!Number.isFinite(limit)) return null;
+    const team = worker.teamProfileId ?? null;
+    const holders = store.listWorkers(60).filter((other) => {
+      if (!other || other.id === worker.id) return false;
+      if ((other.teamProfileId ?? null) !== team) return false;
+      return hasRunningTurn(other) || slotReservations.has(other.id);
+    });
+    return holders.length >= limit ? { kind: 'slot' } : null;
+  }
+
+  function queueGate(worker) {
+    const blocker = startBlocker(worker);
+    if (blocker) return { kind: 'files', ...(blocker.name ? { name: blocker.name } : {}) };
+    return slotBlocker(worker);
   }
 
   function drainQueuedStarts() {
     if (disposed) return;
     for (const [id, start] of queuedStarts) {
       const worker = store.getWorker(id);
-      if (worker?.status === 'queued' && !startBlocker(worker)) start();
+      if (worker?.status !== 'queued' || queueGate(worker)) continue;
+      slotReservations.add(id);
+      start();
     }
   }
 
@@ -544,7 +733,11 @@ export function createWorkers({
 
   async function runTurn(worker, prompt, {
     timeoutMs, signal, mcp = null, extraArgs = [], reviewed = null, requireSubagentApproval = false,
+    nudgeRetry = false,
   } = {}) {
+    // The continuation turn starts here: the row is about to be `running`, and
+    // the empty-reply hook below reads `nudged` from the snapshot it was given.
+    nudgingTurns.delete(worker.id);
     if (signal?.aborted) {
       children?.stop(worker.id);
       return store.updateWorker(worker.id, { status: 'cancelled', runId: null, failoverPending: false });
@@ -585,14 +778,29 @@ export function createWorkers({
       failoverPending: false,
       error: null,
       liveOutput: '',
+      // A new turn starts with a fresh nudge/watchdog state; both fields are
+      // advisory for stores that keep them (real stores drop them).
+      nudged: false,
+      resumePrompt: null,
+      timedOut: false,
       updatedAt: now(),
       accountId: account?.id ?? null,
       providerId: namedTeamOf(state) ? worker.providerId : provider.provider?.id ?? worker.providerId ?? null,
     });
+    // The reservation became a real running turn: from now on the row itself
+    // occupies the slot.
+    slotReservations.delete(worker.id);
     children?.starting(worker.id);
     let live = '';
     let bearer;
     let lastFlush = 0;
+    /** Set by the watchdog tick; read after the runner settles. */
+    let silenceFired = false;
+    /** Open host approval/question cards are never silence (PandaCode's watchdog). */
+    let approvalPending = 0;
+    /** Any tool frame, even from a turn whose final text was empty. */
+    let sawToolActivity = false;
+    let lastRunnerEventAt = clockNow();
     const flush = (force = false) => {
       if (disposed) return;
       const at = now();
@@ -601,11 +809,24 @@ export function createWorkers({
       store.updateWorker(worker.id, { liveOutput: live.slice(-12_000), updatedAt: at });
     };
     const onEvent = (event) => {
+      lastRunnerEventAt = clockNow();
+      if (event?.type === 'tool-start' || event?.type === 'tool-end') sawToolActivity = true;
       if (event?.type === 'stdout' || event?.type === 'stderr') {
-        live = (live + String(event.text ?? '')).slice(-24_000);
+        const text = String(event.text ?? '');
+        live = (live + text).slice(-24_000);
         if (bearer) live = live.replaceAll(bearer, '[redacted]');
         flush();
       }
+    };
+    // Passed on every turn (even without file capture) so driver tool frames
+    // both feed tracking and prove the worker ran tools before a silent end.
+    const onToolActivity = (event) => {
+      lastRunnerEventAt = clockNow();
+      if (event?.type === 'tool-start' || event?.type === 'tool-end') {
+        sawToolActivity = true;
+        toolActivityById.add(worker.id);
+      }
+      return tracking?.observe(event);
     };
     // Extra argv is per turn and never stored: MCP flags first (they are fixed
     // by the record), then the caller's bounded argv. An adapter that cannot
@@ -615,6 +836,7 @@ export function createWorkers({
     let result;
     let mcpServer;
     let temporary;
+    let watchdog = null;
     const changeContext = { sessionId: worker.id, cwd: worker.cwd, turn: (worker.turns ?? 0) + 1 };
     const tracking = createTurnTracking(turnChanges, changeContext);
     try {
@@ -643,6 +865,42 @@ export function createWorkers({
       const history = worker.transcript.slice(0, historyIndex < 0 ? -1 : historyIndex);
       const claude = entry.adapter === 'claude' || entry.aliasOf === 'claude';
       const approve = claude && worker.leadSessionId ? approveWorker?.(worker.leadSessionId, signal) : null;
+      // An open DSH approval card is user wait, not model silence. The host
+      // callback is the only approval signal a worker turn exposes; wrapping it
+      // pauses the watchdog while the card is open and restarts the clock when
+      // it answers.
+      const watchedApprove = typeof approve === 'function'
+        ? async (request) => {
+          approvalPending += 1;
+          lastRunnerEventAt = clockNow();
+          try {
+            return await approve(request);
+          } finally {
+            approvalPending = Math.max(0, approvalPending - 1);
+            lastRunnerEventAt = clockNow();
+          }
+        }
+        : null;
+      if (silenceBudget > 0) {
+        lastRunnerEventAt = clockNow();
+        watchdog = setInterval(() => {
+          if (silenceFired || disposed) return;
+          if (approvalPending > 0) {
+            lastRunnerEventAt = clockNow();
+            return;
+          }
+          if (clockNow() - lastRunnerEventAt < silenceBudget) return;
+          silenceFired = true;
+          // Mark the timeout before the stop(d) completes, as the reference
+          // watchdog does; the settlement below writes the failed row/error.
+          timedOutById.add(worker.id);
+          try { runner.cancel(runId); } catch { /* the run may already be gone */ }
+        }, silenceEvery);
+        // Never keep the host process alive for a worker that already settled;
+        // the finally block below clears it on every outcome.
+        watchdog.unref?.();
+        watchdogTimers.add(watchdog);
+      }
       result = await runner.run({
         id: runId,
         entry: target,
@@ -661,13 +919,15 @@ export function createWorkers({
         // silently escalate access.
         approval: mode,
         ...(PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' ? { requireSubagentApproval: true } : {}),
-        ...(claude ? { liveInput: true, permissionPrompt: Boolean(approve), ...(approve ? { approve } : {}),
+        ...(claude ? { liveInput: true, permissionPrompt: Boolean(watchedApprove), ...(watchedApprove ? { approve: watchedApprove } : {}),
           hookEvents: detection?.path === command && detection.hookEvents === true, allowEmptyOutput: true } : {}),
         ...(mcpServer ? { mcpServer } : {}),
         // Absent (not `[]`) when nothing applies, so a legacy worker record runs
         // byte-identically to before this option existed.
         ...(passthrough.length > 0 ? { extraArgs: passthrough } : {}),
-        ...(tracking ? { onToolActivity: event => tracking.observe(event) } : {}),
+        // Always present: a driver's tool frames are both file-capture input
+        // and the evidence that a silent worker ran tools.
+        onToolActivity,
         onEvent,
       });
     } catch (error) {
@@ -685,6 +945,11 @@ export function createWorkers({
         error: messageOf(error),
       };
     } finally {
+      if (watchdog) {
+        clearInterval(watchdog);
+        watchdogTimers.delete(watchdog);
+        watchdog = null;
+      }
       tracking?.close();
       mcpServer?.close();
       if (temporary) void removeAgentTemp(temporary);
@@ -702,10 +967,23 @@ export function createWorkers({
         accounts?.markLimited?.(account, [result.error, result.stderr, result.output].filter(Boolean).join('\n').slice(0, 300), 60);
       }
     }
-    const cancelled = result.cancelled || signal?.aborted;
+    let cancelled = result.cancelled || signal?.aborted;
     const wrongSession = reviewed && worker.sessionId && result.sessionId && result.sessionId !== worker.sessionId;
     if (wrongSession) {
       result = { ...result, ok: false, sessionId: null, error: 'The review launched a different native worker session.' };
+    }
+    // A silence-watchdog stop is a timeout failure, never the user's
+    // cancellation and never a normal success -- even when the killed runner
+    // still resolves with ok:true. A real user abort wins.
+    const watchdogTimedOut = silenceFired && !signal?.aborted;
+    if (watchdogTimedOut) {
+      // Drop any text the killed run resolved with: a silent turn has no
+      // report, and the watchdog's error is the only outcome to record.
+      result = {
+        ...result, ok: false, output: '', cancelled: false, timedOut: true,
+        error: silentWorkerError(silenceBudget),
+      };
+      cancelled = false;
     }
     const acknowledged = reviewed && result.ok && !cancelled ? reviewed : [];
     const waiting = Boolean(children?.hasPending(worker.id, acknowledged));
@@ -714,31 +992,79 @@ export function createWorkers({
     if (waiting && result.ok && !cancelled && !sessionId) {
       result = { ...result, ok: false, error: 'The worker did not return a native session for its child reports.' };
     }
-    const status = cancelled ? 'cancelled' : !result.ok ? 'failed' : waiting ? 'parked' : 'idle';
+    let status = cancelled ? 'cancelled' : !result.ok ? 'failed' : waiting ? 'parked' : 'idle';
     const output = typeof result.output === 'string' ? result.output.trim() : '';
-    const error = result.error ? messageOf(result.error) : null;
+    let error = result.error ? messageOf(result.error) : null;
     const staleContext = (connections?.contextEpoch(worker.id) ?? null) !== connectionEpoch;
-    const retry = cancelled || wrongSession || staleContext ? null : failoverWorker?.(worker, { status, error });
+    // A successful turn with no assistant text gets one continuation turn on
+    // the same native session (`EMPTY_REPLY_PROMPT`); the second silent run
+    // fails. Parked rows, child-review turns and a changed connection keep
+    // their existing path.
+    const silentReply = !cancelled && result.ok && result.timedOut !== true && !reviewed && !staleContext
+      && status === 'idle' && output.length === 0 && error === null;
+    const alreadyNudged = worker.nudged === true || nudgedById.has(worker.id);
+    // Tool evidence only: a raw stdout frame (a system/result line) is not a
+    // tool call, while `tool-start`/`tool-end` frames, a driver's toolCalls or
+    // an earlier tool turn are.
+    const ranTools = sawToolActivity || toolActivityById.has(worker.id)
+      || worker.ranTools === true || result.ranTools === true
+      || (Array.isArray(result.toolCalls) ? result.toolCalls.length > 0 : Number(result.toolCalls) > 0);
+    // Remember result-level evidence too, so the continuation (or a later
+    // turn) still reports "ran tools" rather than "empty".
+    if (ranTools) toolActivityById.add(worker.id);
+    const nudge = silentReply && !nudgeRetry && !alreadyNudged;
+    if (silentReply && !nudge) {
+      // Second empty run (or one already nudged): the reason distinguishes a
+      // worker that ran tools from one that returned nothing at all.
+      status = 'failed';
+      error = ranTools ? NO_REPORT_ERROR : EMPTY_REPLY_ERROR;
+    }
+    if (nudge) {
+      nudgedById.add(worker.id);
+      // Hold its files and parallel slot across the queued->running gap.
+      nudgingTurns.add(worker.id);
+    } else {
+      nudgedById.delete(worker.id);
+      nudgingTurns.delete(worker.id);
+    }
+    // A nudged handoff is not a settled turn: leave model-health accounting to
+    // the continuation, so one empty-then-good turn records one outcome.
+    const retry = cancelled || wrongSession || staleContext || nudge
+      ? null
+      : failoverWorker?.(worker, { status, error });
+    const showTimedOut = Boolean(watchdogTimedOut || result.timedOut === true) && !retry;
+    if (showTimedOut) timedOutById.add(worker.id);
+    else timedOutById.delete(worker.id);
     const failover = retry
       ? `Failover: ${worker.model} via ${worker.agent} failed (${(error || 'the run failed').slice(0, 200)}); retried on ${retry.agent}. ${worker.failover ?? ''}`.trim().slice(0, 1024)
       : null;
-    if (tracking && !retry) {
+    // A nudged continuation is still the same logical turn: leave its file
+    // capture open so the second run can add to it instead of being refused
+    // as "already settled".
+    if (tracking && !retry && !nudge) {
       try { await turnChanges.finish({ sessionId: worker.id, turn: changeContext.turn }); }
       catch { /* Capture availability must not change the outcome of the work. */ }
     }
     const transcript = [
       ...(store.getWorker(worker.id)?.transcript ?? []),
       { role: 'assistant', text: output || error || '(no output)', at: now() },
+      // Record the one-shot prompt for the next run and for the worker card.
+      ...(nudge ? [{ role: 'system', text: EMPTY_REPLY_PROMPT, at: now() }] : []),
     ].slice(-40);
     const next = store.updateWorker(worker.id, {
-      status: retry ? 'running' : status,
+      status: retry ? 'running' : nudge ? 'queued' : status,
       runId: null,
       sessionId,
       ...(!recovering || recovered ? { connectionEpoch } : {}),
       ...(recovered ? { accountId: null, connectionManaged: true } : {}),
       ...(result.poolManaged ? { accountId: null, connectionManaged: true } : {}),
-      turns: (worker.turns ?? 0) + Number(!retry),
-      ...(reviewed && !retry ? { childReviewTurns: (worker.childReviewTurns ?? 0) + 1, childReviewPending: null } : {}),
+      // Only a settled logical turn counts: the nudge handoff and a failover
+      // retry do not consume a turn; the run that finally settles does. This
+      // also keeps `changeContext.turn` on the same number for both runs of a
+      // nudged turn (the first run leaves its file capture open).
+      turns: (worker.turns ?? 0) + Number(!retry && !nudge),
+      ...(reviewed && !retry && !nudgeRetry
+        ? { childReviewTurns: (worker.childReviewTurns ?? 0) + 1, childReviewPending: null } : {}),
       ...(acknowledged.length ? { childReviewDone: acknowledged } : {}),
       transcript,
       liveOutput: '',
@@ -746,14 +1072,20 @@ export function createWorkers({
       error,
       usage: addUsage(store.getWorker(worker.id)?.usage, result.usage),
       updatedAt: now(),
+      // Advisory mirrors for stores that keep the fields; the in-process sets
+      // above make the same state survive a store that drops them.
+      nudged: nudge,
+      resumePrompt: nudge ? EMPTY_REPLY_PROMPT : null,
+      timedOut: showTimedOut,
       ...(retry ? { ...retry, sessionId: null, accountId: null, connectionManaged: false, connectionEpoch,
         failovers: (worker.failovers ?? 0) + 1, failoverPending: true, failover } : {}),
     });
     if (acknowledged.length) children.report(worker.id, acknowledged);
-    if (!retry && status !== 'parked' && status !== 'idle') children?.stop(worker.id);
+    if (!retry && !nudge && status !== 'parked' && status !== 'idle') children?.stop(worker.id);
     children?.notify();
-    drainQueuedStarts();
-    return next ?? store.getWorker(worker.id);
+    if (!nudge) drainQueuedStarts();
+    const settled = next ?? store.getWorker(worker.id);
+    return nudge ? { ...settled, nudged: true, resumePrompt: EMPTY_REPLY_PROMPT } : settled;
   }
 
   async function runAttempts(worker, prompt, options) {
@@ -766,7 +1098,7 @@ export function createWorkers({
 
   async function runWithReviews(worker, prompt, options) {
     if (worker.status === 'queued') {
-      while (startBlocker(worker)) {
+      while (queueGate(worker)) {
         if (!await awaitStart(worker, options.signal)) {
           if (disposed) return null;
           return store.updateWorker(worker.id, { status: 'cancelled', queuedStart: null });
@@ -779,30 +1111,42 @@ export function createWorkers({
       }
     }
     let current = worker.status === 'parked' ? worker : await runAttempts(worker, prompt, options);
-    while (current?.status === 'parked') {
-      const review = await children.review(current.id, options.signal);
+    for (;;) {
+      while (current?.status === 'parked') {
+        const review = await children.review(current.id, options.signal);
+        if (disposed) return null;
+        if (options.signal.aborted) {
+          children.stop(current.id);
+          return store.updateWorker(current.id, { status: 'cancelled' });
+        }
+        if (!review) return store.updateWorker(current.id, { status: 'idle' });
+        if (!current.sessionId || (connections?.contextEpoch(current.id) ?? null) !== (current.connectionEpoch ?? null)) {
+          children.stop(current.id);
+          return store.updateWorker(current.id, { status: 'failed', error: 'The original worker session is unavailable for its child reports.' });
+        }
+        const checkpoint = current.childReviewPending ?? [];
+        const sameReview = checkpoint.length === review.ids.length && checkpoint.every((id, index) => id === review.ids[index]);
+        if (!sameReview) store.updateWorker(current.id, {
+          childReviewPending: review.ids,
+          transcript: [...current.transcript, { role: 'user', text: review.prompt, at: now(), internal: 'subagent-review' }].slice(-40),
+        });
+        current = await runAttempts(current, review.prompt, { ...options, reviewed: review.ids });
+      }
+      if (current?.nudged !== true) return current;
       if (disposed) return null;
-      if (options.signal.aborted) {
-        children.stop(current.id);
-        return store.updateWorker(current.id, { status: 'cancelled' });
-      }
-      if (!review) return store.updateWorker(current.id, { status: 'idle' });
-      if (!current.sessionId || (connections?.contextEpoch(current.id) ?? null) !== (current.connectionEpoch ?? null)) {
-        children.stop(current.id);
-        return store.updateWorker(current.id, { status: 'failed', error: 'The original worker session is unavailable for its child reports.' });
-      }
-      const checkpoint = current.childReviewPending ?? [];
-      const sameReview = checkpoint.length === review.ids.length && checkpoint.every((id, index) => id === review.ids[index]);
-      if (!sameReview) store.updateWorker(current.id, {
-        childReviewPending: review.ids,
-        transcript: [...current.transcript, { role: 'user', text: review.prompt, at: now(), internal: 'subagent-review' }].slice(-40),
+      // The one automatic continuation runs on the same native session with
+      // the recorded prompt; per-start argv is not replayed for an internal
+      // retry (like failover), and it is not a child review.
+      const nudgePrompt = current.resumePrompt === EMPTY_REPLY_PROMPT ? current.resumePrompt : EMPTY_REPLY_PROMPT;
+      current = await runAttempts(current, nudgePrompt, {
+        ...options, extraArgs: [], reviewed: null, nudgeRetry: true,
       });
-      current = await runAttempts(current, review.prompt, { ...options, reviewed: review.ids });
     }
-    return current;
   }
 
   function queueTurn(worker, prompt, options = {}) {
+    // A new user/start turn is not the previous turn's watchdog failure.
+    timedOutById.delete(worker.id);
     const cancel = new AbortController();
     cancellations.set(worker.id, cancel);
     const signal = options.signal ? AbortSignal.any([options.signal, cancel.signal]) : cancel.signal;
@@ -815,6 +1159,8 @@ export function createWorkers({
         queuedStart: null,
         failoverPending: false,
         error: messageOf(error),
+        nudged: false,
+        resumePrompt: null,
         updatedAt: now(),
       });
       return store.getWorker(worker.id);
@@ -824,6 +1170,9 @@ export function createWorkers({
       active.delete(worker.id);
       cancellations.delete(worker.id);
       stoppingTurns.delete(worker.id);
+      slotReservations.delete(worker.id);
+      nudgingTurns.delete(worker.id);
+      nudgedById.delete(worker.id);
       children?.notify();
       drainQueuedStarts();
     };
@@ -906,7 +1255,11 @@ export function createWorkers({
     const preparedMcp = prepareMcp(id, normalizeMcp(mcp));
     const architectMailbox = architectScope ?? exec?.architectScope;
     const workRoot = cwdOf(cwd, exec);
-    const queue = !isChild && startBlocker({ id, cwd: workRoot, files: fileScope, approval: mode, readOnly });
+    // Roster children are scheduled by `src/subagents.js`; direct persistent
+    // starts wait for their file scope and for one free team slot.
+    const queue = !isChild && Boolean(queueGate({
+      id, cwd: workRoot, files: fileScope, approval: mode, readOnly, teamProfileId,
+    }));
     const worker = store.upsertWorker({
       id,
       name: typeof name === 'string' && name.trim().length > 0 ? name.trim() : (pick ? pick.name : `${entry.name} worker`),
@@ -933,6 +1286,9 @@ export function createWorkers({
       mcp: preparedMcp,
       transcript: [{ role: 'user', text: value, at: now() }],
       turns: 0,
+      nudged: false,
+      resumePrompt: null,
+      timedOut: false,
       createdAt: now(),
       updatedAt: now(),
     });
@@ -955,6 +1311,7 @@ export function createWorkers({
   async function followup({
     id,
     prompt,
+    key,
     timeoutSeconds,
     wait = true,
     signal,
@@ -966,6 +1323,31 @@ export function createWorkers({
     const worker = store.getWorker(id);
     if (!worker) throw fail('unknown worker');
     stateForWorker(worker);
+    const followupKey = followupKeyOf(key);
+    // A keyed call must compare the requested turn before the "still running"
+    // gate: a repeated key is answered by the turn it names. A keyless call
+    // keeps the original validation order below.
+    let value = null;
+    let passthrough = null;
+    let timeoutMs = null;
+    let requestHash = null;
+    if (followupKey) {
+      value = promptOf(prompt);
+      passthrough = normalizeExtraArgs(extraArgs);
+      timeoutMs = timeoutOf(timeoutSeconds);
+      requestHash = followupContentHash({ prompt: value, timeoutMs, extraArgs: passthrough, requireSubagentApproval });
+      const cacheKey = JSON.stringify([id, followupKey]);
+      const cached = followupKeys.get(cacheKey);
+      if (cached) {
+        if (cached.hash !== requestHash) {
+          throw fail('idempotency key was already used with different arguments.');
+        }
+        // The earlier turn is the answer, whether it is still running or
+        // settled: never queue the same request twice.
+        if (wait) return withMcp(await cached.promise);
+        return withMcp(store.getWorker(id));
+      }
+    }
     if (['queued', 'running', 'parked'].includes(worker.status) || active.has(id)) throw fail('worker is still running');
     if (!worker.sessionId) throw fail('this worker has no resumable session');
     const mode = approvalOf(worker.approval);
@@ -975,8 +1357,9 @@ export function createWorkers({
     } else if (PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' && !supportsApprovalMode(entry.id, mode)) {
       throw fail(`${entry.name} does not support approval mode "${mode}" on this runner`);
     }
-    const value = promptOf(prompt);
-    const passthrough = normalizeExtraArgs(extraArgs);
+    if (value === null) value = promptOf(prompt);
+    if (passthrough === null) passthrough = normalizeExtraArgs(extraArgs);
+    if (timeoutMs === null) timeoutMs = timeoutOf(timeoutSeconds);
     if (PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' && passthrough.length > 0) {
       throw fail(`The ${entry.name} RPC permission bridge cannot enforce approval mode "${mode}" with extra CLI arguments.`);
     }
@@ -986,6 +1369,11 @@ export function createWorkers({
       failover: null,
       transcript: [...worker.transcript, { role: 'user', text: value, at: now() }].slice(-40),
       error: null,
+      // A follow-up is fresh work: it gets its own empty-reply nudge and is
+      // no longer the previous turn's watchdog failure.
+      nudged: false,
+      resumePrompt: null,
+      timedOut: false,
       updatedAt: now(),
     });
     // The stored MCP record is reused; `mcpFor` also falls back to the bridge
@@ -993,12 +1381,18 @@ export function createWorkers({
     const storedMcp = normalizeMcp(next?.mcp) ?? normalizeMcp(worker.mcp);
     const mcpRecord = storedMcp ? rememberMcp(id, storedMcp) : (mcpById.get(id) ?? null);
     const promise = queueTurn({ ...next, approval: approvalOf(next?.approval ?? worker.approval) }, value, {
-      timeoutMs: timeoutOf(timeoutSeconds),
+      timeoutMs,
       signal,
       mcp: mcpRecord,
       extraArgs: passthrough,
       requireSubagentApproval,
     });
+    if (followupKey) {
+      followupKeys.set(JSON.stringify([id, followupKey]), { hash: requestHash, promise });
+      while (followupKeys.size > FOLLOWUP_CACHE_MAX) {
+        followupKeys.delete(followupKeys.keys().next().value);
+      }
+    }
     if (wait) return withMcp(await promise);
     return withMcp(store.getWorker(id));
   }
@@ -1020,6 +1414,10 @@ export function createWorkers({
       updatedAt: now(),
     });
     children?.stop(id);
+    slotReservations.delete(id);
+    nudgingTurns.delete(id);
+    nudgedById.delete(id);
+    timedOutById.delete(id);
     drainQueuedStarts();
     return withMcp(stopped);
   }
@@ -1049,6 +1447,14 @@ export function createWorkers({
     cancellations.clear();
     stoppingTurns.clear();
     queuedStarts.clear();
+    slotReservations.clear();
+    nudgingTurns.clear();
+    followupKeys.clear();
+    nudgedById.clear();
+    timedOutById.clear();
+    toolActivityById.clear();
+    for (const timer of watchdogTimers) clearInterval(timer);
+    watchdogTimers.clear();
     mcpById.clear();
   }
 
@@ -1088,6 +1494,17 @@ export function createWorkers({
       for (const worker of store.listWorkers(200).reverse()) {
         if (active.has(worker.id)) continue;
         if (worker.status === 'queued') {
+          // A persisted empty-reply handoff is resumable: its prompt and the
+          // native session are already in the transcript/record.
+          const lastEntry = Array.isArray(worker.transcript) ? worker.transcript.at(-1) : null;
+          if (lastEntry?.role === 'system' && lastEntry.text === EMPTY_REPLY_PROMPT) {
+            nudgedById.add(worker.id);
+            nudgingTurns.add(worker.id);
+            void queueTurn(worker, EMPTY_REPLY_PROMPT, {
+              timeoutMs: DEFAULT_TIMEOUT_MS, mcp: worker.mcp, nudgeRetry: true,
+            });
+            continue;
+          }
           const prompt = worker.transcript.findLast(({ role, internal }) => role === 'user' && !internal)?.text;
           if (!prompt || !worker.queuedStart || worker.queuedStart.needsOriginalArgs) {
             store.updateWorker(worker.id, { status: 'interrupted', queuedStart: null, error: 'Resubmit the worker to apply its original launch options.' });
