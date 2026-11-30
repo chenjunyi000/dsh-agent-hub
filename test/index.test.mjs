@@ -1527,6 +1527,50 @@ test('the architect exposes its live scope while a turn runs and clears it after
   assert.deepEqual(architect.activeScopes(), []);
 });
 
+test('abortScope stops the live architect turn and settles the team paused with its reason', async (t) => {
+  const entered = Promise.withResolvers();
+  let signal = null;
+  const fixture = makeArchitect({
+    runner: {
+      async run(input) {
+        signal = input.signal;
+        entered.resolve();
+        await new Promise((resolve, reject) => {
+          if (input.signal.aborted) {
+            reject(input.signal.reason);
+            return;
+          }
+          input.signal.addEventListener('abort', () => reject(input.signal.reason), { once: true });
+        });
+        return { ok: true, output: 'never reached', sessionId: 'native-abort', durationMs: 1 };
+      },
+      cancel() { return true; },
+      dispose() {},
+    },
+  });
+  t.after(() => fs.rmSync(fixture.dir, { recursive: true, force: true }));
+
+  const operation = fixture.architect.start({ goal: 'stop this team', agent: 'claude' });
+  await entered.promise;
+  const scope = fixture.architect.activeScopes()[0];
+  assert.equal(signal.aborted, false);
+  assert.equal(fixture.architect.abortScope('architect:not-running', '团队已暂停'), false,
+    'an unknown scope is not a hit');
+  assert.equal(fixture.architect.abortScope(scope, '团队已暂停'), true, 'the live scope is hit');
+  assert.equal(signal.aborted, true, 'the CLI turn receives the existing abort signal');
+  assert.equal(signal.reason, '团队已暂停');
+
+  const result = await operation;
+  assert.equal(result.paused, true);
+  assert.equal(result.pauseReason, '团队已暂停');
+  assert.equal(result.teamStatus, 'paused');
+  const team = Object.values(fixture.store.getSection('teams')).find((row) => row.scope === scope);
+  assert.equal(team.status, 'paused', 'abort keeps the team paused instead of failed');
+  assert.equal(team.error, '团队已暂停');
+  assert.equal(fixture.architect.isRunning(scope), false);
+  assert.deepEqual(fixture.architect.activeScopes(), []);
+});
+
 test('the architect publishes a running team snapshot, then leaves it waiting rather than completed', async () => {
   let fixture;
   let during = null;

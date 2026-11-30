@@ -445,6 +445,24 @@ export function createArchitect({
   // before waking a team, so a settled batch cannot start a second architect
   // turn while one is still running for the same scope.
   const runningScopes = new Map();
+  // One controller per live start, keyed by dispatch scope. A team pause/stop
+  // aborts these through `abortScope`; the runner already forwards the merged
+  // signal to the CLI, so the turn settles exactly like a caller-supplied stop.
+  const scopeAborts = new Map();
+
+  function registerScopeAbort(scope, controller) {
+    if (typeof scope !== 'string' || scope.length === 0 || !controller) return;
+    const controllers = scopeAborts.get(scope) ?? new Set();
+    controllers.add(controller);
+    scopeAborts.set(scope, controllers);
+  }
+
+  function releaseScopeAbort(scope, controller) {
+    const controllers = scopeAborts.get(scope);
+    if (!controllers) return;
+    controllers.delete(controller);
+    if (controllers.size === 0) scopeAborts.delete(scope);
+  }
 
   function updateBook(update) {
     const book = readBook(sessionsFile);
@@ -493,6 +511,13 @@ export function createArchitect({
   } = {}, previousRun = null, onScope = null) {
     const signal = callerSignal ? AbortSignal.any([lifetime.signal, callerSignal]) : lifetime.signal;
     if (signal.aborted) throw fail('The architect was stopped.');
+    // A team pause/stop passes its reason through the controller, so the
+    // settlement can keep the sentence the team panel showed instead of a
+    // generic "stopped". A caller's AbortController has no useful reason text.
+    const stopReason = () => {
+      const reason = signal?.reason;
+      return typeof reason === 'string' && reason.trim().length > 0 ? reason.trim().slice(0, 2_000) : null;
+    };
     const value = promptOf(goal);
     let state = { providers: [] };
     try { state = store.get() ?? state; } catch { /* provider metadata is optional */ }
@@ -759,7 +784,7 @@ export function createArchitect({
       const settled = await waitForWorkers(pendingWorkers.map(({ result }) => result), reviewSignal, subscribeMailbox);
       if (!settled) {
         paused = true;
-        pauseReason = signal.aborted ? 'The architect was stopped.' : 'The background workers did not settle before the review timed out.';
+        pauseReason = signal.aborted ? (stopReason() ?? 'The architect was stopped.') : 'The background workers did not settle before the review timed out.';
         return '';
       }
       if (settled.messages) {
@@ -961,7 +986,7 @@ export function createArchitect({
 
         if (signal?.aborted || reviewSignal?.aborted) {
           paused = true;
-          pauseReason = signal?.aborted ? 'The architect was stopped.' : 'The background review timed out.';
+          pauseReason = signal?.aborted ? (stopReason() ?? 'The architect was stopped.') : 'The background review timed out.';
           break;
         }
 
@@ -1047,16 +1072,31 @@ export function createArchitect({
     }
     } catch (thrown) {
       // A launch or turn that escaped the result path is a failed round, not a
-      // team left "running" forever. The original error still reaches the caller.
+      // team left "running" forever. A stop signal is the exception: the team
+      // was paused deliberately (through `abortScope` or the caller's signal),
+      // so the snapshot keeps its paused state and the reason the panel showed.
       try {
         const current = typeof teamSnapshots.getTeam === 'function' ? teamSnapshots.getTeam(teamScope) : null;
         if (current && current.status !== TEAM_STATUS.completed && typeof teamSnapshots.updateTeam === 'function') {
-          teamSnapshots.updateTeam(teamScope, { status: TEAM_STATUS.failed, error: messageOf(thrown) });
+          if (signal?.aborted) {
+            const reason = stopReason() ?? (current.status === TEAM_STATUS.paused ? current.error : null)
+              ?? pauseReason ?? 'The architect was stopped.';
+            teamSnapshots.updateTeam(teamScope, { status: TEAM_STATUS.paused, error: reason });
+          } else {
+            teamSnapshots.updateTeam(teamScope, { status: TEAM_STATUS.failed, error: messageOf(thrown) });
+          }
         }
       } catch {
         // Keep the original failure; the snapshot is advisory.
       }
       throw thrown;
+    }
+
+    // An abort that lands after a turn's own check but before settlement still
+    // owns the team: never overwrite the route's paused snapshot with waiting.
+    if (signal?.aborted && !paused) {
+      paused = true;
+      pauseReason = stopReason() ?? pauseReason ?? 'The architect was stopped.';
     }
 
     const ok = Boolean(last?.ok) && !paused;
@@ -1143,22 +1183,49 @@ export function createArchitect({
   /**
    * Public start: reference-count the dispatch scope for the lifetime of the
    * turn, then clean it up in `finally` even when launch validation throws.
+   *
+   * Each start also owns an AbortController. It is merged with the caller's
+   * signal before the first CLI process exists, so `abortScope` can stop a team
+   * turn without making every caller pass a signal of its own.
    */
   async function start(options = {}, previousRun = null) {
     let scope = null;
+    const optionsRecord = options && typeof options === 'object' ? options : {};
+    const controller = new AbortController();
+    const callerSignal = optionsRecord.signal ?? null;
+    const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
     const onScope = (value) => {
       scope = value;
+      registerScopeAbort(value, controller);
       runningScopes.set(value, (runningScopes.get(value) ?? 0) + 1);
     };
     try {
-      return await startRun(options, previousRun, onScope);
+      return await startRun({ ...optionsRecord, signal }, previousRun, onScope);
     } finally {
       if (scope !== null) {
+        releaseScopeAbort(scope, controller);
         const remaining = (runningScopes.get(scope) ?? 1) - 1;
         if (remaining > 0) runningScopes.set(scope, remaining);
         else runningScopes.delete(scope);
       }
     }
+  }
+
+  /**
+   * Abort the CLI turn working on one dispatch scope. The turn's existing
+   * signal is the one a caller's stop uses, so its settlement stays `paused`
+   * instead of turning into a failure. Returns whether a live scope matched.
+   */
+  function abortScope(scope, reason = 'The architect was stopped.') {
+    const key = typeof scope === 'string' ? scope.trim() : '';
+    if (key.length === 0 || !runningScopes.has(key)) return false;
+    const text = typeof reason === 'string' && reason.trim().length > 0
+      ? reason.trim().slice(0, 2_000)
+      : 'The architect was stopped.';
+    for (const controller of scopeAborts.get(key) ?? []) {
+      if (!controller.signal.aborted) controller.abort(text);
+    }
+    return true;
   }
 
   /** The dispatch scopes with an architect turn on the stack right now. */
@@ -1202,6 +1269,7 @@ export function createArchitect({
 
   return {
     start,
+    abortScope,
     activeScopes,
     isRunning,
     hasPendingReview,

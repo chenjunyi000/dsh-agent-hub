@@ -16,7 +16,9 @@ import {
   FINISH_STOPPING_ERROR,
   FINISH_UNSETTLED_ERROR,
   MAX_TEAMS,
+  PAUSE_REASON,
   RESTART_ERROR,
+  STOP_REASON,
   TEAM_SECTION,
   createTeamState,
   mapWorkerForFinish,
@@ -289,6 +291,94 @@ test('markDispatch raises the scope watermark and creates a missing lead snapsho
   assert.equal(f.state.markDispatch(''), null, 'an unusable scope records nothing');
   assert.equal(f.state.markDispatch('lead:zero', { count: 0 }), null, 'zero does not create a snapshot');
   assert.equal(f.state.getTeam('lead:zero'), null);
+});
+
+test('pauseTeam, stopTeam and resumeTeam advance one generation each and keep the dispatch watermark', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'ship' });
+  f.state.updateTeam(scope, {
+    status: 'waiting', round: 3, dispatchRevision: 4, reviewedRevision: 2,
+    pendingTurn: { prompt: 'review the workers', reservedAt: 999 },
+  });
+
+  f.tick(2000);
+  const paused = f.state.pauseTeam(scope, '  hold the line  ');
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.generation, 1);
+  assert.equal(paused.pendingTurn, null, 'a pause drops the reserved lead turn');
+  assert.equal(paused.error, 'hold the line');
+  assert.equal(paused.dispatchRevision, 4, 'a pause is not a dispatch');
+  assert.equal(paused.round, 3);
+  assert.equal(paused.updatedAt, 2000);
+
+  f.tick(3000);
+  const pausedAgain = f.state.pauseTeam(scope);
+  assert.equal(pausedAgain.status, 'paused', 'a paused team can be paused again');
+  assert.equal(pausedAgain.generation, 2);
+  assert.equal(pausedAgain.error, PAUSE_REASON, 'the pause reason has a default sentence');
+  assert.equal(pausedAgain.dispatchRevision, 4);
+
+  f.tick(4000);
+  const stopped = f.state.stopTeam(scope);
+  assert.equal(stopped.status, 'paused', 'the stop state is the pause state');
+  assert.equal(stopped.generation, 3);
+  assert.equal(stopped.error, STOP_REASON, 'the stop reason has its own sentence');
+  assert.equal(stopped.pendingTurn, null);
+  assert.equal(stopped.updatedAt, 4000);
+
+  f.tick(5000);
+  const resumed = f.state.resumeTeam(scope);
+  assert.equal(resumed.status, 'running');
+  assert.equal(resumed.generation, 4);
+  assert.equal(resumed.error, null);
+  assert.equal(resumed.dispatchRevision, 4, 'a resume does not reset the dispatch watermark');
+  assert.equal(resumed.updatedAt, 5000);
+
+  const stored = f.state.getTeam(scope);
+  assert.equal(stored.status, 'running');
+  assert.equal(stored.generation, 4);
+  assert.equal(stored.error, null);
+  assert.equal(stored.dispatchRevision, 4);
+});
+
+test('a completed team ignores pause, stop and resume; missing scopes have no transition', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1' });
+  const finished = f.state.finishTeam(scope, 'shipped', []);
+  assert.equal(finished.ok, true);
+  const before = f.state.getTeam(scope);
+
+  f.tick(3000);
+  assert.equal(f.state.pauseTeam(scope, 'stop it'), null);
+  assert.equal(f.state.stopTeam(scope, 'stop it'), null);
+  assert.equal(f.state.resumeTeam(scope), null);
+  assert.deepEqual(f.state.getTeam(scope), before, 'the completed snapshot stays byte-identical');
+
+  assert.equal(f.state.pauseTeam('team:missing', 'x'), null);
+  assert.equal(f.state.stopTeam('team:missing', 'x'), null);
+  assert.equal(f.state.resumeTeam('team:missing'), null);
+  assert.equal(f.state.resumeTeam(''), null);
+  assert.equal(f.state.getTeam('team:missing'), null);
+});
+
+test('a failed or interrupted team can still be paused and resumed', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1' });
+  f.state.updateTeam(scope, { status: 'failed', error: 'boom' });
+
+  f.tick(2000);
+  const paused = f.state.stopTeam(scope, 'user stopped it');
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.error, 'user stopped it');
+
+  f.tick(3000);
+  const resumed = f.state.resumeTeam(scope);
+  assert.equal(resumed.status, 'running');
+  assert.equal(resumed.error, null);
+  assert.equal(resumed.generation, 2);
 });
 
 test('recoverTeams interrupts only running and waiting teams and bumps generation', () => {

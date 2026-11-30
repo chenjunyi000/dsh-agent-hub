@@ -492,6 +492,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-team-snapshot-meta{flex:0 0 auto;color:var(--ah-muted);font-variant-numeric:tabular-nums}
 .ah-team-snapshot-summary,.ah-team-snapshot-error{min-width:0;flex:1 1 160px;overflow:hidden;color:var(--ah-faint);text-overflow:ellipsis;white-space:nowrap}
 .ah-team-snapshot-error{color:var(--ah-danger)}
+.ah-team-snapshot-controls{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-left:auto}
+.ah-team-snapshot-controls .ah-btn{min-height:22px;padding:0 8px;font-size:11px;line-height:1}
+.ah-team-snapshot-control-error{max-width:100%;color:var(--ah-danger);font-size:11px;overflow-wrap:anywhere}
 .ah-team-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 9px}
 .ah-team-actions .ah-btn{min-height:30px;font-size:12px}
 .ah-team-tabs{display:flex;align-items:center;gap:4px;margin:0 0 9px;padding:3px;border:1px solid var(--ah-line);border-radius:10px;background:var(--ah-card-inner)}
@@ -17585,6 +17588,8 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [teamOpen, setTeamOpen] = useState(false);
       const [boardOpen, setBoardOpen] = useState(false);
       const [selectedWorker, setSelectedWorker] = useState(null);
+      const [teamControlBusy, setTeamControlBusy] = useState('');
+      const [teamControlError, setTeamControlError] = useState('');
       // Fixed above the composer's right edge. This uses no third-party slot
       // or DOM contract: only the official header action owns the trigger.
       const position = { bottom: 92, right: 24 };
@@ -17651,6 +17656,31 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         ? `待审查 ${counts.reviewTasks} 项`
         : counts.working > 0 ? `进行中 ${counts.working} 项` : null;
       const toggle = useCallback(() => setOpen((value) => !value), []);
+      // Team-level pause/stop/resume. The persisted snapshot decides which
+      // buttons apply; a team without a snapshot renders no extra control row.
+      const teamControlButtons = team
+        ? (team.status === 'running' || team.status === 'waiting'
+          ? [['pause', '暂停'], ['stop', '停止']]
+          : team.status === 'paused'
+            ? [['resume', '继续'], ['stop', '停止']]
+            : [])
+        : [];
+      const controlTeam = async (action) => {
+        if (!team || teamControlBusy) return;
+        setTeamControlBusy(action);
+        setTeamControlError('');
+        try {
+          await api('/team/control', {
+            method: 'POST',
+            body: { action, ...(sessionId ? { teamSessionId: sessionId } : { scope: team.scope }) },
+          });
+          await overview.reload();
+        } catch (error) {
+          setTeamControlError(messageOf(error));
+        } finally {
+          setTeamControlBusy('');
+        }
+      };
       const openWorker = (worker, isSessionWorker = false) => {
         setOpen(false);
         const address = isSessionWorker
@@ -17755,7 +17785,21 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         h('span', { className: `ah-team-snapshot-state ${teamSnapshotStatus.className}` }, teamSnapshotStatus.text),
         h('span', { className: 'ah-team-snapshot-meta' }, `第 ${teamRound} 轮 · 派发 ${teamDispatchRevision}`),
         teamSummary ? h('span', { className: 'ah-team-snapshot-summary', title: teamSummary }, `摘要：${oneLineClip(teamSummary, 160)}`) : null,
-        teamError ? h('span', { className: 'ah-team-snapshot-error', title: teamError }, `错误：${oneLineClip(teamError, 160)}`) : null) : null,
+        teamError ? h('span', { className: 'ah-team-snapshot-error', title: teamError }, `错误：${oneLineClip(teamError, 160)}`) : null,
+        teamControlButtons.length > 0 || teamControlError ? h('div', {
+          className: 'ah-team-snapshot-controls',
+          role: 'group',
+          'aria-label': '团队控制',
+        },
+        teamControlButtons.map(([action, label]) => h('button', {
+          type: 'button',
+          key: action,
+          className: 'ah-btn ah-btn-ghost',
+          'data-team-action': action,
+          disabled: teamControlBusy !== '',
+          onClick: () => void controlTeam(action),
+        }, teamControlBusy === action ? `${label}…` : label)),
+        teamControlError ? h('span', { className: 'ah-team-snapshot-control-error', role: 'alert' }, teamControlError) : null) : null) : null,
         h('div', { className: 'ah-team-session' },
           h('span', null, sessionId ? '当前会话' : '全局团队视图'),
           h('code', null, sessionId || '所有会话')),

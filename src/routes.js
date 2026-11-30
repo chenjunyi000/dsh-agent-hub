@@ -21,6 +21,7 @@ import { validateSkillRuleMarkdown, validateSkillRuleName } from './skill-rules.
 import { searchTaskFiles } from './task-file-search.js';
 import { canRefreshGithubIssue, GITHUB_PULL_TASK_ACTIONS, taskProjectPathKey } from './tasks.js';
 import { resolveTeamScope } from './team.js';
+import { PAUSE_REASON, STOP_REASON, selectTeamWorkers } from './team-state.js';
 import { assertRouteTeamRosterEnabled, ROUTING_MODES, availablePool, modelRoutingTierModels, routeDetectionSnapshot, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
 import { routeDiagnosticFields } from './route-diagnostics.js';
 import { projectSessionWorkers } from './team-sessions.js';
@@ -577,6 +578,59 @@ export function createRouteHandler({
     const row = (attempt(() => roster.roster(assigned.parentId), []) ?? [])
       .find((item) => item.id === assigned.id) ?? assigned;
     return { subagent: row, worker: turn ?? null };
+  }
+
+  /**
+   * The live hub rows a team control has to stop. The session projection sees
+   * lead-bound rows; the global list sees architect-owned ones. Both are
+   * narrowed to the snapshot's scope, and rows the snapshot itself retained are
+   * kept so a stopped team can still name every worker it once owned.
+   */
+  function teamControlWorkers(team) {
+    const rows = [];
+    try {
+      if (typeof team.sessionId === 'string' && team.sessionId.length > 0
+        && typeof workers?.listForSession === 'function') {
+        const scoped = workers.listForSession(team.sessionId, 200);
+        if (Array.isArray(scoped)) rows.push(...scoped);
+      }
+    } catch {
+      // The global list below is still authoritative for architect scopes.
+    }
+    try {
+      const all = workers?.list?.(200);
+      if (Array.isArray(all)) rows.push(...all);
+    } catch {
+      // A broken worker manager leaves the snapshot rows for the caller.
+    }
+    const byId = new Map();
+    for (const worker of selectTeamWorkers(rows, team.scope)) {
+      if (typeof worker?.id === 'string' && worker.id.length > 0 && !byId.has(worker.id)) byId.set(worker.id, worker);
+    }
+    for (const worker of Array.isArray(team.workers) ? team.workers : []) {
+      if (typeof worker?.id === 'string' && worker.id.length > 0 && !byId.has(worker.id)) byId.set(worker.id, worker);
+    }
+    return [...byId.values()];
+  }
+
+  /** The saved architect run a resume should continue, if the store has one. */
+  function previousArchitectRun(team) {
+    let runs = [];
+    try {
+      runs = typeof store.listArchitectRuns === 'function' ? store.listArchitectRuns(20) : [];
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(runs) || runs.length === 0) return null;
+    const sessionId = typeof team.sessionId === 'string' && team.sessionId.length > 0 ? team.sessionId : null;
+    const objective = typeof team.objective === 'string' && team.objective.trim().length > 0 ? team.objective : null;
+    if (sessionId !== null) {
+      const bySession = runs.find((row) => row?.sessionId === sessionId
+        && (objective === null || row?.goal === objective));
+      if (bySession) return bySession;
+    }
+    if (objective !== null) return runs.find((row) => row?.goal === objective) ?? null;
+    return null;
   }
 
   async function overview(query = new URLSearchParams()) {
@@ -2617,6 +2671,88 @@ export function createRouteHandler({
         if (!workers) return fail(500, 'INTERNAL', 'workers are unavailable');
         if (typeof body.id !== 'string') return fail(400, 'INVALID_BODY', 'id is required');
         return result(200, { ok: true, worker: workers.cancel(body.id) });
+      }
+
+      if (pathname === '/team/control') {
+        if (method !== 'POST') return methodNotAllowed(method);
+        if (!teamState || typeof teamState.getTeam !== 'function') {
+          return fail(500, 'INTERNAL', 'team snapshots are unavailable');
+        }
+        const action = body.action;
+        if (action !== 'pause' && action !== 'stop' && action !== 'resume') {
+          return fail(400, 'INVALID_BODY', 'action must be pause, stop or resume');
+        }
+        const teamSessionId = typeof body.teamSessionId === 'string' ? body.teamSessionId.trim() : '';
+        const requestedScope = typeof body.scope === 'string' ? body.scope.trim() : '';
+        if (teamSessionId.length === 0 && requestedScope.length === 0) {
+          return fail(400, 'INVALID_BODY', 'teamSessionId or scope is required');
+        }
+        if (teamSessionId.length > 200 || teamSessionId.includes('\0')
+          || requestedScope.length > 400 || requestedScope.includes('\0')) {
+          return fail(400, 'INVALID_BODY', 'the team identifier is not valid');
+        }
+        if (teamSessionId && teamSessionAllowed?.(teamSessionId) === false) {
+          return fail(404, 'NOT_FOUND', '找不到此会话。');
+        }
+        let team = teamSessionId && typeof teamState.teamForSession === 'function'
+          ? attempt(() => teamState.teamForSession(teamSessionId), null)
+          : null;
+        if (!team && requestedScope) team = attempt(() => teamState.getTeam(requestedScope), null);
+        if (!team) return fail(404, 'NOT_FOUND', 'No team snapshot matches this session.');
+        if (team.status === 'completed') {
+          return fail(409, 'CONFLICT', 'This team is already completed.');
+        }
+        const scope = team.scope;
+        if (action === 'pause' || action === 'stop') {
+          const reason = action === 'pause' ? PAUSE_REASON : STOP_REASON;
+          const fallback = {
+            status: 'paused',
+            generation: wholeNumber(team.generation) + 1,
+            pendingTurn: null,
+            error: reason,
+          };
+          const updated = typeof teamState[action === 'pause' ? 'pauseTeam' : 'stopTeam'] === 'function'
+            ? teamState[action === 'pause' ? 'pauseTeam' : 'stopTeam'](scope, reason)
+            : (typeof teamState.updateTeam === 'function' ? teamState.updateTeam(scope, fallback) : null);
+          if (!updated) return fail(409, 'CONFLICT', 'This team can no longer be controlled.');
+          // The snapshot is the source of truth for which rows belong to this
+          // team; the worker manager is only the cancellation seam. A row that
+          // already settled is left alone.
+          for (const worker of teamControlWorkers(team)) {
+            if (!['running', 'queued', 'parked'].includes(worker.status)) continue;
+            try {
+              workers?.cancel?.(worker.id);
+            } catch {
+              // One unresponsive worker must not stop the rest of the team.
+            }
+          }
+          try {
+            architect?.abortScope?.(scope, reason);
+          } catch {
+            // The snapshot is already paused; a failing architect is advisory.
+          }
+          return result(200, { ok: true, team: publicTeamSnapshot(updated) });
+        }
+        const updated = typeof teamState.resumeTeam === 'function'
+          ? teamState.resumeTeam(scope)
+          : (typeof teamState.updateTeam === 'function'
+            ? teamState.updateTeam(scope, { status: 'running', generation: wholeNumber(team.generation) + 1, error: null })
+            : null);
+        if (!updated) return fail(409, 'CONFLICT', 'This team can no longer be controlled.');
+        // Resume continues the saved architect turn when one can be found. The
+        // route returns its acknowledgement immediately; the architect's own
+        // snapshot writes report the turn as it runs. The next pump tick remains
+        // the fallback when there is no saved run to launch.
+        if (architect && typeof architect.start === 'function' && architect.isRunning?.(scope) !== true) {
+          const run = previousArchitectRun(team);
+          const goal = typeof team.objective === 'string' && team.objective.trim().length > 0
+            ? team.objective
+            : (typeof run?.goal === 'string' ? run.goal : '');
+          if (goal.trim().length > 0) {
+            void resumeArchitectRun({ store, architect, teamState, scope, run, goal }).catch(() => {});
+          }
+        }
+        return result(200, { ok: true, team: publicTeamSnapshot(updated) });
       }
 
       if (pathname === '/architect/resume') {

@@ -13,7 +13,7 @@ import { createTasks } from '../src/tasks.js';
 import { createWorkers } from '../src/workers.js';
 import { createSubagents } from '../src/subagents.js';
 import { createCoordination } from '../src/coordination.js';
-import { createTeamState } from '../src/team-state.js';
+import { createTeamState, PAUSE_REASON, STOP_REASON } from '../src/team-state.js';
 
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-routes-'));
@@ -301,6 +301,119 @@ test('scoped overview exposes the latest team snapshot without its objective', a
   const global = await handler(request('GET', '/overview'));
   assert.equal(Object.hasOwn(global.body, 'team'), false, 'the global overview keeps its old shape');
   assert.equal(Object.hasOwn(global.body, 'teamScope'), false);
+});
+
+test('team control pauses, stops and resumes one team and cancels only its live workers', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const teamState = createTeamState({ store });
+  const scope = 'team:alpha/architect:arch-1';
+  teamState.ensureTeam(scope, { sessionId: 'conversation-a', objective: 'ship the hub' });
+  teamState.updateTeam(scope, {
+    status: 'waiting', dispatchRevision: 2, pendingTurn: { prompt: 'review', reservedAt: 1 },
+  });
+
+  const rows = [
+    { id: 'worker-running', status: 'running', architectScope: 'arch-1', teamProfileId: 'alpha' },
+    { id: 'worker-queued', status: 'queued', architectScope: 'arch-1', teamProfileId: 'alpha' },
+    { id: 'worker-parked', status: 'parked', architectScope: 'arch-1', teamProfileId: 'alpha' },
+    { id: 'worker-idle', status: 'idle', architectScope: 'arch-1', teamProfileId: 'alpha' },
+    { id: 'worker-failed', status: 'failed', architectScope: 'arch-1', teamProfileId: 'alpha' },
+    { id: 'worker-foreign', status: 'running', architectScope: 'other', teamProfileId: 'alpha' },
+  ];
+  const cancels = [];
+  const workers = {
+    listForSession(sessionId, limit) {
+      assert.equal(sessionId, 'conversation-a');
+      assert.equal(limit, 200);
+      return rows;
+    },
+    list(limit) {
+      assert.equal(limit, 200);
+      return rows;
+    },
+    cancel(id) {
+      cancels.push(id);
+      return { id, status: 'cancelled' };
+    },
+  };
+  const aborts = [];
+  const starts = [];
+  const architect = {
+    abortScope(value, reason) {
+      aborts.push([value, reason]);
+      return true;
+    },
+    isRunning() { return false; },
+    async start(options, previous) {
+      starts.push({ options, previous });
+      return { ok: true, output: 'resumed', sessionId: 'arch-native', durationMs: 1 };
+    },
+  };
+  const handler = createRouteHandler({ store, detector, runner, teamState, workers, architect });
+  const send = (body) => handler(request('POST', '/team/control', body));
+
+  const paused = await send({ action: 'pause', teamSessionId: 'conversation-a' });
+  assert.equal(paused.status, 200);
+  assert.equal(paused.body.ok, true);
+  assert.equal(paused.body.team.scope, scope);
+  assert.equal(paused.body.team.status, 'paused');
+  assert.equal(paused.body.team.generation, 1);
+  assert.equal(paused.body.team.error, PAUSE_REASON);
+  assert.equal(paused.body.team.dispatchRevision, 2);
+  assert.equal(teamState.getTeam(scope).pendingTurn, null, 'pause clears the reserved turn');
+  assert.deepEqual(cancels, ['worker-running', 'worker-queued', 'worker-parked'],
+    'only the live rows of this team are cancelled');
+  assert.deepEqual(aborts, [[scope, PAUSE_REASON]], 'the live architect turn is aborted with the pause reason');
+
+  const stopped = await send({ action: 'stop', teamSessionId: 'conversation-a' });
+  assert.equal(stopped.status, 200);
+  assert.equal(stopped.body.team.status, 'paused');
+  assert.equal(stopped.body.team.generation, 2);
+  assert.equal(stopped.body.team.error, STOP_REASON);
+  assert.deepEqual(cancels, [
+    'worker-running', 'worker-queued', 'worker-parked',
+    'worker-running', 'worker-queued', 'worker-parked',
+  ]);
+  assert.deepEqual(aborts.at(-1), [scope, STOP_REASON]);
+
+  const resumed = await send({ action: 'resume', teamSessionId: 'conversation-a' });
+  assert.equal(resumed.status, 200);
+  assert.equal(resumed.body.team.status, 'running');
+  assert.equal(resumed.body.team.generation, 3);
+  assert.equal(resumed.body.team.error, null);
+  assert.equal(resumed.body.team.dispatchRevision, 2, 'a resume keeps the dispatch watermark');
+  assert.equal(starts.length, 1, 'resume continues the saved architect run');
+  assert.equal(starts[0].options.goal, 'ship the hub');
+  assert.equal(starts[0].options.force, true);
+
+  // Scope resolution works without a host session.
+  const scoped = await send({ action: 'pause', scope });
+  assert.equal(scoped.status, 200);
+  assert.equal(scoped.body.team.status, 'paused');
+
+  const beforeInvalid = { cancels: cancels.length, aborts: aborts.length };
+  const invalid = await send({ action: 'explode', teamSessionId: 'conversation-a' });
+  assert.equal(invalid.status, 400);
+  const missingId = await send({ action: 'pause' });
+  assert.equal(missingId.status, 400);
+  const missing = await send({ action: 'pause', teamSessionId: 'conversation-missing' });
+  assert.equal(missing.status, 404);
+  const missingScope = await send({ action: 'stop', scope: 'team:missing/architect:none' });
+  assert.equal(missingScope.status, 404);
+  assert.equal((await handler(request('GET', '/team/control'))).status, 404,
+    'the read-only pass does not expose the write route');
+  assert.deepEqual({ cancels: cancels.length, aborts: aborts.length }, beforeInvalid,
+    'refused requests do not cancel workers or abort the architect');
+
+  const finished = teamState.finishTeam(scope, 'done', []);
+  assert.equal(finished.ok, true);
+  const completed = await send({ action: 'pause', teamSessionId: 'conversation-a' });
+  assert.equal(completed.status, 409);
+  const completedResume = await send({ action: 'resume', scope });
+  assert.equal(completedResume.status, 409);
+  assert.equal(teamState.getTeam(scope).status, 'completed', 'a completed team stays completed');
+  assert.deepEqual({ cancels: cancels.length, aborts: aborts.length }, beforeInvalid);
 });
 
 test('coordination notes routes read and write one scope without leaking another', async (t) => {

@@ -28,6 +28,10 @@ export const RESTART_ERROR = 'DSH Agent Hub restarted. Resume explicitly to cont
 export const FINISH_STOPPING_ERROR = 'A worker is still stopping. End your turn without retrying; DSH Agent Hub returns to you once it has stopped.'
 /** Dedicated finish refusal for work that was never settled or explicitly abandoned. */
 export const FINISH_UNSETTLED_ERROR = 'Every worker must complete or be explicitly abandoned before finishing. Follow up or cancel failed work with a reason.'
+/** The error a team-level pause writes on the snapshot. */
+export const PAUSE_REASON = '团队已暂停'
+/** The error a team-level stop writes on the snapshot. */
+export const STOP_REASON = '团队已停止'
 
 const ACTIVE_TEAM = new Set([TEAM_STATUS.running, TEAM_STATUS.waiting])
 const KNOWN_STATUS = new Set(Object.values(TEAM_STATUS))
@@ -79,6 +83,61 @@ function setOf(value) {
   if (!Array.isArray(value)) return new Set()
   return new Set(value.filter((item) => typeof item === 'string' && item.length > 0))
 }
+
+/** A control reason: the caller's text, else the action's default sentence. */
+function controlReason(value, fallback) {
+  return typeof value === 'string' && value.trim().length > 0
+    ? value.trim().slice(0, MAX_ERROR)
+    : fallback
+}
+
+/**
+ * Pure pause transition: a paused team keeps everything except the fields a
+ * resume has to see. A stop differs only in the default error text. The
+ * snapshot's `updatedAt` belongs to the store write, not this pure helper.
+ */
+export function pauseTeam(team, reason = PAUSE_REASON) {
+  if (team?.status === TEAM_STATUS.completed) return team
+  return {
+    ...team,
+    status: TEAM_STATUS.paused,
+    generation: countOf(team?.generation, 0) + 1,
+    pendingTurn: null,
+    error: controlReason(reason, PAUSE_REASON),
+  }
+}
+
+/** Pure stop transition: the same shape as a pause, with its own sentence. */
+export function stopTeam(team, reason = STOP_REASON) {
+  if (team?.status === TEAM_STATUS.completed) return team
+  return {
+    ...team,
+    status: TEAM_STATUS.paused,
+    generation: countOf(team?.generation, 0) + 1,
+    pendingTurn: null,
+    error: controlReason(reason, STOP_REASON),
+  }
+}
+
+/**
+ * Pure resume transition. `dispatchRevision` is deliberately kept: a resume is
+ * a new generation of the same dispatch watermark, not a new round of work.
+ */
+export function resumeTeam(team) {
+  if (team?.status === TEAM_STATUS.completed) return team
+  return {
+    ...team,
+    status: TEAM_STATUS.running,
+    generation: countOf(team?.generation, 0) + 1,
+    error: null,
+  }
+}
+
+// Module-scope aliases, so the store-backed methods below can use the same
+// names and keep resolving to these pure helpers.
+const pauseSnapshot = pauseTeam
+const stopSnapshot = stopTeam
+const resumeSnapshot = resumeTeam
 
 /**
  * Normalize one snapshot. The shape starts from `createTeam` so a snapshot
@@ -509,6 +568,47 @@ export function createTeamState({ store, now = Date.now } = {}) {
     return true
   }
 
+  /**
+   * Apply one control transition to an existing snapshot. A completed team is
+   * frozen: pause, stop and resume all answer `null` without touching it. A
+   * paused team can be paused, stopped or resumed again.
+   */
+  function controlTeam(scope, change) {
+    const key = scopeKey(scope)
+    if (key.length === 0) return null
+    const teams = readTeams()
+    const current = teams[key]
+    if (!current || current.status === TEAM_STATUS.completed) return null
+    const at = clock()
+    const next = normalizeTeam(key, {
+      ...change(current),
+      scope: key,
+      createdAt: current.createdAt,
+      updatedAt: at,
+    }, at)
+    writeTeams({ ...teams, [key]: next })
+    return next
+  }
+
+  /** Pause a team: `paused`, one new generation, no reserved lead turn. */
+  function pauseTeam(scope, reason) {
+    return controlTeam(scope, (team) => pauseSnapshot(team, reason))
+  }
+
+  /** Stop a team: the pause shape with the stop sentence as its error. */
+  function stopTeam(scope, reason) {
+    return controlTeam(scope, (team) => stopSnapshot(team, reason))
+  }
+
+  /**
+   * Resume a paused/failed/interrupted team. The status returns to `running`,
+   * the generation advances, the error clears, and the dispatch watermark is
+   * left for the next worker dispatch to move.
+   */
+  function resumeTeam(scope) {
+    return controlTeam(scope, resumeSnapshot)
+  }
+
   return {
     ensureTeam,
     getTeam,
@@ -517,6 +617,9 @@ export function createTeamState({ store, now = Date.now } = {}) {
     updateTeam,
     markDispatch,
     finishTeam,
+    pauseTeam,
+    stopTeam,
+    resumeTeam,
     recoverTeams,
     clearTeam,
     selectTeamWorkers,

@@ -2293,6 +2293,13 @@ test('the team card renders the persisted team snapshot line and drops it withou
     assert.ok(summary, 'summary line');
     assert.ok(textOfNode(summary, runtime.run).length <= 170, 'the summary stays one clipped line');
     assert.ok(textOfNode(summary, runtime.run).endsWith('…'));
+    const controls = nodes()
+      .filter(node => node[0] === 'button' && node[1]?.['data-team-action'] != null)
+      .map(node => textOfNode(node, runtime.run));
+    const expected = status === 'running' || status === 'waiting'
+      ? ['暂停', '停止']
+      : status === 'paused' ? ['继续', '停止'] : [];
+    assert.deepEqual(controls, expected, `team controls for ${status}`);
     runtime.unmount();
   }
 
@@ -2307,8 +2314,77 @@ test('the team card renders the persisted team snapshot line and drops it withou
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
   assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot')), false);
+  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot-controls')), false,
+    'no team keeps the former layout');
+  assert.equal(nodes().some(node => node[1]?.['data-team-action'] != null), false);
   assert.ok(nodes().some(node => classesOfNode(node).includes('ah-team-empty')));
   assert.ok(nodes().some(node => classesOfNode(node).includes('ah-team-session')));
+  runtime.unmount();
+});
+
+test('the team card sends pause, stop and resume for the overview team and shows a refusal', async () => {
+  const scope = 'team:alpha/lead:session-a';
+  const runtime = hookRuntime();
+  let status = 'running';
+  let failure = null;
+  let overviewReads = 0;
+  const respond = (url) => {
+    const target = String(url);
+    if (target.includes('/team/control')) {
+      if (failure) return failure;
+      return JSON.stringify({ ok: true, team: { scope, status, generation: 1 } });
+    }
+    if (target.includes('/overview')) {
+      overviewReads += 1;
+      return JSON.stringify({
+        ok: true, agents: [], workers: [], tasks: [], profiles: [], activeProfileId: null, teamEnabled: false,
+        coordination: { messages: [], unread: 0 },
+        team: {
+          scope, status, round: 2, generation: status === 'running' ? 0 : 1,
+          dispatchRevision: 3, reviewedRevision: 2, updatedAt: 7, summary: null, error: null,
+        },
+        teamScope: scope,
+      });
+    }
+    return JSON.stringify({ ok: true });
+  };
+  const { probe, calls } = probeClient(runtime.hooks, { respond });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const controls = () => nodes()
+    .filter(node => node[0] === 'button' && node[1]?.['data-team-action'] != null)
+    .map(node => [node[1]['data-team-action'], textOfNode(node, runtime.run)]);
+  const post = () => calls.filter(call => String(call.url).includes('/team/control')).at(-1);
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
+  await flushAsync();
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.deepEqual(controls(), [['pause', '暂停'], ['stop', '停止']]);
+
+  nodes().find(node => node[1]?.['data-team-action'] === 'pause')[1].onClick();
+  status = 'paused';
+  await flushAsync();
+  assert.equal(post().init.method, 'POST');
+  assert.deepEqual(JSON.parse(post().init.body), { action: 'pause', teamSessionId: 'session-a' });
+  assert.equal(overviewReads, 2, 'a successful control reloads the overview');
+  assert.deepEqual(controls(), [['resume', '继续'], ['stop', '停止']], 'the paused snapshot offers resume');
+
+  nodes().find(node => node[1]?.['data-team-action'] === 'resume')[1].onClick();
+  status = 'running';
+  await flushAsync();
+  assert.deepEqual(JSON.parse(post().init.body), { action: 'resume', teamSessionId: 'session-a' });
+  assert.equal(overviewReads, 3);
+  assert.deepEqual(controls(), [['pause', '暂停'], ['stop', '停止']]);
+
+  // A refused control keeps the panel usable and reports the server's sentence.
+  failure = { ok: false, status: 409, text: async () => JSON.stringify({ ok: false, error: { message: '团队正在完成结算。' } }) };
+  nodes().find(node => node[1]?.['data-team-action'] === 'stop')[1].onClick();
+  await flushAsync();
+  const errorLine = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-control-error'));
+  assert.ok(errorLine, 'a refusal is visible in the status line');
+  assert.equal(textOfNode(errorLine, runtime.run), '团队正在完成结算。');
+  assert.deepEqual(controls(), [['pause', '暂停'], ['stop', '停止']], 'buttons stay available after a refusal');
+
+  failure = null;
   runtime.unmount();
 });
 
