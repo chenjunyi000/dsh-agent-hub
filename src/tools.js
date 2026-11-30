@@ -908,6 +908,236 @@ function directoryRowVisibleToCaller(row, caller) {
   return true;
 }
 
+/* ------------------------------------------------ worker tools: scope paging */
+
+/**
+ * The caller identity for the single-worker tools (`worker_read`,
+ * `worker_cancel`, `worker_followup`, `worker_list`). A lead/architect exec
+ * carries the host binding and `dispatchScopeOf` spells it the same way as the
+ * worker rows. A worker bridge call carries only its row, so the row's own
+ * ownership fields supply the scope; a field the host binding does have wins,
+ * never the model-supplied one. A host call with no identity at all is
+ * `legacy` and keeps the historical unfiltered listing (the server itself is
+ * already the trust boundary in that case).
+ */
+function workerCallerScopeOf(exec) {
+  const worker = isDirectoryRecord(exec?.worker) ? exec.worker : null;
+  const teamProfileId = exec?.teamProfileId !== undefined
+    ? exec.teamProfileId
+    : worker && Object.hasOwn(worker, 'teamProfileId') ? worker.teamProfileId : undefined;
+  const scope = dispatchScopeOf(exec, teamProfileId);
+  const self = directoryText(worker?.id, DIRECTORY_NAME);
+  if (scope !== 'global') return { scope, self, legacy: false };
+  if (worker) {
+    return { scope: directoryScopeOf(directoryOwnerOf(worker), self), self, legacy: false };
+  }
+  return { scope, self, legacy: true };
+}
+
+function workerVisibleToCaller(row, caller) {
+  if (!row || typeof row !== 'object') return false;
+  if (caller.self && row.id === caller.self) return true;
+  return selectTeamWorkers([row], caller.scope).length > 0;
+}
+
+const WORKER_LIST_DEFAULT_LIMIT = 20;
+const WORKER_LIST_MAX_LIMIT = 50;
+const WORKER_READ_DEFAULT_LIMIT = 24 * 1024;
+const WORKER_READ_MAX_LIMIT = 64 * 1024;
+const WORKER_LIST_TEXT = 2_000;
+const WORKER_LIST_NAME = 80;
+const WORKER_LIST_MODEL = 200;
+const WORKER_LIST_FILES = 50;
+const WORKER_LIST_FILE = 300;
+const WORKER_LIST_DEPENDS = 20;
+const WORKER_LIST_DEPEND = 80;
+const WORKER_LIST_CHECKPOINT_SUMMARY = 1_000;
+const WORKER_LIST_CHECKPOINT_BLOCKER = 500;
+const WORKER_LIST_TRANSCRIPT_ENTRIES = 2;
+const WORKER_LIST_TRANSCRIPT_CHARS = 500;
+const WORKER_READ_TRANSCRIPT_ENTRIES = 10;
+const WORKER_READ_TRANSCRIPT_CHARS = 1_000;
+const WORKER_LIST_INCLUDE = new Set(['transcript', 'liveOutput', 'checkpoint', 'mcp']);
+
+/** A JSON page offset: absent uses the default, an explicit value must be a non-negative integer. */
+function pageOffsetOf(value, fallback = 0) {
+  if (value === undefined || value === null) return fallback;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 0) throw new Error('offset must be a non-negative integer');
+  return number;
+}
+
+/** A JSON page limit: absent uses the default, above the cap is clamped, invalid is refused. */
+function pageLimitOf(value, fallback, max) {
+  if (value === undefined || value === null) return fallback;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 1) throw new Error('limit must be a positive integer');
+  return Math.min(number, max);
+}
+
+/** `include` names optional heavy worker fields; unknown names are ignored. */
+function workerListIncludeOf(value) {
+  if (value === undefined || value === null || value === false) return new Set();
+  if (value === true || value === 'all') return new Set(WORKER_LIST_INCLUDE);
+  const names = typeof value === 'string' ? value.split(',') : value;
+  if (!Array.isArray(names)) throw new Error('include must be an array of field names');
+  const include = new Set();
+  for (const item of names) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim();
+    if (WORKER_LIST_INCLUDE.has(name)) include.add(name);
+  }
+  return include;
+}
+
+function workerCheckpointOf(value, full = false) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const checkpoint = {
+    summary: boundedText(value.summary, full ? 4_000 : WORKER_LIST_CHECKPOINT_SUMMARY),
+    blocker: boundedText(value.blocker, full ? 1_000 : WORKER_LIST_CHECKPOINT_BLOCKER),
+    ...(Number.isFinite(value.at) ? { at: value.at } : {}),
+  };
+  if (full) {
+    if (value.next !== undefined) checkpoint.next = boundedText(value.next, 2_000);
+    if (typeof value.key === 'string' && value.key.length > 0) checkpoint.key = value.key.slice(0, 80);
+  }
+  return checkpoint;
+}
+
+function workerTranscriptTail(value, entries, chars) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(-entries).map((entry) => ({
+    role: ['user', 'assistant', 'system'].includes(entry?.role) ? entry.role : 'system',
+    text: boundedText(entry?.text, chars) ?? '',
+    ...(Number.isFinite(entry?.at) ? { at: entry.at } : {}),
+    ...(entry?.internal === 'subagent-review' ? { internal: entry.internal } : {}),
+  }));
+}
+
+/** One compact list row: the old scalar fields plus the retry/queue metadata. */
+function workerListEntry(worker, include) {
+  const entry = {
+    id: boundedText(worker?.id, WORKER_LIST_NAME),
+    name: boundedText(worker?.name, WORKER_LIST_NAME),
+    agent: boundedText(worker?.agent, 40),
+    model: boundedText(worker?.model, WORKER_LIST_MODEL),
+    effort: worker?.effort ?? null,
+    providerId: boundedText(worker?.providerId, 80),
+    accountId: boundedText(worker?.accountId, 80),
+    status: boundedText(worker?.status, 40),
+    cwd: boundedText(worker?.cwd, 1_000),
+    sessionId: boundedText(worker?.sessionId, 300),
+    leadSessionId: boundedText(worker?.leadSessionId, 300),
+    architectScope: boundedText(worker?.architectScope, 100),
+    teamProfileId: boundedText(worker?.teamProfileId, 64),
+    turns: Number.isFinite(worker?.turns) ? Math.max(0, Math.trunc(worker.turns)) : 0,
+    attempt: Number.isFinite(worker?.attempt) ? Math.max(1, Math.trunc(worker.attempt)) : 1,
+    abandoned: worker?.abandoned === true,
+    parentWorker: boundedText(worker?.parentWorker, 80),
+    resultRevision: Number.isFinite(worker?.resultRevision) ? Math.max(0, Math.trunc(worker.resultRevision)) : 0,
+    timedOut: worker?.timedOut === true,
+    nudged: worker?.nudged === true,
+    ...(Number.isFinite(worker?.failovers) && worker.failovers > 0 ? { failovers: worker.failovers } : {}),
+    ...(worker?.failoverPending === true ? { failoverPending: true } : {}),
+    failover: boundedText(worker?.failover, 1_024),
+    runId: boundedText(worker?.runId, 80),
+    approval: boundedText(worker?.approval, 20),
+    files: boundedList(worker?.files, WORKER_LIST_FILES, WORKER_LIST_FILE),
+    readOnly: worker?.readOnly === true,
+    dependsOn: boundedList(worker?.dependsOn, WORKER_LIST_DEPENDS, WORKER_LIST_DEPEND),
+    queueReason: queueReasonOf(worker?.queueReason),
+    taskId: boundedText(worker?.taskId, 200),
+    usage: worker?.usage && typeof worker.usage === 'object' ? { ...worker.usage } : null,
+    lastOutput: boundedText(worker?.lastOutput, WORKER_LIST_TEXT) ?? '',
+    error: boundedText(worker?.error, WORKER_LIST_TEXT),
+    checkpoint: workerCheckpointOf(worker?.checkpoint),
+    createdAt: Number.isFinite(worker?.createdAt) ? worker.createdAt : null,
+    updatedAt: Number.isFinite(worker?.updatedAt) ? worker.updatedAt : null,
+    // The old list carried the transcript and live output. Keep both keys, but
+    // only as a short tail unless `include` asks for the larger bounded view.
+    transcript: workerTranscriptTail(worker?.transcript, WORKER_LIST_TRANSCRIPT_ENTRIES, WORKER_LIST_TRANSCRIPT_CHARS),
+    liveOutput: boundedText(worker?.liveOutput, WORKER_LIST_TRANSCRIPT_CHARS) ?? '',
+  };
+  if (include.has('transcript')) {
+    entry.transcript = workerTranscriptTail(worker?.transcript, WORKER_READ_TRANSCRIPT_ENTRIES, WORKER_READ_TRANSCRIPT_CHARS);
+  }
+  if (include.has('liveOutput')) {
+    entry.liveOutput = boundedText(worker?.liveOutput, WORKER_LIST_TEXT) ?? '';
+  }
+  if (include.has('checkpoint')) {
+    entry.checkpoint = workerCheckpointOf(worker?.checkpoint, true);
+  }
+  if (include.has('mcp') && worker?.mcp) {
+    entry.mcp = typeof worker.mcp === 'object' ? { ...worker.mcp } : worker.mcp;
+  }
+  return entry;
+}
+
+/**
+ * The merged `transcript` + `liveOutput` stream, with the character range of
+ * every piece. Pieces are joined by a blank line, so an offset is a plain
+ * string index into `full`.
+ */
+function workerReadPieces(worker) {
+  const entries = Array.isArray(worker?.transcript) ? worker.transcript : [];
+  const pieces = [];
+  for (const entry of entries) {
+    const role = typeof entry?.role === 'string' && entry.role.length > 0 ? entry.role : 'system';
+    const prefix = `[${role}${entry?.internal === 'subagent-review' ? ' (subagent review)' : ''}]\n`;
+    const body = typeof entry?.text === 'string' ? entry.text : '';
+    pieces.push({ kind: 'transcript', entry, prefix, body, text: prefix + body });
+  }
+  if (typeof worker?.liveOutput === 'string' && worker.liveOutput.length > 0) {
+    pieces.push({ kind: 'live', text: `[live output]\n${worker.liveOutput}` });
+  }
+  let cursor = 0;
+  for (const piece of pieces) {
+    piece.start = cursor;
+    piece.end = cursor + piece.text.length;
+    cursor = piece.end + 2;
+  }
+  return { pieces, full: pieces.map((piece) => piece.text).join('\n\n') };
+}
+
+/** A bounded page of the read stream plus the matching `worker` snapshot. */
+function workerReadPage(worker, { offset, limit, checkpoint = false } = {}) {
+  const { pieces, full } = workerReadPieces(worker);
+  const start = Math.min(offset, full.length);
+  const end = Math.min(start + limit, full.length);
+  const text = full.slice(start, end);
+  const truncated = end < full.length;
+  const snapshot = { ...worker };
+  // `transcript` and `liveOutput` remain on the worker for older callers, but
+  // only the part that intersects this page is sent: a worker with hundreds of
+  // KB of history still answers with at most one page plus its metadata.
+  snapshot.transcript = [];
+  snapshot.liveOutput = '';
+  for (const piece of pieces) {
+    if (piece.end <= start || piece.start >= end) continue;
+    if (piece.kind === 'live') {
+      const from = Math.max(0, start - piece.start);
+      const to = Math.min(piece.text.length, end - piece.start);
+      snapshot.liveOutput = piece.text.slice(from, to);
+      continue;
+    }
+    const bodyFrom = Math.max(0, start - piece.start - piece.prefix.length);
+    const bodyTo = Math.max(0, Math.min(piece.body.length, end - piece.start - piece.prefix.length));
+    if (bodyTo <= bodyFrom) continue;
+    snapshot.transcript.push({
+      ...piece.entry,
+      text: piece.body.slice(bodyFrom, bodyTo),
+    });
+  }
+  snapshot.checkpoint = workerCheckpointOf(worker?.checkpoint, checkpoint);
+  return {
+    worker: snapshot,
+    text,
+    nextOffset: truncated ? end : null,
+    truncated,
+    checkpoint: checkpoint ? workerCheckpointOf(worker?.checkpoint, true) : null,
+  };
+}
+
 /** Cancelled and replaced rows are abandoned; the live row can reveal a lost flag. */
 function directoryAbandoned(row, live, subagent) {
   return row?.abandoned === true || live?.abandoned === true
@@ -1541,6 +1771,48 @@ export function registerTools(ctx, {
     } catch {
       // The watermark is advisory, like the snapshot itself.
     }
+  };
+
+  /** The worker manager as a data error instead of a TypeError when it is absent. */
+  const workerManager = () => {
+    if (!workers) throw new Error('workers are unavailable');
+    return workers;
+  };
+
+  /**
+   * One worker row for a scope decision. The store owns the row; an injected
+   * manager may hold a row the store has not written, so its read-only lookup
+   * is the fallback. A missing row is left for the manager to report as
+   * unknown instead of inventing an existence oracle here.
+   */
+  const workerRowForScope = (id) => {
+    if (typeof store.getWorker === 'function') {
+      const row = store.getWorker(id);
+      if (row) return row;
+    }
+    if (workers && typeof workers.read === 'function') {
+      try { return workers.read(id); } catch { return null; }
+    }
+    return null;
+  };
+
+  /** Refuse a foreign worker with the same answer as an unknown id. */
+  const assertWorkerScope = (id, exec, row = null) => {
+    const caller = workerCallerScopeOf(exec);
+    if (caller.legacy) return caller;
+    const target = row ?? workerRowForScope(id);
+    if (target && !workerVisibleToCaller(target, caller)) throw new Error('unknown worker');
+    return caller;
+  };
+
+  /** Every row the caller may list; a legacy unscoped call keeps all rows. */
+  const scopedWorkerRows = (exec) => {
+    const manager = workerManager();
+    if (typeof manager.list !== 'function') throw new Error('workers are unavailable');
+    const rows = manager.list(60);
+    const list = Array.isArray(rows) ? rows : [];
+    const caller = workerCallerScopeOf(exec);
+    return caller.legacy ? list : list.filter((row) => workerVisibleToCaller(row, caller));
   };
 
   /** Live, unused approval for one dedupe key (list is newest first). */
@@ -2285,7 +2557,7 @@ export function registerTools(ctx, {
 
   register({
     name: 'agent_hub_worker_followup',
-    description: 'Send another turn to an existing persistent CLI worker, resuming its native conversation (claude --resume / codex exec resume / opencode --session / pi --session-id / zcode --resume).',
+    description: 'Send another turn to an existing persistent CLI worker, resuming its native conversation (claude --resume / codex exec resume / opencode --session / pi --session-id / zcode --resume). Each resume is a new attempt; files and read_only inherit the worker unless given. A repeated key with the same content returns the earlier turn.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -2293,30 +2565,67 @@ export function registerTools(ctx, {
       properties: {
         id: { type: 'string' },
         prompt: { type: 'string' },
-        key: { type: 'string', description: 'Optional idempotency key. Repeating the same prompt and timeout with this key returns the earlier turn instead of queueing another.' },
+        key: { type: 'string', description: 'Optional idempotency key. Repeating the same prompt, timeout, files and read_only with this key returns the earlier turn instead of queueing another.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Advisory write scope for this turn; omitted inherits the worker scope.' },
+        read_only: { type: 'boolean', description: 'Run this turn read-only; omitted inherits the worker mode.' },
         timeout_seconds: { type: 'number' },
         wait: { type: 'boolean' },
       },
     },
     output: textOutput,
     async execute(args = {}, exec) {
-      return runWorkerTool(() => workers.followup({ ...args, timeoutSeconds: args.timeout_seconds }), args, exec);
+      return runWorkerTool(() => {
+        const manager = workerManager();
+        const id = requiredId(args);
+        assertWorkerScope(id, exec);
+        const { read_only, ...rest } = args;
+        return manager.followup({
+          ...rest,
+          id,
+          readOnly: read_only,
+          timeoutSeconds: args.timeout_seconds,
+        });
+      }, args, exec);
     },
   });
 
   register({
     name: 'agent_hub_worker_read',
-    description: 'Read one persistent CLI worker: status, native session id, turns, transcript and current live output.',
+    description: 'Read one persistent CLI worker: status, native session id, turns, and a character-paged window of its transcript plus current live output. Pass checkpoint:true to include the full saved checkpoint.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['id'],
-      properties: { id: { type: 'string' } },
+      properties: {
+        id: { type: 'string' },
+        offset: { type: 'integer', minimum: 0, default: 0, description: 'Character offset into the merged transcript/live output (default 0).' },
+        limit: { type: 'integer', minimum: 1, maximum: WORKER_READ_MAX_LIMIT, default: WORKER_READ_DEFAULT_LIMIT, description: 'Maximum characters to return (default 24576, cap 65536).' },
+        checkpoint: { type: 'boolean', default: false, description: 'Include the worker checkpoint in full (summary, next, blocker, key, at).' },
+      },
     },
     output: textOutput,
-    async execute(args = {}) {
+    async execute(args = {}, exec) {
       try {
-        return JSON.stringify({ ok: true, worker: workers.read(args.id) });
+        const manager = workerManager();
+        const id = requiredId(args);
+        const worker = manager.read(id);
+        if (!worker) throw new Error('unknown worker');
+        assertWorkerScope(id, exec, worker);
+        const offset = pageOffsetOf(args.offset, 0);
+        const limit = pageLimitOf(args.limit, WORKER_READ_DEFAULT_LIMIT, WORKER_READ_MAX_LIMIT);
+        if (args.checkpoint !== undefined && typeof args.checkpoint !== 'boolean') {
+          throw new Error('checkpoint must be a boolean');
+        }
+        const wantCheckpoint = args.checkpoint === true;
+        const page = workerReadPage(worker, { offset, limit, checkpoint: wantCheckpoint });
+        return JSON.stringify({
+          ok: true,
+          worker: page.worker,
+          text: page.text,
+          nextOffset: page.nextOffset,
+          truncated: page.truncated,
+          ...(wantCheckpoint ? { checkpoint: page.checkpoint } : {}),
+        });
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
       }
@@ -2325,27 +2634,72 @@ export function registerTools(ctx, {
 
   register({
     name: 'agent_hub_worker_list',
-    description: 'List persistent CLI workers with status, agent/model, turns and the latest output.',
-    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    description: 'List persistent CLI workers with status, agent/model, turns and retry/queue metadata. Paged (offset/limit); heavy fields are opt-in through include.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        offset: { type: 'integer', minimum: 0, default: 0, description: 'Worker index to start from (default 0).' },
+        limit: { type: 'integer', minimum: 1, maximum: WORKER_LIST_MAX_LIMIT, default: WORKER_LIST_DEFAULT_LIMIT, description: 'Workers per page (default 20, cap 50).' },
+        include: {
+          type: 'array',
+          items: { type: 'string', enum: [...WORKER_LIST_INCLUDE] },
+          description: 'Optional heavy fields to add to each row: transcript, liveOutput, checkpoint (full), mcp.',
+        },
+      },
+    },
     output: textOutput,
-    async execute() {
-      return JSON.stringify({ ok: true, workers: workers.list(30) });
+    async execute(args = {}, exec) {
+      try {
+        const offset = pageOffsetOf(args.offset, 0);
+        const limit = pageLimitOf(args.limit, WORKER_LIST_DEFAULT_LIMIT, WORKER_LIST_MAX_LIMIT);
+        const include = workerListIncludeOf(args.include);
+        const rows = scopedWorkerRows(exec);
+        const total = rows.length;
+        const start = Math.min(offset, total);
+        const page = rows.slice(start, start + limit).map((worker) => workerListEntry(worker, include));
+        const hasMore = start + page.length < total;
+        return JSON.stringify({
+          ok: true,
+          workers: page,
+          total,
+          nextOffset: hasMore ? start + page.length : null,
+          hasMore,
+        });
+      } catch (error) {
+        return JSON.stringify({ ok: false, error: messageOf(error) });
+      }
     },
   });
 
   register({
     name: 'agent_hub_worker_cancel',
-    description: 'Cancel a persistent CLI worker run. The native session id is kept so a later follow-up can resume.',
+    description: 'Cancel a persistent CLI worker run and abandon the row with a reason. The native session id is kept so a later follow-up can resume; the worker\'s sub-agents are stopped through the scheduler.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['id'],
-      properties: { id: { type: 'string' } },
+      properties: {
+        id: { type: 'string' },
+        reason: { type: 'string', default: 'Cancelled by the lead.', description: 'Why the worker is abandoned (defaults to "Cancelled by the lead.").' },
+      },
     },
     output: textOutput,
-    async execute(args = {}) {
+    async execute(args = {}, exec) {
       try {
-        return JSON.stringify({ ok: true, worker: workers.cancel(args.id) });
+        const manager = workerManager();
+        const id = requiredId(args);
+        assertWorkerScope(id, exec);
+        if (args.reason !== undefined && typeof args.reason !== 'string') {
+          throw new Error('reason must be a string');
+        }
+        const reason = typeof args.reason === 'string' && args.reason.trim().length > 0
+          ? args.reason.trim().slice(0, 2_000)
+          : 'Cancelled by the lead.';
+        const worker = manager.cancel(id, { reason });
+        if (!worker) throw new Error('unknown worker');
+        assertWorkerScope(id, exec, worker);
+        return JSON.stringify({ ok: true, worker });
       } catch (error) {
         return JSON.stringify({ ok: false, error: messageOf(error) });
       }

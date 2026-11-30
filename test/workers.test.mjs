@@ -65,7 +65,7 @@ function fixture(options = {}) {
   };
   const secrets = { source() { return 'none'; }, get() { return ''; } };
   const workers = createWorkers({ store, detector, runner, secrets, accounts, now: () => 2000, ...options });
-  return { dir, store, workers, calls, cancelled, runner, detector };
+  return { dir, store, workers, calls, cancelled, runner, detector, secrets, accounts };
 }
 
 function rosterProfile(id, provider, model) {
@@ -198,6 +198,115 @@ test('followup idempotency key returns the earlier turn and rejects different ar
   // No key keeps the existing behavior: every call is another turn.
   await workers.followup({ id: worker.id, prompt: 'Third task' });
   assert.equal(calls.length, 4);
+});
+
+test('followup starts a fresh attempt, inherits its scope and persists a keyed answer across a restart', async (t) => {
+  const { store, workers, calls, runner, detector, secrets, accounts } = fixture();
+  const started = await workers.start({ agent: 'claude', prompt: 'First task', cwd: process.cwd() });
+  // Seed the previous turn's settled state, including the fields a resume
+  // must clear but the native session it must keep.
+  store.updateWorker(started.id, {
+    attempt: 1, abandoned: true, nudged: true, timedOut: true, failovers: 2,
+    failoverPending: true, error: 'old failure', lastOutput: 'old output',
+    checkpoint: { summary: 'old checkpoint', next: 'old next', blocker: 'old blocker', at: 10 },
+  });
+
+  const followed = await workers.followup({
+    id: started.id,
+    prompt: 'Second task',
+    key: 'persist-followup',
+    files: ['src/a.js'],
+    readOnly: true,
+  });
+  assert.equal(followed.attempt, 2);
+  assert.equal(followed.sessionId, 'native-session-1');
+  assert.deepEqual(followed.files, ['src/a.js']);
+  assert.equal(followed.readOnly, true);
+  assert.equal(followed.approval, 'plan');
+  assert.equal(followed.abandoned, false);
+  assert.equal(followed.error, null);
+  assert.equal(followed.nudged, false);
+  assert.equal(followed.timedOut, false);
+  assert.equal(followed.failovers, undefined);
+  assert.equal(followed.failoverPending, undefined);
+  assert.equal(followed.lastOutput, 'second answer');
+  assert.equal(followed.checkpoint, null);
+  assert.equal(calls.length, 2);
+  const ledger = store.getSection('dispatches');
+  assert.ok(Array.isArray(ledger));
+  assert.ok(ledger.some((record) => record.kind === 'followup'
+    && record.workerId === started.id && record.followupKey === 'persist-followup'));
+
+  workers.dispose();
+  const reopened = createWorkers({ store, detector, runner, secrets, accounts, now: () => 2500 });
+  t.after(() => reopened.dispose());
+  const replay = await reopened.followup({
+    id: started.id,
+    prompt: 'Second task',
+    key: 'persist-followup',
+    files: ['src/a.js'],
+    readOnly: true,
+  });
+  assert.equal(calls.length, 2, 'the persisted key never queues a second turn');
+  assert.equal(replay.attempt, 2);
+  assert.equal(replay.lastOutput, 'second answer');
+  assert.equal(replay.sessionId, 'native-session-1');
+  await assert.rejects(
+    reopened.followup({
+      id: started.id,
+      prompt: 'A different task',
+      key: 'persist-followup',
+      files: ['src/a.js'],
+      readOnly: true,
+    }),
+    /idempotency key was already used with different arguments/,
+  );
+  assert.equal(calls.length, 2);
+
+  // A keyless follow-up keeps the original "every call is another turn" rule.
+  const keyless = await reopened.followup({ id: started.id, prompt: 'Third task' });
+  assert.equal(calls.length, 3);
+  assert.equal(keyless.attempt, 3);
+  assert.deepEqual(keyless.files, ['src/a.js'], 'files inherit the previous turn');
+  assert.equal(keyless.readOnly, true, 'read_only inherits the previous turn');
+});
+
+test('cancel abandons a running worker with its reason and a late settlement keeps it', async (t) => {
+  let release;
+  const stops = [];
+  const runner = {
+    run() {
+      return new Promise((resolve) => { release = resolve; });
+    },
+    cancel() {},
+  };
+  const children = {
+    hasPending: () => false,
+    starting() {},
+    notify() {},
+    stop(id) { stops.push(id); },
+    review: async () => null,
+    existingBrief: () => '',
+    report() {},
+  };
+  const { store, workers } = fixture({ runner, children });
+  t.after(() => workers.dispose());
+  const worker = await workers.start({ agent: 'claude', prompt: 'Long task', cwd: process.cwd(), wait: false });
+  await waitFor(() => store.getWorker(worker.id)?.status === 'running', { label: 'running worker' });
+
+  const cancelled = workers.cancel(worker.id, { reason: 'superseded by the lead' });
+  assert.equal(cancelled.status, 'cancelled');
+  assert.equal(cancelled.abandoned, true);
+  assert.equal(cancelled.error, 'superseded by the lead');
+  assert.equal(cancelled.sessionId, null, 'an unstarted native session stays absent');
+  assert.deepEqual(stops, [worker.id], 'the worker sub-agents are stopped through the scheduler');
+
+  release({ ok: false, cancelled: true, error: 'runner said cancelled', sessionId: 'late-session' });
+  const settled = await workers.whenSettled(worker.id);
+  assert.equal(settled.status, 'cancelled');
+  assert.equal(settled.abandoned, true);
+  assert.equal(settled.error, 'superseded by the lead', 'the late runner settlement keeps the lead reason');
+  assert.equal(store.getWorker(worker.id).abandoned, true);
 });
 
 test('persistent starts respect maxParallel and drain the slot queue when a worker settles', async (t) => {

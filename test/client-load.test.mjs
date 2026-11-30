@@ -2141,6 +2141,143 @@ test('the team card renders current-session worker returns without changing task
   runtime.unmount();
 });
 
+test('the member view merges both worker feeds, sorts live status first and renders files, queues and blockers', async () => {
+  const runtime = hookRuntime();
+  const overview = {
+    ok: true,
+    agents: [{ id: 'codex', name: 'Codex' }, { id: 'glm', name: 'GLM' }],
+    workers: [
+      { id: 'member-completed', name: 'Completed member', agent: 'codex', model: 'gpt-5', status: 'completed',
+        files: ['src/done.js'] },
+      { id: 'member-queued-files', name: 'Queued files', agent: 'glm', model: 'glm-4.6', status: 'queued',
+        files: ['src/shared.js'], queueReason: { kind: 'files', name: 'Running member' } },
+      { id: 'member-running', name: 'Running member', agent: 'codex', model: 'gpt-5', status: 'running',
+        files: ['src/a.js', 'src/b.js', 'src/c.js', 'src/d.js'],
+        summary: 'Persisted summary', checkpoint: { summary: 'Checkpoint summary', next: 'Ship it', blocker: 'Missing credential' } },
+      { id: 'member-waiting', name: 'Parked member', agent: 'codex', model: 'gpt-5', status: 'parked' },
+      { id: 'member-failed', name: 'Failed member', agent: 'glm', model: 'glm-4.6', status: 'failed' },
+      { id: 'member-queued-slot', name: 'Slot queued', agent: 'codex', model: 'gpt-5', status: 'queued',
+        queueReason: { kind: 'slot' } },
+      { id: 'member-queued-scope', name: 'Scope queued', agent: 'codex', model: 'gpt-5', status: 'queued',
+        queueReason: { kind: 'scope', name: 'Other team' } },
+      { id: 'member-queued-dependency', name: 'Dependency queued', agent: 'codex', model: 'gpt-5', status: 'queued',
+        queueReason: { kind: 'dependency', name: 'Task A' } },
+    ],
+    sessionWorkers: [
+      { id: 'member-running', name: 'Running projection', source: 'worker', status: 'completed',
+        summary: 'Projection summary for the running member.' },
+      { id: 'session-waiting', name: 'Session waiting', source: 'host', status: 'waiting', summary: 'Host child still waiting.' },
+      { id: 'session-completed', name: 'Session completed', source: 'subagent', status: 'completed' },
+    ],
+    tasks: [{ id: 'task-member-view', title: 'Task stays in its own tab', stage: 'review' }],
+    coordination: { messages: [{ id: 'message-member-view', from: 'architect', to: 'worker', text: 'Message stays.', at: 1 }], unread: 0 },
+    nativeTeam: { addresses: {} },
+  };
+  const { probe, calls } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const text = () => textOfNode(runtime.tree, runtime.run);
+  const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
+  const tab = (label) => tabs().find((node) => textOfNode(node, runtime.run).startsWith(label));
+  const member = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const memberNodes = (id) => walkTree(member(id), runtime.run).nodes;
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-members' });
+  await flushAsync();
+  const reads = calls.length;
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [true, false, false, false],
+    'the work view remains the default while the member tab is visible');
+  assert.ok(tab('成员'), 'the member tab is part of the segmented control');
+  assert.match(textOfNode(tab('成员'), runtime.run), /^成员 10$/, 'the count uses the deduplicated directory');
+
+  tab('成员')[1].onClick();
+  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [false, true, false, false]);
+  assert.equal(nodes().find((node) => classesOfNode(node).includes('ah-team-tabs'))[1].style['--ah-team-tab-index'], 1);
+  assert.deepEqual(nodes().filter((node) => node[1]?.['data-team-member-id']).map((node) => node[1]['data-team-member-id']), [
+    'member-running', 'member-waiting', 'session-waiting',
+    'member-queued-files', 'member-queued-slot', 'member-queued-scope', 'member-queued-dependency',
+    'member-failed', 'member-completed', 'session-completed',
+  ], 'running > waiting/parked > queued > failed > completed, stable inside each rank');
+
+  assert.equal(nodes().filter((node) => node[1]?.['data-team-member-id'] === 'member-running').length, 1,
+    'a session projection does not duplicate its persisted worker');
+  assert.match(textOfNode(member('member-running'), runtime.run), /Running member/);
+  assert.match(textOfNode(member('member-running'), runtime.run), /Projection summary for the running member\./,
+    'the session summary wins on the shared row');
+  assert.doesNotMatch(textOfNode(member('member-running'), runtime.run), /已完成/, 'the persisted running status is preserved');
+  assert.match(textOfNode(member('member-running'), runtime.run), /#member-running · Codex · gpt-5/);
+  assert.match(textOfNode(member('member-running'), runtime.run), /运行中/);
+  const fileChips = memberNodes('member-running').filter((node) => classesOfNode(node).includes('ah-team-member-file'));
+  assert.equal(fileChips.length, 3, 'files are capped at three');
+  assert.deepEqual(fileChips.map((node) => node[1]['data-team-member-file']), ['src/a.js', 'src/b.js', 'src/c.js']);
+  const more = memberNodes('member-running').find((node) => classesOfNode(node).includes('ah-team-member-more'));
+  assert.equal(textOfNode(more, runtime.run), '+1');
+  assert.equal(more[1].title, 'src/d.js');
+  assert.equal(textOfNode(member('member-running'), runtime.run).includes('src/d.js'), false);
+
+  assert.match(textOfNode(member('member-queued-files'), runtime.run), /等待 Running member 释放共享文件/);
+  assert.match(textOfNode(member('member-queued-files'), runtime.run), /files/);
+  assert.equal(memberNodes('member-queued-files').find((node) => classesOfNode(node).includes('ah-team-member-queue'))[1]['data-team-queue-kind'], 'files');
+  assert.match(textOfNode(member('member-queued-slot'), runtime.run), /等待可用的并发名额/);
+  assert.match(textOfNode(member('member-queued-slot'), runtime.run), /slot/);
+  assert.match(textOfNode(member('member-queued-scope'), runtime.run), /等待 Other team 释放跨团队文件范围/);
+  assert.match(textOfNode(member('member-queued-scope'), runtime.run), /scope/);
+  assert.match(textOfNode(member('member-queued-dependency'), runtime.run), /等待依赖 Task A/);
+  assert.match(textOfNode(member('member-queued-dependency'), runtime.run), /dependency/);
+
+  const blocker = memberNodes('member-running').find((node) => classesOfNode(node).includes('ah-team-member-blocker'));
+  assert.equal(textOfNode(blocker, runtime.run), '受阻 · Missing credential');
+  assert.equal(memberNodes('member-completed').some((node) => classesOfNode(node).includes('ah-team-member-blocker')), false);
+  assert.match(textOfNode(member('member-completed'), runtime.run), /已完成/);
+  assert.match(textOfNode(member('session-waiting'), runtime.run), /当前会话 · Host/);
+  assert.match(textOfNode(member('session-waiting'), runtime.run), /Host child still waiting\./);
+  assert.equal(calls.length, reads, 'the member view adds no network request');
+
+  memberNodes('member-running').find((node) => classesOfNode(node).includes('ah-status-open'))[1].onClick();
+  assert.ok(nodes().some((node) => node[1]?.role === 'dialog'), 'the persisted member row still opens its worker details');
+  runtime.unmount();
+});
+
+test('the member view keeps an empty session state and leaves the other views unchanged', async () => {
+  const runtime = hookRuntime();
+  const overview = {
+    ok: true,
+    agents: [],
+    workers: [],
+    sessionWorkers: [],
+    tasks: [{ id: 'task-empty-view', title: 'Task stays', stage: 'pending' }],
+    coordination: { messages: [{ id: 'message-empty-view', from: 'architect', to: 'worker', text: 'Message stays.', at: 1 }], unread: 0 },
+  };
+  const { probe, calls } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const text = () => textOfNode(runtime.tree, runtime.run);
+  const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
+  const tab = (label) => tabs().find((node) => textOfNode(node, runtime.run).startsWith(label));
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-empty-members' });
+  await flushAsync();
+  const reads = calls.length;
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.deepEqual(tabs().map((node) => textOfNode(node, runtime.run).split(' ')[0]), ['工作', '成员', '任务', '消息']);
+
+  tab('成员')[1].onClick();
+  assert.match(text(), /当前会话还没有工作成员/);
+  assert.equal(nodes().some((node) => node[1]?.['data-team-member-id']), false);
+  assert.equal(nodes().some((node) => node[1]?.['data-task-state']), false, 'the member view does not leak task rows');
+
+  tab('任务')[1].onClick();
+  assert.ok(nodes().some((node) => node[1]?.['data-task-state']), 'the task view is unchanged');
+  assert.match(text(), /Task stays/);
+  tab('消息')[1].onClick();
+  assert.match(text(), /Message stays\./, 'the message view is unchanged');
+  tab('工作')[1].onClick();
+  assert.match(text(), /当前没有进行中的工作。/);
+  assert.match(text(), /还没有结算回传。/);
+  assert.equal(nodes().some((node) => node[1]?.['data-team-member-id']), false);
+  assert.equal(calls.length, reads, 'switching tabs never adds a request');
+  runtime.unmount();
+});
+
 test('team orchestrator lists preserve intrinsic row heights and scroll within their bounds', () => {
   const css = cssSource();
   const rowRule = css.match(/\.ah-team-orchestrator \.ah-status-row,\.ah-team-orchestrator \.ah-team-task,\.ah-team-orchestrator \.ah-msg-line\{([^}]+)\}/)?.[1] ?? '';
@@ -2200,9 +2337,9 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
   assert.match(rule('.ah-team-orchestrator .ah-team-empty'), /min-height:48px/);
 
   // Segmented track with a sliding thumb, plus the 390px-safe rules.
-  assert.match(rule('.ah-team-tabs'), /grid-template-columns:repeat\(3,minmax\(0,1fr\)\)/);
+  assert.match(rule('.ah-team-tabs'), /grid-template-columns:repeat\(4,minmax\(0,1fr\)\)/);
   assert.match(rule('.ah-team-tabs'), /height:38px/);
-  assert.match(rule('.ah-team-tabs-thumb'), /width:calc\(\(100% - 6px\) \/ 3\)/);
+  assert.match(rule('.ah-team-tabs-thumb'), /width:calc\(\(100% - 6px\) \/ 4\)/);
   assert.match(rule('.ah-team-tabs-thumb'), /translate:calc\(var\(--ah-team-tab-index,0\) \* 100%\) 0/);
   const mediaStart = css.indexOf('@media(max-width:560px)');
   const media = css.slice(mediaStart, css.indexOf('@media(max-width:400px)', mediaStart));
@@ -2211,10 +2348,19 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
   assert.match(media, /max-height:calc\(100dvh - 24px\)/);
   assert.match(media, /\.ah-team-status-row\{flex-wrap:wrap\}/);
   assert.match(media, /\.ah-team-snapshot-controls\{flex:1 1 100%/);
+  assert.match(media, /\.ah-team-member-details\{padding-left:18px\}/, 'member details stay inside 390px');
+  const memberListRule = css.match(/\.ah-team-orchestrator \.ah-team-member-list\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(memberListRule, /max-height:[^;]+;overflow:auto/, 'the member list scrolls within its card');
+  assert.match(rule('.ah-team-member-files'), /flex-wrap:wrap/);
+  assert.match(rule('.ah-team-member-file'), /max-width:100%/);
+  assert.match(rule('.ah-team-member-file'), /text-overflow:ellipsis/);
+  assert.match(rule('.ah-team-member-blocker'), /color:var\(--ah-danger\)/);
+  assert.match(rule('.ah-team-member-details'), /padding:0 0 3px 34px/);
 
   for (const className of [
     'ah-team-header-chip', 'ah-team-status-card', 'ah-team-status-dot', 'ah-team-tabs-thumb',
     'ah-status-glyph', 'ah-status-main', 'ah-status-state', 'ah-status-chevron',
+    'ah-team-member-list', 'ah-team-member-blocker',
   ]) {
     assert.ok(card.includes(className), `TeamAction uses ${className}`);
   }
@@ -2271,12 +2417,12 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
   assert.ok(find('ah-team-empty'), 'the settled section keeps its card empty state');
 
   const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
-  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [true, false, false]);
+  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [true, false, false, false]);
   const tasksTab = tabs().find((node) => textOfNode(node, runtime.run).startsWith('任务'));
   tasksTab[1].onClick();
-  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [false, true, false]);
+  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [false, false, true, false]);
   const tabsNode = find('ah-team-tabs');
-  assert.equal(tabsNode[1].style['--ah-team-tab-index'], 1, 'the thumb follows the selected section');
+  assert.equal(tabsNode[1].style['--ah-team-tab-index'], 2, 'the thumb follows the selected section');
   runtime.unmount();
 });
 

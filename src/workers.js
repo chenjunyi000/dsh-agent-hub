@@ -144,6 +144,20 @@ function cwdOf(value, exec) {
 const FOLLOWUP_KEY_MAX = 80;
 const FOLLOWUP_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
 const FOLLOWUP_CACHE_MAX = 200;
+/**
+ * Keyed follow-ups are also persisted in the store's `dispatches` section so a
+ * retry after a restart still answers with the earlier turn instead of running
+ * the work again. Records are tagged `kind: 'followup'`; the dispatch ledger in
+ * `src/tools.js` preserves unknown records and keys them by `(scope, key)`, so
+ * the two writers share the section without colliding on assignment keys.
+ */
+const FOLLOWUP_LEDGER_KIND = 'followup';
+const FOLLOWUP_LEDGER_SCOPE = 'followup';
+const FOLLOWUP_LEDGER_MAX = 200;
+const FOLLOWUP_RESULT_CHARS = 4_000;
+/** The cancellation note written when the caller gives no reason. */
+export const DEFAULT_CANCEL_REASON = 'Cancelled by the lead.';
+const CANCEL_REASON_CHARS = 2_000;
 
 function followupKeyOf(value) {
   if (value === undefined || value === null) return null;
@@ -157,13 +171,50 @@ function followupKeyOf(value) {
   return key;
 }
 
-function followupContentHash({ prompt, timeoutMs, extraArgs, requireSubagentApproval }) {
+function followupContentHash({
+  prompt, timeoutMs, extraArgs, requireSubagentApproval, files = null, readOnly = null,
+}) {
   return createHash('sha256').update(JSON.stringify({
     prompt,
     timeoutMs,
     extraArgs,
     requireSubagentApproval: requireSubagentApproval === true,
+    files: Array.isArray(files) ? files : null,
+    readOnly: typeof readOnly === 'boolean' ? readOnly : null,
   })).digest('hex');
+}
+
+/** One bounded worker snapshot for the persisted follow-up answer. */
+function followupResultOf(worker) {
+  if (!worker || typeof worker !== 'object') return null;
+  const text = (value, max) => (typeof value === 'string' ? value.slice(0, max) : null);
+  return {
+    id: typeof worker.id === 'string' ? worker.id.slice(0, 80) : null,
+    name: text(worker.name, 80),
+    agent: text(worker.agent, 40),
+    model: text(worker.model, 200),
+    status: text(worker.status, 40),
+    sessionId: text(worker.sessionId, 300),
+    turns: Number.isFinite(worker.turns) ? Math.max(0, Math.trunc(worker.turns)) : 0,
+    attempt: Number.isFinite(worker.attempt) ? Math.max(1, Math.trunc(worker.attempt)) : 1,
+    resultRevision: Number.isFinite(worker.resultRevision) ? Math.max(0, Math.trunc(worker.resultRevision)) : 0,
+    abandoned: worker.abandoned === true,
+    lastOutput: text(worker.lastOutput, FOLLOWUP_RESULT_CHARS) ?? '',
+    error: text(worker.error, 2_000),
+    ...(Array.isArray(worker.files)
+      ? { files: worker.files.filter((file) => typeof file === 'string').slice(0, 50) } : {}),
+    ...(worker.readOnly === true ? { readOnly: true } : {}),
+    updatedAt: Number.isFinite(worker.updatedAt) ? worker.updatedAt : null,
+  };
+}
+
+/** A cancellation reason: a bounded single string, defaulting to the lead's note. */
+function cancelReasonOf(input) {
+  const raw = typeof input === 'string' ? input : input?.reason;
+  if (raw === undefined || raw === null) return DEFAULT_CANCEL_REASON;
+  if (typeof raw !== 'string') throw fail('reason must be a string');
+  const reason = raw.trim();
+  return reason.length > 0 ? reason.slice(0, CANCEL_REASON_CHARS) : DEFAULT_CANCEL_REASON;
 }
 
 /**
@@ -557,6 +608,8 @@ export function createWorkers({
    * `worker.mcp`, the stored value wins and this map is only a warm cache.
    */
   const mcpById = new Map();
+  /** The in-process mirror of the `dispatches` follow-up records. */
+  let followupLedgerMemory = [];
   let disposed = false;
 
   function cloneJson(value) {
@@ -565,6 +618,63 @@ export function createWorkers({
     } catch {
       return value;
     }
+  }
+
+  /**
+   * The shared `dispatches` array, including assignment records written by
+   * `src/tools.js`. The store's section is authoritative when it has one; a
+   * store without the section keeps the records in this manager (the same
+   * degrade-to-memory rule the dispatch ledger uses).
+   */
+  function readFollowupLedger() {
+    if (typeof store.getSection === 'function') {
+      try {
+        const raw = store.getSection('dispatches');
+        if (Array.isArray(raw)) {
+          followupLedgerMemory = raw.filter((record) => record && typeof record === 'object');
+        }
+      } catch {
+        // No section: the in-process mirror is all this manager can offer.
+      }
+    }
+    return followupLedgerMemory;
+  }
+
+  function writeFollowupLedger(rows) {
+    const kept = rows.slice(-FOLLOWUP_LEDGER_MAX);
+    followupLedgerMemory = kept;
+    if (typeof store.setSection === 'function') {
+      try {
+        store.setSection('dispatches', cloneJson(kept));
+      } catch {
+        // A store that refuses the section keeps the in-process answer.
+      }
+    }
+  }
+
+  function followupRecordOf(workerId, key) {
+    return readFollowupLedger().findLast((record) => record?.kind === FOLLOWUP_LEDGER_KIND
+      && record.workerId === workerId && record.followupKey === key) ?? null;
+  }
+
+  /** Persist one keyed follow-up answer, replacing an earlier retry of that key. */
+  function rememberFollowupRecord({
+    workerId, key, requestHash, result, settled,
+  }) {
+    const ledger = readFollowupLedger().filter((record) => !(record?.kind === FOLLOWUP_LEDGER_KIND
+      && record.workerId === workerId && record.followupKey === key));
+    ledger.push({
+      kind: FOLLOWUP_LEDGER_KIND,
+      scope: FOLLOWUP_LEDGER_SCOPE,
+      key: `followup:${workerId}:${key}`,
+      workerId,
+      followupKey: key,
+      requestHash,
+      settled: settled === true,
+      result: followupResultOf(result),
+      at: now(),
+    });
+    writeFollowupLedger(ledger);
   }
 
   /** One past the row's stored result revision; the scheduler compares it. */
@@ -591,7 +701,18 @@ export function createWorkers({
    * `resultRevision` (runTurn does), otherwise each settlement advances it once.
    */
   function settleWorker(id, patch, reason = null) {
-    const update = patch && typeof patch === 'object' ? patch : {};
+    const update = patch && typeof patch === 'object' ? { ...patch } : {};
+    // An explicit cancel is a settlement with a reason. A late runner
+    // settlement (`cancelled:true`, aborted gate) must not erase it: keep the
+    // abandoned flag and the note the lead gave while this row is cancelled.
+    if (update.status === 'cancelled') {
+      let current = null;
+      try { current = store.getWorker(id); } catch { current = null; }
+      if (current?.abandoned === true) {
+        update.abandoned = true;
+        if (typeof current.error === 'string' && current.error.length > 0) update.error = current.error;
+      }
+    }
     const next = store.updateWorker(id, {
       ...update,
       ...(Number.isFinite(update.resultRevision) ? {} : { resultRevision: nextResultRevision(id) }),
@@ -1224,6 +1345,14 @@ export function createWorkers({
     const failover = retry
       ? `Failover: ${worker.model} via ${worker.agent} failed (${(error || 'the run failed').slice(0, 200)}); retried on ${retry.agent}. ${worker.failover ?? ''}`.trim().slice(0, 1024)
       : null;
+    // An explicit cancel already settled the row with `abandoned` and the
+    // lead's note. A runner that reports the stop afterwards must not turn
+    // that note back into a generic "cancelled" error.
+    const currentRow = store.getWorker(worker.id);
+    const explicitCancel = cancelled && currentRow?.status === 'cancelled' && currentRow.abandoned === true;
+    if (explicitCancel && typeof currentRow.error === 'string' && currentRow.error.length > 0) {
+      error = currentRow.error;
+    }
     // A nudged continuation is still the same logical turn: leave its file
     // capture open so the second run can add to it instead of being refused
     // as "already settled".
@@ -1232,7 +1361,7 @@ export function createWorkers({
       catch { /* Capture availability must not change the outcome of the work. */ }
     }
     const transcript = [
-      ...(store.getWorker(worker.id)?.transcript ?? []),
+      ...(currentRow?.transcript ?? []),
       { role: 'assistant', text: output || error || '(no output)', at: now() },
       // Record the one-shot prompt for the next run and for the worker card.
       ...(nudge ? [{ role: 'system', text: EMPTY_REPLY_PROMPT, at: now() }] : []),
@@ -1260,7 +1389,8 @@ export function createWorkers({
       liveOutput: '',
       lastOutput: output,
       error,
-      usage: addUsage(store.getWorker(worker.id)?.usage, result.usage),
+      ...(explicitCancel ? { abandoned: true } : {}),
+      usage: addUsage(currentRow?.usage, result.usage),
       updatedAt: now(),
       // Advisory mirrors for stores that keep the fields; the in-process sets
       // above make the same state survive a store that drops them.
@@ -1372,6 +1502,11 @@ export function createWorkers({
     const signal = options.signal ? AbortSignal.any([options.signal, cancel.signal]) : cancel.signal;
     const promise = runWithReviews(worker, prompt, { ...options, signal }).catch((error) => {
       if (disposed) return null;
+      // A cancel already settled the row with the lead's reason. A runner that
+      // throws while being stopped must not turn that cancellation into a
+      // failure.
+      const current = store.getWorker(worker.id);
+      if (current?.status === 'cancelled' && current.abandoned === true) return current;
       children?.stop(worker.id);
       settleWorker(worker.id, {
         status: 'failed',
@@ -1744,6 +1879,8 @@ export function createWorkers({
     signal,
     extraArgs,
     requireSubagentApproval = false,
+    files,
+    readOnly,
   } = {}) {
     if (disposed) throw fail('workers are disposed');
     if (typeof id !== 'string') throw fail('worker id is required');
@@ -1751,6 +1888,15 @@ export function createWorkers({
     if (!worker) throw fail('unknown worker');
     stateForWorker(worker);
     const followupKey = followupKeyOf(key);
+    // The new turn inherits the original worker's write scope unless the
+    // caller names one; an explicit read_only turns the turn into plan mode and
+    // clearing it restores the pre-plan approval mode.
+    const requestedFiles = files === undefined ? undefined : filesOf(files);
+    if (readOnly !== undefined && typeof readOnly !== 'boolean') throw fail('read_only must be a boolean');
+    const effectiveReadOnly = readOnly === undefined ? worker.readOnly === true : readOnly;
+    let mode = approvalOf(worker.approval);
+    if (readOnly === true) mode = 'plan';
+    else if (readOnly === false && worker.readOnly === true && mode === 'plan') mode = 'ask';
     // A keyed call must compare the requested turn before the "still running"
     // gate: a repeated key is answered by the turn it names. A keyless call
     // keeps the original validation order below.
@@ -1762,7 +1908,14 @@ export function createWorkers({
       value = promptOf(prompt);
       passthrough = normalizeExtraArgs(extraArgs);
       timeoutMs = timeoutOf(timeoutSeconds);
-      requestHash = followupContentHash({ prompt: value, timeoutMs, extraArgs: passthrough, requireSubagentApproval });
+      requestHash = followupContentHash({
+        prompt: value,
+        timeoutMs,
+        extraArgs: passthrough,
+        requireSubagentApproval,
+        files: requestedFiles,
+        readOnly: readOnly === undefined ? null : readOnly,
+      });
       const cacheKey = JSON.stringify([id, followupKey]);
       const cached = followupKeys.get(cacheKey);
       if (cached) {
@@ -1774,10 +1927,21 @@ export function createWorkers({
         if (wait) return withMcp(await cached.promise);
         return withMcp(store.getWorker(id));
       }
+      // A restart has no promise to reuse; the persisted record is its answer.
+      const record = followupRecordOf(id, followupKey);
+      if (record) {
+        if (record.requestHash !== requestHash) {
+          throw fail('idempotency key was already used with different arguments.');
+        }
+        const current = store.getWorker(id);
+        const snapshot = record.result && typeof record.result === 'object' ? record.result : null;
+        if (snapshot) return withMcp({ ...(current ?? {}), ...snapshot });
+        if (current) return withMcp(current);
+        throw fail('the earlier keyed follow-up has no stored result');
+      }
     }
     if (['queued', 'running', 'parked'].includes(worker.status) || active.has(id)) throw fail('worker is still running');
     if (!worker.sessionId) throw fail('this worker has no resumable session');
-    const mode = approvalOf(worker.approval);
     const entry = entryFor(store.get(), worker.agent);
     if (requireSubagentApproval || isRosterTask(worker.taskId)) {
       checkSubagentApproval(entry, mode);
@@ -1792,15 +1956,31 @@ export function createWorkers({
     }
     const next = store.updateWorker(id, {
       status: 'running',
+      // Every resume is a new attempt; the previous turn's settlement state is
+      // cleared while the native session is kept.
+      attempt: (Number(worker.attempt) || 1) + 1,
       failovers: 0,
       failover: null,
-      transcript: [...worker.transcript, { role: 'user', text: value, at: now() }].slice(-40),
+      failoverPending: false,
+      transcript: [
+        ...(Array.isArray(worker.transcript) ? worker.transcript : []),
+        { role: 'user', text: value, at: now() },
+      ].slice(-40),
+      lastOutput: '',
+      // The store's worker shape has no `summary`; custom stores that keep it
+      // see the same reset as the checkpoint/last output.
+      summary: null,
+      checkpoint: null,
       error: null,
+      abandoned: false,
       // A follow-up is fresh work: it gets its own empty-reply nudge and is
       // no longer the previous turn's watchdog failure.
       nudged: false,
       resumePrompt: null,
       timedOut: false,
+      approval: mode,
+      ...(requestedFiles === undefined ? {} : { files: requestedFiles }),
+      readOnly: effectiveReadOnly,
       updatedAt: now(),
     });
     // The stored MCP record is reused; `mcpFor` also falls back to the bridge
@@ -1819,14 +1999,38 @@ export function createWorkers({
       while (followupKeys.size > FOLLOWUP_CACHE_MAX) {
         followupKeys.delete(followupKeys.keys().next().value);
       }
+      const starting = store.getWorker(id) ?? next;
+      rememberFollowupRecord({
+        workerId: id, key: followupKey, requestHash, result: starting, settled: false,
+      });
+      // The provisional record answers a restart while the turn is still
+      // running; the settled snapshot then becomes the durable answer.
+      void promise.then((settled) => {
+        rememberFollowupRecord({
+          workerId: id,
+          key: followupKey,
+          requestHash,
+          result: settled ?? store.getWorker(id) ?? starting,
+          settled: true,
+        });
+      }, () => {
+        rememberFollowupRecord({
+          workerId: id,
+          key: followupKey,
+          requestHash,
+          result: store.getWorker(id) ?? starting,
+          settled: true,
+        });
+      });
     }
     if (wait) return withMcp(await promise);
     return withMcp(store.getWorker(id));
   }
 
-  function cancel(id) {
+  function cancel(id, reasonOrOptions) {
     const worker = store.getWorker(id);
     if (!worker) throw fail('unknown worker');
+    const reason = cancelReasonOf(reasonOrOptions);
     // The visible status changes immediately. A live turn still owns its
     // files and slot until the runner settles in queueTurn.
     if (worker.runId && cancellations.has(id)) stoppingTurns.add(id);
@@ -1838,14 +2042,23 @@ export function createWorkers({
       queuedStart: null,
       queueReason: null,
       failoverPending: false,
+      failover: null,
+      abandoned: true,
+      error: reason,
+      nudged: false,
+      resumePrompt: null,
+      timedOut: false,
+      childReviewPending: null,
       liveOutput: '',
       updatedAt: now(),
     };
     // A repeated cancel is not a second result; the first one already advanced
-    // the task's wake watermark.
+    // the task's wake watermark. It still keeps the explicit abandoned note.
     const stopped = worker.status === 'cancelled'
       ? store.updateWorker(id, patch)
       : settleWorker(id, patch, 'cancelled');
+    // Stop and settle this worker's sub-agents through the existing scheduler
+    // seam so no parked child or child review is left dangling.
     children?.stop(id);
     slotReservations.delete(id);
     nudgingTurns.delete(id);

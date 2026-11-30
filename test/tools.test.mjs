@@ -1596,6 +1596,171 @@ test('worker_start, worker_followup and run_parallel raise the team dispatch wat
   assert.equal(team.sessionId, 'lead-session');
 });
 
+test('worker tools isolate scopes, page list/read and carry cancel/followup state', async (t) => {
+  const calls = [];
+  const runner = {
+    async run(input) {
+      calls.push(input);
+      return { ok: true, output: `answer:${calls.length}`, sessionId: input.resumeSessionId ?? 'native-a2' };
+    },
+    cancel() {},
+  };
+  const fixture = makeFixture({
+    runner,
+    makeWorkers: ({ store, detector, runner: workerRunner, secrets }) => createWorkers({
+      store, detector, runner: workerRunner, secrets, now: () => 5000,
+    }),
+  });
+  t.after(() => fixture.workers.dispose());
+  const { store } = fixture;
+  const base = store.get().profiles[0];
+  const teamProfile = (id) => ({
+    ...base,
+    id,
+    name: id,
+    workers: [{ id: `${id}-claude`, name: 'Claude', provider: 'claude', model: 'default', enabled: true }],
+  });
+  store.saveProfiles([teamProfile('team-a'), teamProfile('team-b')], 'team-a');
+  const longText = 'T'.repeat(10_000);
+  const transcript = Array.from({ length: 40 }, (_, index) => ({
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    text: `${index}:${longText}`,
+    at: 100 + index,
+  }));
+  store.upsertWorker({
+    id: 'worker-b1', name: 'Other lead', agent: 'claude', status: 'idle',
+    leadSessionId: 'lead-b', teamProfileId: 'team-b', sessionId: 'native-b1',
+  });
+  store.upsertWorker({ id: 'worker-c1', name: 'Unowned', agent: 'claude', status: 'idle', sessionId: 'native-c1' });
+  store.upsertWorker({
+    id: 'worker-a2', name: 'Follow target', agent: 'claude', status: 'idle',
+    leadSessionId: 'lead-a', teamProfileId: 'team-a', sessionId: 'native-a2',
+    attempt: 1, abandoned: true, nudged: true, timedOut: true, failovers: 2,
+    failoverPending: true, error: 'old failure', lastOutput: 'old output',
+    checkpoint: { summary: 'old checkpoint', next: 'old next', blocker: '', at: 90 },
+  });
+  store.upsertWorker({
+    id: 'worker-a1', name: 'Rich row', agent: 'claude', status: 'idle',
+    leadSessionId: 'lead-a', teamProfileId: 'team-a', sessionId: 'native-a1',
+    parentWorker: 'worker-root', attempt: 2, resultRevision: 4,
+    files: ['src/app.js'], readOnly: true, approval: 'plan',
+    dependsOn: ['worker-a0'], transcript, liveOutput: 'L'.repeat(20_000),
+    checkpoint: { summary: 'S'.repeat(3_000), next: 'next-step', blocker: 'B'.repeat(700), at: 123 },
+  });
+  const list = tool(fixture, 'agent_hub_worker_list');
+  const read = tool(fixture, 'agent_hub_worker_read');
+  const cancel = tool(fixture, 'agent_hub_worker_cancel');
+  const followup = tool(fixture, 'agent_hub_worker_followup');
+  const leadA = { ...leadExec('lead-a'), teamProfileId: 'team-a' };
+  const leadB = { ...leadExec('lead-b'), teamProfileId: 'team-b' };
+
+  // The first page is newest first and carries the retry/ownership metadata.
+  const first = JSON.parse(await list.execute({ limit: 1 }, leadA));
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.total, 2, 'another lead and an unowned legacy row stay hidden');
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextOffset, 1);
+  assert.equal(first.workers.length, 1);
+  const rich = first.workers[0];
+  assert.equal(rich.id, 'worker-a1');
+  assert.equal(rich.parentWorker, 'worker-root');
+  assert.equal(rich.abandoned, false);
+  assert.equal(rich.attempt, 2);
+  assert.deepEqual(rich.files, ['src/app.js']);
+  assert.equal(rich.readOnly, true);
+  assert.deepEqual(rich.dependsOn, ['worker-a0']);
+  assert.equal(rich.checkpoint.next, undefined, 'list never returns the full checkpoint');
+  assert.ok(rich.checkpoint.summary.length <= 1_000);
+  assert.ok(rich.checkpoint.blocker.length <= 500);
+  assert.equal(rich.checkpoint.at, 123);
+  assert.ok(rich.transcript.length <= 2);
+  assert.ok(rich.transcript.every((entry) => entry.text.length <= 500));
+  const pageText = JSON.stringify(first);
+  assert.ok(pageText.length < 20_000, `list page stayed small (${pageText.length})`);
+  assert.equal(pageText.includes(longText), false, 'the huge transcript is never serialized whole');
+
+  const second = JSON.parse(await list.execute({ offset: first.nextOffset, limit: 1 }, leadA));
+  assert.deepEqual(second.workers.map((worker) => worker.id), ['worker-a2']);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextOffset, null);
+  const defaults = JSON.parse(await list.execute({}, leadA));
+  assert.equal(defaults.total, 2);
+  assert.equal(defaults.workers.length, 2);
+  assert.equal(defaults.hasMore, false);
+  assert.equal(defaults.nextOffset, null);
+
+  // With no caller identity the historical unfiltered list is kept.
+  const global = JSON.parse(await list.execute({}, exec()));
+  assert.equal(global.total, 4);
+  assert.deepEqual(new Set(global.workers.map((worker) => worker.id)),
+    new Set(['worker-a1', 'worker-a2', 'worker-b1', 'worker-c1']));
+
+  // A read is a character window over transcript + live output, not the whole row.
+  const page = JSON.parse(await read.execute({ id: 'worker-a1' }, leadA));
+  assert.equal(page.ok, true, page.error);
+  assert.equal(page.text.length, 24 * 1024);
+  assert.equal(page.truncated, true);
+  assert.equal(page.nextOffset, 24 * 1024);
+  assert.ok(JSON.stringify(page).length < 100_000);
+  assert.ok(page.worker.transcript.length >= 1);
+  assert.equal(page.worker.checkpoint.next, undefined, 'checkpoint is opt-in on read');
+  assert.equal('checkpoint' in page, false);
+  const next = JSON.parse(await read.execute({ id: 'worker-a1', offset: page.nextOffset, limit: 1_000 }, leadA));
+  assert.equal(next.text.length, 1_000);
+  assert.equal(next.truncated, true);
+  assert.equal(next.nextOffset, 24 * 1024 + 1_000);
+  const withCheckpoint = JSON.parse(await read.execute({ id: 'worker-a1', limit: 64 * 1024, checkpoint: true }, leadA));
+  assert.equal(withCheckpoint.checkpoint.summary, 'S'.repeat(3_000));
+  assert.equal(withCheckpoint.checkpoint.next, 'next-step');
+  assert.equal(withCheckpoint.worker.checkpoint.next, 'next-step');
+
+  // Foreign single-worker calls are indistinguishable from unknown ids.
+  assert.equal(JSON.parse(await read.execute({ id: 'worker-b1' }, leadA)).error, 'unknown worker');
+  assert.equal(JSON.parse(await read.execute({ id: 'worker-missing' }, leadA)).error, 'unknown worker');
+  assert.equal(JSON.parse(await followup.execute({ id: 'worker-b1', prompt: 'x' }, leadA)).error, 'unknown worker');
+  assert.equal(JSON.parse(await cancel.execute({ id: 'worker-b1' }, leadA)).error, 'unknown worker');
+  assert.equal(store.getWorker('worker-b1').status, 'idle');
+  assert.equal(JSON.parse(await list.execute({}, leadB)).total, 1);
+
+  // Followup resets the previous settlement, increments the attempt, inherits
+  // the worker's files but honors explicit files/read_only.
+  const beforeCalls = calls.length;
+  const followed = JSON.parse(await followup.execute({
+    id: 'worker-a2', prompt: 'Continue', files: ['docs/'], read_only: true,
+  }, leadA));
+  assert.equal(followed.ok, true, followed.error);
+  assert.equal(calls.length, beforeCalls + 1);
+  assert.equal(followed.worker.attempt, 2);
+  assert.equal(followed.worker.sessionId, 'native-a2');
+  assert.deepEqual(followed.worker.files, ['docs']);
+  assert.equal(followed.worker.readOnly, true);
+  assert.equal(followed.worker.status, 'idle');
+  assert.equal(followed.worker.abandoned, false);
+  assert.equal(followed.worker.error, null);
+  assert.equal(followed.worker.nudged, false);
+  assert.equal(followed.worker.timedOut, false);
+  assert.equal(followed.worker.failovers, undefined);
+  assert.equal(followed.worker.failoverPending, undefined);
+  assert.equal(followed.worker.lastOutput, 'answer:1');
+  assert.equal(followed.worker.checkpoint, null);
+  const inherited = JSON.parse(await followup.execute({ id: 'worker-a2', prompt: 'Again' }, leadA));
+  assert.equal(inherited.worker.attempt, 3);
+  assert.deepEqual(inherited.worker.files, ['docs'], 'files inherit the previous turn');
+  assert.equal(inherited.worker.readOnly, true, 'read_only inherits the previous turn');
+
+  // Cancel is a result: abandoned, the given reason, and one revision step.
+  const revision = store.getWorker('worker-a2').resultRevision;
+  const cancelled = JSON.parse(await cancel.execute({ id: 'worker-a2', reason: 'superseded by lead-a' }, leadA));
+  assert.equal(cancelled.ok, true, cancelled.error);
+  assert.equal(cancelled.worker.status, 'cancelled');
+  assert.equal(cancelled.worker.abandoned, true);
+  assert.equal(cancelled.worker.error, 'superseded by lead-a');
+  assert.equal(cancelled.worker.sessionId, 'native-a2', 'the native session stays resumable');
+  assert.equal(cancelled.worker.resultRevision, revision + 1);
+  const defaultCancel = JSON.parse(await cancel.execute({ id: 'worker-a1' }, leadA));
+  assert.equal(defaultCancel.worker.error, 'Cancelled by the lead.');
+});
+
 test('agent_hub_team_notes scopes notes to the calling dispatch scope and keeps legacy global', async () => {
   const fixture = makeFixture({ makeCoordination: (store) => createCoordination({ store, now: () => 5000 }) });
   const notes = tool(fixture, 'agent_hub_team_notes');
