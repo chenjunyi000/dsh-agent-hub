@@ -27,7 +27,8 @@ import { PI_RPC_HARNESSES } from './harness-drivers.js';
 import { activeProfileOf, assertTeamRosterEnabled, namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam, teamEnabledOf, teamOf } from './store.js';
 import { TASK_APPROVALS, TASK_EFFORTS, TASK_STAGES } from './tasks.js';
 import { coordinationOwner } from './coordination.js';
-import { createTeamState, selectTeamWorkers, teamScopeOwner } from './team-state.js';
+import { TEAM_STATUS } from './orchestrator/model.js';
+import { alreadyCompletedError, createTeamState, selectTeamWorkers, teamScopeOwner } from './team-state.js';
 import {
   DEFAULT_TIMEOUT_MS,
   MAX_PARALLEL,
@@ -1773,6 +1774,25 @@ export function registerTools(ctx, {
     }
   };
 
+  /**
+   * A dispatch into a team whose current objective was already finished would
+   * attach new work to a settled snapshot, so the dispatch tools refuse it and
+   * point at a new objective. `interrupted` deliberately stays dispatchable:
+   * it marks work lost by a restart, and continuing that work is the normal
+   * use of the scope. Only `completed` is a one-way settlement.
+   */
+  const assertTeamOpenForDispatch = (scope) => {
+    let team = null;
+    try {
+      team = teamSnapshots.getTeam?.(scope) ?? null;
+    } catch {
+      return;
+    }
+    if (team?.status === TEAM_STATUS.completed) {
+      throw new Error(`${alreadyCompletedError(scope)}; start a new objective before dispatching more work.`);
+    }
+  };
+
   /** The worker manager as a data error instead of a TypeError when it is absent. */
   const workerManager = () => {
     if (!workers) throw new Error('workers are unavailable');
@@ -1803,6 +1823,19 @@ export function registerTools(ctx, {
     const target = row ?? workerRowForScope(id);
     if (target && !workerVisibleToCaller(target, caller)) throw new Error('unknown worker');
     return caller;
+  };
+
+  /**
+   * Checkpoint targets follow the same visibility rule as the other worker
+   * tools. A foreign worker and a missing one answer identically, so the
+   * refusal never reveals that another scope's worker exists. An unscoped
+   * legacy host call keeps its historical behavior.
+   */
+  const assertCheckpointTarget = (id, exec) => {
+    const caller = workerCallerScopeOf(exec);
+    if (caller.legacy) return;
+    const target = workerRowForScope(id);
+    if (!target || !workerVisibleToCaller(target, caller)) throw new Error(`unknown worker: ${id}`);
   };
 
   /** Every row the caller may list; a legacy unscoped call keeps all rows. */
@@ -2066,6 +2099,7 @@ export function registerTools(ctx, {
         const teamProfileId = exec?.teamProfileId !== undefined ? exec.teamProfileId : namedTeamOf(state)?.id;
         const limit = concurrentLimit(args, state);
         const ledgerScope = dispatchScopeOf(exec, teamProfileId);
+        assertTeamOpenForDispatch(ledgerScope);
         const ledger = readDispatches();
         const plan = planDispatch(args.tasks, ledger, parentIsReadOnly(exec), teamProfileId, ledgerScope);
         const { units, slots, records } = plan;
@@ -2290,6 +2324,7 @@ export function registerTools(ctx, {
     output: textOutput,
     async execute(args = {}, exec) {
       return runWorkerTool(() => {
+        assertTeamOpenForDispatch(dispatchScopeOf(exec, exec?.teamProfileId));
         const harness = getAgent(args.agent ?? store.get().defaults.agent)?.id;
         const effort = effortOf(harness, args.effort);
         return workers.start({
@@ -2369,6 +2404,7 @@ export function registerTools(ctx, {
           }
         }
         const ledgerScope = dispatchScopeOf(exec, exec?.teamProfileId);
+        assertTeamOpenForDispatch(ledgerScope);
         const ledger = readDispatches();
         const records = new Map();
         for (const record of ledger) {
@@ -3274,6 +3310,9 @@ export function registerTools(ctx, {
           throw new Error('You can only checkpoint your own worker.');
         }
         const workerId = boundWorkerId ?? (requestedId ?? requiredId(args));
+        // The architect/lead may only checkpoint a worker of its own dispatch
+        // scope; a worker bridge is already pinned to its own row above.
+        assertCheckpointTarget(workerId, exec);
         const key = dispatchKeyOf(args.key);
         const input = { summary: args.summary, next: args.next, blocker: args.blocker };
         if (key !== null) input.key = key;
@@ -3335,6 +3374,20 @@ export function registerTools(ctx, {
           ? (requestScope === 'global' ? `lead:${requested}` : `${requestScope}/lead:${requested}`)
           : requestScope;
         const sessionId = requested.length > 0 ? requested : leadSessionId;
+        // Finish is a one-way decision. Check before `ensureTeam`, which would
+        // otherwise refresh the timestamp of a completed snapshot even when the
+        // finish itself is refused.
+        const currentTeam = typeof teamSnapshots.getTeam === 'function' ? teamSnapshots.getTeam(scope) : null;
+        if (currentTeam?.status === TEAM_STATUS.completed) {
+          return JSON.stringify({
+            ok: false,
+            completed: false,
+            scope,
+            error: alreadyCompletedError(scope),
+            errors: [alreadyCompletedError(scope)],
+            unsettled: [],
+          });
+        }
         const state = typeof store.get === 'function' ? store.get() : {};
         const members = selectTeamWorkers(Array.isArray(state?.workers) ? state.workers : [], scope);
         const hasRunningTurn = typeof workers?.hasRunningTurn === 'function'

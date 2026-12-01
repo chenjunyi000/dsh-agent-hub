@@ -745,23 +745,32 @@ export function createArchitect({
       ? previousRun.sessionId
       : (typeof resumeId === 'string' && resumeId.length > 0 ? resumeId : null);
     try {
-      const existing = typeof teamSnapshots.getTeam === 'function' ? teamSnapshots.getTeam(teamScope) : null;
-      const ensured = typeof teamSnapshots.ensureTeam === 'function'
-        ? teamSnapshots.ensureTeam(teamScope, {
-          objective: value,
-          ...(teamSessionId ? { sessionId: teamSessionId } : {}),
-        })
-        : existing;
-      if (typeof teamSnapshots.updateTeam === 'function') {
-        teamSnapshots.updateTeam(teamScope, {
-          status: TEAM_STATUS.running,
-          objective: value,
-          // A first run keeps createTeam's round 1; resuming the same scope is a
-          // new round on the same team.
-          round: existing ? countOf(existing.round, 1, 1) + 1 : countOf(ensured?.round, 1, 1),
-          error: null,
-          ...(teamSessionId ? { sessionId: teamSessionId } : {}),
-        });
+      const opening = {
+        objective: value,
+        ...(teamSessionId ? { sessionId: teamSessionId } : {}),
+      };
+      if (typeof teamSnapshots.startObjective === 'function') {
+        // A new objective on a completed scope gets a fresh generation and
+        // dispatch watermark; a paused/waiting/failed one continues its round
+        // count exactly like the historical ensure+update path did.
+        teamSnapshots.startObjective(teamScope, opening);
+      } else {
+        // Minimal injected snapshots keep working: they only know ensure/update.
+        const existing = typeof teamSnapshots.getTeam === 'function' ? teamSnapshots.getTeam(teamScope) : null;
+        const ensured = typeof teamSnapshots.ensureTeam === 'function'
+          ? teamSnapshots.ensureTeam(teamScope, opening)
+          : existing;
+        if (typeof teamSnapshots.updateTeam === 'function') {
+          teamSnapshots.updateTeam(teamScope, {
+            status: TEAM_STATUS.running,
+            objective: value,
+            // A first run keeps createTeam's round 1; resuming the same scope is a
+            // new round on the same team.
+            round: existing ? countOf(existing.round, 1, 1) + 1 : countOf(ensured?.round, 1, 1),
+            error: null,
+            ...(teamSessionId ? { sessionId: teamSessionId } : {}),
+          });
+        }
       }
     } catch {
       // A failed snapshot write leaves the architect turn itself intact.

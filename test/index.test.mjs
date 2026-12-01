@@ -1654,6 +1654,45 @@ test('finish_team inside the architect turn is the only path that marks the snap
   assert.equal(team.summary, 'shipped and verified');
 });
 
+test('a repeated architect start reopens a completed team as a fresh running round', async () => {
+  let turn = 0;
+  const fixture = makeArchitect({ respond: async (call) => {
+    turn += 1;
+    if (turn === 1) {
+      const finished = await call.mcpServer.call({
+        callId: 'finish-first', tool: 'agent_hub_finish_team', arguments: { summary: 'first delivered' },
+      });
+      assert.equal(finished.ok, true, finished.error);
+    }
+    return { ok: true, output: `turn ${turn}`, sessionId: 'arch-native' };
+  } });
+  registerTools({ tools: { register(definition) { fixture.mcp.tools.set(definition.name, definition); } } }, {
+    store: fixture.store, detector: {}, runner: {}, workers: { list() { return []; } },
+  });
+
+  const first = await fixture.architect.start({ goal: 'ship the same objective', agent: 'codex' });
+  assert.equal(first.teamCompleted, true);
+  const completed = Object.values(fixture.store.getSection('teams')).find((row) => row.scope === first.teamScope);
+  assert.equal(completed.summary, 'first delivered');
+  assert.equal(completed.generation, 0);
+  assert.equal(completed.round, 1);
+  assert.equal(completed.dispatchRevision, 1);
+
+  const second = await fixture.architect.start({ goal: 'ship the same objective', agent: 'codex' });
+  assert.equal(second.ok, true, second.error);
+  assert.equal(second.teamScope, first.teamScope);
+  assert.equal(second.teamCompleted, false);
+  assert.equal(second.teamStatus, 'waiting');
+  const reopened = Object.values(fixture.store.getSection('teams')).find((row) => row.scope === second.teamScope);
+  assert.equal(reopened.status, 'waiting');
+  assert.equal(reopened.summary, null, 'the completed settlement belongs to the previous round');
+  assert.equal(reopened.error, null);
+  assert.equal(reopened.generation, 1);
+  assert.equal(reopened.round, 2);
+  assert.equal(reopened.dispatchRevision, 2);
+  assert.equal(reopened.reviewedRevision, 2);
+});
+
 test('startup recovery interrupts a live team before the next architect start opens a fresh running round', async () => {
   let fixture;
   let during = null;

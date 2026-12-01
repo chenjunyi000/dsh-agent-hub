@@ -97,6 +97,94 @@ test('ensureTeam refreshes supplied fields without resetting revisions or create
   assert.equal(f.state.getTeam(scope).objective, 'second', 'the change was persisted');
 });
 
+test('startObjective resets a completed snapshot into a fresh objective', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'first' });
+  f.state.updateTeam(scope, {
+    generation: 2,
+    round: 3,
+    dispatchRevision: 4,
+    reviewedRevision: 3,
+    pendingTurn: { turn: 1 },
+    stalledWakes: 2,
+    continuedRevision: 1,
+    leadFailure: { message: 'previous turn failed' },
+  });
+  const finished = f.state.finishTeam(scope, 'first shipped', []);
+  assert.equal(finished.ok, true);
+  const completed = f.state.getTeam(scope);
+  assert.equal(completed.status, 'completed');
+
+  f.tick(2000);
+  const started = f.state.startObjective(scope, { sessionId: 'session-2', objective: 'second' });
+  assert.equal(started.status, 'running');
+  assert.equal(started.generation, completed.generation + 1);
+  assert.equal(started.round, completed.round + 1);
+  assert.equal(started.objective, 'second');
+  assert.equal(started.sessionId, 'session-2');
+  assert.equal(started.summary, null, 'the previous objective\'s settlement is cleared');
+  assert.equal(started.error, null);
+  assert.equal(started.dispatchRevision, completed.dispatchRevision + 1);
+  assert.equal(started.reviewedRevision, started.dispatchRevision,
+    'the old results are marked reviewed so the pump does not wake for them');
+  assert.equal(started.pendingTurn, null);
+  assert.equal(started.stalledWakes, 0);
+  assert.equal(started.continuedRevision, null);
+  assert.equal(started.leadFailure, null);
+  assert.equal(started.createdAt, completed.createdAt);
+  assert.equal(started.updatedAt, 2000);
+  assert.deepEqual(f.state.getTeam(scope), started);
+});
+
+test('startObjective continues an unfinished snapshot as a new round without bumping revisions', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  const created = f.state.startObjective(scope, { sessionId: 'session-1', objective: 'first' });
+  assert.equal(created.status, 'running');
+  assert.equal(created.round, 1);
+  assert.equal(created.generation, 0);
+  assert.equal(created.dispatchRevision, 0);
+  assert.equal(created.error, null);
+
+  f.state.updateTeam(scope, {
+    status: 'waiting',
+    dispatchRevision: 2,
+    reviewedRevision: 1,
+    error: 'a previous error',
+    pendingTurn: { turn: 1 },
+  });
+  f.tick(2000);
+  const again = f.state.startObjective(scope, { objective: 'next' });
+  assert.equal(again.status, 'running');
+  assert.equal(again.round, 2);
+  assert.equal(again.generation, 0);
+  assert.equal(again.dispatchRevision, 2, 'a continuation is not a new dispatch');
+  assert.equal(again.reviewedRevision, 1);
+  assert.equal(again.objective, 'next');
+  assert.equal(again.sessionId, 'session-1', 'an omitted session keeps the stored one');
+  assert.equal(again.error, null);
+  assert.equal(again.createdAt, 1000);
+  assert.equal(again.updatedAt, 2000);
+  assert.throws(() => f.state.startObjective(''), /team scope must be a non-empty string/);
+});
+
+test('finishTeam refuses an already completed snapshot without rewriting it', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'ship' });
+  const finished = f.state.finishTeam(scope, 'shipped', []);
+  assert.equal(finished.ok, true);
+  const before = f.state.getTeam(scope);
+
+  f.tick(2000);
+  const again = f.state.finishTeam(scope, 'rewritten', []);
+  assert.equal(again.ok, false);
+  assert.equal(again.alreadyCompleted, true);
+  assert.deepEqual(again.errors, ['team team:default/lead:session-1 is already completed']);
+  assert.deepEqual(f.state.getTeam(scope), before, 'the completed snapshot is byte-identical');
+});
+
 test('the snapshot survives a fresh store and team-state instance', () => {
   const f = fixture(1000);
   const scope = 'team:default/lead:session-1';

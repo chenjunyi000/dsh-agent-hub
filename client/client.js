@@ -612,8 +612,12 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-team-member-queue{display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-width:0;margin:0;color:var(--ah-ds-muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}
 .ah-team-member-queue-kind{flex:none;padding:0 5px;border-radius:4px;background:var(--ah-ds-fill);color:var(--ah-warn);font:11px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}
 .ah-team-member-blocker{margin:0;color:var(--ah-danger);font-size:11.5px;line-height:1.4;overflow-wrap:anywhere}
+.ah-team-member-approvals{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;padding:2px 0 5px 34px}
+.ah-team-member-approval-chip{display:inline-flex;align-items:center;flex:0 0 auto;min-height:22px;padding:0 7px;border-radius:6px;background:var(--ah-ds-fill);box-shadow:inset 0 0 0 1px var(--ah-ds-chip-border);color:var(--ah-warn);font-size:11.5px;font-weight:500;white-space:nowrap}
+.ah-team-member-approvals .ah-btn{flex:0 0 auto;min-height:24px;height:24px;padding:0 9px;border-radius:6px;font-size:11.5px;line-height:1}
+.ah-team-member-approval-error{flex:1 1 100%;min-width:0;margin:0;color:var(--ah-danger);font-size:11.5px;line-height:1.4;overflow-wrap:anywhere}
 .ah-team-orchestrator .ah-work-summary{margin:0;gap:6px}
-@media(max-width:560px){.ah-team-orchestrator.ah-pop{right:12px!important;bottom:12px!important;width:calc(100vw - 24px);max-height:calc(100dvh - 24px)}.ah-team-orchestrator>.ah-pop-head{padding-inline:12px}.ah-team-body{padding:10px 12px 12px}.ah-team-status-row{flex-wrap:wrap}.ah-team-snapshot-controls{flex:1 1 100%;justify-content:flex-start;padding-left:18px;margin-left:0}.ah-team-snapshot-summary,.ah-team-snapshot-error{padding-left:18px}.ah-team-actions .ah-btn{flex:1 1 auto}.ah-team-tabs button{font-size:12.5px}.ah-team-member-details{padding-left:18px}}
+@media(max-width:560px){.ah-team-orchestrator.ah-pop{right:12px!important;bottom:12px!important;width:calc(100vw - 24px);max-height:calc(100dvh - 24px)}.ah-team-orchestrator>.ah-pop-head{padding-inline:12px}.ah-team-body{padding:10px 12px 12px}.ah-team-status-row{flex-wrap:wrap}.ah-team-snapshot-controls{flex:1 1 100%;justify-content:flex-start;padding-left:18px;margin-left:0}.ah-team-snapshot-summary,.ah-team-snapshot-error{padding-left:18px}.ah-team-actions .ah-btn{flex:1 1 auto}.ah-team-tabs button{font-size:12.5px}.ah-team-member-details{padding-left:18px}.ah-team-member-approvals{padding-left:18px}}
 @media(max-width:400px){.ah-team-header-count{display:none}}
 @media(prefers-reduced-transparency:reduce){.ah-team-orchestrator.ah-pop,.ah-team-orchestrator>.ah-pop-head{background:var(--ah-glass-solid);backdrop-filter:none}}
 @media(prefers-reduced-motion:reduce){.ah-team-orchestrator *{transition:none!important;animation:none!important}}
@@ -13837,6 +13841,36 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }
     }
 
+    /**
+     * Group pending approvals by the worker that owns them. `meta.workerId` is
+     * the direct link and wins; otherwise `meta.taskId` resolves through the
+     * task's `workerId`. Approvals that link to neither are left out, and a
+     * worker with no pending approval gets no entry (so the member row shows no
+     * action at all).
+     */
+    function pendingApprovalsByWorker(approvals, tasks = []) {
+      const taskWorkers = new Map();
+      for (const task of Array.isArray(tasks) ? tasks : []) {
+        if (typeof task?.id === 'string' && typeof task.workerId === 'string' && task.workerId) {
+          taskWorkers.set(task.id, task.workerId);
+        }
+      }
+      const grouped = new Map();
+      for (const approval of Array.isArray(approvals) ? approvals : []) {
+        if (approval?.status !== 'pending') continue;
+        const meta = approval.meta && typeof approval.meta === 'object' && !Array.isArray(approval.meta)
+          ? approval.meta : {};
+        const direct = typeof meta.workerId === 'string' ? meta.workerId.trim() : '';
+        const linked = direct
+          || (typeof meta.taskId === 'string' ? taskWorkers.get(meta.taskId) ?? '' : '');
+        if (!linked) continue;
+        const list = grouped.get(linked);
+        if (list) list.push(approval);
+        else grouped.set(linked, [approval]);
+      }
+      return grouped;
+    }
+
     const SESSION_WORKER_STATUS = Object.freeze({
       queued: { text: '等待启动', className: 'is-warn' },
       running: { text: '工作中…', className: 'is-running' },
@@ -17798,6 +17832,10 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const [selectedWorker, setSelectedWorker] = useState(null);
       const [teamControlBusy, setTeamControlBusy] = useState('');
       const [teamControlError, setTeamControlError] = useState('');
+      // Inline member approvals are tracked per worker so a slow or refused
+      // decision never disables another member's buttons or paints its error.
+      const [memberApprovalBusy, setMemberApprovalBusy] = useState({});
+      const [memberApprovalErrors, setMemberApprovalErrors] = useState({});
       // Fixed above the composer's right edge. This uses no third-party slot
       // or DOM contract: only the official header action owns the trigger.
       const position = { bottom: 92, right: 24 };
@@ -17864,6 +17902,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       }
       memberRows.sort((left, right) => memberStatusRank(left.worker) - memberStatusRank(right.worker));
       const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
+      const approvalsByWorker = pendingApprovalsByWorker(data?.approvals, tasks);
       const coordination = data?.coordination ?? {};
       const messages = Array.isArray(coordination.messages) ? coordination.messages : [];
       const rawUnread = coordination.unread;
@@ -17909,6 +17948,36 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           setTeamControlError(messageOf(error));
         } finally {
           setTeamControlBusy('');
+        }
+      };
+      const decideMemberApprovals = async (workerId, decision, pending) => {
+        if (!Array.isArray(pending) || pending.length === 0 || memberApprovalBusy[workerId]) return;
+        setMemberApprovalBusy((previous) => ({ ...previous, [workerId]: decision }));
+        setMemberApprovalErrors((previous) => {
+          if (!Object.hasOwn(previous, workerId)) return previous;
+          const next = { ...previous };
+          delete next[workerId];
+          return next;
+        });
+        try {
+          for (const approval of pending) {
+            // The backend's canonical decisions are `approved` / `denied`; the
+            // row's 允许 / 拒绝 intent is translated here, as ApprovalsSection does.
+            await api('/approvals/decide', { method: 'POST', body: {
+              id: approval.id,
+              decision: decision === 'allow' ? 'approved' : 'denied',
+              by: 'user',
+            } });
+          }
+          await overview.reload();
+        } catch (failure) {
+          setMemberApprovalErrors((previous) => ({ ...previous, [workerId]: messageOf(failure) }));
+        } finally {
+          setMemberApprovalBusy((previous) => {
+            const next = { ...previous };
+            delete next[workerId];
+            return next;
+          });
         }
       };
       const openWorker = (worker, isSessionWorker = false) => {
@@ -17969,6 +18038,9 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const renderMemberRow = ({ id, worker, isSessionWorker, sessionWorker }) => {
         const entry = agents.find((item) => item.id === worker.agent) ?? null;
         const status = memberStatusOf(worker);
+        const pendingApprovals = approvalsByWorker.get(id) ?? [];
+        const approvalBusy = memberApprovalBusy[id] ?? '';
+        const approvalError = memberApprovalErrors[id] ?? '';
         const projectionSummary = typeof sessionWorker?.summary === 'string' ? sessionWorker.summary.trim() : '';
         const summary = projectionSummary
           || (typeof worker.summary === 'string' ? worker.summary.trim() : '')
@@ -18007,6 +18079,54 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             key: 'more', className: 'ah-team-member-more', title: files.slice(3).join('\n'),
             'aria-label': `另有 ${files.length - 3} 个文件`,
           }, `+${files.length - 3}`) : null) : null;
+        const memberApprovals = pendingApprovals.length || approvalError
+          ? h('div', {
+            className: 'ah-team-member-approvals',
+            key: 'approvals',
+            role: 'group',
+            'aria-label': `${worker.name || id} 的待审批`,
+            'aria-busy': approvalBusy ? 'true' : 'false',
+            'data-team-member-approvals': String(pendingApprovals.length),
+            onClick: (event) => event.stopPropagation(),
+          },
+          pendingApprovals.length
+            ? h('span', {
+              key: 'count',
+              className: 'ah-team-member-approval-chip',
+              'data-team-member-approval-count': String(pendingApprovals.length),
+            }, `待审批 ${pendingApprovals.length}`)
+            : null,
+          pendingApprovals.length
+            ? h('button', {
+              key: 'allow',
+              type: 'button',
+              className: 'ah-btn ah-btn-primary ah-team-member-approval-btn',
+              disabled: Boolean(approvalBusy),
+              'data-team-member-approval-action': 'allow',
+              'aria-label': `允许 ${worker.name || id} 的 ${pendingApprovals.length} 项待审批`,
+              onClick: () => void decideMemberApprovals(id, 'allow', pendingApprovals),
+            }, '允许')
+            : null,
+          pendingApprovals.length
+            ? h('button', {
+              key: 'deny',
+              type: 'button',
+              className: 'ah-btn ah-btn-ghost ah-team-member-approval-btn',
+              disabled: Boolean(approvalBusy),
+              'data-team-member-approval-action': 'deny',
+              'aria-label': `拒绝 ${worker.name || id} 的 ${pendingApprovals.length} 项待审批`,
+              onClick: () => void decideMemberApprovals(id, 'deny', pendingApprovals),
+            }, '拒绝')
+            : null,
+          approvalError
+            ? h('p', {
+              key: 'error',
+              className: 'ah-team-member-approval-error',
+              role: 'alert',
+              'data-team-member-approval-error': 'true',
+            }, approvalError)
+            : null)
+          : null;
         return h('article', {
           className: `ah-status-row ah-team-member${canOpen ? ' is-openable' : ''}`,
           key: id,
@@ -18029,6 +18149,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
             'aria-label': `状态：${status.text}`,
           }, status.text),
           h('span', { className: 'ah-status-chevron', 'aria-hidden': 'true' }, canOpen ? icons.chevron : null)),
+        memberApprovals,
         summary || memberFiles || queueText || worker.status === 'queued' || blocker
           ? h('div', { className: 'ah-team-member-details' },
             summary ? h('p', { key: 'summary', className: 'ah-team-member-summary', title: summary }, oneLineClip(summary, 140)) : null,

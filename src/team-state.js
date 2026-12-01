@@ -40,6 +40,11 @@ export const STOP_REASON = '团队已停止'
  */
 export const REQUEUE_WORKER_STATUS = new Set(['cancelled', 'failed', 'interrupted'])
 
+/** The stable refusal for a scope whose current objective is already finished. */
+export function alreadyCompletedError(scope) {
+  return `team ${scope} is already completed`
+}
+
 const ACTIVE_TEAM = new Set([TEAM_STATUS.running, TEAM_STATUS.waiting])
 const KNOWN_STATUS = new Set(Object.values(TEAM_STATUS))
 const MAX_SCOPE = 400
@@ -434,6 +439,61 @@ export function createTeamState({ store, now = Date.now } = {}) {
   }
 
   /**
+   * Open a new objective on one dispatch scope. A **completed** snapshot is
+   * reset instead of reused: the previous finish decision must not satisfy the
+   * new objective, so the new round gets a new generation and dispatch
+   * watermark, clears the completed settlement and marks every earlier result
+   * reviewed. Any other status is the historical `ensureTeam` + running path:
+   * refresh the supplied fields, clear the error and count one more round.
+   */
+  function startObjective(scope, { sessionId, objective } = {}) {
+    const key = scopeKey(scope)
+    if (key.length === 0) throw new Error('team scope must be a non-empty string')
+    const at = clock()
+    const teams = readTeams()
+    const current = teams[key]
+    if (current?.status === TEAM_STATUS.completed) {
+      const dispatchRevision = countOf(current.dispatchRevision, 0) + 1
+      const next = normalizeTeam(key, {
+        ...current,
+        status: TEAM_STATUS.running,
+        generation: countOf(current.generation, 0) + 1,
+        round: countOf(current.round, 1) + 1,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        ...(objective !== undefined ? { objective } : {}),
+        summary: null,
+        error: null,
+        dispatchRevision,
+        reviewedRevision: dispatchRevision,
+        pendingTurn: null,
+        stalledWakes: 0,
+        continuedRevision: null,
+        leadFailure: null,
+        updatedAt: at,
+      }, at)
+      writeTeams(insertTeam(teams, key, next))
+      return next
+    }
+    const base = current ?? normalizeTeam(key, {
+      ...createTeam({ sessionId, objective }),
+      createdAt: at,
+      updatedAt: at,
+    }, at)
+    const next = normalizeTeam(key, {
+      ...base,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(objective !== undefined ? { objective } : {}),
+      status: TEAM_STATUS.running,
+      round: current ? countOf(current.round, 1) + 1 : countOf(base.round, 1),
+      error: null,
+      createdAt: base.createdAt,
+      updatedAt: at,
+    }, at)
+    writeTeams(insertTeam(teams, key, next))
+    return next
+  }
+
+  /**
    * Advance the scope's dispatch watermark. A successful worker start or
    * follow-up (and every `run_parallel` assignment that actually ran) records
    * one dispatch, so a review or a finish can point at a revision. A scope that
@@ -587,6 +647,14 @@ export function createTeamState({ store, now = Date.now } = {}) {
     const text = typeof summary === 'string' ? summary.trim() : ''
     if (text.length === 0) return { ok: false, errors: ['summary must be a non-empty string'], unsettled: [] }
 
+    const teams = readTeams()
+    // Finish is a one-way decision: a second call must not rewrite the summary
+    // or advance the revisions of an already completed team. A new objective
+    // is opened through `startObjective`, never through another finish.
+    if (teams[key]?.status === TEAM_STATUS.completed) {
+      return { ok: false, errors: [alreadyCompletedError(key)], unsettled: [], alreadyCompleted: true }
+    }
+
     const list = Array.isArray(workers) ? workers.filter(isRecord) : []
     const mapped = list.map(mapWorkerForFinish)
     const running = setOf(opts.runningSessionIds)
@@ -620,7 +688,6 @@ export function createTeamState({ store, now = Date.now } = {}) {
       return { ok: false, errors, unsettled }
     }
 
-    const teams = readTeams()
     const base = teams[key] ?? normalizeTeam(key, {
       ...createTeam({ sessionId: opts.sessionId }),
       createdAt: at,
@@ -794,6 +861,7 @@ export function createTeamState({ store, now = Date.now } = {}) {
 
   return {
     ensureTeam,
+    startObjective,
     getTeam,
     listTeams,
     teamForSession,

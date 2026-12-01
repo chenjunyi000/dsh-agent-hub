@@ -1814,7 +1814,7 @@ function probeClient(react, { respond } = {}) {
     )
     .replace(
       marker,
-      'window.__probe = { TeamAction, TeamMessagesSection, api, routeDiagnosticOf, teamRoutingRecoveryAvailable, boardTeamSettingsTarget, AccountPanel, SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, CodexGlobalPreferences, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardCard, BoardDetail, taskWorkStatus, teamQueueCounts, TeamWorkSummary, BoardDialog, BoardTerminalPane, WorkerChildQueue, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, SessionGoalPanel, CodexTaskActivity, NativeConsole, NativeConsoleMenu, CodexJobsPanel, codexJobsActions, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, composerSettingsMaxHeight, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
+      'window.__probe = { TeamAction, TeamMessagesSection, api, routeDiagnosticOf, teamRoutingRecoveryAvailable, boardTeamSettingsTarget, AccountPanel, SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, CodexGlobalPreferences, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardCard, BoardDetail, taskWorkStatus, teamQueueCounts, pendingApprovalsByWorker, TeamWorkSummary, BoardDialog, BoardTerminalPane, WorkerChildQueue, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, SessionGoalPanel, CodexTaskActivity, NativeConsole, NativeConsoleMenu, CodexJobsPanel, codexJobsActions, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, composerSettingsMaxHeight, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
     );
   const modules = [];
   const storage = new Map();
@@ -2276,6 +2276,195 @@ test('the member view keeps an empty session state and leaves the other views un
   assert.equal(nodes().some((node) => node[1]?.['data-team-member-id']), false);
   assert.equal(calls.length, reads, 'switching tabs never adds a request');
   runtime.unmount();
+});
+
+test('member rows surface only their own pending approvals, preferring meta.workerId over the task link', async () => {
+  const runtime = hookRuntime();
+  const overview = {
+    ok: true,
+    agents: [{ id: 'codex', name: 'Codex' }],
+    workers: [
+      { id: 'worker-inline-a', name: 'Inline A', agent: 'codex', model: 'gpt-5', status: 'running' },
+      { id: 'worker-inline-b', name: 'Inline B', agent: 'codex', model: 'gpt-5', status: 'idle' },
+      { id: 'worker-inline-c', name: 'Inline C', agent: 'codex', model: 'gpt-5', status: 'idle' },
+      { id: 'worker-inline-none', name: 'Inline none', agent: 'codex', model: 'gpt-5', status: 'idle' },
+    ],
+    tasks: [
+      { id: 'task-inline-a', workerId: 'worker-inline-a', stage: 'in_progress' },
+      { id: 'task-inline-b', workerId: 'worker-inline-b', stage: 'in_progress' },
+      { id: 'task-inline-c', workerId: 'worker-inline-b', stage: 'in_progress' },
+    ],
+    approvals: [
+      { id: 'approval-inline-a', status: 'pending', kind: 'task.full', summary: 'A', meta: { taskId: 'task-inline-a' } },
+      { id: 'approval-inline-a2', status: 'pending', kind: 'task.full', summary: 'A2', meta: { taskId: 'task-inline-a' } },
+      { id: 'approval-inline-b', status: 'pending', kind: 'task.full', summary: 'B', meta: { taskId: 'task-inline-b' } },
+      { id: 'approval-inline-c', status: 'pending', kind: 'task.full', summary: 'C', meta: { taskId: 'task-inline-c', workerId: 'worker-inline-c' } },
+      { id: 'approval-inline-done', status: 'approved', kind: 'task.full', meta: { taskId: 'task-inline-a' } },
+      { id: 'approval-inline-orphan', status: 'pending', kind: 'task.full', meta: { taskId: 'task-unknown' } },
+    ],
+    coordination: { messages: [], unread: 0 }, nativeTeam: { addresses: {} },
+  };
+  const { probe, calls } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
+
+  const mapped = probe.pendingApprovalsByWorker(overview.approvals, overview.tasks);
+  assert.deepEqual([...mapped.keys()].sort(), ['worker-inline-a', 'worker-inline-b', 'worker-inline-c']);
+  assert.deepEqual(plain([...mapped.get('worker-inline-a')].map((approval) => approval.id)), ['approval-inline-a', 'approval-inline-a2']);
+  assert.deepEqual(plain([...mapped.get('worker-inline-b')].map((approval) => approval.id)), ['approval-inline-b'],
+    'an approval whose task belongs to another worker does not follow the task link');
+  assert.deepEqual(plain([...mapped.get('worker-inline-c')].map((approval) => approval.id)), ['approval-inline-c'],
+    'meta.workerId wins over the task-linked worker');
+  assert.equal(mapped.has('worker-inline-none'), false);
+  assert.equal([...mapped.values()].flat().some((approval) => approval.id === 'approval-inline-done'), false,
+    'decided approvals never reach a member row');
+  assert.equal([...mapped.values()].flat().some((approval) => approval.id === 'approval-inline-orphan'), false,
+    'an approval with neither link has no member row');
+
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const text = () => textOfNode(runtime.tree, runtime.run);
+  const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
+  const tab = (label) => tabs().find((node) => textOfNode(node, runtime.run).startsWith(label));
+  const member = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const memberNodes = (id) => walkTree(member(id), runtime.run).nodes;
+  const action = (id, name) => memberNodes(id).find((node) => node[1]?.['data-team-member-approval-action'] === name);
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-inline-approvals' });
+  await flushAsync();
+  const reads = calls.length;
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.deepEqual(tabs().map((node) => textOfNode(node, runtime.run).split(' ')[0]), ['工作', '成员', '任务', '消息']);
+  tab('成员')[1].onClick();
+
+  for (const [id, count] of [['worker-inline-a', 2], ['worker-inline-b', 1], ['worker-inline-c', 1]]) {
+    const group = memberNodes(id).find((node) => classesOfNode(node).includes('ah-team-member-approvals'));
+    assert.ok(group, `${id} shows its approval strip`);
+    assert.equal(group[1]['data-team-member-approvals'], String(count));
+    const chip = memberNodes(id).find((node) => classesOfNode(node).includes('ah-team-member-approval-chip'));
+    assert.equal(textOfNode(chip, runtime.run), `待审批 ${count}`);
+    assert.equal(textOfNode(action(id, 'allow'), runtime.run), '允许');
+    assert.equal(textOfNode(action(id, 'deny'), runtime.run), '拒绝');
+  }
+  assert.equal(memberNodes('worker-inline-none').some((node) => classesOfNode(node).includes('ah-team-member-approvals')), false,
+    'a member without a pending approval gets no actions');
+  assert.equal(action('worker-inline-none', 'allow'), undefined);
+  assert.equal(nodes().filter((node) => node[1]?.['data-team-member-approval-action']).length, 6,
+    'exactly the three linked members expose a pair of buttons');
+  assert.equal(calls.length, reads, 'rendering the member approvals adds no request');
+  assert.match(text(), /成员 4/);
+  runtime.unmount();
+});
+
+test('inline member approval decisions post per worker, disable while busy, reload on success and keep failures on their row', async () => {
+  const runtime = hookRuntime();
+  const overview = {
+    ok: true,
+    agents: [{ id: 'codex', name: 'Codex' }],
+    workers: [
+      { id: 'worker-inline-a', name: 'Approval A', agent: 'codex', model: 'gpt-5', status: 'running' },
+      { id: 'worker-inline-b', name: 'Approval B', agent: 'codex', model: 'gpt-5', status: 'idle' },
+    ],
+    tasks: [
+      { id: 'task-inline-a', workerId: 'worker-inline-a', stage: 'in_progress' },
+      { id: 'task-inline-b', workerId: 'worker-inline-b', stage: 'in_progress' },
+    ],
+    approvals: [
+      { id: 'approval-inline-a', status: 'pending', kind: 'task.full', summary: 'A', meta: { taskId: 'task-inline-a' } },
+      { id: 'approval-inline-a2', status: 'pending', kind: 'task.full', summary: 'A2', meta: { taskId: 'task-inline-a' } },
+      { id: 'approval-inline-b', status: 'pending', kind: 'task.full', summary: 'B', meta: { taskId: 'task-inline-b' } },
+    ],
+    coordination: { messages: [], unread: 0 }, nativeTeam: { addresses: {} },
+  };
+  let overviewReads = 0;
+  let refusal = '';
+  const respond = (url, init) => {
+    const target = String(url);
+    if (target.includes('/approvals/decide')) {
+      if (refusal) return { ok: false, status: 409, text: async () => JSON.stringify({ ok: false, error: { message: refusal } }) };
+      const body = JSON.parse(init.body);
+      overview.approvals = overview.approvals.filter((approval) => approval.id !== body.id);
+      return JSON.stringify({ ok: true, approval: { ...body, status: body.decision } });
+    }
+    if (target.includes('/overview')) {
+      overviewReads += 1;
+      return JSON.stringify(overview);
+    }
+    return JSON.stringify({ ok: true });
+  };
+  const { probe, calls } = probeClient(runtime.hooks, { respond });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const text = () => textOfNode(runtime.tree, runtime.run);
+  const member = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const memberNodes = (id) => walkTree(member(id), runtime.run).nodes;
+  const action = (id, name) => memberNodes(id).find((node) => node[1]?.['data-team-member-approval-action'] === name);
+  const errors = (id) => memberNodes(id).filter((node) => classesOfNode(node).includes('ah-team-member-approval-error'));
+  const decideCalls = () => calls.filter((call) => String(call.url).includes('/approvals/decide'));
+  const decideBodies = () => plain(decideCalls().map((call) => JSON.parse(call.init.body)));
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-inline-decisions' });
+  await flushAsync();
+  assert.equal(overviewReads, 1);
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  nodes().find((node) => textOfNode(node, runtime.run) === '成员 2')[1].onClick();
+
+  action('worker-inline-a', 'allow')[1].onClick();
+  assert.equal(action('worker-inline-a', 'allow')[1].disabled, true, 'the clicked member is busy');
+  assert.equal(action('worker-inline-a', 'deny')[1].disabled, true, 'both decisions pause while the post is in flight');
+  assert.equal(action('worker-inline-b', 'allow')[1].disabled, false, 'another member stays interactive');
+  await flushAsync();
+  assert.deepEqual(decideBodies(), [
+    { id: 'approval-inline-a', decision: 'approved', by: 'user' },
+    { id: 'approval-inline-a2', decision: 'approved', by: 'user' },
+  ], 'one member decision settles every pending approval owned by that member');
+  assert.equal(overviewReads, 2, 'a successful decision reloads the overview');
+  assert.equal(action('worker-inline-a', 'allow'), undefined, 'the settled row loses its buttons');
+  assert.ok(action('worker-inline-b', 'allow'), 'the other member keeps its own pending approval');
+  assert.equal(errors('worker-inline-a').length, 0);
+
+  refusal = '审批已被另一个入口处理。';
+  action('worker-inline-b', 'allow')[1].onClick();
+  assert.equal(action('worker-inline-b', 'deny')[1].disabled, true, 'a refused post also holds the row busy');
+  await flushAsync();
+  assert.equal(overviewReads, 2, 'a refused decision does not reload the overview');
+  assert.equal(errors('worker-inline-a').length, 0, 'the error never crosses to another member row');
+  assert.equal(errors('worker-inline-b').length, 1, 'the refusal stays on the member that posted');
+  assert.equal(textOfNode(errors('worker-inline-b')[0], runtime.run), refusal);
+  assert.equal(action('worker-inline-b', 'allow')[1].disabled, false, 'the refused row can try again');
+  assert.deepEqual(decideBodies().at(-1), { id: 'approval-inline-b', decision: 'approved', by: 'user' });
+
+  refusal = '';
+  action('worker-inline-b', 'deny')[1].onClick();
+  await flushAsync();
+  assert.deepEqual(decideBodies(), [
+    { id: 'approval-inline-a', decision: 'approved', by: 'user' },
+    { id: 'approval-inline-a2', decision: 'approved', by: 'user' },
+    { id: 'approval-inline-b', decision: 'approved', by: 'user' },
+    { id: 'approval-inline-b', decision: 'denied', by: 'user' },
+  ], 'a member only ever submits its own approval ids');
+  assert.equal(overviewReads, 3);
+  assert.equal(action('worker-inline-b', 'deny'), undefined);
+  assert.equal(errors('worker-inline-b').length, 0, 'a retried decision clears the row error');
+  assert.match(text(), /成员 2/);
+  runtime.unmount();
+});
+
+test('inline member approvals wrap inside 390px and keep the panel token colours', () => {
+  const css = cssSource();
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
+  };
+  const strip = rule('.ah-team-member-approvals');
+  assert.match(strip, /display:flex/);
+  assert.match(strip, /flex-wrap:wrap/, 'chip and buttons can stack on a narrow member row');
+  assert.match(strip, /min-width:0/);
+  assert.match(strip, /padding:2px 0 5px 34px/);
+  assert.match(rule('.ah-team-member-approval-chip'), /background:var\(--ah-ds-fill\)/);
+  assert.match(rule('.ah-team-member-approval-chip'), /color:var\(--ah-warn\)/);
+  assert.match(rule('.ah-team-member-approvals .ah-btn'), /min-height:24px/);
+  assert.match(rule('.ah-team-member-approval-error'), /color:var\(--ah-danger\)/);
+  assert.match(rule('.ah-team-member-approval-error'), /overflow-wrap:anywhere/);
+  const mediaStart = css.indexOf('@media(max-width:560px)');
+  const media = css.slice(mediaStart, css.indexOf('@media(max-width:400px)', mediaStart));
+  assert.match(media, /\.ah-team-member-approvals\{padding-left:18px\}/, 'the 390px breakpoint keeps the strip aligned');
 });
 
 test('team orchestrator lists preserve intrinsic row heights and scroll within their bounds', () => {

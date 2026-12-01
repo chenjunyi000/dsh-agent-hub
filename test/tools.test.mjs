@@ -1141,6 +1141,90 @@ test('agent_hub_finish_team validates summary and sessionId and can name the lea
   assert.equal(fixture.store.getSection('teams')['lead:solo-session'].status, 'completed');
 });
 
+test('agent_hub_finish_team refuses an already completed team and leaves the snapshot byte-identical', async () => {
+  const fixture = makeFixture();
+  const sessionId = 'lead-session';
+  const scope = `lead:${sessionId}`;
+  fixture.store.setSection('teams', {
+    [scope]: {
+      status: 'completed', objective: 'first', summary: 'first shipped',
+      generation: 2, round: 3, dispatchRevision: 5, reviewedRevision: 4,
+      createdAt: 1000, updatedAt: 1000,
+    },
+  });
+  const before = JSON.parse(JSON.stringify(fixture.store.getSection('teams')));
+
+  const result = JSON.parse(await tool(fixture, 'agent_hub_finish_team').execute({
+    summary: 'second objective',
+  }, leadExec(sessionId)));
+  assert.equal(result.ok, false);
+  assert.equal(result.completed, false);
+  assert.equal(result.scope, scope);
+  assert.equal(result.error, `team ${scope} is already completed`);
+  assert.deepEqual(result.errors, [`team ${scope} is already completed`]);
+  assert.deepEqual(result.unsettled, []);
+  assert.deepEqual(fixture.store.getSection('teams'), before,
+    'the refused finish rewrites neither the summary nor a revision or timestamp');
+});
+
+test('dispatch tools refuse a completed team and keep an interrupted team dispatchable', async () => {
+  const fixture = makeFixture({
+    workers: {
+      async start() { throw new Error('a completed team must not start a worker'); },
+      async createQueued() { throw new Error('a completed team must not queue a worker'); },
+      async pumpQueued() { return { started: [], queued: [] }; },
+      list() { return []; },
+    },
+  });
+  const sessionId = 'lead-session';
+  const scope = `lead:${sessionId}`;
+  fixture.store.setSection('teams', {
+    [scope]: {
+      status: 'completed', summary: 'shipped', dispatchRevision: 1,
+      createdAt: 1000, updatedAt: 1000,
+    },
+  });
+  const before = JSON.stringify(fixture.store.getSection('teams'));
+  const execLead = leadExec(sessionId);
+
+  const parallel = JSON.parse(await tool(fixture, 'agent_hub_run_parallel').execute({
+    tasks: [{ prompt: 'more work for the finished team' }],
+  }, execLead));
+  assert.equal(parallel.ok, false);
+  assert.match(parallel.error, new RegExp(`team ${scope} is already completed`));
+  assert.match(parallel.error, /start a new objective/);
+
+  const started = JSON.parse(await tool(fixture, 'agent_hub_worker_start').execute({
+    agent: 'claude', prompt: 'more work for the finished team',
+  }, execLead));
+  assert.equal(started.ok, false);
+  assert.match(started.error, /already completed/);
+  assert.match(started.error, /start a new objective/);
+
+  const queued = JSON.parse(await tool(fixture, 'agent_hub_worker_dispatch').execute({
+    assignments: [{ key: 'after-finish', prompt: 'more work for the finished team', agent: 'claude' }],
+  }, execLead));
+  assert.equal(queued.ok, false);
+  assert.match(queued.error, /already completed/);
+  assert.match(queued.error, /start a new objective/);
+
+  assert.equal(fixture.calls.length, 0, 'no refusal reached a runner');
+  assert.equal(fixture.store.get().workers.length, 0, 'no refusal created a worker row');
+  assert.equal(JSON.stringify(fixture.store.getSection('teams')), before,
+    'a refused dispatch leaves the completed snapshot alone');
+
+  // `interrupted` is restart recovery, not a finished objective: the scope can
+  // still accept work (and the normal resume/start path continues it).
+  fixture.store.setSection('teams', {
+    [scope]: { status: 'interrupted', error: 'DSH Agent Hub restarted.', createdAt: 1000, updatedAt: 1000 },
+  });
+  const continued = JSON.parse(await tool(fixture, 'agent_hub_run_parallel').execute({
+    tasks: [{ prompt: 'continue after the restart' }],
+  }, execLead));
+  assert.equal(continued.ok, true, continued.error);
+  assert.equal(fixture.calls.length, 1);
+});
+
 test('agent_hub_team_state shows the scope snapshot and its member detail without faking completion', async () => {
   const sessionId = 'lead-session';
   const workers = {
@@ -1962,4 +2046,66 @@ test('agent_hub_checkpoint_worker is idempotent per worker key and refuses anoth
   assert.equal(architectSecond.ok, true, architectSecond.error);
   assert.equal(fixture.store.getWorker('worker-bbbbbbbb').checkpoint.summary, 'arch two');
   assert.equal(fixture.store.getWorker('worker-bbbbbbbb').checkpoint.at, 12_000);
+});
+
+test('agent_hub_checkpoint_worker keeps a lead or architect inside its dispatch scope', async () => {
+  const fixture = makeFixture({
+    makeCoordination: (store) => createCoordination({ store, now: () => 5000 }),
+  });
+  const seed = (id, extra = {}) => fixture.store.upsertWorker({
+    id, name: id, agent: 'claude', status: 'running', ...extra,
+  });
+  seed('lead-a-worker', { leadSessionId: 'lead-a' });
+  seed('lead-b-worker', { leadSessionId: 'lead-b' });
+  seed('arch-x-worker', { architectScope: 'arch-x', teamProfileId: 'team-x' });
+  seed('arch-y-worker', { architectScope: 'arch-y', teamProfileId: 'team-x' });
+  const checkpoint = tool(fixture, 'agent_hub_checkpoint_worker');
+
+  // Same lead scope: allowed.
+  const own = JSON.parse(await checkpoint.execute({
+    id: 'lead-a-worker', summary: 'lead a checkpoint',
+  }, leadExec('lead-a')));
+  assert.equal(own.ok, true, own.error);
+  assert.equal(fixture.store.getWorker('lead-a-worker').checkpoint.summary, 'lead a checkpoint');
+
+  // Another lead's worker answers exactly like a worker that does not exist.
+  const foreign = JSON.parse(await checkpoint.execute({
+    id: 'lead-b-worker', summary: 'cross-scope write',
+  }, leadExec('lead-a')));
+  const missing = JSON.parse(await checkpoint.execute({
+    id: 'lead-missing-worker', summary: 'missing worker',
+  }, leadExec('lead-a')));
+  assert.equal(foreign.ok, false);
+  assert.equal(missing.ok, false);
+  assert.equal(foreign.error, 'unknown worker: lead-b-worker');
+  assert.equal(missing.error, 'unknown worker: lead-missing-worker');
+  assert.equal(fixture.store.getWorker('lead-b-worker').checkpoint, null, 'the foreign row is untouched');
+
+  // Same team + same architect scope: allowed; another architect scope is not.
+  const archExec = { architectScope: 'arch-x', teamProfileId: 'team-x' };
+  const archOwn = JSON.parse(await checkpoint.execute({
+    id: 'arch-x-worker', summary: 'architect checkpoint',
+  }, archExec));
+  assert.equal(archOwn.ok, true, archOwn.error);
+  const archForeign = JSON.parse(await checkpoint.execute({
+    id: 'arch-y-worker', summary: 'other architect',
+  }, archExec));
+  assert.equal(archForeign.ok, false);
+  assert.equal(archForeign.error, 'unknown worker: arch-y-worker');
+  assert.equal(fixture.store.getWorker('arch-y-worker').checkpoint, null);
+
+  // A worker bridge writes its own row even when it names itself.
+  const self = JSON.parse(await checkpoint.execute({
+    summary: 'self checkpoint',
+  }, { worker: { id: 'lead-a-worker', leadSessionId: 'lead-a' } }));
+  assert.equal(self.ok, true, self.error);
+  assert.equal(fixture.store.getWorker('lead-a-worker').checkpoint.summary, 'self checkpoint');
+
+  // An unscoped legacy host call keeps its historical behavior (the host
+  // registry is already the trust boundary).
+  const legacy = JSON.parse(await checkpoint.execute({
+    id: 'lead-b-worker', summary: 'legacy host checkpoint',
+  }, exec()));
+  assert.equal(legacy.ok, true, legacy.error);
+  assert.equal(fixture.store.getWorker('lead-b-worker').checkpoint.summary, 'legacy host checkpoint');
 });
