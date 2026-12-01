@@ -37,6 +37,12 @@
  * when it is exactly that entry, and pi.dev's `pi-launcher.js` only beside its
  * own shim.
  *
+ * ZCode's installer writes a shim of its own rather than an npm layout:
+ * `@echo off`, then one `node "<absolute zcode.cjs>" %*` line. That literal
+ * shape is read too, and its target started under node. Nothing else about the
+ * shim is used: no variable is expanded and the line never reaches cmd.exe, so
+ * `%name%`, `&` and line breaks are still just text.
+ *
  * Refuse unrecognized batch launchers, missing runtimes, and npm entries
  * that point to a shell or leave their package, as in `launch.rs`.
  *
@@ -533,6 +539,36 @@ function siblingLauncher(shim, directory, { io, paths }) {
 }
 
 /**
+ * `zcode_shim_launch`: ZCode's installer writes `%USERPROFILE%\.zcode\cli-bin\zcode.cmd`
+ * as `@echo off` and `node "<absolute …\zcode.cjs>" %*`, not as an npm package.
+ * Only that literal shape is read: a fixed `node` host, a fixed quoted target
+ * with the shipped `zcode.cjs` name, and nothing after `%*`. Any variable, other
+ * command, extra argument or extra line refuses it, so the widened path is only
+ * the target's, never a command line. The target starts under node like any
+ * other script, never through cmd.exe.
+ */
+function zcodeShimLaunch(shim, lookup) {
+  const { io, paths } = lookup;
+  const text = io.readText(shim, SHIM_LIMIT);
+  if (typeof text !== 'string') return null;
+  const lines = text.split('\n');
+  if (lines.length < 2 || lines.length > 3) return null;
+  if (lines.length === 3 && lines[2] !== '') return null;
+  const header = lines[0].replace(/\r$/, '');
+  const body = lines[1].replace(/\r$/, '');
+  if (header.includes('\r') || body.includes('\r')) return null;
+  if (header.trim().toLowerCase() !== '@echo off') return null;
+  const match = /^[ \t]*node(?:\.exe)?[ \t]+"([^"]+)"[ \t]+%\*[ \t]*$/i.exec(body);
+  if (match === null) return null;
+  const target = match[1];
+  if (!paths.isAbsolute(target)) return null;
+  if (/["%&|<>]/.test(target) || /[\u0000-\u001f\u007f]/.test(target)) return null;
+  if (paths.basename(target) !== 'zcode.cjs') return null;
+  if (!io.isFile(target)) return null;
+  return nodeLaunch(target, paths.dirname(target), lookup) ?? { error: NODE_REQUIRED };
+}
+
+/**
  * resolveLaunch(command, { platform, env, io }) -> what starts `command`
  *
  *   { command, args, env }  the program, the arguments that lead, and the
@@ -576,8 +612,11 @@ export function resolveLaunch(command, { platform = process.platform, env = proc
   }
   if (!windows || (extension !== '.cmd' && extension !== '.bat')) return { command, args: [], env: null };
 
-  // An npm shim forwards arguments through cmd.exe: its package's declared entry is launched directly instead.
   const name = file.slice(0, file.length - extension.length).toLowerCase();
+  // ZCode's shim is not an npm layout: only its exact literal shape is read, and
+  // a `.cmd`/`.bat` called zcode that is anything else stays unsupported.
+  if (name === 'zcode') return zcodeShimLaunch(command, lookup) ?? { error: UNSUPPORTED_BATCH };
+  // An npm shim forwards arguments through cmd.exe: its package's declared entry is launched directly instead.
   const packageName = NPM_PACKAGES[name];
   if (!packageName) return { error: UNSUPPORTED_BATCH };
   const directory = paths.dirname(command);

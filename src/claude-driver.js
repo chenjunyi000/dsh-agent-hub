@@ -31,6 +31,13 @@
  *
  * startClaudeTurn(options) -> { state, events, stdout, cancel, steer }
  *
+ * `stdout()` is the transcript the engine's plain-text and usage fallbacks
+ * read: reply-bearing lines only, and a line of a turn that named no token
+ * bucket (`/context` and other local commands, which make no model call)
+ * keeps its reply text without the fields that read as a zero account
+ * (`fallbackLine`). `state.usage` is the stdout reader's own account, and the
+ * settled result is `usage: null` with a `usageNote` when there was none.
+ *
  * The options are `startStdoutTurn`'s (the runner runs the program) and
  * `images` (`images.js`: the Claude blocks) and `hookEvents` (whether the CLI
  * takes `--include-hook-events`: what the detector found, `detect.js`
@@ -184,6 +191,37 @@ function replyLine(frame) {
   }
   if (type !== 'result') return false;
   return frame.is_error !== true && !field(frame, 'subtype').startsWith('error') && text(frame.result).trim() !== '';
+}
+
+/** The tokens a Claude usage account names, all four buckets together; 0 when it names none. */
+function usageTokens(usage) {
+  if (!isRecord(usage)) return 0;
+  const tokens = (value) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0);
+  return tokens(usage.input_tokens) + tokens(usage.output_tokens)
+    + tokens(usage.cache_read_input_tokens) + tokens(usage.cache_creation_input_tokens);
+}
+
+/**
+ * A reply line as the fallback transcript keeps it. A turn with no model call
+ * (a local command such as `/context`) reports every token bucket as zero; on
+ * a resumed session its `result` also repeats the session's cumulative cost.
+ * `adapters.js` `parseUsage` reads that as a zero token account and would
+ * charge the cumulative cost to this turn, so the kept copy loses the fields
+ * it would misread. The line itself, and so its reply text, is unchanged.
+ */
+function fallbackLine(frame, line) {
+  if (frame === null) return line;
+  const message = isRecord(frame.message) ? frame.message : null;
+  // A line that names tokens in either shape is a real account: it is kept as it is.
+  if (usageTokens(frame.usage) > 0 || usageTokens(message?.usage) > 0) return line;
+  const copy = { ...frame };
+  delete copy.usage;
+  delete copy.total_cost_usd;
+  if (message !== null) {
+    copy.message = { ...message };
+    delete copy.message.usage;
+  }
+  return JSON.stringify(copy);
 }
 
 /**
@@ -767,6 +805,8 @@ export function startClaudeTurn(options = {}) {
   let exitTimer = null;
   let mcpPromptTimer = null;
   let terminalSlashNames;
+  /** The last `result` was a local command's (`local_command` names it): no model call, so no token account. */
+  let localCommandTurn = false;
   // A stdout line that is not complete yet.
   let pending = '';
   const finishGraceMs = Number.isFinite(options.finishGraceMs) && options.finishGraceMs > 0 ? options.finishGraceMs : FINISH_GRACE_MS;
@@ -782,6 +822,25 @@ export function startClaudeTurn(options = {}) {
     removeChildEnv(env, name, process.platform);
   }
 
+  /** Why a clean turn has no token account: a local command made no model call, and anything else is the CLI's silence. */
+  const noUsageNote = () => (localCommandTurn
+    ? 'This turn ran a local command without a model call, so Claude reported no token usage; the reply carries the command\'s own account.'
+    : 'Claude reported no token usage for this turn.');
+
+  /**
+   * A settled result with the turn's own account. The stdout reader's
+   * `state.usage` is the account; when it saw none, the zero-filled object the
+   * runner's raw-stdout fallback may have parsed (a local command's `result`
+   * always names `total_cost_usd`, even when it names no token) is replaced
+   * with `usage: null` and a readable note, never reported as zeros.
+   */
+  const withUsage = (value) => {
+    if (!isRecord(value) || parser.state.usage !== null) return value;
+    const settled = { ...value, usage: null };
+    if (value.ok === true) settled.usageNote = noUsageNote();
+    return settled;
+  };
+
   const result = (extra) => ({ id, ok: false, error: null, cancelled: false, timedOut: false, ...(parser.state.sessionId ? { sessionId: parser.state.sessionId } : {}), ...extra });
 
   /**
@@ -796,7 +855,7 @@ export function startClaudeTurn(options = {}) {
     clearTimeout(exitTimer);
     clearTimeout(mcpPromptTimer);
     for (const event of protocol.steersEnded(value?.ok === true).events) stream.push(event);
-    stream.close(error === null ? { result: value } : { error });
+    stream.close(error === null ? { result: withUsage(value) } : { error });
   };
 
   /** The run's own answer to a frame: its events go out, its writes go to Claude, and its end ends the run. */
@@ -851,8 +910,8 @@ export function startClaudeTurn(options = {}) {
   };
 
   /** Keep one line for the final-text fallback; control and system frames never enter it. */
-  const keepReplyLine = (line) => {
-    stdout += `${line}\n`;
+  const keepReplyLine = (frame, line) => {
+    stdout += `${fallbackLine(frame, line)}\n`;
     if (stdout.length > STDOUT_KEEP_BYTES) stdout = stdout.slice(-STDOUT_KEEP_BYTES);
   };
 
@@ -880,9 +939,11 @@ export function startClaudeTurn(options = {}) {
     // Child transcripts share stdout but are not the parent's response.
     if (frame !== null && childTranscript(frame)) return;
     // Only a line that may carry the reply is kept for the engine's fallback.
-    if (line.trim().length > 0 && replyLine(frame)) keepReplyLine(line);
+    if (line.trim().length > 0 && replyLine(frame)) keepReplyLine(frame, line);
     for (const event of parser.push(`${line}\n`)) stream.push(event);
     if (frame === null || line.trim().length === 0) return;
+    // A local command's `result` names it and reports no model call: the turn has no token account.
+    if (frame.type === 'result') localCommandTurn = field(frame, 'local_command') !== '';
     // PandaCode slash_commands/claude.rs accepts full replacements, including an empty list.
     const catalog = frame.type === 'system' && ['init', 'commands_changed'].includes(frame.subtype) ? frame
       : frame.type === 'control_response' && frame.response?.subtype === 'success' ? frame.response.response : null;

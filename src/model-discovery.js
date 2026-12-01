@@ -11,7 +11,10 @@
  *     `model/list`; each row has `model`, `displayName`, `hidden`,
  *     `supportedReasoningEfforts` and `defaultReasoningEffort`.
  *   - opencode: v2's standalone model API or v1's verbose catalog, with
- *     `opencode models` as the fallback for CLI builds without metadata.
+ *     `opencode models` as the fallback for CLI builds without metadata. A
+ *     catalog that advertises Zen ids (`opencode/…`) is reconciled against the
+ *     ACP session's own `model` option: the session only switches to ids it
+ *     advertises, while the native catalog can still name a removed free row.
  *   - kimi: `kimi provider list --json` (the CLI's own configured catalog).
  *   - pi / omp: `--mode rpc` JSON-lines `get_available_models`.
  *   - muse: `muse serve --no-session-log` JSON-RPC `initialize` → `model/list`.
@@ -31,7 +34,8 @@
  * are used for one request and never appear in a result, an error or the store;
  * no probe echoes argv or stderr back.
  *
- * Only `createModelDiscovery` is exported; the spawn/exec defaults stay internal.
+ * `createModelDiscovery` and the pure catalog helpers are exported; the
+ * spawn/exec defaults stay internal.
  */
 import { reserveKiloStartup } from './kilo-startup.js';
 import { familyDiscoverySettings } from './claude-family.js';
@@ -59,8 +63,10 @@ const FAILURE_TTL_MS = 60_000;
 const FETCH_TIMEOUT_MS = 8_000;
 const RUN_TIMEOUT_MS = 15_000;
 const OPENCODE_VERSION_TIMEOUT_MS = 5_000;
+const OPENCODE_SESSION_TIMEOUT_MS = 20_000;
 const MAX_OPENCODE_MODELS = 10_000;
-const OPENCODE_CATALOG_FORMAT = 1;
+/** Bumped when the cached rows gain a new meaning (v2: reconciled with the ACP session). */
+const OPENCODE_CATALOG_FORMAT = 2;
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_LIVE_BYTES = 2 * 1024 * 1024;
 const MAX_LIVE_FRAME = 256 * 1024;
@@ -215,6 +221,38 @@ function validModelId(value) {
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(id)) return '';
   return id;
+}
+
+/**
+ * The id an OpenCode ACP session accepts for a discovered `provider/model` row.
+ *
+ * `opencode models` names its rows `provider/model`. OpenCode Zen is the
+ * `opencode` provider and the Go plan is `opencode-go`; the two spellings are
+ * separate namespaces over the same catalog, and an ACP `session/new` only
+ * switches to an id it advertises (`session/set_config_option` answers
+ * `model not found` for anything else). So an exact advertised id wins; else
+ * the same model under the sibling provider (`opencode/x` ⇄ `opencode-go/x`) is
+ * used. A model both providers advertise keeps the discovered spelling.
+ *
+ * The map is idempotent: it returns either an advertised id (which the next
+ * pass keeps) or an id with no advertised sibling (which the next pass keeps
+ * too), so `map(map(id)) === map(id)` for a fixed advertised set.
+ */
+export function mapOpencodeSessionId(value, acceptedIds) {
+  const id = validModelId(value);
+  if (id.length === 0) return '';
+  const accepted = acceptedIds instanceof Set
+    ? acceptedIds
+    : new Set(Array.isArray(acceptedIds) ? acceptedIds.map(validModelId).filter(Boolean) : []);
+  if (accepted.has(id)) return id;
+  const slash = id.indexOf('/');
+  if (slash <= 0 || slash === id.length - 1) return id;
+  const provider = id.slice(0, slash);
+  const model = id.slice(slash + 1);
+  const sibling = provider === 'opencode'
+    ? `opencode-go/${model}`
+    : provider === 'opencode-go' ? `opencode/${model}` : '';
+  return sibling.length > 0 && accepted.has(sibling) ? sibling : id;
 }
 
 function modelText(value, fallback, limit = MAX_MODEL_NAME_CHARS) {
@@ -1368,6 +1406,102 @@ export function createModelDiscovery(options = {}) {
     catch { return null; }
   }
 
+  /**
+   * The model ids one OpenCode ACP session advertises in its `session/new`
+   * result. The `model` select is authoritative; a legacy
+   * `models.availableModels` list is read when the server predates options.
+   */
+  function opencodeSessionChoices(session) {
+    const choices = [];
+    const seen = new Set();
+    const add = (value, name) => {
+      const id = validModelId(value);
+      if (id.length === 0 || seen.has(id)) return;
+      seen.add(id);
+      choices.push({ id, name: modelText(name, id, 160) });
+    };
+    const option = acpOption(session, 'model');
+    if (option) {
+      for (const choice of acpChoices(option)) {
+        add(choice?.value, choice?.name);
+        if (choices.length >= MAX_ACP_CHOICES) break;
+      }
+    } else if (Array.isArray(session?.models?.availableModels)) {
+      for (const entry of session.models.availableModels.slice(0, MAX_ACP_CHOICES)) {
+        add(entry?.modelId, entry?.name);
+      }
+    }
+    return choices;
+  }
+
+  /**
+   * Keep only model ids the session advertises, and add ids it advertises but
+   * the native catalog omitted. A row renamed onto its sibling provider keeps
+   * its metadata; a session-only row is listed by the server's own name (its
+   * context window and variants are not invented). `default` always stays.
+   */
+  function reconcileOpencodeCatalog(models, choices) {
+    if (!Array.isArray(models) || choices.length === 0) return models;
+    const accepted = new Set(choices.map((choice) => choice.id));
+    const rows = [];
+    const seen = new Set();
+    for (const model of models) {
+      if (model?.id === 'default') {
+        if (!seen.has('default')) {
+          seen.add('default');
+          rows.push(model);
+        }
+        continue;
+      }
+      const id = mapOpencodeSessionId(model?.id, accepted);
+      if (id.length === 0 || !accepted.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      rows.push(id === model.id
+        ? model
+        : { ...model, id, ...(model.description === model.id ? { description: id } : {}) });
+    }
+    for (const choice of choices) {
+      if (seen.has(choice.id)) continue;
+      seen.add(choice.id);
+      rows.push({
+        id: choice.id,
+        name: choice.name,
+        description: '',
+        source: OPENCODE_SOURCE,
+        reasoningEfforts: [],
+        defaultReasoningEffort: null,
+        contextWindow: null,
+      });
+    }
+    return rows.length > 0 ? rows : models;
+  }
+
+  /**
+   * Reconcile a native OpenCode catalog with the session catalog when the
+   * native one advertises a provider spelling other than the session's own
+   * transport namespace: Zen (`opencode/…`) or a user-defined alias
+   * (`opencodego/…`). Those are the rows that can be stale: a free model
+   * removed from the Zen catalog (the real `opencode/beam-free` failure) still
+   * prints from `opencode models`, while `session/new` never advertises it.
+   * The built-in Go namespace (`opencode-go/…`) is what the ACP session
+   * transports, so a catalog that only names it is left alone. A failed
+   * handshake keeps the native list, which is still what the CLI printed;
+   * discovery must not go blank for want of an optional check.
+   */
+  async function verifiedOpencodeCatalog(models) {
+    const needsSession = Array.isArray(models)
+      && models.some((model) => typeof model?.id === 'string'
+        && (model.id.startsWith('opencode/') || model.id.startsWith('opencodego/')));
+    if (!needsSession) return models;
+    const exchange = await acpExchange('opencode', ['acp'], {
+      label: 'OpenCode session catalog',
+      timeoutMs: OPENCODE_SESSION_TIMEOUT_MS,
+    });
+    if (exchange.error || !exchange.session) return models;
+    const choices = opencodeSessionChoices(exchange.session);
+    return choices.length > 0 ? reconcileOpencodeCatalog(models, choices) : models;
+  }
+
   async function probeOpencode() {
     let cwd;
     try {
@@ -1389,12 +1523,12 @@ export function createModelDiscovery(options = {}) {
         const result = await call(['--standalone', 'api', 'model.list', '--param', `directory=${cwd}`], metadataOptions);
         if (result?.timedOut) return failEntry('OpenCode model discovery timed out');
         const models = readOpencodeMetadata(result, parseOpencodeV2);
-        if (models) return okEntry(models);
+        if (models) return okEntry(await verifiedOpencodeCatalog(models));
       }
       const verbose = await call(['models', '--verbose'], metadataOptions);
       if (verbose?.timedOut) return failEntry('OpenCode model discovery timed out');
       const models = readOpencodeMetadata(verbose, parseOpencodeVerbose);
-      if (models) return okEntry(models);
+      if (models) return okEntry(await verifiedOpencodeCatalog(models));
       const result = await call(['models'], { timeoutMs: RUN_TIMEOUT_MS });
       if (!result) return failEntry('opencode models failed');
       if (result.timedOut) return failEntry('opencode models timed out');
@@ -1404,7 +1538,7 @@ export function createModelDiscovery(options = {}) {
           ? `opencode models exited with code ${result.code}`
           : 'opencode models failed');
       }
-      return okEntry(parseOpencodeModels(result.stdout));
+      return okEntry(await verifiedOpencodeCatalog(parseOpencodeModels(result.stdout)));
     } finally {
       await fs.promises.rm(cwd, { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
     }

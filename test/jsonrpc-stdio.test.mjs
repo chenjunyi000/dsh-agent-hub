@@ -6,6 +6,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { openJsonRpcProcess, RpcError } from '../src/jsonrpc-stdio.js';
 
+// CP936/GBK bytes of “系统找不到指定的路径。” — what a Chinese Windows program
+// writes to stderr when the path it was given is missing.
+const GBK_PATH_ERROR = Buffer.from('cfb5cdb3d5d2b2bbb5bdd6b8b6a8b5c4c2b7beb6a1a3', 'hex');
+const GBK_SUPPORTED = (() => {
+  try {
+    new TextDecoder('gbk');
+    return true;
+  } catch {
+    return false;
+  }
+})();
+const unlessNoGbk = GBK_SUPPORTED ? {} : { skip: 'this Node has no GBK TextDecoder' };
+
 /** A program that speaks JSON-RPC over stdio: an echo of requests plus a scripted side. */
 function fakeSpawn(script) {
   const calls = [];
@@ -153,4 +166,90 @@ test('A launch that is refused ends the exchange as a program that failed to sta
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('UTF-8 stderr, Chinese included, is kept byte for byte', () => {
+  const chunks = [];
+  const spawnImpl = fakeSpawn(() => {});
+  const client = openJsonRpcProcess({ command: 'agent', spawnImpl, platform: 'win32', onStderr: (text) => chunks.push(text) });
+  const child = spawnImpl.children[0];
+  const bytes = Buffer.from('错误：找不到配置文件\n第二行没有换行', 'utf8');
+  // Split inside the three bytes of “错”: a chunk boundary is not a character boundary.
+  child.stderr.emit('data', bytes.subarray(0, 2));
+  child.stderr.emit('data', bytes.subarray(2));
+  assert.equal(chunks.join(''), '错误：找不到配置文件\n');
+  // `stderrText` sees the line that has no newline yet, without consuming it.
+  assert.equal(client.stderrText(), '错误：找不到配置文件\n第二行没有换行');
+  // The last line has no newline and is flushed when the process goes away.
+  client.close();
+  assert.equal(client.stderrText(), '错误：找不到配置文件\n第二行没有换行');
+  assert.equal(chunks.join(''), '错误：找不到配置文件\n第二行没有换行');
+});
+
+test('GBK stderr from a Windows program is decoded to readable Chinese', unlessNoGbk, () => {
+  const chunks = [];
+  const spawnImpl = fakeSpawn(() => {});
+  const client = openJsonRpcProcess({ command: 'agent', spawnImpl, platform: 'win32', onStderr: (text) => chunks.push(text) });
+  const child = spawnImpl.children[0];
+  const line = Buffer.concat([GBK_PATH_ERROR, Buffer.from('\r\n', 'latin1')]);
+  // The GBK pair is split over two chunks; the line is decoded as a whole.
+  child.stderr.emit('data', line.subarray(0, 5));
+  child.stderr.emit('data', line.subarray(5));
+  assert.equal(client.stderrText(), '系统找不到指定的路径。\r\n');
+  assert.equal(chunks.join(''), '系统找不到指定的路径。\r\n');
+  client.close();
+});
+
+test('valid UTF-8 that is really the start of GBK text is re-decoded', unlessNoGbk, () => {
+  const spawnImpl = fakeSpawn(() => {});
+  const client = openJsonRpcProcess({ command: 'agent', spawnImpl, platform: 'win32' });
+  // “系统” in GBK is `CF B5 CD B3`, which is also two valid UTF-8 sequences: “ϵͳ”.
+  spawnImpl.children[0].stderr.emit('data', Buffer.concat([GBK_PATH_ERROR.subarray(0, 4), Buffer.from('\n')]));
+  assert.equal(client.stderrText(), '系统\n');
+  client.close();
+});
+
+test('a normal UTF-8 message with accented letters is not re-decoded', () => {
+  const spawnImpl = fakeSpawn(() => {});
+  const client = openJsonRpcProcess({ command: 'agent', spawnImpl, platform: 'win32' });
+  const text = 'Größe: Prüfung fehlgeschlagen\n';
+  spawnImpl.children[0].stderr.emit('data', Buffer.from(text, 'utf8'));
+  assert.equal(client.stderrText(), text);
+  client.close();
+});
+
+test('stderr bytes that are not text do not throw and do not stop the exchange', async () => {
+  const spawnImpl = fakeSpawn((process, frame) => {
+    if (frame?.method === 'ping') process.say({ jsonrpc: '2.0', id: frame.id, result: 'pong' });
+  });
+  const client = openJsonRpcProcess({ command: 'agent', spawnImpl, platform: 'win32' });
+  assert.doesNotThrow(() => spawnImpl.children[0].stderr.emit('data', Buffer.from([0x81, 0x40, 0xff, 0xfe, 0x0a])));
+  assert.match(client.stderrText(), /\n$/);
+  assert.equal(await client.request('ping'), 'pong');
+  client.close();
+});
+
+test('a JSON-RPC frame is not touched by the stderr decoding', async () => {
+  const stderrChunks = [];
+  const spawnImpl = fakeSpawn(() => {});
+  const client = openJsonRpcProcess({
+    command: 'agent', spawnImpl, platform: 'win32', onStderr: (text) => stderrChunks.push(text),
+  });
+  const child = spawnImpl.children[0];
+  child.stderr.emit('data', Buffer.concat([GBK_PATH_ERROR, Buffer.from('\n')]));
+  const pending = client.request('read');
+  // The frame is UTF-8 and carries non-ASCII text: it must arrive exactly as sent.
+  child.stdout.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { text: '中文答案 ✓' } })}\n`, 'utf8'));
+  assert.deepEqual(await pending, { text: '中文答案 ✓' });
+  assert.equal(stderrChunks.join(''), '系统找不到指定的路径。\n');
+  client.close();
+});
+
+test('the code page fallback is only used on Windows', unlessNoGbk, () => {
+  const spawnImpl = fakeSpawn(() => {});
+  const client = openJsonRpcProcess({ command: 'agent', spawnImpl, platform: 'linux' });
+  spawnImpl.children[0].stderr.emit('data', Buffer.concat([GBK_PATH_ERROR, Buffer.from('\n')]));
+  assert.match(client.stderrText(), /\uFFFD/);
+  assert.notEqual(client.stderrText(), '系统找不到指定的路径。\n');
+  client.close();
 });

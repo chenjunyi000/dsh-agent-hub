@@ -5,7 +5,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openLineProcess } from '../src/line-process.js';
-import { openJsonRpcProcess, RpcError } from '../src/jsonrpc-stdio.js';
+import { createDiagnosticReader, openJsonRpcProcess, RpcError } from '../src/jsonrpc-stdio.js';
+
+// CP936/GBK bytes of “系统找不到指定的路径。” — what Pi, Muse or ZCode writes
+// to stderr on a Chinese Windows when the path it was given is missing.
+const GBK_PATH_ERROR = Buffer.from('cfb5cdb3d5d2b2bbb5bdd6b8b6a8b5c4c2b7beb6a1a3', 'hex');
+const GBK_SUPPORTED = (() => {
+  try {
+    new TextDecoder('gbk');
+    return true;
+  } catch {
+    return false;
+  }
+})();
+const unlessNoGbk = GBK_SUPPORTED ? {} : { skip: 'this Node has no GBK TextDecoder' };
 
 /** A program over a fake stdio: nothing is answered unless the test says so. */
 function fakeProgram() {
@@ -114,4 +127,84 @@ test('The program gets the caller\'s variables on top of the inherited environme
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('The diagnostic reader is exported for the line protocol and settles a last partial line', () => {
+  assert.equal(typeof createDiagnosticReader, 'function');
+  const chunks = [];
+  const reader = createDiagnosticReader('win32', (text) => chunks.push(text));
+  reader.push(Buffer.from('ok\n'));
+  reader.push(Buffer.from('tail'));
+  assert.deepEqual(chunks, ['ok\n'], 'only a complete line is emitted');
+  assert.equal(reader.peek(), 'tail', 'the partial line is visible without being consumed');
+  reader.end();
+  assert.deepEqual(chunks, ['ok\n', 'tail'], 'end() flushes the partial line once');
+  assert.equal(reader.peek(), '');
+  reader.end();
+  assert.deepEqual(chunks, ['ok\n', 'tail'], 'ending twice emits nothing again');
+});
+
+test('GBK stderr from a line-protocol program is decoded to readable Chinese', unlessNoGbk, () => {
+  const fake = fakeProgram();
+  const chunks = [];
+  const program = openLineProcess({
+    command: 'pi', spawnImpl: fake.spawnImpl, platform: 'win32', onStderr: (text) => chunks.push(text),
+  });
+  const line = Buffer.concat([GBK_PATH_ERROR, Buffer.from('\r\n', 'latin1')]);
+  // Split inside a GBK pair: the line is decoded as a whole, not per chunk.
+  fake.child.stderr.emit('data', line.subarray(0, 5));
+  fake.child.stderr.emit('data', line.subarray(5));
+  assert.equal(program.stderrText(), '系统找不到指定的路径。\r\n');
+  assert.deepEqual(chunks, ['系统找不到指定的路径。\r\n'], 'onStderr already has readable text, one complete line');
+  assert.doesNotMatch(chunks.join(''), /\uFFFD/);
+  program.close();
+});
+
+test('UTF-8 stderr, Chinese included, is kept byte for byte and flushed on close', () => {
+  const fake = fakeProgram();
+  const chunks = [];
+  const program = openLineProcess({
+    command: 'pi', spawnImpl: fake.spawnImpl, platform: 'win32', onStderr: (text) => chunks.push(text),
+  });
+  const text = '错误：找不到配置文件\n第二行没有换行';
+  const bytes = Buffer.from(text, 'utf8');
+  // Split inside the three bytes of “错”: a chunk boundary is not a character boundary.
+  fake.child.stderr.emit('data', bytes.subarray(0, 2));
+  fake.child.stderr.emit('data', bytes.subarray(2));
+  assert.deepEqual(chunks, ['错误：找不到配置文件\n'], 'a complete line arrives synchronously');
+  assert.equal(program.stderrText(), text, 'the line with no newline is visible before close');
+  program.close();
+  assert.equal(program.stderrText(), text);
+  assert.deepEqual(chunks, ['错误：找不到配置文件\n', '第二行没有换行'], 'close flushes the last partial line once');
+});
+
+test('A stdout frame is not touched by the stderr decoding', () => {
+  const fake = fakeProgram();
+  const frames = [];
+  const program = openLineProcess({
+    command: 'pi', spawnImpl: fake.spawnImpl, platform: 'win32', onFrame: (frame) => frames.push(frame),
+  });
+  fake.child.stderr.emit('data', Buffer.concat([GBK_PATH_ERROR, Buffer.from('\n')]));
+  const frame = { type: 'message', text: '中文答案 ✓' };
+  fake.child.stdout.emit('data', Buffer.from(`${JSON.stringify(frame)}\n`, 'utf8'));
+  assert.deepEqual(frames, [frame], 'the JSON line is parsed as UTF-8, exactly as sent');
+  program.close();
+});
+
+test('The code page fallback is only used on Windows', unlessNoGbk, () => {
+  const fake = fakeProgram();
+  const program = openLineProcess({ command: 'pi', spawnImpl: fake.spawnImpl, platform: 'linux' });
+  fake.child.stderr.emit('data', Buffer.concat([GBK_PATH_ERROR, Buffer.from('\n')]));
+  assert.match(program.stderrText(), /\uFFFD/);
+  assert.notEqual(program.stderrText(), '系统找不到指定的路径。\n');
+  program.close();
+});
+
+test('stderrText keeps the last 256 KiB', () => {
+  const fake = fakeProgram();
+  const program = openLineProcess({ command: 'pi', spawnImpl: fake.spawnImpl, platform: 'linux' });
+  const line = Buffer.from(`${'x'.repeat(64 * 1024)}\n`, 'latin1');
+  for (let index = 0; index < 5; index += 1) fake.child.stderr.emit('data', line);
+  assert.equal(program.stderrText().length, 256 * 1024);
+  program.close();
 });

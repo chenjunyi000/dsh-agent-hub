@@ -18,6 +18,9 @@
  *  - `onRequest(handler)` receives the other side's requests —
  *    `(method, params) -> result`, a thrown `Error` answering with an error;
  *  - `onNotification(handler)` receives its notifications `(method, params)`;
+ *  - `onStderr(text)` receives diagnostic text, decoded as UTF-8; on Windows a
+ *    line that is not valid UTF-8 is decoded with the ANSI code page (GBK)
+ *    when Node knows it. `stderrText()` returns that text so far;
  *  - `closed` settles once with `{ code, error }`.
  *
  * Frames that are not a JSON object (a banner, a warning line) are skipped, so
@@ -42,6 +45,148 @@ export class RpcError extends Error {
 
 function isRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/* ------------------------------------------------ diagnostic text (`stderr`) decoding */
+
+/**
+ * `stderr` is diagnostic text, not the protocol: a Windows console program
+ * writes it in the console's ANSI code page (CP936/GBK on a Chinese Windows),
+ * while Node hands the bytes over undecoded. `String(chunk)` would replace
+ * every GBK byte that is not valid UTF-8 with U+FFFD and lose the message.
+ *
+ * Only this text gets a fallback. `stdout` carries the JSON-RPC frames and is
+ * fed to `createFrameReader` as UTF-8, unchanged; nothing here touches it.
+ */
+const WINDOWS_ANSI = 'gbk';
+let windowsAnsiDecoder;
+let windowsAnsiDecoderRead = false;
+
+/** The Windows ANSI (CP936) decoder, or null when this Node has no ICU table for it. */
+function windowsAnsi() {
+  if (windowsAnsiDecoderRead) return windowsAnsiDecoder;
+  windowsAnsiDecoderRead = true;
+  try {
+    windowsAnsiDecoder = new TextDecoder(WINDOWS_ANSI);
+  } catch {
+    // A Node built without the CP936 table has no fallback; the UTF-8 result stays.
+    windowsAnsiDecoder = null;
+  }
+  return windowsAnsiDecoder;
+}
+
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** CJK characters and punctuation, the mark of text the code page decoded correctly. */
+function cjkCount(text) {
+  let count = 0;
+  for (const char of text) {
+    const point = char.codePointAt(0);
+    if ((point >= 0x3000 && point <= 0x303f) || (point >= 0x3400 && point <= 0x9fff)
+      || (point >= 0xf900 && point <= 0xfaff) || (point >= 0xff00 && point <= 0xffef)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Valid UTF-8 can still be GBK bytes that happened to parse: the GBK bytes of
+ * “系统” (`CF B5 CD B3`) are two legal UTF-8 sequences and read as “ϵͳ”. That
+ * is not what a real diagnostic says: a run of C1 controls, Latin-1 letters or
+ * Greek, with no CJK and no other script. A single accented letter (a German or
+ * French message) is not enough to trigger this.
+ */
+function looksLikeMojibake(text) {
+  let strong = 0;
+  let latin1 = 0;
+  let other = 0;
+  for (const char of text) {
+    const point = char.codePointAt(0);
+    if (point < 0x80) continue; // ASCII reads the same in both encodings.
+    if ((point >= 0x80 && point <= 0x9f) || (point >= 0x370 && point <= 0x3ff)) strong += 1;
+    else if (point >= 0xa0 && point <= 0xff) latin1 += 1;
+    else other += 1; // CJK, Cyrillic, Hebrew, emoji: the text is already plausible.
+  }
+  return other === 0 && (strong >= 2 || (strong >= 1 && latin1 >= 1) || latin1 >= 4);
+}
+
+/** Decode one piece of diagnostic text: UTF-8 when valid, else the Windows code page. */
+function decodeDiagnosticText(bytes, ansi) {
+  let text = null;
+  try {
+    text = UTF8_STRICT.decode(bytes);
+  } catch {
+    // Not UTF-8: a Windows program's ANSI code page is the likely encoding.
+  }
+  if (text !== null && (ansi === null || !looksLikeMojibake(text))) return text;
+  if (ansi === null) return text ?? bytes.toString('utf8');
+  let fallback;
+  try {
+    fallback = ansi.decode(bytes);
+  } catch {
+    return text ?? bytes.toString('utf8');
+  }
+  // A valid UTF-8 piece is only replaced when the code page finds CJK text;
+  // otherwise the UTF-8 result is the more honest diagnostic.
+  if (text !== null && cjkCount(fallback) === 0) return text;
+  return fallback;
+}
+
+/**
+ * Decode `stderr` a line at a time, so a multi-byte character (or a GBK pair)
+ * split over two chunks is not mistaken for a broken encoding. Complete lines
+ * are handed to `onText`; `end()` flushes the last partial line when the
+ * process goes away. String chunks were already decoded by the caller.
+ *
+ * Exported so a line-protocol process (`line-process.js`: Pi, Muse, ZCode)
+ * decodes its `stderr` the same way; its stdout frame path never comes here.
+ */
+export function createDiagnosticReader(platform, onText) {
+  const ansi = platform === 'win32' ? windowsAnsi() : null;
+  let pending = Buffer.alloc(0);
+  let ended = false;
+  const write = (bytes) => {
+    if (bytes.length === 0) return;
+    const text = decodeDiagnosticText(bytes, ansi);
+    if (text.length > 0) onText(text);
+  };
+  return {
+    push(chunk) {
+      if (ended) return;
+      if (typeof chunk === 'string') {
+        if (chunk.length > 0) onText(chunk);
+        return;
+      }
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      if (bytes.length === 0) return;
+      pending = pending.length === 0 ? bytes : Buffer.concat([pending, bytes]);
+      let end = pending.indexOf(0x0a);
+      while (end !== -1) {
+        // Taken out before it is decoded, so a reader calling back into
+        // `stderrText()` cannot see the same line twice.
+        const line = pending.subarray(0, end + 1);
+        pending = pending.subarray(end + 1);
+        write(line);
+        end = pending.indexOf(0x0a);
+      }
+      // A line that never ends must not grow without bound before it is decoded.
+      if (pending.length > 64 * 1024) {
+        const partial = pending;
+        pending = Buffer.alloc(0);
+        write(partial);
+      }
+    },
+    end() {
+      if (ended) return;
+      ended = true;
+      const partial = pending;
+      pending = Buffer.alloc(0);
+      if (partial.length > 0) write(partial);
+    },
+    /** Text received but not emitted yet, for a reader that asks before `end()`. */
+    peek() {
+      return pending.length === 0 ? '' : decodeDiagnosticText(pending, ansi);
+    },
+  };
 }
 
 /** The stdout of a spawned process as an async stream of JSON objects. */
@@ -134,6 +279,11 @@ export function openJsonRpcProcess(options = {}) {
   const emitter = new EventEmitter();
   let nextId = 0;
   let stderr = '';
+  const stderrReader = createDiagnosticReader(platform, (text) => {
+    stderr += text;
+    if (stderr.length > 256 * 1024) stderr = stderr.slice(-256 * 1024);
+    options.onStderr?.(text);
+  });
   let closed = false;
   let idleTimer = null;
   let closedResolve;
@@ -164,6 +314,8 @@ export function openJsonRpcProcess(options = {}) {
     } catch {
       // Already gone.
     }
+    // The last stderr line may have no newline: settle it before `closed` does.
+    stderrReader.end();
     // `closed` settles whichever way the process ended: by exit, by abort or by close().
     // `error` is why it was cut short; a plain exit carries none.
     if (closedResolve) {
@@ -182,10 +334,11 @@ export function openJsonRpcProcess(options = {}) {
     frames.decode(String(chunk));
   });
   child.stderr?.on?.('data', (chunk) => {
-    stderr += String(chunk);
-    if (stderr.length > 256 * 1024) stderr = stderr.slice(-256 * 1024);
-    options.onStderr?.(String(chunk));
+    stderrReader.push(chunk);
   });
+  // `close` follows the end of the streams; flushing here also settles a last
+  // line that the program printed without a newline.
+  child.stderr?.on?.('end', () => stderrReader.end());
   child.on?.('error', (error) => settle(null, new RpcError('SPAWN', error?.message ?? String(error))));
   child.on?.('close', (code) => settle(code ?? 0));
   // A write that meets a program already gone is reported as an `error` event
@@ -298,7 +451,10 @@ export function openJsonRpcProcess(options = {}) {
     },
     closed: whenClosed,
     close,
-    stderrText: () => stderr,
+    stderrText: () => {
+      const text = stderr + stderrReader.peek();
+      return text.length > 256 * 1024 ? text.slice(-256 * 1024) : text;
+    },
   };
 }
 

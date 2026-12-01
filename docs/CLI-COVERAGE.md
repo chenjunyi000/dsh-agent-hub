@@ -1,6 +1,6 @@
 # CLI 覆盖矩阵
 
-状态快照：2026-11-30。此页把插件源码声明、桌面探测、已保存团队名单、原生能力和验证方式分开记录；“代码映射”不等同于真实 CLI 行为已实测。
+状态快照：2026-11-30；原生命令与上游边界补充：2026-12-02。此页把插件源码声明、桌面探测、已保存团队名单、原生能力和验证方式分开记录；“代码映射”不等同于真实 CLI 行为已实测。
 
 ## 目录与当前机器
 
@@ -36,11 +36,13 @@
 
 ## 原生命令（斜杠命令）
 
-状态快照：2026-12-02。本节只回答“`/name args` 怎样到达 CLI、字节是否被改写”，不回答“某个真实版本和账号是否接受它”。**本轮证据只到【替身】层：fake RPC 与假进程；没有启动、登录或操作任何真实 CLI，所以没有【实机】条目。** 真实验收必须逐个 CLI 登录后按其版本重跑，不能把本节当成实机通过。
+状态快照：2026-12-02。本节只回答“`/name args` 怎样到达 CLI、字节是否被改写”，不回答“某个真实版本和账号是否接受它”。**矩阵行本身的证据仍停在【代码】/【替身】：没有为这些行启动、登录或操作真实 CLI，所以没有【实机】行。** 2026-12-02 另有一轮真实跑测，只把四个 CLI 的边界以【实测】/【上游边界】补在表后，不升级整行结论。真实验收仍须逐个 CLI 登录后按其版本重跑，不能把本节当成实机通过。
 
 - **【代码】**：静态阅读可复核，给 `src/文件.js:行`。
 - **【替身】**：单测用 fake RPC / 假进程逐字节比对请求，给 `test/文件.test.mjs:行`。
-- **【实机】**：本轮为空。历史实机记录只能在 [ENGINE §9](./ENGINE.md#9-2026-11-26-本轮验证) 按原日期引用，不代表本轮。
+- **【实机】**：矩阵行为空。历史实机记录只能在 [ENGINE §9](./ENGINE.md#9-2026-11-26-本轮验证) 按原日期引用，不代表本轮。
+- **【实测】**：2026-12-02 真实启动 CLI 得到的进程结果、协议帧或错误首行；只覆盖当次入口和版本，详见 [live-native-commands](./live-native-commands.md)。
+- **【上游边界】**：对端 CLI/服务端/Windows 行为，DSH 不能修正，只能显式报错或选择不降级。
 
 20 个可运行 CLI 的通道分成四类：**app-server RPC**（只有 Codex 的三个命令）、**原生 prompt**（ACP 的 11 个、Claude 系列、Pi/omp、ZCode）、**结构化 skill**（Muse）、**文本技能标记**（DeepSeek）。Harbor 无 adapter，不适用。ACP 适配项共 12 个（`src/acp-harnesses.js:812-941`）：它们都没有命令专用 RPC；其中 11 个把 `/name args` 作为单条 `session/prompt` 文本发送，`deepseek` 是刻意的第 12 个例外。`glm`/`mimo` 复用 Claude Code 的 stream-json（`src/claude-family.js:35`、`src/harness-drivers.js:85-94`），不是 ACP；`zcode` 走 app-server，也不在 ACP 12 个内。
 
@@ -67,6 +69,34 @@
 | ZCode (`zcode`) | 原生 prompt（app-server `session/send.content`） | 驱动层逐字；引擎只规范分隔空白 | 【代码】`src/zcode-driver.js:871-880`、`src/engine.js:2894-2896`、`src/engine.js:3007-3015`；【替身】`test/zcode-driver.test.mjs:1099-1112`、`test/engine.test.mjs:1122-1184` | 服务端 custom command resolver 解析 `content`；CLI 不发布命令目录，批量夹带直接报“请单独发送”；TUI-only builtin（如 `/model`）没有 app-server 通道；团队指引不能与命令同请求 |
 | Hermes Agent (`hermes`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/slash-catalog.js:200-212`、`src/acp-driver.js:1530-1532`；【替身】`test/acp-driver.test.mjs:1677-1730`、`test/acp-driver.test.mjs:1732-1754` | 无命令 RPC；本地诊断 `help`、`tools`、`context`、`usage`、`status`、`version` 和 `compress` 才保留；只读诊断需当前会话声明，单条发送 |
 | Harbor Agent (`harbor`) | 不适用 | 不适用 | 【代码】`src/catalog.js:254-257`、`src/catalog.js:641-651`（`adapter: null`） | 无 adapter，不能派工；没有可发送的命令通道 |
+
+**真实失败模式（表下补充，2026-12-02；不新增列，保持上表 5 列结构）**
+
+- **Claude Code (`claude`)**：`/context` 这类由 CLI 本地执行的命令，帧内 usage 全 0、`total_cost_usd` 是会话累计，不能当单命令成本。DSH 以前会把它渲染成全 0 账户（伪造）；现已改为 `usage: null` + 可读提示，并保留回复文本。失败模式在用量归属，不在命令通道。【实测】【代码】
+- **OpenCode (`opencode`)**：`/help`、`/compact` 不在服务端 `session/new` 公布的 9 项里，驱动按“当前会话不再提供”拒绝；这是服务端目录边界，不是 DSH 过滤。`opencode models` 与 ACP `session/new` 的 43 个模型 id 已一致，历史 `opencode/beam-free` 是陈旧行。【实测】
+- **DeepSeek (`deepseek`，`dsh`)**：真实失败两类，均为上游/环境边界：(a) 仓库 cwd 下 dsh 的 Windows 沙箱无法设置写授权（`SetNamedSecurityInfoW Win32 5 grantWrite`），spawn 前即失败；(b) hub 选中 `ds` provider 但缺 `DS_API_KEY` 时，`session/prompt` 返回 no credential。干净临时 workspace 下裸 `dsh --profile headless "Reply with exactly: PONG"` 返回 `PONG`、exit 0；不是 DSH 丢环境变量，也不是 `%SystemRoot%` 展开 bug。【实测】【上游边界】
+- **ZCode (`zcode`)**：0.18.0 没有 native CLI exe，只有桌面 `ZCode.exe` 与 `resources\glm\zcode.cjs`；`.cmd` shim 被 `launch.js` 的 `NPM_PACKAGES` 缺失分支拒绝（`src/launch.js:580-582`），不是 `SHELL_HOSTS`（`src/launch.js:596`）。`plan` 服务端接受但不应用（`session/create{mode:plan}` 返回 `build`），read-only 是硬边界；驱动现在给明确错误，不静默降级为 workspace-write（`src/zcode-driver.js:88`、`src/zcode-driver.js:959-962`）。【实测】【代码】【上游边界】
+
+### 已确认的上游边界（2026-12-02）
+
+以下四条只覆盖当次入口、版本和目录，不外推到其他 CLI、账号或安装形态。证据等级用【实测】（真实进程/协议帧）、【代码】（仓库静态路径）、【上游边界】（对端 CLI/服务端/Windows 行为，DSH 不能修正）。
+
+1. **dsh（`deepseek`）：不是 DSH 丢环境变量，也不是 `%SystemRoot%` 展开 bug。**【实测】【上游边界】
+   - 干净临时 workspace 下，裸 `dsh --profile headless "Reply with exactly: PONG"` 返回 `PONG`、exit 0。
+   - hub 的 ACP 启动 env 里 `SystemRoot`、`WINDIR`、`ComSpec`、`PATHEXT`、`Path` 均存在且为真值；`resolvePwshPath` 能解析出 `powershell.exe`。【实测】
+   - 失败 (a)：仓库 cwd 下 dsh 的 Windows 沙箱无法设置写授权，报 `SetNamedSecurityInfoW Win32 5 grantWrite`，在 spawn 前失败。
+   - 失败 (b)：hub 选中 `ds` provider 但缺 `DS_API_KEY` 时，`session/prompt` 返回 no credential。
+2. **ZCode 0.18.0：没有 native CLI exe，read-only 是硬边界。**【实测】【代码】【上游边界】
+   - 安装产物只有桌面 `ZCode.exe` 和 `resources\glm\zcode.cjs`，没有 native CLI exe。
+   - `.cmd` shim 被 `launch.js` 的 `NPM_PACKAGES` 缺失分支拒绝（`src/launch.js:580-582`），不是 `SHELL_HOSTS` 分支（`src/launch.js:596`）。
+   - `plan` 服务端接受但不应用：`session/create{mode:plan}` 返回的当前 mode 仍是 `build`，所以 read-only 不可用（`src/zcode-driver.js:959-962`）。驱动现在给明确错误，不静默降级为 workspace-write（`src/zcode-driver.js:88`）。
+3. **OpenCode：模型目录已对齐，`/help`、`/compact` 的缺口在服务端。**【实测】
+   - `opencode models` 与 ACP `session/new` 的 43 个 id 一致；发现层做会话核对，并把 `opencode/x ⇄ opencode-go/x` 映射为同一模型（`src/model-discovery.js:1479-1503`）。
+   - 历史 `opencode/beam-free` 是陈旧行，不再作为当前结论。
+   - `/help`、`/compact` 不在服务端公布的 9 项里；拒绝来自服务端目录，不是 DSH 过滤。
+4. **Claude：`/context` 这类由 CLI 本地执行的命令没有可归属的真实 token usage。**【实测】【上游边界】
+   - 帧里 usage 全 0，`total_cost_usd` 是会话累计值，不能当单命令成本。
+   - DSH 以前会把这个全 0 帧渲染成“全 0 账户”（伪造）；现在改为 `usage: null` + 可读提示，回复文本保留（`src/claude-driver.js:825-842`）。【代码】
 
 ### Codex：三个 RPC，以及“命令单独成次”
 
@@ -107,9 +137,9 @@ DeepSeek 也经 ACP 启动，但原生机制是**扫描整段提示里的技能�
 - **Muse**：已公布技能以结构化 `turn/start.input` 的 `{ type:'skill', selector, arguments }` 发送，不降级成文本（`src/muse-driver.js:784-815`；`test/muse-driver.test.mjs:1094-1107`）。选择器必须仍在本次 `skill/list` 中，参数只做首尾 trim；`turn/steer` 只有 text，命令 steer 被拒绝并留待自己的 `turn/start`（`src/muse-driver.js:1492-1504`；`test/muse-driver.test.mjs:1288-1312`）。
 - **ZCode**：app-server 的 `session/send.content` 原样承载提示，服务端 custom command resolver 从开头解析（`src/zcode-driver.js:871-880`；`test/zcode-driver.test.mjs:1099-1112`、`test/zcode-driver.test.mjs:1148-1160`）。ZCode 不发布命令目录，引擎因此不探测补全，批量夹带命令时直接报“请单独发送”（`src/engine.js:3007-3015`；`test/engine.test.mjs:1122-1184`）。TUI-only builtin（如 `/model`）没有 app-server 通道，只有服务端认识的 custom command 才可能执行；本轮只做了静态核对和替身请求，未在真实 app-server 上逐名验证。团队指引也不能和命令放进同一条 content（`src/engine.js:3193`）。
 
-### 本轮未跑实机
+### 矩阵仍未跑实机的项
 
-本节所有结论停在【代码】/【替身】。要升级为【实机】，至少需要逐个 CLI 登录后重跑：Codex 的三个 RPC 与运行中挂起、Claude 的 26 个拦截和 `/console`、ACP 11 个的单文本块与目录合并、DeepSeek 的技能+附件+团队指引+只读前缀、Pi/omp 的 prompt 与 steer、Muse 的 skill 块、ZCode 的 custom command。登录态、账号权限、上游版本对命令的接受度都不在本轮证据里。
+矩阵行仍停在【代码】/【替身】；2026-12-02 的真实跑测只补了上述四个 CLI 的边界，不升级整行。要升级为【实机】，至少需要逐个 CLI 登录后重跑：Codex 的三个 RPC 与运行中挂起、Claude 的 26 个拦截和 `/console`、ACP 11 个的单文本块与目录合并、DeepSeek 的技能+附件+团队指引+只读前缀、Pi/omp 的 prompt 与 steer、Muse 的 skill 块、ZCode 的 custom command。登录态、账号权限、上游版本对命令的接受度仍不在矩阵证据里；已确认的上游边界见上一小节和 [live-native-commands](./live-native-commands.md)。
 
 ## 团队派工与权限
 
@@ -215,6 +245,7 @@ UI/路由的自动化依据是 [native-goals](../test/native-goals.test.mjs) 与
 ## 验证口径与未覆盖项
 
 - **真实本机证据：** 桌面 overview GET 的 catalog 检测、保存 roster 和插件版本；六个 CLI 的 `--version` 查询；OpenCode 1.19.6 的隔离配置解析与 ACP Plan capability 探测。overview/version 仅证明发现/版本；OpenCode 探测证明该 CLI 读取所传策略并接受 Plan session mode，不证明 DSH 普通 Worker 派工或模型回合中的工具权限执行，也不证明 goal 自动续跑。
+- **2026-12-02 上游边界复核（【实测】/【上游边界】）：** dsh headless 成功与两类失败、ZCode 0.18.0 安装/plan 边界、OpenCode 43 个模型 id 对齐、Claude 由 CLI 本地执行的命令 usage 归属；证据是真实进程/协议帧，见 [live-native-commands](./live-native-commands.md)。这四项不把 20 个 CLI 的矩阵行升级为实机通过。
 - **模拟/协议证据：** roster guard、持久 Worker、权限映射、Codex native-goal RPC tests，以及上述安装版 DSH 调度器交接探针；探针用真实 `Session`/projection 与已安装 GoalService/round-driver，但 runner 为 fake、且未完整启动应用。Board recovery 是隔离 Edge preview fixture，不代表已安装宿主验收。
 - **未验证：** Claude Code 2.1.325 运行时是否向 DSH 当前会话广告 `/goal` 为 stream-invocable 命令，以及当前 Claude 扩展配置是否另行提供目标能力；OpenCode 1.19.6 的当前项目/会话扩展配置，以及 OpenCode v2.2.1+ 是否通过 DSH ACP 会话暴露原生目标命令或插件 RPC。OpenCode 首次方 `/goal` 的 v2.2.1 版本边界见上表；此处未据此推断本机 1.x 或当前扩展配置支持。另未验证 20 个 CLI 的真实模型回合/权限行为、逐 CLI 实际桌面状态和切换，以及当前机器未匹配项在其它安装路径或账号下是否可用。
 - **明确不支持/不可用：** Harbor 没有 adapter；Antigravity Full access 的能力为 `null`，不会因检测到版本而开放。其它 `null` 原生能力保持“未知”，不改写成“不支持”。

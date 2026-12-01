@@ -207,6 +207,23 @@ test('the PATH a program gets is the inherited one with the locations appended',
   assert.ok(fresh.PATH.startsWith('/Users/Person/.local/bin:'));
 });
 
+test('a Windows launch widens PATH from the real SystemRoot and keeps the shell facts', () => {
+  // A harness that starts PowerShell reads SystemRoot/WINDIR from its child
+  // environment; the PowerShell folder appended to PATH must be the joined
+  // real value, never an unexpanded `%SystemRoot%`.
+  const env = {
+    SystemRoot: 'D:\\WinNT', WINDIR: 'D:\\WinNT',
+    Path: 'D:\\WinNT\\system32;D:\\tools', USERPROFILE: 'C:\\Users\\Person',
+  };
+  const widened = widenPath(env, { platform: 'win32', io: windowsDisk({}) });
+  assert.equal(widened.SystemRoot, 'D:\\WinNT');
+  assert.equal(widened.WINDIR, 'D:\\WinNT');
+  const dirs = widened.Path.split(';');
+  assert.ok(dirs.includes(win('D:\\WinNT', 'System32/WindowsPowerShell/v1.0')), 'the real PowerShell folder is on PATH');
+  assert.ok(dirs.every((dir) => !dir.includes('%')), 'no unexpanded variable is put on PATH');
+  assert.equal(env.Path, 'D:\\WinNT\\system32;D:\\tools', 'the caller\'s environment is not touched');
+});
+
 /* ------------------------------------------------- CLIs bundled with apps */
 
 test('the bundled copies are looked for where the desktop apps install', () => {
@@ -280,6 +297,19 @@ test('the Windows ZCode bundle finds the shipped provider file without overridin
     { zcode_builtin_provider_config_file: '/custom', ELECTRON_RUN_AS_NODE: '1' });
   const withAdjacent = resolveLaunch(script, { ...options, io: windowsDisk({ ...files, [adjacent]: '' }) });
   assert.deepEqual(launchEnv(withAdjacent, {}), { ELECTRON_RUN_AS_NODE: '1' });
+});
+
+test('a launch-specific environment keeps the Windows shell facts it was given', () => {
+  // `launchEnv` adds what the launch choice implies (`ELECTRON_RUN_AS_NODE`)
+  // without dropping SystemRoot/WINDIR, so a child that later starts
+  // PowerShell still reads the real root.
+  const env = { SystemRoot: 'D:\\WinNT', WINDIR: 'D:\\WinNT', Path: 'D:\\WinNT\\System32' };
+  const launched = launchEnv({ command: 'electron', args: [], env: { ELECTRON_RUN_AS_NODE: '1' } }, env, 'win32');
+  assert.equal(launched.SystemRoot, 'D:\\WinNT');
+  assert.equal(launched.WINDIR, 'D:\\WinNT');
+  assert.equal(launched.Path, 'D:\\WinNT\\System32');
+  assert.equal(launched.ELECTRON_RUN_AS_NODE, '1');
+  assert.deepEqual(env, { SystemRoot: 'D:\\WinNT', WINDIR: 'D:\\WinNT', Path: 'D:\\WinNT\\System32' }, 'the caller\'s environment is not touched');
 });
 
 /* --------------------------------------------------------- what is started */
@@ -364,12 +394,73 @@ test('a batch shim is refused when its package or declared executable cannot be 
     assert.match(probe(packageJson).error, /metadata|matching executable|could not be found/, String(packageJson)?.slice(0, 40));
   }
 
-  for (const name of ['custom.cmd', 'zcode.cmd', 'unreadable.cmd']) {
+  for (const name of ['custom.cmd', 'unreadable.cmd']) {
     assert.equal(resolveLaunch(win(F, name), { platform: 'win32', env: {}, io: windowsDisk({}) }).error,
       'This batch launcher is unsupported. Select the native harness executable instead.');
   }
   assert.match(resolveLaunch(win(F, 'lost/claude.cmd'), { platform: 'win32', env: { PATH: '' }, io: windowsDisk({}) }).error,
     /Reinstall it with `npm install -g @anthropic-ai\/claude-code`/);
+});
+
+test('ZCode\'s .cmd shim starts the shipped CLI it names, and only in that exact shape', () => {
+  // ZCode's installer writes a two-line shim instead of an npm layout:
+  //   @echo off
+  //   node "C:\Users\<user>\.zcode\cli-bin\zcode.cjs" %*
+  // That literal shape is read, and its target started under node, never through
+  // cmd.exe; `%name%`, `&` and line breaks are never expanded.
+  const root = win(F, 'zcode');
+  const shim = win(root, 'zcode.cmd');
+  const target = win(root, '.zcode/cli-bin/zcode.cjs');
+  const node = win(root, '.zcode/cli-bin/node.exe');
+  const body = (targetPath = target, tail = '%*') => `@echo off\r\nnode "${targetPath}" ${tail}\r\n`;
+  const resolve = (text, extra = {}, env = { PATH: '' }) => resolveLaunch(shim, {
+    platform: 'win32', env, io: windowsDisk({ [target]: '', [node]: '', ...extra, [shim]: text }),
+  });
+  const refused = 'This batch launcher is unsupported. Select the native harness executable instead.';
+  const expected = { command: node, args: [target], env: null };
+
+  // `@echo off` is case-insensitive; CRLF, LF and trailing blanks do not matter.
+  for (const text of [
+    body(),
+    `@ECHO OFF\r\nnode.exe "${target}" %*   \r\n`,
+    `@echo off\n  node   "${target}"  %*  `,
+  ]) assert.deepEqual(resolve(text), expected, JSON.stringify(text));
+
+  // It runs on the `node.exe` beside the target, else on the node found on PATH.
+  const runtime = win(root, 'runtime/node.exe');
+  assert.deepEqual(resolve(body(), { [node]: null, [runtime]: '' }, { PATH: win(root, 'runtime') }), { command: runtime, args: [target], env: null });
+  assert.match(resolve(body(), { [node]: null }).error, /^Node\.js is required/);
+
+  // An expanded value, another command, an extra argument or an extra line is refused.
+  const expanded = '%USERPROFILE%\\.zcode\\cli-bin\\zcode.cjs';
+  for (const text of [
+    body(expanded),
+    body(target, '%* && whoami'),
+    body(target, '--inspect %*'),
+    body(target, '"%USERPROFILE%"'),
+    `@echo off\r\nnode "${target}" %*\r\nnode "${target}" %*\r\n`,
+    `@echo off\r\nnode "${target}" %*\r\n\r\n`,
+    `@echo off\r\necho node "${target}" %*\r\n`,
+    `node "${target}" %*\r\n`,
+  ]) assert.deepEqual(resolve(text), { error: refused }, JSON.stringify(text));
+
+  // `&` is a legal file-name character on Windows, and is refused on principle.
+  const ampersand = win(root, 'a&b/zcode.cjs');
+  assert.deepEqual(resolve(body(ampersand), { [ampersand]: '' }), { error: refused });
+
+  // The target must be the shipped `zcode.cjs`, absolute, and it must be there.
+  const renamed = win(root, '.zcode/cli-bin/zcode-renamed.cjs');
+  assert.deepEqual(resolve(body(renamed), { [renamed]: '' }), { error: refused });
+  assert.deepEqual(resolve(body(), { [target]: null }), { error: refused });
+  for (const targetPath of [win(root, '.zcode/cli-bin/zcode.js'), '.zcode\\cli-bin\\zcode.cjs']) {
+    assert.deepEqual(resolve(body(targetPath), { [targetPath]: '' }), { error: refused }, targetPath);
+  }
+  // A `zcode.cmd` that cannot be read is still refused as before.
+  assert.deepEqual(resolveLaunch(win(F, 'missing/zcode.cmd'), { platform: 'win32', env: {}, io: windowsDisk({}) }), { error: refused });
+
+  // Only Windows has this branch: elsewhere the path is started as given.
+  const unixShim = posix(U, 'zcode.cmd');
+  assert.deepEqual(resolveLaunch(unixShim, { platform: 'linux', env: {}, io: unixDisk({ [unixShim]: body() }) }), { command: unixShim, args: [], env: null });
 });
 
 test('native and Unix program paths remain direct', () => {

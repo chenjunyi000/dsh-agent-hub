@@ -21,6 +21,10 @@
  *    (the one asked for, else its default) and a custom id rides the
  *    session's current provider; each answer must report what was asked for;
  *    the prompt goes out only once `session/subscribe` is answered;
+ *  - read-only: ZCode 0.18.0's app-server accepts `plan` but keeps the
+ *    session in `build`. The mode is negotiated first; when the server does
+ *    not apply it, the turn ends with an explicit boundary error instead of
+ *    continuing with workspace-write access;
  *  - the turn: text deltas and tool updates drive the transcript; a reasoning
  *    stream is noted, not shown; `turn.completed` ends the run with its
  *    usage, and `turn.failed` is held until it does. The prompt is
@@ -76,6 +80,12 @@ const LOST_HISTORY = 'The saved ZCode session is gone, so a new session started 
 const STOPPED = 'ZCode run was stopped';
 /** `Protocol::zcode_event`: how a turn that did not succeed ends when it said nothing of its own. */
 const PROMPT_FAILED = 'ZCode could not finish the response';
+/**
+ * ZCode 0.18.0 accepts `plan` on the wire but its app-server keeps the session
+ * in `build`. Read-only cannot be honored, and silently running the turn in a
+ * writable mode would be more access than the session allows.
+ */
+const READ_ONLY_UNSUPPORTED = 'ZCode cannot run a read-only session: its plan mode was not applied (0.18.0 keeps the session in build). Allow workspace-write for this session, or pick another agent.';
 /** `steering.rs` `MAX_STEERS`: the steers one run may have waiting. */
 const MAX_STEERS = 16;
 /** `crate::MESSAGE_LIMIT`: the bytes one steering message may take. */
@@ -296,6 +306,11 @@ export function zcodeMode(mode) {
  * The reference's permission mode for a DSH sandbox mode, as `engine.js`'s
  * `turnPermissions` maps it: `read-only` (and an unreadable mode) is `plan`,
  * `workspace-write` is `auto`, `danger-full-access` is `full`.
+ *
+ * ZCode 0.18.0 does not apply `plan` in its app-server (the session stays in
+ * `build`). The driver still asks for it first so a later server that honors
+ * it runs read-only; a server that does not ends the turn with an explicit
+ * boundary error instead of continuing in a writable mode.
  */
 export function zcodeSessionMode(sandbox) {
   if (sandbox === 'danger-full-access') return 'full';
@@ -941,11 +956,13 @@ export function createZCodeProtocol({
         protocol.contextWindow = contextWindowOf(at(value, 'result', 'settings'), at(session, 'model'));
         break;
       }
-      case ID_MODE:
-        if (protocol.requestedMode === null || at(value, 'result', 'settings', 'mode', 'current') !== protocol.requestedMode) {
-          return fail(step, 'ZCode did not apply the selected access mode');
+      case ID_MODE: {
+        const currentMode = at(value, 'result', 'settings', 'mode', 'current');
+        if (protocol.requestedMode === null || currentMode !== protocol.requestedMode) {
+          return fail(step, protocol.requestedMode === 'plan' && currentMode === 'build' ? READ_ONLY_UNSUPPORTED : 'ZCode did not apply the selected access mode');
         }
         break;
+      }
       case ID_THOUGHT:
         if (protocol.requestedThought === null || at(value, 'result', 'settings', 'thoughtLevel', 'current') !== protocol.requestedThought) {
           return fail(step, 'ZCode did not apply the selected thinking level');

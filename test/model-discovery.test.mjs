@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CATALOG } from '../src/catalog.js';
 import { acpDiscoveryEnvironment } from '../src/acp-harnesses.js';
-import { createModelDiscovery } from '../src/model-discovery.js';
+import { createModelDiscovery, mapOpencodeSessionId } from '../src/model-discovery.js';
 import { reserveKiloStartup } from '../src/kilo-startup.js';
 import { acpPromptCommands, kimiConsoleCommands } from '../src/slash-catalog.js';
 import { fakeClock } from './helpers.mjs';
@@ -531,6 +531,120 @@ test('opencode: one provider/model per line, invalid lines dropped, 200 cap', as
     runCommand: async () => ({ ok: true, code: 0, stdout: many, stderr: '' }),
   });
   assert.equal((await capped.discoverAgent('opencode')).models.length, 200);
+});
+
+test('opencode: discovery lists only ids the ACP session accepts, mapping provider namespaces', async () => {
+  // The native catalog still prints a removed Zen free row, exactly the real
+  // `opencode/beam-free` failure. `session/new` advertises the ids it can
+  // switch to (including one the native catalog omitted); the picker must show
+  // those, not the stale row.
+  const native = [
+    'opencode/beam-free',
+    'opencode/big-pickle',
+    'opencode-go/beam-contributor',
+    'opencode-go/deepseek-v4.1-flash',
+    'opencodego/glm-5.3',
+  ].join('\n');
+  const calls = [];
+  const runCommand = async (command, args) => {
+    calls.push({ command, args });
+    if (args[0] === '--version') return { ok: true, code: 0, stdout: '1.19.6\n', stderr: '' };
+    return args[1] === '--verbose'
+      ? { ok: true, code: 0, stdout: 'no metadata\n', stderr: '' }
+      : { ok: true, code: 0, stdout: native, stderr: '' };
+  };
+  const acp = scriptedSpawn({ opencode: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'initialize') {
+      emit({ id: 1, result: { protocolVersion: 1 } });
+      return;
+    }
+    if (frame.method !== 'session/new') return;
+    emit({ id: 2, result: { sessionId: 'opencode-session', configOptions: [{
+      id: 'model', category: 'model', type: 'select', currentValue: 'opencode/big-pickle',
+      options: [
+        { value: 'opencode/big-pickle', name: 'Big Pickle' },
+        { value: 'opencode-go/beam-contributor', name: 'Beam Contributor' },
+        { value: 'opencode-go/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' },
+        { value: 'opencodego/glm-5.3', name: 'GLM 5.3' },
+        { value: 'opencode-go/session-only', name: 'Session Only' },
+      ],
+    }] } });
+  } }) });
+  const models = makeDiscovery({ store: makeStore(), fetchImpl: null, runCommand, spawnProcess: acp.spawnProcess });
+  const entry = await models.discoverAgent('opencode');
+
+  assert.equal(entry.ok, true, entry.error ?? 'opencode discovery failed');
+  assert.deepEqual(calls.map((call) => call.args), [['--version'], ['models', '--verbose'], ['models']]);
+  // The plain `opencode models` fallback has no `default` row (unlike the
+  // verbose and v2 catalogs); reconciliation keeps that shape.
+  assert.deepEqual(entry.models.map((model) => model.id), [
+    'opencode/big-pickle',
+    'opencode-go/beam-contributor',
+    'opencode-go/deepseek-v4.1-flash',
+    'opencodego/glm-5.3',
+    'opencode-go/session-only',
+  ]);
+  // A row only the session advertises is listed with the server's own name;
+  // its context window and efforts are not invented.
+  assert.equal(entry.models.at(-1).name, 'Session Only');
+  assert.deepEqual(entry.models.at(-1).reasoningEfforts, []);
+  assert.equal(entry.models.at(-1).contextWindow, null);
+  assert.equal(acp.calls.length, 1, 'the session is asked once');
+  assert.deepEqual(acp.calls[0].args, ['acp']);
+  assert.equal(entry.models.some((model) => model.id === 'opencode/beam-free'), false);
+
+  // The provider-namespace map is idempotent, and only an advertised sibling
+  // replaces the discovered id.
+  const accepted = new Set(['opencode-go/shared', 'opencode/both']);
+  assert.equal(mapOpencodeSessionId('opencode/shared', accepted), 'opencode-go/shared');
+  assert.equal(mapOpencodeSessionId('opencode-go/shared', accepted), 'opencode-go/shared');
+  assert.equal(mapOpencodeSessionId('opencode/both', accepted), 'opencode/both');
+  assert.equal(mapOpencodeSessionId('opencode/removed-free', accepted), 'opencode/removed-free');
+  // The reverse direction matters when a catalog names the Go provider and the
+  // session advertises the Zen spelling.
+  const zenOnly = new Set(['opencode/only-here']);
+  assert.equal(mapOpencodeSessionId('opencode-go/only-here', zenOnly), 'opencode/only-here');
+  assert.equal(mapOpencodeSessionId('opencode/only-here', zenOnly), 'opencode/only-here');
+  for (const id of ['opencode/shared', 'opencode-go/only-here', 'opencode/both', 'opencode/removed-free', '']) {
+    assert.equal(
+      mapOpencodeSessionId(mapOpencodeSessionId(id, accepted), accepted),
+      mapOpencodeSessionId(id, accepted),
+      id || 'empty id',
+    );
+  }
+});
+
+test('opencode command discovery keeps the nine server names, /help and /compact when published, and blank frames never erase them', async () => {
+  // The live 1.19.6 server publishes these nine names and nothing else; /help
+  // and /compact are absent server-side, not filtered here. A blank update is
+  // "nothing changed", so it must not erase a catalogue already announced.
+  const server = [
+    'auto-visio-helper', 'customize-opencode', 'find-skills', 'frontend-design',
+    'graphify-windows', 'init', 'oil-ui', 'playwright-cli', 'review',
+  ];
+  const script = scriptedSpawn({ opencode: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'initialize') {
+      emit({ id: 1, result: { protocolVersion: 1 } });
+      return;
+    }
+    if (frame.method !== 'session/new') return;
+    const notify = (availableCommands) => emit({ method: 'session/update', params: {
+      sessionId: 'opencode-session',
+      update: { sessionUpdate: 'available_commands_update', availableCommands },
+    } });
+    notify(server.map((name) => ({ name })));
+    notify([]);
+    notify([{ name: 'help' }, { name: 'compact' }]);
+    emit({ id: 2, result: { sessionId: 'opencode-session' } });
+  } }) });
+  const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+
+  assert.deepEqual(await models.readAcpCommands('opencode', { cwd: '/project' }),
+    [...server, 'help', 'compact'].map((name) => `/${name}`));
+  assert.deepEqual((await models.readAcpCommands('opencode', { cwd: '/project', forCompletion: true }))
+    .map((command) => command.name), [...server, 'help', 'compact']);
 });
 
 test('opencode v1 parses multiline model records and retains only native variant metadata', async () => {

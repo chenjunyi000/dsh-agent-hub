@@ -9,7 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { BY_ID } from '../src/catalog.js';
-import { parseOutput } from '../src/adapters.js';
+import { parseOutput, parseUsage } from '../src/adapters.js';
 import { createRunner } from '../src/runner.js';
 import {
   CHILD_SHELL_HOLD_MS,
@@ -593,6 +593,56 @@ test('control frames and result metadata never become the reply text', async () 
     'the fallback output keeps reply lines, not control or system frames');
   assert.doesNotMatch(driver.stdout(), /toolu_keep/, 'a tool-only message has no reply text to keep');
   assert.equal(parseOutput('claude', driver.stdout()).trim(), 'ANSWER', "the engine's fallback reads the reply, not protocol JSON");
+});
+
+test('a result that carries usage is the turn\'s account, and its reply survives', async () => {
+  const fake = fakeClaude(HANDSHAKE);
+  const driver = startClaudeTurn({ ...TURN, runner: fake.runner });
+  const run = collect(driver);
+  await waitFor(() => fake.children[0]?.written.length >= 2, { label: 'the prompt' });
+  const child = fake.children[0];
+  child.say(init());
+  // The per-message account the reader sums, then the result's cumulative one, which replaces it.
+  child.say({ type: 'assistant', message: { id: 'm1', role: 'assistant', usage: { input_tokens: 120, output_tokens: 7, cache_read_input_tokens: 30, cache_creation_input_tokens: 10 }, content: [{ type: 'text', text: 'ANSWER' }] }, session_id: SESSION, parent_tool_use_id: null });
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ANSWER', num_turns: 1, session_id: SESSION, total_cost_usd: 0.25,
+    usage: { input_tokens: 200, output_tokens: 9, cache_read_input_tokens: 50, cache_creation_input_tokens: 20 } });
+  child.exit(0);
+  const { events, end } = await run;
+  const account = { inputTokens: 200, outputTokens: 9, cacheReadTokens: 50, cacheWriteTokens: 20 };
+  assert.deepEqual(events.filter((event) => event.type === 'usage').at(-1)?.usage, account, 'the result\'s account is what the turn used');
+  assert.deepEqual(driver.state.usage, account);
+  assert.deepEqual(parseUsage('claude', driver.stdout()), { ...account, totalTokens: 209, costUsd: 0.25 }, 'the fallback reads the real account');
+  assert.deepEqual([end.result.ok, end.result.usage], [true, { ...account, totalTokens: 209, costUsd: 0.25 }]);
+  assert.equal(end.result.usageNote, undefined, 'a real account needs no note');
+  assert.equal(parseOutput('claude', driver.stdout()).trim(), 'ANSWER');
+});
+
+test('a turn that makes no model call reports no usage instead of an all-zero account', async () => {
+  // `claude /context` on 2.1.325: the reply has the CLI's own numbers, while the
+  // frames name every token bucket as zero and repeat the session's cost.
+  const contextReply = '## Context Usage\n\n**Model:** claude-opus-5  \n**Tokens:** 17.9k / 1m (2%)';
+  const zeroUsage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+  const fake = fakeClaude(HANDSHAKE);
+  const driver = startClaudeTurn({ ...TURN, runner: fake.runner });
+  const run = collect(driver);
+  await waitFor(() => fake.children[0]?.written.length >= 2, { label: 'the prompt' });
+  const child = fake.children[0];
+  child.say(init());
+  child.say({ type: 'assistant', message: { id: 'm1', role: 'assistant', usage: zeroUsage, content: [{ type: 'text', text: contextReply }] }, session_id: SESSION, parent_tool_use_id: null });
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: contextReply, num_turns: 0, local_command: 'context',
+    session_id: SESSION, total_cost_usd: 0.25,
+    modelUsage: { 'claude-opus-5': { inputTokens: 24937, outputTokens: 3, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, costUSD: 0.25 } },
+    usage: zeroUsage });
+  child.exit(0);
+  const { events, end } = await run;
+  assert.equal(events.some((event) => event.type === 'usage'), false, 'no zero usage event');
+  assert.equal(driver.state.usage, null, 'no account was reported');
+  assert.equal(text(events), contextReply, 'the readable reply is kept as it is');
+  assert.equal(parseOutput('claude', driver.stdout()).trim(), contextReply, 'the engine\'s text fallback keeps the reply');
+  assert.equal(parseUsage('claude', driver.stdout()), null, 'the fallback does not invent a zero token account');
+  assert.doesNotMatch(driver.stdout(), /"total_cost_usd"/, 'the session\'s cumulative cost is not charged to this turn');
+  assert.deepEqual([end.result.ok, end.result.usage], [true, null]);
+  assert.match(end.result.usageNote, /local command without a model call/);
 });
 
 test('a run that ends after only a control response fails without quoting it as the reply', async () => {

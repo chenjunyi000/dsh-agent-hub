@@ -84,6 +84,7 @@ const ID_SUBSCRIBE = 4;
 /** The session of the recorded snapshot. */
 const SESSION = 'sess_540e3d16-8f19-449f-8576-7b0133fea47a';
 const LOST_HISTORY = 'The saved ZCode session is gone, so a new session started without its history';
+const READ_ONLY_UNSUPPORTED = 'ZCode cannot run a read-only session: its plan mode was not applied (0.18.0 keeps the session in build). Allow workspace-write for this session, or pick another agent.';
 const SESSION_EVENT = { type: 'session', id: SESSION };
 const USAGE = { type: 'usage', usage: { inputTokens: 49003, outputTokens: 27, cacheReadTokens: 64, cacheWriteTokens: 0, totalTokens: 49030 } };
 const OK = { id: 'turn-1', ok: true, error: null, cancelled: false, timedOut: false, sessionId: SESSION };
@@ -429,14 +430,19 @@ test('A resumed session gets the selected mode re-applied', async () => {
   const setMode = step.write.find((frame) => frame.method === 'session/setMode');
   assert.deepEqual(setMode, { id: 5, method: 'session/setMode', params: { sessionId: SESSION, mode: 'plan' } });
   assert.equal(step.write.at(-1).method, 'session/subscribe', 'the chain still ends with the subscribe');
-  assert.equal(protocol.receive({ id: 5, result: snapshot() }).failure, 'ZCode did not apply the selected access mode', 'mode not applied yet');
+  assert.equal(protocol.receive({ id: 5, result: snapshot() }).failure, READ_ONLY_UNSUPPORTED, '0.18.0 leaves the session in build, so read-only is refused');
   step = protocol.receive({ id: 5, result: applied('settings.mode.current', 'plan') });
   assert.equal(step.failure, null);
   assert.equal(step.write.some((frame) => frame.method === 'session/setMode'), false);
+  // A server that applies plan on the create itself needs no setMode.
+  const direct = createZCodeProtocol({ cwd: '/tmp', mode: 'plan' }).receive({ id: ID_CREATE, result: applied('settings.mode.current', 'plan') });
+  assert.equal(direct.failure, null);
+  assert.equal(direct.write.some((frame) => frame.method === 'session/setMode'), false);
   // A create whose snapshot already matches sends no setMode.
   assert.equal(created({ mode: 'ask' }).step.write.some((frame) => frame.method === 'session/setMode'), false);
 
   // Every DSH sandbox mode reaches `session/create` as ZCode's own mode word.
+  // This fake honors plan, as a future server may; 0.18.0 does not (next test).
   for (const [sandbox, mode] of [[null, 'plan'], ['read-only', 'plan'], ['workspace-write', 'edit'], ['danger-full-access', 'yolo']]) {
     const run = start({ sandbox }, server((zcode) => zcode.say(COMPLETED())));
     const { outcome } = await collect(run.driver);
@@ -444,6 +450,31 @@ test('A resumed session gets the selected mode re-applied', async () => {
     assert.deepEqual(sent(run.child)[1], { id: 5, method: 'session/setMode', params: { sessionId: SESSION, mode } });
     assert.equal(outcome.result.ok, true);
   }
+});
+
+test('ZCode 0.18.0 keeps plan as build, so read-only fails with an explicit boundary', async () => {
+  // Measured against the real zcode 0.18.0 app-server: session/create with
+  // mode "plan" answers settings.mode.current "build", and session/setMode
+  // "plan" answers "build" too. Continuing would run the turn writable.
+  const { driver, child } = start({ sandbox: 'read-only' }, (zcode, frame) => {
+    if (frame.method === 'session/create' || frame.method === 'session/setMode') zcode.say({ id: frame.id, result: snapshot() });
+  });
+  const { events, outcome } = await collect(driver);
+  assert.equal(outcome.result.ok, false);
+  assert.equal(outcome.result.error, READ_ONLY_UNSUPPORTED);
+  assert.equal(joined(events, 'text'), '');
+  assert.deepEqual(sent(child).map((frame) => frame.method), ['session/create', 'session/setMode', 'session/subscribe'], 'the prompt waits for the mode and the subscribe');
+  assert.equal(sent(child)[0].params.mode, 'plan');
+  assert.equal(sent(child)[1].params.mode, 'plan');
+  assert.equal(sent(child).some((frame) => frame.method === 'session/send'), false);
+  assert.equal(driver.state.sessionId, SESSION, 'the session ZCode opened is still reported for diagnosis');
+
+  // A malformed mode answer is not evidence of the read-only boundary.
+  const incomplete = await collect(start({ sandbox: 'read-only' }, (zcode, frame) => {
+    if (frame.method === 'session/create') zcode.say({ id: 1, result: snapshot() });
+    if (frame.method === 'session/setMode') zcode.say({ id: 5, result: {} });
+  }).driver);
+  assert.equal(incomplete.outcome.result.error, 'ZCode did not apply the selected access mode');
 });
 
 test('A dead resume id falls back to a fresh create and reports the lost history', async () => {

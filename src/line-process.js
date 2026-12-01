@@ -17,6 +17,11 @@
  *    mistaken for a program that fell silent;
  *  - `send(value)` writes one object as one line; it returns false once the
  *    process is closed instead of throwing;
+ *  - `stderrText()` returns the diagnostic text so far, and `onStderr(text)`
+ *    receives it synchronously as complete lines. `stderr` is decoded as UTF-8;
+ *    on Windows a line that is not valid UTF-8 (or that reads as mojibake) is
+ *    decoded with the ANSI code page (GBK) when Node knows it, as
+ *    `jsonrpc-stdio.js` does. The stdout frame path is UTF-8 and untouched;
  *  - `closed` settles once with `{ code, error }`, whichever way it ended.
  *
  * Tests pass `spawnImpl`; nothing here starts a real program on its own.
@@ -25,8 +30,10 @@ import { spawn as nodeSpawn } from 'node:child_process';
 import { killTree, launchEnv, launchFailure, toSpawnTarget } from './detect.js';
 import { refusedStart, widenPath } from './launch.js';
 import { mergeChildEnv, removeChildEnv } from './child-env.js';
+import { createDiagnosticReader } from './jsonrpc-stdio.js';
 
 const MAX_PENDING_CHARS = 64 * 1024 * 1024;
+const MAX_STDERR_CHARS = 256 * 1024;
 
 function isRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -66,6 +73,16 @@ export function openLineProcess(options = {}) {
   let closedResolve;
   const whenClosed = new Promise((resolve) => { closedResolve = resolve; });
 
+  // `stderr` is diagnostic text, not protocol: a Windows program writes it in
+  // the console's ANSI code page (GBK), so `String(chunk)` would lose the
+  // message. The reader decodes complete lines (strict UTF-8 first, the code
+  // page only on Windows), and the caller's callback gets readable text.
+  const stderrReader = createDiagnosticReader(platform, (text) => {
+    stderr += text;
+    if (stderr.length > MAX_STDERR_CHARS) stderr = stderr.slice(-MAX_STDERR_CHARS);
+    options.onStderr?.(text);
+  });
+
   function close(error) {
     if (closed) return;
     closed = true;
@@ -79,6 +96,8 @@ export function openLineProcess(options = {}) {
     } catch {
       // Already gone.
     }
+    // The last stderr line may have no newline: settle it before `closed` does.
+    stderrReader.end();
     if (closedResolve) {
       const resolve = closedResolve;
       closedResolve = null;
@@ -124,10 +143,11 @@ export function openLineProcess(options = {}) {
     if (pending.length > MAX_PENDING_CHARS) pending = pending.slice(-MAX_PENDING_CHARS);
   });
   child.stderr?.on?.('data', (chunk) => {
-    stderr += String(chunk);
-    if (stderr.length > 256 * 1024) stderr = stderr.slice(-256 * 1024);
-    options.onStderr?.(String(chunk));
+    stderrReader.push(chunk);
   });
+  // `close` follows the end of the streams; flushing here also settles a last
+  // line that the program printed without a newline.
+  child.stderr?.on?.('end', () => stderrReader.end());
   child.on?.('error', (error) => close(new Error(error?.message ?? String(error))));
   child.on?.('close', (code) => {
     exitCode = code ?? 0;
@@ -161,7 +181,12 @@ export function openLineProcess(options = {}) {
     },
     close,
     closed: whenClosed,
-    stderrText: () => stderr,
+    stderrText: () => {
+      // Text received but not emitted yet (a line with no newline) is still seen,
+      // without consuming it: `end()` emits it once when the program goes away.
+      const text = stderr + stderrReader.peek();
+      return text.length > MAX_STDERR_CHARS ? text.slice(-MAX_STDERR_CHARS) : text;
+    },
     /** How many frames the handler failed on; `onFrameError` saw each one. */
     frameErrors: () => frameErrors,
     get alive() {
