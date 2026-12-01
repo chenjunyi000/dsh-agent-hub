@@ -4706,6 +4706,86 @@ test('p7 live: labels, live counts, model rows and effort follow the model', asy
   assert.doesNotMatch(withoutMasks(pickerCss), /gradient/, 'no colour gradients in the picker');
 });
 
+test('p7 picker P1: flat glass, one inset list and 28px rows', () => {
+  const css = cssSource();
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]+)\\}`))?.[1] ?? '';
+  };
+
+  // The shell is PandaCode's flat glass: card radius, hairline, one .72 fill,
+  // 26/1.45 blur and two soft shadows. No inset top/left highlight survives.
+  const picker = rule('.ah-picker');
+  assert.match(picker, /border-radius:var\(--ah-ds-radius-card\)/, 'the picker uses the card radius');
+  assert.match(picker, /border:1px solid var\(--ah-ds-border\)/, 'the 16% edge becomes a hairline');
+  assert.match(picker, /background:var\(--ah-picker-glass\)/, 'one translucent fill');
+  assert.match(picker, /backdrop-filter:blur\(26px\) saturate\(1\.45\)/, 'the reference blur');
+  assert.match(picker, /box-shadow:0 18px 48px -12px var\(--ah-picker-shadow-deep\),0 4px 12px -5px var\(--ah-picker-shadow-near\)/);
+  assert.doesNotMatch(picker, /inset 0|inset 1px|glint/, 'no glint on the shell');
+  assert.match(css, /--ah-picker-glass:rgb\(255 254 250 \/ \.72\)/);
+  assert.match(css, /body\[data-ds-dark-theme\] \.ah-picker\{[^}]*--ah-picker-glass:rgb\(34 34 34 \/ \.72\)/);
+
+  // Anchored only repositions the shared material: its inline width and height
+  // stay with pickerPlacement, and its inner controls take neutral steps.
+  const anchored = rule('.ah-picker.is-anchored');
+  assert.match(anchored, /position:fixed/);
+  assert.match(anchored, /--ah-picker-edge:var\(--ah-ds-border\)/);
+  assert.match(anchored, /--ah-picker-well:var\(--ah-ds-fill\)/);
+  assert.doesNotMatch(anchored, /(?:background|border-radius|border-color|backdrop-filter|box-shadow|glint)/,
+    'the anchored panel does not restate the material');
+  assert.doesNotMatch(css, /--ah-picker-glint|rgb\(237 243 250|rgb\(66 94 129|rgb\(23 35 50|rgb\(192 215 244/,
+    'the old blue-grey glass and glints are gone');
+
+  // One bare 38px search line; the 30px input keeps its click target.
+  const search = rule('.ah-picker-search');
+  assert.match(search, /height:38px/);
+  assert.match(search, /padding:0 14px/);
+  assert.doesNotMatch(search, /border-bottom/, 'the search line has no hard divider');
+  assert.match(rule('.ah-picker-search-input'), /height:30px/);
+  assert.match(rule('.ah-picker.is-anchored .ah-picker-search-input'), /height:30px/);
+
+  // A 160px bare rail and a 6px gutter: the list is the only inset panel.
+  const body = rule('.ah-picker-body');
+  assert.match(body, /grid-template-columns:160px minmax\(0,1fr\)/);
+  assert.match(body, /gap:6px/);
+  assert.match(body, /padding:0 6px 6px/);
+  assert.doesNotMatch(rule('.ah-picker-side'), /border-right|background/, 'the rail is bare glass');
+
+  const list = rule('.ah-picker-main');
+  assert.match(list, /border:1px solid var\(--ah-ds-border\)/);
+  assert.match(list, /border-radius:var\(--ah-ds-radius-inner\)/);
+  assert.match(list, /background:var\(--ah-ds-card-inner\)/);
+  assert.match(list, /box-shadow:var\(--ah-ds-shadow-card\)/);
+  assert.doesNotMatch(css, /\.ah-picker\.is-anchored \.ah-picker-main\{[^}]*(?:background:transparent|border:0|border-radius:0|box-shadow:none)/,
+    'the anchored list keeps its inset panel');
+
+  // Every picker row is one 28px line (the reference row); the anchored panel no
+  // longer opts back up to 32/34/37px.
+  for (const selector of ['.ah-picker-side-item', '.ah-picker-harness', '.ah-picker-model']) {
+    assert.match(rule(selector), /min-height:28px/, `${selector} is one 28px line`);
+  }
+  assert.match(rule('.ah-picker-harness'), /gap:8px/);
+  assert.match(rule('.ah-picker-model'), /gap:8px/);
+  assert.doesNotMatch(css, /\.ah-picker\.is-anchored \.ah-picker-(?:side-item|harness|model)\{[^}]*min-height:(?:3[0-9]|2[0-7])px/,
+    'no anchored row override below or above 28px');
+  assert.doesNotMatch(css, /\.ah-picker-scopes \.ah-picker-side-item\{min-height:26px\}/);
+
+  // The active model is the reference's quiet fill-hover + medium weight, and
+  // the id subline steps up to the 12.5px chip size in muted ink.
+  const active = rule('.ah-picker-model.is-active');
+  assert.match(active, /background:var\(--ah-ds-fill-hover\)/);
+  assert.match(active, /font-weight:500/);
+  assert.doesNotMatch(css, /\.ah-picker\.is-anchored \.ah-picker-model\.is-active\{/, 'anchored inherits the quiet active fill');
+  assert.match(rule('.ah-picker-model-id'), /color:var\(--ah-muted\)/);
+  assert.match(rule('.ah-picker-model-id'), /font-size:var\(--ah-ds-text-chip\)/);
+  assert.match(rule('.ah-picker-effort-option'), /min-height:24px/);
+  assert.match(rule('.ah-picker-effort-option'), /font-size:var\(--ah-ds-text-chip\)/);
+  assert.match(rule('.ah-picker-empty'), /color:var\(--ah-muted\)/);
+  assert.match(rule('.ah-picker-empty'), /font-size:var\(--ah-ds-text-chip\)/);
+  assert.match(rule('.ah-picker-error'), /color:var\(--ah-danger-ink\)/);
+  assert.match(rule('.ah-picker-error'), /font-size:var\(--ah-ds-text-chip\)/);
+});
+
 test('p7 picker: FrameworkTab opens it, searches and posts defaults with the effort', async () => {
   const runtime = hookRuntime();
   const { probe, calls, storage } = probeClient(runtime.hooks);
