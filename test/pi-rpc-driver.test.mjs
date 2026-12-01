@@ -8,6 +8,7 @@ import {
   piRpcArgs,
   startPiRpcTurn,
 } from '../src/pi-rpc-driver.js';
+import { piPromptCommands } from '../src/slash-catalog.js';
 import { ARCHITECT_SILENCE_MS } from '../src/constants.js';
 
 /**
@@ -415,6 +416,53 @@ test('the images of the prompt travel with it, as the RPC prompt takes them', as
   assert.deepEqual(prompts(bare.child), [{ type: 'prompt', id: 'agent-hub-prompt', message: 'hello', images: [] }]);
 });
 
+test('a native command reaches Pi and omp as the exact prompt, with its arguments, lines and images', async () => {
+  // `pi.rs::pi_started`: the prompt is the turn's own text and images; nothing
+  // splits, trims, or rewrites a leading `/`.
+  const prompt = '/local-brief  ARG with\ttabs\n  and lines ';
+  const image = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' };
+  const finish = (harness) => (child, frame) => {
+    READY_THEN_STATE(child, frame);
+    if (frame.type !== 'prompt') return;
+    // Pi ends a run at `agent_settled`; omp reports the prompt's own outcome.
+    if (harness === 'pi') child.say({ type: 'agent_settled', aborted: false });
+    else child.say({ type: 'prompt_result', id: 'agent-hub-prompt', agentInvoked: false, status: 'completed', sessionSettled: true });
+  };
+  for (const harness of ['pi', 'omp']) {
+    const { driver, child } = start({ harness, prompt, images: [image, 'not a block'] }, finish(harness));
+    const { outcome } = await collect(driver);
+    assert.equal(outcome.result.ok, true, harness);
+    assert.deepEqual(promptsOf(child), [{ type: 'prompt', id: 'agent-hub-prompt', message: prompt, images: [image] }], harness);
+  }
+});
+
+test('the RPC completion catalog keeps the command sources the prompt runs', () => {
+  // `piPromptCommands`: Pi publishes prompt/skill/extension commands; omp adds
+  // its file, custom and MCP-prompt commands. The CLI marks commands it does
+  // not let a user invoke with `userInvocable: false`, which is its own hide
+  // list; no name-based list drops a user command.
+  const entries = [
+    { name: 'local-brief', source: 'prompt' },
+    { name: 'skill:review', source: 'skill' },
+    { name: 'deploy', source: 'extension' },
+    { name: 'file-brief', source: 'file' },
+    { name: 'custom-brief', source: 'custom' },
+    { name: 'mcp-brief', source: 'mcp_prompt' },
+    { name: 'hidden', source: 'prompt', userInvocable: false },
+  ];
+  const names = (harness) => piPromptCommands(entries, harness).map((command) => command.name);
+  const pi = names('pi');
+  for (const name of ['local-brief', 'skill:review', 'deploy']) assert.ok(pi.includes(name), name);
+  assert.equal(pi.includes('hidden'), false, 'the CLI hide flag is honored');
+  assert.equal(pi.includes('file-brief'), false, 'Pi has no file source');
+  const omp = names('omp');
+  for (const name of ['local-brief', 'skill:review', 'deploy', 'file-brief', 'custom-brief', 'mcp-brief']) {
+    assert.ok(omp.includes(name), name);
+  }
+  assert.equal(omp.includes('hidden'), false, 'the CLI hide flag is honored');
+  assert.equal(piPromptCommands(entries, 'pi').find((command) => command.name === 'skill:review').skill, true);
+});
+
 /* ------------------------------------------------------------------ steering */
 
 /** The steer events of a run as `(id, status, mode)`: `steer_events` (steering.rs:688). */
@@ -474,6 +522,33 @@ test('a steer goes to Pi as a steer command while its run is open, and waits for
   assert.deepEqual(events.filter(({ type }) => type === 'steer').map(({ boundary }) => boundary === true), [false, false, true, true]);
   // Nothing is taken once the run is over.
   assert.deepEqual(steered.driver.steer({ id: 'late', text: 'too late' }), { ok: false, error: 'The turn is over; the message stays queued.' });
+});
+
+test('a native command is steered on Pi, and stays queued for its own prompt on omp', async () => {
+  // Pi's `steer` expands prompt/skill templates itself, and refuses extension
+  // commands (the fallback below then holds them). omp's `steer` bypasses its
+  // builtin and custom-command dispatch, so a leading `/` would become text;
+  // refused, it stays queued and the engine runs it as its own prompt.
+  const pi = start({}, OPEN);
+  const piRun = collect(pi.driver);
+  await untilWritten(pi.child, (frame) => frame.type === 'prompt');
+  assert.deepEqual(pi.driver.steer({ id: 'cmd', text: '/local-brief ARG\nline' }), { ok: true, mode: 'live' });
+  assert.deepEqual(steerCommandsOf(pi.child), [['agent-hub-steer-1', '/local-brief ARG\nline']], 'Pi receives the command unchanged');
+  pi.driver.cancel();
+  pi.child.say({ type: 'agent_settled', aborted: true });
+  assert.equal((await piRun).outcome.result.cancelled, true);
+
+  const omp = start({ harness: 'omp' }, OPEN);
+  const ompRun = collect(omp.driver);
+  await untilWritten(omp.child, (frame) => frame.type === 'prompt');
+  assert.deepEqual(omp.driver.steer({ id: 'cmd', text: '/local-brief ARG\nline' }), {
+    ok: false, error: 'Native commands run as their own turn; the message stays queued.',
+  });
+  assert.deepEqual(steerCommandsOf(omp.child), [], 'the command was not sent into the running turn');
+  assert.deepEqual(omp.driver.steer({ id: 's1', text: 'ordinary' }), { ok: true, mode: 'live' });
+  assert.deepEqual(steerCommandsOf(omp.child), [['agent-hub-steer-1', 'ordinary']], 'ordinary steering is unaffected');
+  omp.child.say({ type: 'prompt_result', id: 'agent-hub-prompt', status: 'aborted', sessionSettled: true });
+  assert.equal((await ompRun).outcome.result.cancelled, true);
 });
 
 test('a steer that arrives while the run settles waits for the steered turn, and both go out together', async () => {

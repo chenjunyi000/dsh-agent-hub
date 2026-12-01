@@ -34,6 +34,83 @@
 | Hermes Agent (`hermes`) | Worker；协议 adapter | 未匹配 | 本轮未查询 | 未列入 | 模拟：单次 + 持久 Worker |
 | Harbor Agent (`harbor`) | 仅检测；无 adapter，不可派工 | 未匹配 | 本轮未查询 | 未列入 | 不适用；派工必须拒绝 |
 
+## 原生命令（斜杠命令）
+
+状态快照：2026-12-02。本节只回答“`/name args` 怎样到达 CLI、字节是否被改写”，不回答“某个真实版本和账号是否接受它”。**本轮证据只到【替身】层：fake RPC 与假进程；没有启动、登录或操作任何真实 CLI，所以没有【实机】条目。** 真实验收必须逐个 CLI 登录后按其版本重跑，不能把本节当成实机通过。
+
+- **【代码】**：静态阅读可复核，给 `src/文件.js:行`。
+- **【替身】**：单测用 fake RPC / 假进程逐字节比对请求，给 `test/文件.test.mjs:行`。
+- **【实机】**：本轮为空。历史实机记录只能在 [ENGINE §9](./ENGINE.md#9-2026-11-26-本轮验证) 按原日期引用，不代表本轮。
+
+20 个可运行 CLI 的通道分成四类：**app-server RPC**（只有 Codex 的三个命令）、**原生 prompt**（ACP 的 11 个、Claude 系列、Pi/omp、ZCode）、**结构化 skill**（Muse）、**文本技能标记**（DeepSeek）。Harbor 无 adapter，不适用。ACP 适配项共 12 个（`src/acp-harnesses.js:812-941`）：它们都没有命令专用 RPC；其中 11 个把 `/name args` 作为单条 `session/prompt` 文本发送，`deepseek` 是刻意的第 12 个例外。`glm`/`mimo` 复用 Claude Code 的 stream-json（`src/claude-family.js:35`、`src/harness-drivers.js:85-94`），不是 ACP；`zcode` 走 app-server，也不在 ACP 12 个内。
+
+| CLI（catalog ID） | 命令通道 | 是否逐字保真 | 证据等级 | 已知边界 |
+| --- | --- | --- | --- | --- |
+| Claude Code (`claude`) | 原生 prompt（stream-json `type:'user'` 消息） | 驱动层逐字；引擎只把命令名与参数间的连续空白规范为一个空格 | 【代码】`src/claude-driver.js:585-587`、`src/engine.js:2997-2999`、`src/slash-catalog.js:71-83`；【替身】`test/claude-driver.test.mjs:874-887`、`test/engine.test.mjs:1186-1227` | 26 个本地/终端命令在启动 CLI 前被拦，不到 CLI；改用 `/console /名` 或桌面控件；`mcp__` 提示须本次连接公布；`commands_changed` 只刷新菜单（`src/claude-driver.js:855-866`） |
+| Codex (`codex`) | app-server RPC：`/compact`→`thread/compact/start`、`/review`→`review/start`、`/goal`→`thread/goal` 的 get/clear/set；其他 `/x` 仅原生 prompt 文本 | 否：命令名精确；`/compact` 无参数，`/review`/`/goal` 参数按 RPC 语义解析；其他 `/x` 作为模型文本进 `turn/start.input`（可能带 briefing/历史包装） | 【代码】`src/codex-appserver-driver.js:725-735`、`src/codex-appserver-driver.js:1668-1686`、`src/engine.js:2905-2914`；【替身】`test/codex-appserver-driver.test.mjs:1730-1742`、`test/codex-appserver-driver.test.mjs:1744-1774`、`test/engine.test.mjs:1452-1494` | 运行中发这三个命令改为挂起下一回合，且不与其他消息合并（`src/codex-appserver-driver.js:855-868`、`src/codex-appserver-driver.js:913-923`）；其他 `/x` 只是模型文本；`/compact` 参数与截图附件被拒（`src/codex-appserver-driver.js:725-735`） |
+| Kimi Code (`kimi`) | 原生 prompt（单条 `session/prompt` 文本） | 正文逐字；命令名与参数间空白规范为一个空格 | 【代码】`src/acp-driver.js:1540-1541`、`src/slash-catalog.js:188-191`、`src/engine.js:3018-3021`；【替身】`test/acp-driver.test.mjs:1606-1637`、`test/acp-driver.test.mjs:1677-1730`、`test/model-discovery.test.mjs:1895-1903` | 无命令 RPC；目录按会话合并（空帧不抹、重复帧幂等）；未公布的原生终端名走 `/console`；只读前缀回退会拒绝斜杠（`src/acp-driver.js:1532`）；附件命令被拒（`src/engine.js:3041-3043`） |
+| MiniMax Code (`minimax`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP；正文逐字，分隔空白规范 | 【代码】`src/model-discovery.js:877`、`src/model-discovery.js:2247-2249`、`src/acp-driver.js:1195-1210`；【替身】`test/model-discovery.test.mjs:1807-1865`、`test/model-discovery.test.mjs:1866-1884`、`test/acp-driver.test.mjs:1677-1730` | 无命令 RPC；`mcode` 公布的目录按会话合并；空帧不结束探测也不抹目录；没有目录时按探测失败处理，不缓存成长期空菜单 |
+| OpenCode (`opencode`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/acp-driver.js:41-44`、`src/acp-driver.js:1195-1210`；【替身】`test/acp-driver.test.mjs:1606-1637`、`test/acp-driver.test.mjs:1677-1730` | 无命令 RPC；命令只能一个文本块；会话目录更新按帧合并；本会话已公布目录且明确不含该名字时，驱动仍按过期命令拒绝（`src/acp-driver.js:1525-1528`） |
+| GLM Coding Plan (`glm`) | 原生 prompt（同 Claude Code 的 stream-json） | 同 `claude`：驱动层逐字，引擎只规范分隔空白 | 【代码】`src/claude-family.js:35`、`src/harness-drivers.js:85-94`、`src/claude-driver.js:585-587`；【替身】`test/claude-driver.test.mjs:874-887`（替身跑的是同一 Claude 驱动，不是 GLM 实进程） | 同 Claude：26 个本地/终端命令由 DSH 拦下；`glm` 只换端点和凭据，不改变命令通道 |
+| Antigravity (`antigravity`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/slash-catalog.js:215-240`、`src/engine.js:3041`；【替身】`test/acp-driver.test.mjs:1677-1730` | 无命令 RPC；普通技能命令可带图片，文件必须单独发；maintenance 命令连图片也要单独发；目录空帧不抹 |
+| Grok Build (`grok`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/slash-catalog.js:199-212`、`src/acp-driver.js:1530-1532`；【替身】`test/acp-driver.test.mjs:1732-1754`、`test/acp-driver.test.mjs:1756-1797` | `/always-approve` 是桌面权限动作，不按普通命令发（`src/slash-catalog.js:203-207`、`src/engine.js:2993-2995`）；不带参数的 `/context`、`/session-info` 只读诊断可绕过 plan 前缀；无命令 RPC |
+| MiMo Token Plan (`mimo`) | 原生 prompt（同 Claude Code 的 stream-json） | 同 `claude` | 【代码】`src/claude-family.js:35`、`src/harness-drivers.js:85-94`、`src/claude-driver.js:585-587`；【替身】`test/claude-driver.test.mjs:874-887`（替身跑的是同一 Claude 驱动，不是 MiMo 实进程） | 同 Claude：26 个本地/终端命令由 DSH 拦下；`mimo` 只换端点和凭据，不改变命令通道 |
+| Pi (`pi`) | 原生 prompt（RPC `prompt.message`） | 驱动层逐字（含制表、换行、图片）；引擎只规范分隔空白 | 【代码】`src/pi-rpc-driver.js:408-414`、`src/slash-catalog.js:50-68`；【替身】`test/pi-rpc-driver.test.mjs:419-437`、`test/pi-rpc-driver.test.mjs:439-466` | 无命令 RPC；prompt/skill/extension 源；steer 接受 `/` 并由 Pi 自行展开；扩展命令被 Pi 拒绝时留到下一回合；图片随提示 |
+| DeepSeek (`deepseek`，实现别名 `dsh`) | 文本技能标记（扫描整段提示，不是 ACP 斜杠通道） | 技能名与参数不改写；整段提示还带团队指引/历史，旧技能引用会被转义 | 【代码】`src/engine.js:190-196`、`src/engine.js:2894-2896`、`src/engine.js:3221-3227`、`src/deepseek-skills.js:8-11`、`src/deepseek-skills.js:82-121`；【替身】`test/engine.test.mjs:1271-1323`、`test/engine.test.mjs:1629-1664`、`test/model-discovery.test.mjs:1886-1893` | 四条理由见下；只认固定技能根目录的 `SKILL.md`；补全只列小写连字符名；附件与技能同请求；不做 ACP 命令目录探测 |
+| Command Code (`commandcode`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP；参数必须单行，换行被拒 | 【代码】`src/acp-driver.js:1540-1541`、`src/engine.js:3046-3048`；【替身】`test/acp-driver.test.mjs:1677-1730`、`test/engine.test.mjs:1229-1269` | 无命令 RPC；多行参数在引擎前报错；附件需单独发 |
+| Cline (`cline`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/acp-driver.js:41-44`、`src/model-discovery.js:2563-2575`；【替身】`test/acp-driver.test.mjs:1677-1730` | 无命令 RPC；CLI 可能不公布目录，`/x` 仍以单个文本提示透传；不要在目录外合成候选；附件规则同 ACP |
+| Kilo Code (`kilo`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/acp-driver.js:1195-1210`、`src/slash-catalog.js:215-240`；【替身】`test/acp-driver.test.mjs:1606-1637`、`test/acp-driver.test.mjs:1677-1730` | 无命令 RPC；目录按会话合并；附件和 maintenance 命令在斜杠路径被拒；只读前缀回退拒绝斜杠 |
+| Oh My Pi (`omp`) | 原生 prompt（RPC `prompt.message`） | 驱动层逐字；引擎只规范分隔空白 | 【代码】`src/pi-rpc-driver.js:348-356`、`src/pi-rpc-driver.js:408-414`、`src/slash-catalog.js:50-68`；【替身】`test/pi-rpc-driver.test.mjs:419-437`、`test/pi-rpc-driver.test.mjs:439-466`、`test/pi-rpc-driver.test.mjs:527-550` | 无命令 RPC；prompt/builtin/skill/extension/file/custom/mcp_prompt 源可用；steer 中的 `/` 被拒绝并留给独立回合（`src/pi-rpc-driver.js:353-356`） |
+| GitHub Copilot CLI (`github-copilot`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/slash-catalog.js:197-207`、`src/slash-catalog.js:215-240`、`src/acp-driver.js:1540`；【替身】`test/acp-driver.test.mjs:1732-1754`、`test/acp-driver.test.mjs:1756-1797`、`test/acp-driver.test.mjs:1825-1834` | `/allow-all`、`/permissions`、`/autopilot`、`/add-dir`、`/sandbox`、`/reset-allowed-tools` 属桌面权限动作，不当普通命令发；只保留技能、上下文、用量和压缩命令 |
+| Muse Code (`muse`) | 结构化 skill：`turn/start.input` 中的 `{ type:'skill', selector, arguments }` | 参数内容逐字（结构化字段，不拼文本；只做首尾 trim） | 【代码】`src/muse-driver.js:784-815`、`src/muse-driver.js:1492-1504`；【替身】`test/muse-driver.test.mjs:1094-1107`、`test/muse-driver.test.mjs:1288-1312` | 不是文本命令；选择器须在本次 `skill/list`；`turn/steer` 只有 text，命令 steer 被拒绝并留在队列；图片可随 skill |
+| Devin CLI (`devin`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/acp-harnesses.js:896-907`、`src/acp-driver.js:866-907`；【替身】`test/acp-driver.test.mjs:1639-1675`、`test/acp-driver.test.mjs:1677-1730` | 无命令 RPC；`login`、`logout`、`ask`、`plan`、`code`、`bypass`、`normal` 及别名被隐藏，不当普通命令发；模式走会话 mode |
+| ZCode (`zcode`) | 原生 prompt（app-server `session/send.content`） | 驱动层逐字；引擎只规范分隔空白 | 【代码】`src/zcode-driver.js:871-880`、`src/engine.js:2894-2896`、`src/engine.js:3007-3015`；【替身】`test/zcode-driver.test.mjs:1099-1112`、`test/engine.test.mjs:1122-1184` | 服务端 custom command resolver 解析 `content`；CLI 不发布命令目录，批量夹带直接报“请单独发送”；TUI-only builtin（如 `/model`）没有 app-server 通道；团队指引不能与命令同请求 |
+| Hermes Agent (`hermes`) | 原生 prompt（单条 `session/prompt` 文本） | 同 ACP | 【代码】`src/slash-catalog.js:200-212`、`src/acp-driver.js:1530-1532`；【替身】`test/acp-driver.test.mjs:1677-1730`、`test/acp-driver.test.mjs:1732-1754` | 无命令 RPC；本地诊断 `help`、`tools`、`context`、`usage`、`status`、`version` 和 `compress` 才保留；只读诊断需当前会话声明，单条发送 |
+| Harbor Agent (`harbor`) | 不适用 | 不适用 | 【代码】`src/catalog.js:254-257`、`src/catalog.js:641-651`（`adapter: null`） | 无 adapter，不能派工；没有可发送的命令通道 |
+
+### Codex：三个 RPC，以及“命令单独成次”
+
+`codexSlashCommand` 只认 `/compact`、`/review`、`/goal` 三个拼写（`src/codex-appserver-driver.js:725-728`）。`codexPrompt` 对 `/compact` 写 `thread/compact/start`，对 `/review` 写 `review/start`（参数作为 custom instructions，无参数则审查未提交改动），对 `/goal` 调 `goalOperation` 的 `thread/goal` get/clear/set（`src/codex-appserver-driver.js:1668-1686`、`src/codex-appserver-driver.js:737-750`）。其他 `/x` 不匹配，走普通 `turn/start` 文本。
+
+运行中的 steer 若以这三个命令开头，不交给 `turn/steer`，而是记为 `next-turn` 挂起（`src/codex-appserver-driver.js:913-923`）。下一回合边界只把命令前的一段文本作为一批；命令自己单独一批，命令之后的文本再等下一次边界（`src/codex-appserver-driver.js:855-868`）。因此 `/review` 不会把同批后续文字吞成 review instructions，Command Code 式“多行参数合并”也不会发生在这里。
+
+### Claude：26 个本地/终端命令为什么到不了 CLI
+
+`src/slash-catalog.js:71-83` 列出 26 个名字：`help`、`exit`、`quit`、`color`、`focus`、`statusline`、`reload-plugins`、`doctor`、`checkup`、`clear`、`reset`、`new`、`model`、`permissions`、`config`、`settings`、`theme`、`resume`、`rename`、`btw`、`copy`、`pwd`、`diff`、`console`、`__remote-workflow`、`workflow-launch-exec`。它们是终端或桌面状态动作，不是对话内容；Claude 的 stream-json 输入只会把它们当成用户文本。宿主已注册的同名命令更早执行；未注册或直接进入引擎时，DSH 在启动 CLI 前用 `isClaudeLocalSlash` 拦下并返回“此命令由桌面控件或 Claude Code 终端处理”（`src/engine.js:2997-2999`），不会静默地让模型回答 `/model`。
+
+怎么用：终端类命令走宿主 `/console /命令`（`/console` 本身也是宿主命令，先于引擎执行；终端入口要求没有额外启动参数，`src/engine.js:3892-3896`）；模型、权限、主题等用桌面控件。`mcp__...` 提示只有在本次命名连接公布时才可发送，否则引擎要求重新选择（`src/engine.js:3001-3002`、`src/engine.js:3023-3025`）。单测覆盖了 `focus`、`model`、`clear`、`help` 四个代表名和“CLI 未启动”（`test/engine.test.mjs:1215-1221`）；26 个名字的集合是静态代码证据，不是 26 次实机。
+
+### ACP：12 个适配项，11 个斜杠通道
+
+`ACP_LAUNCH` 的 12 个键是 `opencode`、`antigravity`、`grok`、`deepseek`、`commandcode`、`cline`、`kilo`、`github-copilot`、`devin`、`hermes`、`kimi`、`minimax`（`src/acp-harnesses.js:812-941`；`test/engine.test.mjs:1271-1323` 逐键断言）。引擎和命令探测都从这张表派生集合，并排除 `deepseek`（`src/engine.js:190-196`、`src/model-discovery.js:877`），新增 ACP 项不会悄悄漏掉斜杠通道。
+
+这 12 个都没有命令专用 RPC。对其中 11 个，命令是 `session/prompt` 的**一个文本块**（`src/acp-driver.js:41-44`、`src/acp-driver.js:1540-1541`；`test/acp-driver.test.mjs:1677-1730` 对 12 个 harness 都断言一次 `session/prompt`，其中 `deepseek` 这一项只证明驱动能原样发送，不代表引擎实际走该通道）。主题、模型切换这类桌面动作不会进文本；Copilot 的 `/allow-all`、`/permissions`、`/autopilot`、`/add-dir`、`/sandbox`、`/reset-allowed-tools` 与 Grok 的 `/always-approve` 被当作权限动作，在引擎和驱动两层都拦下（`src/slash-catalog.js:197-207`、`src/engine.js:2993-2995`、`src/acp-driver.js:1540`；`test/acp-driver.test.mjs:1732-1754`、`test/acp-driver.test.mjs:1825-1834`）。
+
+目录不是“覆盖式快照”。驱动按会话合并 `available_commands_update`：空帧直接忽略，重复帧只保留首次位置、必要时更新描述，不会把已公布的命令擦掉（`src/acp-driver.js:866-907`、`src/acp-driver.js:1195-1210`；`test/acp-driver.test.mjs:1606-1637`）。探测侧同样忽略空帧并合并早到的目录（`src/model-discovery.js:2460-2483`、`src/model-discovery.js:2563-2575`；`test/model-discovery.test.mjs:1840-1865`）。
+
+边界有两层：目录缺失或读取失败时，引擎仍把开头 `/name` 当作 CLI 原生命令透传（`src/engine.js:3027-3058`；`test/engine.test.mjs:1399-1450`）；但若本会话已经公布过目录、且明确没有这个名字，ACP 驱动会按“过期命令”拒绝（`src/acp-driver.js:1525-1528`；`test/acp-driver.test.mjs:1799-1823`）。只读模式依赖提示前缀时，斜杠路径也会在发送前拒绝（`src/acp-driver.js:1532`）。除 Antigravity 的图片外，ACP 斜杠命令带附件会被要求单独发送（`src/engine.js:3041-3043`）。
+
+### DeepSeek：故意不并入 ACP 斜杠通道
+
+DeepSeek 也经 ACP 启动，但原生机制是**扫描整段提示里的技能标记**，不是 ACP 命令目录。`deepseek` 被排除在 `ACP_SLASH_HARNESSES` 之外（`src/engine.js:190-196`），`nativePromptHarness` 不含它（`src/engine.js:2894-2896`），发送时走 `enginePrompt` 而不是 `slashPrompt`（`src/engine.js:3221-3227`）。四条理由：
+
+1. **技能校验**：可调用技能来自固定根目录下的 `SKILL.md` 元数据，补全名还要匹配小写连字符规则；补全读这份扫描结果，发送后由 CLI 再扫同一段提示（`src/deepseek-skills.js:82-121`、`src/engine.js:3835`）。再建一份 ACP 命令目录会形成第二套真相。
+2. **附件同发**：技能标记只是提示文本，PNG 等图片作为同一个 `session/prompt` 的 content 块随行（`src/acp-driver.js:1509-1517`）。若并入 ACP 斜杠路径，带附件的命令会被判为 text-only 并要求拆开（`src/engine.js:3041-3043`）。
+3. **团队指引**：团队 briefing 拼在同一段提示里（`src/engine.js:802-826`、`src/engine.js:3221-3227`）；DeepSeek 扫描整段文本，标记仍然生效。单行斜杠通道没有给 DeepSeek 的旁路指令通道。
+4. **只读前缀**：计划模式的前缀也拼在文本前（`src/acp-driver.js:1513-1515`）；ACP 斜杠路径明确拒绝依赖提示前缀的只读模式（`src/acp-driver.js:1532`）。技能文本标记可以与前缀共存而不被改写。
+
+旧技能引用会被转义（`src/deepseek-skills.js:8-11`；`src/engine.js:810`、`src/engine.js:815`、`src/engine.js:818`），所以历史记录里的 `/old-skill` 不会重新触发技能。`test/engine.test.mjs:1629-1664` 用临时技能目录验证“显式新文本触发、历史旧引用不触发”；本轮没有真实 DeepSeek 账号参与。
+
+### Pi / omp、Muse、ZCode 的驱动差异
+
+- **Pi / omp**：`prompt.message` 原样携带整段命令（`src/pi-rpc-driver.js:408-414`；`test/pi-rpc-driver.test.mjs:419-437`）。Pi 的完成目录保留 `prompt`、`skill`、`extension`；omp 另收 `builtin`、`file`、`custom`、`mcp_prompt` 及别名（`src/slash-catalog.js:50-68`）。omp 的 `steer` 绕过 builtin/custom 分派，所以开头 `/` 被拒绝并留在队列，等独立回合的 `prompt` 执行（`src/pi-rpc-driver.js:353-356`；`test/pi-rpc-driver.test.mjs:527-550`）；Pi 的 `steer` 自己能展开模板和技能，所以不拒。
+- **Muse**：已公布技能以结构化 `turn/start.input` 的 `{ type:'skill', selector, arguments }` 发送，不降级成文本（`src/muse-driver.js:784-815`；`test/muse-driver.test.mjs:1094-1107`）。选择器必须仍在本次 `skill/list` 中，参数只做首尾 trim；`turn/steer` 只有 text，命令 steer 被拒绝并留待自己的 `turn/start`（`src/muse-driver.js:1492-1504`；`test/muse-driver.test.mjs:1288-1312`）。
+- **ZCode**：app-server 的 `session/send.content` 原样承载提示，服务端 custom command resolver 从开头解析（`src/zcode-driver.js:871-880`；`test/zcode-driver.test.mjs:1099-1112`、`test/zcode-driver.test.mjs:1148-1160`）。ZCode 不发布命令目录，引擎因此不探测补全，批量夹带命令时直接报“请单独发送”（`src/engine.js:3007-3015`；`test/engine.test.mjs:1122-1184`）。TUI-only builtin（如 `/model`）没有 app-server 通道，只有服务端认识的 custom command 才可能执行；本轮只做了静态核对和替身请求，未在真实 app-server 上逐名验证。团队指引也不能和命令放进同一条 content（`src/engine.js:3193`）。
+
+### 本轮未跑实机
+
+本节所有结论停在【代码】/【替身】。要升级为【实机】，至少需要逐个 CLI 登录后重跑：Codex 的三个 RPC 与运行中挂起、Claude 的 26 个拦截和 `/console`、ACP 11 个的单文本块与目录合并、DeepSeek 的技能+附件+团队指引+只读前缀、Pi/omp 的 prompt 与 steer、Muse 的 skill 块、ZCode 的 custom command。登录态、账号权限、上游版本对命令的接受度都不在本轮证据里。
+
 ## 团队派工与权限
 
 `test/roster-guard.test.mjs` 对全部 20 个可运行 catalog 项注入假 runner，检查绑定团队的 CLI、model、provider 名单限制、禁用成员、空名单及拒绝时零次 runner 调用。`test/roster-worker-launch.test.mjs` 也按全部 20 个可运行项参数化，覆盖持久 Worker 追问、排队启动和故障转移时重新检查最新名单。它们是模拟派工，不是启动了真实 CLI。

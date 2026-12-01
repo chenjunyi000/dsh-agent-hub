@@ -48,7 +48,7 @@
  * approval (`options.approve`, DSH's approval card; declined without one), and
  * the answer is written back as a control response.
  */
-import { claudePromptCommands, claudeRecipeCommandNames, claudeTerminalSlashNames } from './slash-catalog.js';
+import { claudePromptCommands, claudeRecipeCommandNames, claudeTerminalSlashNames, isClaudeLocalSlash } from './slash-catalog.js';
 import { createEngineEventParser } from './engine-events.js';
 import { createEventStream } from './engine-driver.js';
 import { planReadOnly } from './plan-reads.js';
@@ -100,6 +100,15 @@ function texts(content) {
   if (typeof content === 'string') return [content];
   if (!Array.isArray(content)) return [];
   return content.filter((block) => isRecord(block) && block.type === 'text').map((block) => text(block.text));
+}
+
+/**
+ * A prompt Claude itself reads as a native slash command: `/name` (letters,
+ * digits and the command-name punctuation), then end of text or arguments.
+ * A path or other prose that merely starts with `/` is not one.
+ */
+function isSlashCommand(body) {
+  return /^\/[\p{L}\p{N}_.:?-]+(?:\s|$)/u.test(body);
 }
 
 /** `steering.rs` `holds_run`: background task types that report back to the parent and finish on their own. */
@@ -438,7 +447,8 @@ export function createClaudeProtocol(config = {}) {
       steers.promptAnswered = true;
       if (!promptPending && value.num_turns === 0) {
         // Sent as a steer, a local slash command answers with no turns and no echo: that `result` delivers it.
-        const index = steers.live.findIndex((entry) => entry.text.startsWith('/'));
+        // Only a command-shaped steer may take it; ordinary text that merely starts with `/` stays owed.
+        const index = steers.live.findIndex((entry) => isSlashCommand(entry.text));
         if (index !== -1) {
           const [taken] = steers.live.splice(index, 1);
           into.events.push(steerEvent(taken.id, taken.text, 'delivered', taken.mode));
@@ -847,8 +857,13 @@ export function startClaudeTurn(options = {}) {
     const entries = catalog?.commands ?? catalog?.slash_commands;
     if (Array.isArray(entries)) {
       terminalSlashNames = claudeTerminalSlashNames(catalog) ?? terminalSlashNames;
-      parser.state.slashCommands = claudeRecipeCommandNames({ ...catalog, terminal_slash_commands: terminalSlashNames },
+      // The CLI's own catalog keeps terminal/desktop commands out already. The
+      // conversation cannot dispatch the local ones either (the engine sends them
+      // to their desktop/terminal entry points), so a recipe must not list them.
+      const recipes = claudeRecipeCommandNames({ ...catalog, terminal_slash_commands: terminalSlashNames },
         { harness: options.harness });
+      parser.state.slashCommands = recipes === null ? null
+        : recipes.filter((name) => !isClaudeLocalSlash(name.replace(/^\//, '')));
     }
     // A permission question taken back is no longer waited for.
     if (frame.type === 'control_cancel_request') approvals.delete(frame.request_id);

@@ -35,15 +35,15 @@
  *    running turn goes as `turn/steer`; one Muse refuses, or that arrives with
  *    no turn to take it, waits in the driver and goes out as the next
  *    `turn/start` of the session. Each is reported `{ type: 'steer', id, text,
- *    status, mode }`: `pending`, then `delivered` or `failed`.
+ *    status, mode }`: `pending`, then `delivered` or `failed`. A leading
+ *    `/name` is refused: `turn/steer` carries text only, so it would lose the
+ *    skill part `turn/start` builds; it waits for its own turn instead.
  *
  * The process is `line-process.js`, not `jsonrpc-stdio.js`: MSP frames carry
  * ids of the driver's own choosing (the lifecycle ids 1-6, `turn/interrupt` as
  * id 900), and every reply is routed by the protocol here.
  *
- * Not ported, because one turn has no channel for them: steering (`turn/steer`,
- * held steers and their reports) and the model catalog (`models`,
- * `parse_models`, which `model-discovery.js` already has).
+ * The model catalog is not ported: `model-discovery.js` already has it.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn as nodeSpawn } from 'node:child_process';
@@ -72,6 +72,14 @@ const FIRST_COMMAND = 100;
 const MAX_STEERS = 16;
 /** `crate::MESSAGE_LIMIT`: the bytes one steering message may take. */
 const STEER_LIMIT = 16 * 1024 * 1024;
+/**
+ * A native command is not steered: `turn/steer` carries text only, so a
+ * leading `/name` would reach Muse as ordinary text instead of the skill part
+ * `museTurn` builds for `turn/start`. Refused, it stays queued and the engine
+ * sends it as its own turn, where the catalog is checked and the skill part is
+ * used.
+ */
+const COMMAND_STEER_ERROR = 'Native commands run as their own turn; the message stays queued.';
 /** The id of `turn/interrupt` (`muse.rs::Protocol::muse_cancel`). */
 const INTERRUPT_ID = 900;
 /** `muse.rs::EFFORTS`: the reasoning efforts Muse takes. */
@@ -1478,14 +1486,17 @@ export function startMuseTurn(options = {}) {
   /**
    * `steering.rs` `steer` for Muse: a message for the running agent (the module
    * comment). It answers `{ ok: true, mode }`, or `{ ok: false, error }` and takes
-   * nothing when the run is over, the text is empty or oversized, or too many
-   * steers are waiting.
+   * nothing when the run is over, the text is empty or oversized, too many
+   * steers are waiting, or the text opens with `/`.
    */
   function steer(input = {}) {
     const id = typeof input?.id === 'string' ? input.id : '';
     const body = typeof input?.text === 'string' ? input.text.trim() : '';
     if (finished || cancelling || muse === null) return { ok: false, error: 'The turn is over; the message stays queued.' };
     if (body === '' || Buffer.byteLength(body, 'utf8') > STEER_LIMIT) return { ok: false, error: 'Write a steering message under 16 MiB.' };
+    // `turn/steer` has no skill part: a command sent through it would be
+    // plain text. It stays queued for a `turn/start`, which can carry one.
+    if (body.startsWith('/')) return { ok: false, error: COMMAND_STEER_ERROR };
     if (protocol.steerCount() >= MAX_STEERS) return { ok: false, error: 'Too many steering messages are waiting; the message stays queued.' };
     const accepted = protocol.museSteer(id, body);
     apply(accepted.step);

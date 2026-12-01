@@ -23,7 +23,10 @@
  *    the prompt goes out only once `session/subscribe` is answered;
  *  - the turn: text deltas and tool updates drive the transcript; a reasoning
  *    stream is noted, not shown; `turn.completed` ends the run with its
- *    usage, and `turn.failed` is held until it does;
+ *    usage, and `turn.failed` is held until it does. The prompt is
+ *    `session/send`'s `content` unchanged, so ZCode's own custom-command
+ *    resolver sees a leading `/name`; TUI-only builtins have no app-server
+ *    channel and are not executed here;
  *  - what 0.18 adds to the recorded protocol: a prompt that fails before a
  *    model answers ends with `state.updated` of reason `prompt_failed` and no
  *    `turn.completed`, so the run ends there with the error the turn's event

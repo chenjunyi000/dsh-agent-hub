@@ -845,12 +845,26 @@ export function createCodexProtocol(config = {}, out = {}) {
   /**
    * `steering.rs` `next_steered_turn` for codex: held steers become the next
    * `turn/start` of this thread, with the images only in the opening prompt.
+   *
+   * A native `/compact`, `/review` or `/goal` is never joined with other
+   * messages: it goes out as its own app-server operation, in order, and the
+   * messages after it wait for the next turn boundary. Joining it with text
+   * would send it as a model prompt (and `/review` would swallow the text as
+   * review instructions).
    */
   function nextSteeredTurn(into) {
     if (steers.held.length === 0) return;
-    const held = steers.held.splice(0);
+    // A command is one spelling from `codexSlashCommand`; the rest ride as text.
+    const isCommand = (entry) => skill === null && codexSlashCommand(entry.text) !== null;
+    let count = 1;
+    if (!isCommand(steers.held[0])) {
+      while (count < steers.held.length && !isCommand(steers.held[count])) count += 1;
+    }
+    const held = steers.held.slice(0, count);
     into.done = false;
     codexPrompt(into, held.map((entry) => entry.text).join('\n\n'), false);
+    // Only what was actually sent leaves the queue: a refused operation is reported by the caller.
+    steers.held.splice(0, count);
     for (const entry of held) emit({ ...steerEvent(entry.id, entry.text, 'delivered', 'next-turn'), boundary: true });
   }
 
@@ -899,7 +913,11 @@ export function createCodexProtocol(config = {}, out = {}) {
   function codexSteer(id, body) {
     let mode = 'live';
     const into = standalone((stepInto) => {
-      if (p.remoteId.length === 0 || p.turnId.length === 0) {
+      // `turn/steer` hands text to the running model turn. A native command has
+      // its own app-server operation, so it waits for the next turn boundary
+      // instead of reaching the model as ordinary text.
+      if ((skill === null && codexSlashCommand(body) !== null)
+        || p.remoteId.length === 0 || p.turnId.length === 0) {
         mode = 'next-turn';
         acceptSteer(id, body, mode, stepInto);
         return;
@@ -1530,8 +1548,8 @@ export function createCodexProtocol(config = {}, out = {}) {
     else goalRequest('thread/goal/get', { threadId: p.remoteId }, 'Preflight', into);
   }
 
-  function requestNativeGoal(args, into) {
-    const error = codexCommandError({ command: '/goal', args }, images.length > 0);
+  function requestNativeGoal(args, into, hasAttachments = images.length > 0) {
+    const error = codexCommandError({ command: '/goal', args }, hasAttachments);
     if (error) throw new ProtocolError(error);
     const { method, params } = goalOperation(args, p.remoteId);
     goalRequest(method, params, { kind: 'Control', method, status: params.status }, into);
@@ -1648,13 +1666,16 @@ export function createCodexProtocol(config = {}, out = {}) {
    * corresponding app-server operations and still wait for turn completion.
    */
   function codexPrompt(into, body = prompt, withImages = true) {
-    const slash = withImages && skill === null ? codexSlashCommand(body) : null;
+    // Command recognition does not depend on images: a held steer never carries
+    // the opening prompt's attachments, so it must still reach its native RPC.
+    const slash = skill === null ? codexSlashCommand(body) : null;
+    const hasAttachments = withImages && images.length > 0;
     if (slash?.command === '/goal') {
-      requestNativeGoal(slash.args, into);
+      requestNativeGoal(slash.args, into, hasAttachments);
       return;
     }
     if (slash) {
-      const error = codexCommandError(slash, images.length > 0);
+      const error = codexCommandError(slash, hasAttachments);
       if (error) throw new ProtocolError(error);
       if (slash.command === '/compact') {
         into.write.push({ id: 3, method: 'thread/compact/start', params: { threadId: p.remoteId } });
@@ -1954,8 +1975,11 @@ export function createCodexProtocol(config = {}, out = {}) {
         }
         break;
       case 'skills/changed':
+        // Only refreshes discovery's menu; dispatch re-reads the skill when the command is sent.
+        break;
       case 'serverRequest/resolved':
-        // PandaCode's slash-command catalog, and an rpc id this transport does not pass on.
+        // A notification about a request Codex or the client already answered. It carries
+        // `params.requestId`, not an rpc id of its own, so there is nothing to reply to.
         break;
       default:
         if (hasId && method.length > 0) {
@@ -2222,7 +2246,10 @@ const TRANSPORT_CODES = new Set(['CLOSED', 'IDLE', 'ABORTED', 'SPAWN']);
  * `steer({ id, text })` is a message for the running turn (`steering.rs`
  * `steer` for codex): `turn/steer` on the active turn; one Codex refuses, or
  * that arrives with no turn open, waits in the driver and goes out as the next
- * `turn/start` of the same thread when the turn ends. Each is reported `{ type:
+ * `turn/start` of the same thread when the turn ends. A native `/compact`,
+ * `/review` or `/goal` is held the same way even with a turn open, because
+ * `turn/steer` would send it to the model as text; it is dispatched through its
+ * own app-server operation at the next turn boundary, alone. Each is reported `{ type:
  * 'steer', id, text, status, mode }`: `pending`, then `delivered` or `failed`.
  * A native `userMessage` echo or a new prompt for held steers marks a `boundary`. It answers `{ ok:
  * true, mode }`, or `{ ok: false, error }` and takes nothing when the run is

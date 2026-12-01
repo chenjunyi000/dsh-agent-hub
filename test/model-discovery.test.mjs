@@ -1768,8 +1768,9 @@ test('muse: serve argv, MUSE_LOGIN=0 and the model/list projection', async () =>
 });
 
 for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
-  test(`cold ${harness} command discovery waits for the matching session catalog in either response order`, async () => {
+  test(`cold ${harness} command discovery keeps the matching session catalog in either response order`, async () => {
     const nativeName = harness === 'github-copilot' ? 'usage' : 'status';
+    const entries = [{ name: nativeName, description: 'Show status' }, { name: 'model', aliases: ['pick'] }];
     for (const early of [true, false]) {
       const writes = [];
       const script = scriptedSpawn({ [harness === 'github-copilot' ? 'copilot' : harness]: () => ({ onWrite(line, emit) {
@@ -1780,23 +1781,116 @@ for (const harness of ['kimi', 'opencode', 'kilo', 'cline', 'github-copilot']) {
         assert.deepEqual(frame.params, { cwd: '/project', mcpServers: [] });
         const notify = (id, commands) => emit({ method: 'session/update', params: { sessionId: id,
           update: { sessionUpdate: 'available_commands_update', availableCommands: commands } } });
-        if (early) notify('current', [{ name: nativeName, description: 'Show status' }, { name: 'model', aliases: ['pick'] }]);
+        if (early) notify('current', entries);
         notify('foreign', [{ name: 'wrong' }]);
         emit({ id: 2, result: { sessionId: 'current' } });
-        if (!early) notify('current', []);
+        if (!early) {
+          // A blank update is "nothing changed", not a catalogue: it must not
+          // end the probe or erase what the session advertises next.
+          notify('current', []);
+          notify('current', entries);
+        }
       } }) });
       const models = makeDiscovery({ spawnProcess: script.spawnProcess });
-      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project' }), early ? ['/' + nativeName, '/model', '/pick'] : []);
+      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project' }), ['/' + nativeName, '/model', '/pick']);
       if (harness === 'github-copilot') assert.deepEqual(script.calls[0].args, ['--no-auto-update', '--acp', '--stdio']);
       if (harness === 'cline') assert.deepEqual(script.calls[0].args, ['--acp']);
       assert.deepEqual(writes, ['initialize', 'session/new']);
       writes.length = 0;
-      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project', forCompletion: true }), early
-        ? [{ name: nativeName, description: 'Show status', skill: false }] : []);
+      assert.deepEqual(await models.readAcpCommands(harness, { cwd: '/project', forCompletion: true }),
+        [{ name: nativeName, description: 'Show status', skill: false }]);
       assert.deepEqual(writes, ['initialize', 'session/new']);
     }
   });
 }
+
+test('MiniMax command discovery reads the catalogue mcode publishes for the new session', async () => {
+  const writes = [];
+  const script = scriptedSpawn({ mcode: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    writes.push(frame.method);
+    if (frame.method === 'initialize') {
+      emit({ id: 1, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: false } } } });
+      return;
+    }
+    if (frame.method !== 'session/new') return;
+    assert.deepEqual(frame.params, { cwd: '/project', mcpServers: [] });
+    emit({ id: 2, result: { sessionId: 'minimax-session' } });
+    emit({ method: 'session/update', params: { sessionId: 'minimax-session', update: {
+      sessionUpdate: 'available_commands_update',
+      availableCommands: [
+        { name: 'review', description: 'Review the working tree' },
+        { name: 'status', description: 'Show status' },
+        { name: 'internal', userInvocable: false },
+      ],
+    } } });
+  } }) });
+  const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+  assert.deepEqual(await models.readAcpCommands('minimax', { cwd: '/project' }), ['/review', '/status']);
+  assert.equal(script.calls[0].command, 'mcode');
+  assert.deepEqual(script.calls[0].args, ['acp']);
+  assert.deepEqual(script.calls[0].options, { cwd: '/project' });
+  assert.deepEqual(writes, ['initialize', 'session/new']);
+  assert.deepEqual(await models.readAcpCommands('minimax', { cwd: '/project', forCompletion: true }), [
+    { name: 'review', description: 'Review the working tree', skill: false },
+    { name: 'status', description: 'Show status', skill: false },
+  ]);
+});
+
+test('MiniMax blank command updates neither end discovery nor erase an earlier catalogue', async () => {
+  const script = scriptedSpawn({ mcode: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'initialize') {
+      emit({ id: 1, result: { protocolVersion: 1 } });
+      return;
+    }
+    if (frame.method !== 'session/new') return;
+    const update = (availableCommands) => emit({ method: 'session/update', params: { sessionId: 'own',
+      update: { sessionUpdate: 'available_commands_update', availableCommands } } });
+    // `mcode` may announce commands before `session/new` answers, and blank
+    // frames can sit between the batches: the commands already read stay.
+    update([{ name: 'review', description: 'Review' }]);
+    update([]);
+    update([{ name: 'status' }]);
+    update([]);
+    emit({ id: 2, result: { sessionId: 'own' } });
+  } }) });
+  const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+  assert.deepEqual(await models.readAcpCommands('minimax', { cwd: '/project' }), ['/review', '/status']);
+  assert.deepEqual(await models.readAcpCommands('minimax', { cwd: '/project', forCompletion: true }), [
+    { name: 'review', description: 'Review', skill: false },
+    { name: 'status', description: '', skill: false },
+  ]);
+});
+
+test('a MiniMax session that publishes no catalogue fails instead of reporting an empty menu', async () => {
+  const script = scriptedSpawn({ mcode: () => ({ onWrite(line, emit) {
+    const frame = JSON.parse(line);
+    if (frame.method === 'initialize') emit({ id: 1, result: { protocolVersion: 1 } });
+    if (frame.method !== 'session/new') return;
+    emit({ id: 2, result: { sessionId: 'own' } });
+    // The session opens, but the server never advertises a command catalogue.
+    emit({ method: 'session/update', params: { sessionId: 'own', update: {
+      sessionUpdate: 'available_commands_update', availableCommands: [] } } });
+  } }) });
+  // The fake pipe has no OS handle; keep the loop alive while the grace timer runs.
+  const keepAlive = setTimeout(() => {}, 5000);
+  try {
+    const models = makeDiscovery({ spawnProcess: script.spawnProcess });
+    // `null` is a failed probe: the caller retries it after its short failure
+    // TTL instead of pinning an empty menu for the long success lifetime.
+    assert.equal(await models.readAcpCommands('minimax', { cwd: '/project' }), null);
+  } finally { clearTimeout(keepAlive); }
+});
+
+test('DeepSeek keeps its skill-text completions and starts no ACP command probe', async () => {
+  let spawned = 0;
+  const models = makeDiscovery({ spawnProcess: async () => { spawned += 1; throw new Error('unexpected spawn'); } });
+  // DeepSeek is ACP, but its skills are scanned from the prompt text; forcing
+  // a `session/new` catalogue probe would read a menu the engine never uses.
+  assert.equal(await models.readAcpCommands('deepseek', { cwd: '/project' }), null);
+  assert.equal(spawned, 0);
+});
 
 test('Kimi interactive fallbacks preserve advertised ACP names and aliases', () => {
   const promptCatalog = acpPromptCommands([{ name: 'help', aliases: ['?'] }, { name: 'status' }], [], 'kimi');

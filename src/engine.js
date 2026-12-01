@@ -56,7 +56,7 @@
  * steered: DSH runs it as a turn of its own.
  */
 import { TOKEN_SAVER_NOTICE_KIND } from './token-saver.js';
-import { isAcpPermissionCommand, isClaudeLocalSlash, kimiConsoleCommands } from './slash-catalog.js';
+import { isAcpPermissionCommand, isClaudeLocalSlash, kimiConsoleCommands, parseSlashCommand } from './slash-catalog.js';
 import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import os from 'node:os';
@@ -187,7 +187,13 @@ const MAX_USAGE_LINKS = 32;
 const MAX_GOAL_MIGRATIONS = 1_000;
 const MAX_CODEX_GOAL_EVENTS = 50;
 const CONNECTION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const ACP_SLASH_HARNESSES = new Set(['opencode', 'kilo', 'kimi', 'minimax', 'github-copilot', 'antigravity', 'grok', 'hermes', 'commandcode']);
+/**
+ * The ACP harnesses whose prompt text is the native slash channel: one review
+ * of `ACP_LAUNCH` keeps a new ACP harness from silently missing it. DeepSeek is
+ * ACP too, but its skills are scanned from the whole prompt (the team briefing
+ * and a read-only prefix travel in the same text), so it keeps that path.
+ */
+const ACP_SLASH_HARNESSES = new Set(Object.keys(ACP_LAUNCH).filter((harness) => harness !== 'deepseek'));
 const RECIPE_SLASH_HARNESSES = new Set([
   'codex', 'pi', 'omp', 'muse', 'deepseek', 'kimi', 'minimax', 'opencode', 'kilo', 'claude', 'glm', 'mimo',
   'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin',
@@ -2628,7 +2634,10 @@ export function createEngine({
         const body = messageText(message, notes).trim();
         // Live driver steers carry only text. Keep the whole attachment message
         // and everything after it ordered for the next ordinary request.
-        if (notes.images || notes.files || (harness === 'codex' && body.startsWith('/'))) {
+        // Codex's `turn/steer` hands text to the running model turn, so one of
+        // its native commands waits for its own turn instead (the other
+        // drivers either dispatch a command steer themselves or refuse it).
+        if (notes.images || notes.files || (harness === 'codex' && parseSlashCommand(body) !== null)) {
           attachmentClaimed = claimed;
           break;
         }
@@ -2879,8 +2888,12 @@ export function createEngine({
     const commandNotes = { images: 0, files: 0 };
     const piHarness = harness === 'pi' || harness === 'omp';
     const museHarness = harness === 'muse';
+    // ZCode's app-server sends `session/send.content` unchanged and resolves a
+    // leading custom command from it, like the other native prompt channels,
+    // but it publishes no completion catalogue and takes no images.
+    const zcodeHarness = harness === 'zcode';
     const acpSlash = ACP_SLASH_HARNESSES.has(harness);
-    const nativePromptHarness = piHarness || scopedClaude || acpSlash || museHarness;
+    const nativePromptHarness = piHarness || scopedClaude || acpSlash || museHarness || zcodeHarness;
     // Ordinary follow-ups get their own turns, but an inbox steer can join
     // the first step. Keep an admitted command out of a mixed model prompt.
     const mixedCommand = harness === 'codex' && input.fresh.length > 1 && input.fresh.map(queuedCodexCommand).find(Boolean);
@@ -2967,54 +2980,83 @@ export function createEngine({
     let slashName;
     let mcpPrompt = false;
     let museSkill;
-    const slashInvocation = nativePromptHarness && !continuing && /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(commandText);
-    const slashCwd = slashInvocation ? sessionCwd(sessionId) : null;
-    if (slashInvocation) {
-      if (isAcpPermissionCommand(harness, commandText)) {
+    const slashInvocation = nativePromptHarness && !continuing ? parseSlashCommand(commandText) : null;
+    // A command only opens a turn of its own. When DSH hands several fresh
+    // messages to one step, a trailing command cannot be dispatched; say so
+    // instead of merging `/name` into the model prompt (Codex already does).
+    const batchInvocation = slashInvocation === null && nativePromptHarness && !continuing
+      && input.fresh.length > 1
+      ? input.fresh.map(message => parseSlashCommand(messageText(message))).find(Boolean) : null;
+    const slashCwd = slashInvocation || batchInvocation ? sessionCwd(sessionId) : null;
+    if (slashInvocation || batchInvocation) {
+      const probe = slashInvocation ?? batchInvocation;
+      if (isAcpPermissionCommand(harness, probe.line)) {
         yield* turn.finish({ kind: 'error', failure: failureOf(`请在桌面权限控件中修改 ${name} 会话权限。`, 'AGENT_HUB_ENGINE_COMMAND') });
         return;
       }
-      if (scopedClaude && isClaudeLocalSlash(slashInvocation[1])) {
+      if (scopedClaude && isClaudeLocalSlash(probe.name)) {
         yield* turn.finish({ kind: 'error', failure: failureOf('此命令由桌面控件或 Claude Code 终端处理。可在 / 菜单中选择当前会话支持的命令。', 'AGENT_HUB_ENGINE_COMMAND') });
         return;
       }
-      const requestedMcpPrompt = scopedClaude && slashInvocation[1].startsWith('mcp__');
+      // An MCP prompt must be advertised by this connection before it is read.
+      const requestedMcpPrompt = scopedClaude && slashInvocation !== null && slashInvocation.name.startsWith('mcp__');
       const cached = acpSlash || requestedMcpPrompt ? slashCompletionCatalogs.get(sessionId) : null;
-      const entries = await Promise.resolve().then(() => cached?.expires > Date.now()
+      const entries = await Promise.resolve().then(() => cached?.expires > now()
         && cached.key === slashCatalogKey(sessionId, harness, slashCwd)
         ? cached.pending : readSlashPromptCatalog(harness, slashCwd, connection, requestedMcpPrompt)).catch(() => null);
-      const command = entries?.find(row => row.name === slashInvocation[1]);
-      if (command?.terminalOnly || (harness === 'kimi' && !command
-        && kimiConsoleCommands(entries).some(row => row.name === slashInvocation[1]))) {
-        yield* turn.finish({ kind: 'error', failure: failureOf(`请通过 /console /${slashInvocation[1]} 在原生终端执行此命令。`, 'AGENT_HUB_ENGINE_COMMAND') });
-        return;
-      }
-      if (requestedMcpPrompt && !command?.mcpPrompt) {
-        yield* turn.finish({ kind: 'error', failure: failureOf('当前命名连接未公布该 MCP 提示，请从斜杠菜单重新选择。', 'AGENT_HUB_ENGINE_COMMAND') });
-        return;
-      }
-      if (command) {
-        mcpPrompt = command.mcpPrompt === true;
-        if (recovering || (input.needsTranscript && input.transcript)) {
-          yield* turn.finish({ kind: 'error', failure: failureOf('请先发送一条普通消息恢复对话，再执行此命令。', 'AGENT_HUB_ENGINE_CONNECTION') });
+      if (batchInvocation) {
+        // ZCode publishes no catalogue to check a merged command against, but
+        // its dispatcher still needs the line alone: refuse instead of letting
+        // the batch wrap the command into an ordinary prompt.
+        if (zcodeHarness || entries?.some(row => row.name === batchInvocation.name)) {
+          yield* turn.finish({ kind: 'error', failure: failureOf(
+            `请把 /${batchInvocation.name} 单独发送：它和另一条消息合并后不会作为 CLI 原生命令执行。`, 'AGENT_HUB_ENGINE_COMMAND') });
           return;
         }
-        const hasAttachments = commandNotes.images > 0 || commandNotes.files > 0;
-        const textOnly = command.maintenance || (acpSlash && (harness !== 'antigravity' || commandNotes.files > 0));
-        if (hasAttachments && textOnly) {
-          yield* turn.finish({ kind: 'error', failure: failureOf('此命令需要单独发送。请先移除附件。', 'AGENT_HUB_ENGINE_COMMAND') });
+      } else {
+        const command = entries?.find(row => row.name === slashInvocation.name);
+        if (command?.terminalOnly || (harness === 'kimi' && !command
+          && kimiConsoleCommands(entries).some(row => row.name === slashInvocation.name))) {
+          yield* turn.finish({ kind: 'error', failure: failureOf(`请通过 /console /${slashInvocation.name} 在原生终端执行此命令。`, 'AGENT_HUB_ENGINE_COMMAND') });
           return;
         }
-        if (harness === 'commandcode' && /[\r\n]/u.test((slashInvocation[2] ?? '').trim())) {
-          yield* turn.finish({ kind: 'error', failure: failureOf('Command Code 的原生命令参数需要写在同一行。', 'AGENT_HUB_ENGINE_COMMAND') });
+        if (requestedMcpPrompt && !command?.mcpPrompt) {
+          yield* turn.finish({ kind: 'error', failure: failureOf('当前命名连接未公布该 MCP 提示，请从斜杠菜单重新选择。', 'AGENT_HUB_ENGINE_COMMAND') });
           return;
         }
-        if (museHarness) {
-          museSkill = { selector: command.name, arguments: (slashInvocation[2] ?? '').trim() };
-        } else {
-          slashName = command.name;
-          const args = harness === 'commandcode' ? (slashInvocation[2] ?? '').trim() : slashInvocation[2];
-          slashPrompt = '/' + slashName + (args ? ' ' + args : '');
+        // A leading `/name` is the native slash channel itself: the CLI, not a
+        // possibly stale completion catalogue, decides whether it is a command.
+        // Pass it through instead of wrapping it into `<user_message>` with the
+        // briefing/transcript, which no CLI dispatcher can see (pi, omp, claude,
+        // zcode, glm, mimo and the ACP harnesses). ZCode has no catalogue to
+        // consult, so its line is always a passthrough.
+        const passthrough = command === undefined;
+        if (command || passthrough) {
+          mcpPrompt = command?.mcpPrompt === true;
+          if (recovering || (input.needsTranscript && input.transcript)) {
+            yield* turn.finish({ kind: 'error', failure: failureOf('请先发送一条普通消息恢复对话，再执行此命令。', 'AGENT_HUB_ENGINE_CONNECTION') });
+            return;
+          }
+          const hasAttachments = commandNotes.images > 0 || commandNotes.files > 0;
+          const textOnly = command?.maintenance === true || (acpSlash && (harness !== 'antigravity' || commandNotes.files > 0));
+          if (hasAttachments && textOnly) {
+            yield* turn.finish({ kind: 'error', failure: failureOf('此命令需要单独发送。请先移除附件。', 'AGENT_HUB_ENGINE_COMMAND') });
+            return;
+          }
+          if (harness === 'commandcode' && /[\r\n]/u.test(slashInvocation.args.trim())) {
+            yield* turn.finish({ kind: 'error', failure: failureOf('Command Code 的原生命令参数需要写在同一行。', 'AGENT_HUB_ENGINE_COMMAND') });
+            return;
+          }
+          const commandName = command?.name ?? slashInvocation.name;
+          const args = harness === 'commandcode' ? slashInvocation.args.trim() : slashInvocation.args;
+          if (museHarness && command) {
+            museSkill = { selector: command.name, arguments: slashInvocation.args.trim() };
+          } else {
+            // Muse also resolves a leading `/name` itself against `skill/list`;
+            // every other harness dispatches it from the prompt's opening text.
+            slashName = museHarness ? undefined : commandName;
+            slashPrompt = '/' + commandName + (args ? ' ' + args : '');
+          }
         }
       }
     }
@@ -3146,7 +3188,9 @@ export function createEngine({
       const turnBriefing = scopedClaude && (briefing || claudeTurnBriefing)
         ? `${CLAUDE_BRIEFING_OPEN}\n${briefing || 'No team briefing applies to this turn.'}\n${CLAUDE_BRIEFING_CLOSE}` : briefing;
       let slashInstructions;
-      if (slashPrompt && turnBriefing && !acpSlash) {
+      // ZCode takes the prompt as one content string: a command cannot carry a
+      // briefing beside it, and the app-server has no instruction channel.
+      if (slashPrompt && turnBriefing && !acpSlash && !zcodeHarness) {
         const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agent-hub-slash-prompt-'));
         scratch.push(folder);
         slashInstructions = path.join(folder, 'briefing.txt');
@@ -3418,6 +3462,12 @@ export function createEngine({
           ? savedForGoalEvents : known;
         const goalOwnerChanged = harness === 'codex' && known?.adapter === 'codex'
           && !sameCodexOwner(known, observedGoalOwner) && !goalEventOwner;
+        // A driver that reports a changed native catalogue (`commands_changed`)
+        // also makes the completion menu stale: probe again on the next `/`.
+        if (Array.isArray(state.slashCommands)
+          && JSON.stringify(state.slashCommands) !== JSON.stringify(savedForGoalEvents?.slashCommands ?? null)) {
+          slashCompletionCatalogs.delete(sessionId);
+        }
         setBinding(sessionId, {
           ...bindingBase,
           adapter: harness,
@@ -3428,6 +3478,9 @@ export function createEngine({
             hermesEditorMcpFingerprint: hermesEditorBridgeFingerprint(mcpServer) ?? known?.hermesEditorMcpFingerprint ?? null,
           } : {}),
           ...(Array.isArray(state.slashCommands) ? { slashCommands: state.slashCommands, slashCwd: cwd,
+            // The same context key as the completion cache: a new executable or
+            // saved environment invalidates the recipe catalogue too.
+            slashCatalogKey: slashCatalogKey(sessionId, harness, cwd),
             ...(scopedClaude ? { claudeRecipeCatalog: true } : {}) } : {}),
           ...(harness === 'deepseek' && state.sessionId ? { deepseekSandboxVerified: true } : {}),
           ...(scopedClaude ? { claudeTurnBriefing: claudeTurnBriefing || (!ok && delivery?.claudeTurnBriefing === true) } : {}),
@@ -3783,6 +3836,8 @@ export function createEngine({
     if (harness === 'muse') return models.readMuseCommands?.(options);
     if (baseOf(harness) === 'claude') return models.readClaudeCommands?.({ ...options, includeMcp, includeTerminal: true }, harness);
     if (ACP_SLASH_HARNESSES.has(harness)) return models.readAcpCommands?.(harness, options);
+    // ZCode resolves custom commands server-side and publishes no catalogue.
+    if (harness === 'zcode') return null;
     return models.readPiCommands?.(harness, options);
   }
 
@@ -3810,7 +3865,7 @@ export function createEngine({
     const cwd = sessionCwd(sessionId);
     const key = slashCatalogKey(sessionId, harness, cwd);
     let cached = slashCompletionCatalogs.get(sessionId);
-    if (cached?.key !== key || cached.expires <= Date.now()) {
+    if (cached?.key !== key || cached.expires <= now()) {
       const connection = connections?.launch(connections.find(sessionId, harness));
       const pending = Promise.resolve().then(() => harness === 'codex'
         ? models.readCodexSkills?.({ cwd, connection, includeDescriptions: true })
@@ -3824,7 +3879,7 @@ export function createEngine({
       .then(() => scope?.get?.('sessionSkillCatalog')?.list?.({ sessionId }))
       .catch(() => null);
     const [catalog, hostCatalog] = await Promise.all([cached.pending, hostSkillDirectory]);
-    if (cached.expires === Infinity) cached.expires = Date.now() + (catalog ? 30_000 : 2_000);
+    if (cached.expires === Infinity) cached.expires = now() + (catalog ? 30_000 : 2_000);
     if (hostAgent(sessionId) !== agent || engineHarnessOf(selectedModel(agent)?.provider) !== harness
       || cwd !== sessionCwd(sessionId) || key !== slashCatalogKey(sessionId, harness, cwd) || slashCompletionCatalogs.get(sessionId) !== cached) return empty;
     checkConnectionSession(sessionId);
@@ -3847,12 +3902,11 @@ export function createEngine({
     const cwd = currentCwd();
     if (!RECIPE_SLASH_HARNESSES.has(harness) || !cwd) return null;
     const assigned = connections?.find(sessionId, harness);
-    const epoch = connections?.contextEpoch?.(sessionId);
-    const key = assigned ? `${assigned.id}#${assigned.revision}` : null;
-    if (harness !== 'codex' && binding?.adapter === harness && binding.slashCwd === cwd && (binding.connectionKey ?? null) === key
-      && (baseOf(harness) !== 'claude' || binding.claudeRecipeCatalog === true)
-      && (binding.connectionEpoch ?? null) === (epoch ?? null) && Array.isArray(binding.slashCommands)) return binding.slashCommands;
     const contextKey = slashCatalogKey(sessionId, harness, cwd);
+    if (harness !== 'codex' && binding?.adapter === harness && binding.slashCwd === cwd
+      && binding.slashCatalogKey === contextKey
+      && (baseOf(harness) !== 'claude' || binding.claudeRecipeCatalog === true)
+      && Array.isArray(binding.slashCommands)) return binding.slashCommands;
     const probeKey = JSON.stringify([sessionId, contextKey]);
     if (recipeProbes.has(probeKey)) return recipeProbes.get(probeKey);
     const options = { cwd, connection: connections?.launch(assigned) };

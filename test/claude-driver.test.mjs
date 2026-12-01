@@ -838,3 +838,103 @@ test('in Plan mode a safe read runs without asking, and a path that may hold cre
   auto.children[0].exit(0);
   assert.equal((await editing).end.result.ok, true);
 });
+
+/* ------------------------------------------------- native commands and catalog */
+
+test('a slash command steer is its own untouched message, and a zero-turn result does not consume prose that starts with /', () => {
+  const protocol = open();
+  const command = '/review   Check timers\nand cancellation';
+  const prose = '/tmp/notes are not a command';
+  const cmdStep = protocol.steer('review', command);
+  assert.deepEqual(cmdStep.write, [{
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'text', text: command }] },
+    parent_tool_use_id: null,
+  }], 'the command is not merged with or wrapped around other text');
+  const proseStep = protocol.steer('prose', prose);
+  assert.deepEqual(proseStep.write[0].message.content, [{ type: 'text', text: prose }], 'each steer is a separate user message');
+  assert.equal(protocol.steerCount(), 2);
+  // A local command answers with num_turns 0 and no echo: the result belongs to the command-shaped steer only.
+  const first = protocol.receive({ type: 'result', subtype: 'success', is_error: false, result: '', num_turns: 0 });
+  assert.deepEqual(first.events.filter((event) => event.type === 'steer').map((event) => [event.id, event.status]),
+    [['review', 'delivered']]);
+  assert.equal(first.done, false, 'the prose steer is still owed its turn');
+  assert.equal(protocol.steerCount(), 1);
+  // A second zero-turn result must not take a steer that is merely a slash-prefixed path.
+  const second = protocol.receive({ type: 'result', subtype: 'success', is_error: false, result: '', num_turns: 0 });
+  assert.deepEqual(second.events.filter((event) => event.type === 'steer'), []);
+  assert.equal(second.done, false);
+  // Its echo delivers it as usual.
+  const echoed = protocol.receive(echo([{ type: 'text', text: prose }]));
+  assert.deepEqual(echoed.events.filter((event) => event.type === 'steer').map((event) => [event.id, event.status]),
+    [['prose', 'delivered']]);
+  assert.equal(protocol.receive({ type: 'result', subtype: 'success', is_error: false, result: 'ok', num_turns: 1 }).done, true);
+});
+
+test('a native slash prompt reaches stdin word for word as its own user message', async () => {
+  const fake = fakeClaude(HANDSHAKE);
+  const prompt = '/project:brief\tARG  with spaces\nand a second line';
+  const driver = startClaudeTurn({ ...TURN, prompt, runner: fake.runner });
+  const run = collect(driver);
+  await waitFor(() => fake.children[0]?.written.length >= 2, { label: 'the prompt' });
+  const child = fake.children[0];
+  assert.deepEqual(lines(child)[1], {
+    type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null, session_id: '',
+  });
+  assert.equal(child.args.includes(prompt), false, 'the prompt is not in argv');
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ok', num_turns: 1, session_id: 'ses_1' });
+  child.exit(0);
+  assert.equal((await run).end.result.ok, true);
+});
+
+test('a slash command sent while the turn runs stays its own message and its result delivers it', async () => {
+  const fake = fakeClaude(HANDSHAKE);
+  const driver = startClaudeTurn({ ...TURN, runner: fake.runner, prompt: 'Explain this project' });
+  const run = collect(driver);
+  await waitFor(() => fake.children[0]?.written.length >= 2, { label: 'the prompt' });
+  const child = fake.children[0];
+  child.say({ type: 'system', subtype: 'init', session_id: 'ses_1' });
+  child.say(echo('Explain this project'));
+  assert.deepEqual(driver.steer({ id: 'compact', text: '/compact' }), { ok: true, mode: 'live' });
+  assert.deepEqual(lines(child).at(-1), {
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'text', text: '/compact' }] },
+    parent_tool_use_id: null,
+    session_id: 'ses_1',
+  });
+  // A local slash command answers with no turns and no echo; the result ends the run.
+  child.say({ type: 'result', subtype: 'success', is_error: false, num_turns: 0, result: 'Compacted', session_id: 'ses_1' });
+  child.exit(0);
+  const { events, end } = await run;
+  assert.deepEqual(events.filter((event) => event.type === 'steer').map((event) => [event.id, event.status, event.mode]),
+    [['compact', 'pending', 'live'], ['compact', 'delivered', 'live']]);
+  assert.equal(end.result.ok, true);
+});
+
+test('the recipe catalog keeps stream commands, drops local and terminal ones, and follows commands_changed', async () => {
+  const fake = fakeClaude(HANDSHAKE);
+  const driver = startClaudeTurn({ ...TURN, runner: fake.runner });
+  const run = collect(driver);
+  await waitFor(() => fake.children[0]?.written.length >= 2, { label: 'the prompt' });
+  const child = fake.children[0];
+  child.say({
+    type: 'system', subtype: 'init', session_id: 'ses_1',
+    commands: [
+      { name: 'review' }, { name: 'compact' }, { name: 'usage' },
+      { name: 'model' }, { name: 'clear' }, { name: 'help' }, { name: 'focus' },
+      { name: 'project:brief', aliases: ['brief'] }, { name: 'tty' },
+    ],
+    terminal_slash_commands: ['tty', 'focus'],
+  });
+  await waitFor(() => driver.state.slashCommands?.length === 5, { label: 'the recipe catalog' });
+  // Stream-invocable commands and their aliases stay; local desktop/terminal commands are not dispatchable here.
+  assert.deepEqual(driver.state.slashCommands, ['/review', '/compact', '/usage', '/project:brief', '/brief']);
+  child.say({ type: 'system', subtype: 'commands_changed', session_id: 'ses_1', commands: [{ name: 'review' }, { name: 'brief' }] });
+  await waitFor(() => driver.state.slashCommands?.length === 2, { label: 'the refreshed catalog' });
+  assert.deepEqual(driver.state.slashCommands, ['/review', '/brief']);
+  child.say({ type: 'system', subtype: 'commands_changed', session_id: 'ses_1', commands: [] });
+  await waitFor(() => Array.isArray(driver.state.slashCommands) && driver.state.slashCommands.length === 0, { label: 'the empty catalog' });
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: '', num_turns: 1, session_id: 'ses_1' });
+  child.exit(0);
+  assert.equal((await run).end.result.ok, true);
+});

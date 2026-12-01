@@ -1724,3 +1724,61 @@ test('a Codex run that ends before a live steer was echoed reports it, and steer
   const ids = new Array(16).fill(0).map((_, n) => String(n));
   assert.deepEqual(steerStatuses(events), [...ids.map((id) => [id, 'pending', 'live']), ...ids.map((id) => [id, 'failed', 'live'])]);
 });
+
+/* ------------------------------------------------ steered native commands */
+
+test('a native command steered while a turn runs waits for the boundary and uses its own RPC', () => {
+  const p = protocol();
+  const steer = p.steer('compact', '/compact');
+  assert.equal(steer.mode, 'next-turn', 'turn/steer would give the command to the model as text');
+  assert.deepEqual(steer.step.write, []);
+  assert.deepEqual(steer.step.events, [{ type: 'steer', id: 'compact', text: '/compact', status: 'pending', mode: 'next-turn' }]);
+  const ended = p.receive(turnCompleted());
+  assert.equal(ended.done, false);
+  assert.deepEqual(ended.write, [{ id: 3, method: 'thread/compact/start', params: { threadId: THREAD } }]);
+  assert.deepEqual(ended.events.filter((event) => event.type === 'steer').map((event) => [event.id, event.status, event.mode]),
+    [['compact', 'delivered', 'next-turn']]);
+  assert.equal(p.steerCount(), 0);
+});
+
+test('a held native command is never joined with text, and opening-prompt images do not block it', () => {
+  const p = createCodexProtocol({
+    resumeSessionId: THREAD,
+    prompt: 'Explain this project',
+    images: [{ type: 'localImage', path: '/tmp/screenshot.png' }],
+  });
+  // No turn is open: both steers wait, in order.
+  assert.equal(p.steer('review', '/review   Check timers\nand cancellation').mode, 'next-turn');
+  assert.equal(p.steer('text', 'then fix them').mode, 'next-turn');
+  const review = p.receive(turnCompleted());
+  assert.equal(review.done, false);
+  assert.deepEqual(review.write, [{
+    id: 3,
+    method: 'review/start',
+    params: {
+      threadId: THREAD,
+      target: { type: 'custom', instructions: 'Check timers\nand cancellation' },
+      delivery: 'inline',
+    },
+  }], 'the command ran alone: the following text is not review instructions');
+  assert.deepEqual(review.events.filter((event) => event.type === 'steer').map((event) => [event.id, event.status]),
+    [['review', 'delivered']]);
+  // The text after the command runs only after the review turn.
+  const text = p.receive(turnCompleted());
+  const turn = text.write.find((frame) => frame.method === 'turn/start');
+  assert.ok(turn);
+  assert.deepEqual(turn.params.input, [{ type: 'text', text: 'then fix them', text_elements: [] }]);
+  assert.deepEqual(text.events.filter((event) => event.type === 'steer').map((event) => [event.id, event.status]),
+    [['text', 'delivered']]);
+  assert.equal(p.steerCount(), 0);
+});
+
+test('skills/changed and serverRequest/resolved are notifications with no reply and do not block a native command', () => {
+  const p = createCodexProtocol({ prompt: '/compact' });
+  for (const frame of [{ method: 'skills/changed', params: {} }, { method: 'serverRequest/resolved', params: { requestId: 7 } }]) {
+    const step = p.receive(frame);
+    assert.deepEqual([step.write, step.failure, step.done], [[], null, false]);
+  }
+  const sent = p.receive({ id: 2, result: { thread: { id: THREAD } } });
+  assert.deepEqual(sent.write, [{ id: 3, method: 'thread/compact/start', params: { threadId: THREAD } }]);
+});

@@ -1091,6 +1091,20 @@ test('a leading slash that is a listed skill runs as a skill part', async () => 
   assert.equal(sent(unknown.child).find((frame) => frame.method === 'turn/start').params.input[0].text, '/unknown thing');
 });
 
+test('a leading slash with surrounding space, multi-line arguments and images is still a skill part', async () => {
+  // The leading blank is Muse's own trim (`muse_turn`); the arguments keep
+  // their interior lines, and no text part is added beside the skill.
+  const image = { type: 'image', mimeType: 'image/png', data: 'cG5n' };
+  const { driver, child } = start({
+    prompt: '  /review first\n  second  ',
+    images: [image, 'not a block'],
+  }, serve({ 'turn/start': completed }));
+  assert.equal((await collect(driver)).outcome.result.ok, true);
+  const turn = sent(child).find((frame) => frame.method === 'turn/start');
+  assert.deepEqual(turn.params.input, [image, { type: 'skill', selector: 'review', arguments: 'first\n  second' }]);
+  assert.equal(turn.params.input.some((part) => part.type === 'text'), false, 'the command is not downgraded to text');
+});
+
 test('an explicit Muse skill rechecks the native catalog and sends exact arguments beside images', async () => {
   const image = { type: 'image', mimeType: 'image/png', data: 'cG5n' };
   const skill = { selector: 'review', arguments: 'focus\n  on tests' };
@@ -1269,6 +1283,29 @@ test('a steer targets the running turn, and a late steer keeps the run open', as
   assert.deepEqual(outcome.result, { id: 'turn-1', ok: true, error: null, cancelled: false, timedOut: false, sessionId: SESSION_ID });
   assert.deepEqual(steerStatuses(events), [['s1', 'pending', 'live'], ['s1', 'delivered', 'live']]);
   assert.deepEqual(steered.driver.steer({ id: 'late', text: 'too late' }), { ok: false, error: 'The turn is over; the message stays queued.' });
+});
+
+test('a native command is not steered: it stays queued for its own turn', async () => {
+  // `turn/steer` carries text only; a command sent through it would lose the
+  // skill part `turn/start` builds. Refused, it stays queued for the next turn.
+  const steered = start({}, serve({ 'turn/start': () => {} }));
+  const run = running(steered.driver);
+  await untilSent(steered.child, (frame) => frame.method === 'turn/start', 'the turn was not started');
+  assert.deepEqual(steered.driver.steer({ id: 'cmd', text: '/review focus on tests' }), {
+    ok: false, error: 'Native commands run as their own turn; the message stays queued.',
+  });
+  assert.deepEqual(steersSent(steered.child), [], 'the command was not sent as turn/steer text');
+  assert.deepEqual(steered.driver.steer({ id: 's1', text: 'ordinary' }), { ok: true, mode: 'live' });
+  const steer = steersSent(steered.child)[0];
+  assert.deepEqual(steer.params.input, [{ type: 'text', text: 'ordinary' }], 'ordinary steering is unaffected');
+  const command = steer.params.commandId;
+  steered.child.say({ jsonrpc: '2.0', id: steer.id, result: { commandId: command, status: 'accepted', turnId: TURN_ID } });
+  steered.child.say(COMPLETED);
+  steered.child.say(frame('turn/started', { turnId: command, commandId: command }));
+  steered.child.say(frame('turn/completed', { turnId: command, terminal: 'completed' }));
+  const { events, outcome } = await run.done;
+  assert.equal(outcome.result.ok, true);
+  assert.deepEqual(steerStatuses(events), [['s1', 'pending', 'live'], ['s1', 'delivered', 'live']]);
 });
 
 test('a steer echoed into the running turn is delivered, before or after its acknowledgement', async () => {

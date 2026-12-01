@@ -38,6 +38,11 @@
  * `{ ok: true, mode }`, or `{ ok: false, error }` and takes nothing when the
  * run is over, the text is empty or oversized, or too many steers are waiting.
  *
+ * Native slash commands have no RPC of their own: the engine hands the exact
+ * `/name args` text as `prompt`, and it goes out as one text block of
+ * `session/prompt`. `available_commands_update` frames are merged per session,
+ * so a late batch or an empty frame cannot erase commands already offered.
+ *
  * The last `events.next()` carries `{ result: { ok, error, cancelled,
  * timedOut, sessionId } }`. Every stdout line is a frame here, so `stdout()`
  * is empty: there is no raw text to fall back to.
@@ -854,6 +859,54 @@ function createQueue() {
 }
 
 /**
+ * The hidden commands of a harness, in both spellings a catalogue may use
+ * (`devin.rs` `HIDDEN_COMMANDS`): a frame may name one with or without the
+ * leading slash, and an alias may hide under either.
+ */
+function acpHiddenCommands(harness) {
+  const hidden = ACP_LAUNCH[harness]?.hiddenCommands ?? [];
+  return [...new Set(hidden.map((name) => String(name).replace(/^\//, '')).filter((name) => name !== '')
+    .flatMap((name) => [name, `/${name}`]))];
+}
+
+/** One session's command catalogue: menu names, and the subset a prompt can dispatch. */
+function acpCatalog() {
+  return { names: new Set(), commands: new Map() };
+}
+
+/**
+ * Merge one `available_commands_update` into a session's catalogue and report
+ * whether it changed. A later frame is a batch, not necessarily a complete
+ * snapshot: a frame with no valid entries changes nothing, and a command
+ * already there keeps its place and only takes newer details.
+ */
+function mergeAcpCatalog(catalog, entries, hidden, harness) {
+  let changed = false;
+  for (const spelling of slashCommandNames(entries, hidden)) {
+    const name = spelling.replace(/^\//, '');
+    // `slashCommandNames` skips a hidden primary but not a hidden alias.
+    if (hidden.includes(name) || hidden.includes(spelling)) continue;
+    if (!catalog.names.has(spelling)) {
+      catalog.names.add(spelling);
+      changed = true;
+    }
+  }
+  for (const command of acpPromptCommands(entries, hidden, harness)) {
+    const previous = catalog.commands.get(command.name);
+    if (previous !== undefined && previous.description === command.description
+      && previous.skill === command.skill && previous.maintenance === command.maintenance) continue;
+    catalog.commands.set(command.name, command);
+    changed = true;
+  }
+  return changed;
+}
+
+function publishAcpCatalog(state, catalog) {
+  state.slashCommands = [...catalog.names];
+  state.slashCatalog = [...catalog.commands.values()];
+}
+
+/**
  * startAcpTurn(options) -> { state, events, stdout, cancel } (the module comment).
  * Nothing here throws: a run that fails ends `events` with a failed `result`.
  */
@@ -864,11 +917,12 @@ export function startAcpTurn(options = {}) {
   const platform = options.platform ?? process.platform;
   const state = createTurnState();
   const earlyCatalogs = new Map();
+  let sessionCatalog = null;
   function bindSession(saved) {
-    if (earlyCatalogs.has(protocol.sessionId)) {
-      const catalog = earlyCatalogs.get(protocol.sessionId);
-      state.slashCommands = catalog.names;
-      state.slashCatalog = catalog.commands;
+    const early = earlyCatalogs.get(protocol.sessionId);
+    if (early !== undefined) {
+      sessionCatalog = early;
+      publishAcpCatalog(state, early);
     }
     earlyCatalogs.clear();
     state.sessionId = saved;
@@ -1141,13 +1195,19 @@ export function startAcpTurn(options = {}) {
       const owner = field(params, 'sessionId');
       if (!owner || Buffer.byteLength(owner) > 256 || !Array.isArray(update.availableCommands)) return;
       if (state.sessionId && owner !== protocol.sessionId) return;
-      const hidden = ACP_LAUNCH[harness]?.hiddenCommands;
-      const catalog = { names: slashCommandNames(update.availableCommands, hidden),
-        commands: acpPromptCommands(update.availableCommands, hidden, harness) };
+      // Frames arrive in batches, and an empty one is not a complete snapshot:
+      // merging them keeps a later frame from erasing commands already offered.
+      if (update.availableCommands.length === 0) return;
+      const hidden = acpHiddenCommands(harness);
       if (state.sessionId) {
-        state.slashCommands = catalog.names;
-        state.slashCatalog = catalog.commands;
-      } else if (earlyCatalogs.has(owner) || earlyCatalogs.size < 16) earlyCatalogs.set(owner, catalog);
+        sessionCatalog ??= acpCatalog();
+        if (mergeAcpCatalog(sessionCatalog, update.availableCommands, hidden, harness)) {
+          publishAcpCatalog(state, sessionCatalog);
+        }
+      } else if (earlyCatalogs.has(owner) || earlyCatalogs.size < 16) {
+        const catalog = earlyCatalogs.get(owner) ?? acpCatalog();
+        if (mergeAcpCatalog(catalog, update.availableCommands, hidden, harness)) earlyCatalogs.set(owner, catalog);
+      }
       return;
     }
     // A settings change pushed between two requests is read by the next one.

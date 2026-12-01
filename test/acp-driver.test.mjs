@@ -14,6 +14,7 @@ import {
   kimiWantedMode,
   startAcpTurn,
 } from '../src/acp-driver.js';
+import { isAcpPermissionCommand, isAcpReadOnlyDiagnostic } from '../src/slash-catalog.js';
 
 /*
  * Fixtures are transcribed from the Rust tests of PandaCode 0.3.100
@@ -1602,24 +1603,197 @@ test('a stop while a live steer is unanswered ends the turn cancelled', async ()
   assert.deepEqual(steerStatuses(events), [['live', 'pending', 'live'], ['live', 'delivered', 'live']], 'a live steer was sent: it is not reported failed');
 });
 
-test('ACP command catalogs follow the confirmed native session and replace prior entries', async () => {
-  for (const clear of [false, true]) {
-    const catalog = (owner, entries) => update(owner, { sessionUpdate: 'available_commands_update', availableCommands: entries });
-    const agent = fakeAgent(cooperative({ script(frame, peer) {
+test('ACP command catalogs merge batches, ignore empty frames, and stay idempotent', async () => {
+  const catalog = (owner, entries) => update(owner, { sessionUpdate: 'available_commands_update', availableCommands: entries });
+  const agent = fakeAgent(cooperative({ script(frame, peer) {
+    if (frame.method === 'session/new') {
+      // A batch from the same session, and an empty frame, both arrive before the session is confirmed.
+      for (const entries of [
+        [],
+        [{ name: 'test', aliases: ['verify'] }, { name: 'hidden', userInvocable: false }],
+        [{ name: 'task-brief', description: 'Draft a brief' }],
+      ]) peer.say(catalog('remote', entries));
+      peer.say(catalog('unrelated', [{ name: 'foreign' }]));
+    }
+    if (frame.method === 'session/prompt') {
+      // Empty, repeated, and revised frames all arrive after the first snapshot.
+      for (const entries of [
+        [],
+        [{ name: 'test', aliases: ['verify'] }, { name: 'hidden', userInvocable: false }],
+        [{ name: 'task-brief', description: 'Draft a brief' }],
+        [{ name: 'task-brief', description: 'Draft a concise brief' }],
+      ]) peer.say(catalog('remote', entries));
+      peer.say(catalog('unrelated', [{ name: 'late' }]));
+    }
+    return false;
+  } }));
+  const driver = turn(agent);
+  await collect(driver);
+  assert.deepEqual(driver.state.slashCommands, ['/test', '/verify', '/task-brief']);
+  assert.deepEqual(driver.state.slashCatalog.map(row => row.name), ['test', 'verify', 'task-brief']);
+  assert.equal(driver.state.slashCatalog.find(row => row.name === 'task-brief').description, 'Draft a concise brief');
+  assert.ok(!driver.state.slashCommands.includes('/foreign'));
+  assert.ok(!driver.state.slashCommands.includes('/late'));
+});
+
+test('Devin hides only its own account and mode controls, including their aliases', async () => {
+  const entries = [
+    { name: 'login' }, { name: 'logout' }, { name: 'ask' }, { name: 'plan' }, { name: 'code' },
+    { name: 'bypass' }, { name: 'normal' }, { name: 'review' },
+    { name: 'brief', aliases: ['plan', 'login-help', 'bypass'] },
+  ];
+  const devinSession = {
+    sessionId: 'remote',
+    configOptions: [{
+      id: 'mode', category: 'mode', type: 'select', currentValue: 'accept-edits',
+      options: ['accept-edits', 'plan', 'bypass'].map(value => ({ value })),
+    }],
+  };
+  const run = async (harness, session) => {
+    const agent = fakeAgent(cooperative({ session, script(frame, peer) {
       if (frame.method === 'session/new') {
-        peer.say(catalog('remote', [{ name: 'test', aliases: ['verify'] }, { name: 'hidden', userInvocable: false }]));
-        peer.say(catalog('unrelated', [{ name: 'foreign' }]));
-      }
-      if (frame.method === 'session/prompt') {
-        if (clear) peer.say(catalog('remote', []));
-        peer.say(catalog('unrelated', [{ name: 'late' }]));
+        peer.say(update('remote', { sessionUpdate: 'available_commands_update', availableCommands: entries }));
       }
       return false;
     } }));
-    const driver = turn(agent);
-    await collect(driver);
-    assert.deepEqual(driver.state.slashCommands, clear ? [] : ['/test', '/verify']);
+    const driver = turn(agent, {
+      harness, launch: { command: harness, args: ['acp'] }, sandbox: 'workspace-write',
+    });
+    const { end } = await collect(driver);
+    assert.equal(end.result.ok, true, `${harness}: ${end.result.error}`);
+    return driver.state;
+  };
+  const devin = await run('devin', devinSession);
+  assert.deepEqual(devin.slashCommands, ['/review', '/brief', '/login-help']);
+  assert.deepEqual(devin.slashCatalog.map(row => row.name), ['review', 'brief', 'login-help']);
+  // The same catalogue is untouched on a harness without hidden controls.
+  const opencode = await run('opencode', METADATA);
+  assert.deepEqual(opencode.slashCommands, [
+    '/login', '/logout', '/ask', '/plan', '/code', '/bypass', '/normal', '/review', '/brief', '/login-help',
+  ]);
+  assert.ok(opencode.slashCatalog.some(row => row.name === 'plan'));
+});
+
+test('every ACP harness receives its native command verbatim as one text block', async () => {
+  const modeOption = (current, values) => ({
+    id: 'mode', category: 'mode', type: 'select', currentValue: current,
+    options: values.map(value => ({ value })),
+  });
+  const cases = [
+    { harness: 'opencode', session: METADATA, prompt: '/fixture-command ARG one' },
+    { harness: 'antigravity', session: { sessionId: 'remote' }, prompt: '/fixture-command ARG one' },
+    { harness: 'grok', capabilities: GROK_CAPABILITIES, session: { sessionId: 'remote' },
+      entry: { name: 'fixture-command', _meta: { bareName: 'fixture-command', qualifiedName: 'project:fixture-command' } },
+      prompt: '/fixture-command ARG one' },
+    { harness: 'deepseek', session: { sessionId: 'remote' }, prompt: '/fixture-command ARG one' },
+    { harness: 'commandcode', session: { sessionId: 'remote', configOptions: [modeOption('auto-accept', ['auto-accept', 'plan'])] }, prompt: '/fixture-command ARG one' },
+    { harness: 'cline', session: { sessionId: 'remote', configOptions: [modeOption('act', ['act', 'plan'])] }, prompt: '/fixture-command ARG one' },
+    { harness: 'kilo', session: { sessionId: 'remote', configOptions: [modeOption('code', ['code', 'plan'])] }, prompt: '/fixture-command ARG one' },
+    { harness: 'github-copilot', session: COPILOT_SESSION,
+      entry: { name: 'fixture-command', input: { hint: 'instructions for the skill' } }, prompt: '/fixture-command ARG one' },
+    { harness: 'devin', session: { sessionId: 'remote', configOptions: [modeOption('accept-edits', ['accept-edits', 'plan'])] }, prompt: '/fixture-command ARG one' },
+    { harness: 'hermes', session: { sessionId: 'remote', modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } },
+      entry: { name: 'context' }, prompt: '/context ARG one' },
+    { harness: 'kimi', capabilities: KIMI_CAPABILITIES, session: { sessionId: 'remote', modes: KIMI_MODES },
+      entry: { name: 'status' }, prompt: '/status ARG one' },
+    { harness: 'minimax', session: { sessionId: 'remote', configOptions: [
+      { id: 'permissionMode', category: 'permissions', type: 'select', currentValue: 'auto',
+        options: [{ value: 'auto' }, { value: 'default' }, { value: 'bypassPermissions' }] },
+      modeOption('default', ['default', 'plan', 'ask', 'code']),
+    ] }, prompt: '/fixture-command ARG one' },
+  ];
+  for (const item of cases) {
+    const entry = item.entry ?? { name: 'fixture-command', description: 'Fixture command' };
+    const slashName = entry.name;
+    const agent = fakeAgent(cooperative({
+      ...(item.capabilities === undefined ? {} : { capabilities: item.capabilities }),
+      session: item.session,
+      script(frame, peer) {
+        if (frame.method === 'session/new') {
+          peer.say(update(item.session.sessionId, { sessionUpdate: 'available_commands_update', availableCommands: [entry] }));
+        }
+        return false;
+      },
+    }));
+    const { end } = await collect(turn(agent, {
+      harness: item.harness,
+      launch: { command: item.harness, args: [] },
+      sandbox: 'workspace-write',
+      prompt: item.prompt,
+      slashName,
+    }));
+    assert.equal(end.result.ok, true, `${item.harness}: ${end.result.error}`);
+    const prompts = agent.written.filter(frame => frame.method === 'session/prompt');
+    assert.equal(prompts.length, 1, item.harness);
+    assert.deepEqual(prompts[0].params.prompt, [{ type: 'text', text: item.prompt }], item.harness);
   }
+});
+
+test('permission and diagnostic predicates only claim their own controls', () => {
+  for (const name of ['allow-all', 'permissions', 'autopilot', 'add-dir', 'sandbox', 'reset-allowed-tools']) {
+    assert.equal(isAcpPermissionCommand('github-copilot', ` /${name} now`), true, name);
+    assert.equal(isAcpPermissionCommand('github-copilot', `/${name}-extra`), false, `${name}-extra`);
+    assert.equal(isAcpPermissionCommand('opencode', `/${name}`), false, `opencode /${name}`);
+  }
+  assert.equal(isAcpPermissionCommand('github-copilot', '/Permissions'), true);
+  assert.equal(isAcpPermissionCommand('github-copilot', '/permissionsx'), false);
+  assert.equal(isAcpPermissionCommand('github-copilot', 'text /permissions'), false);
+  assert.equal(isAcpPermissionCommand('grok', '/always-approve'), true);
+  assert.equal(isAcpPermissionCommand('grok', '  /ALWAYS-APPROVE now'), true);
+  assert.equal(isAcpPermissionCommand('grok', '/always-approve-extra'), false);
+  assert.equal(isAcpPermissionCommand('grok', '/always-approvex'), false);
+  for (const name of ['help', 'tools', 'context', 'usage', 'status', 'version']) {
+    assert.equal(isAcpReadOnlyDiagnostic('hermes', name), true, name);
+  }
+  for (const name of ['help-me', 'compact', 'compress', '']) {
+    assert.equal(isAcpReadOnlyDiagnostic('hermes', name), false, name);
+  }
+  for (const name of ['context', 'session-info']) assert.equal(isAcpReadOnlyDiagnostic('grok', name), true, name);
+  for (const name of ['compact', 'usage', 'always-approve']) assert.equal(isAcpReadOnlyDiagnostic('grok', name), false, name);
+  assert.equal(isAcpReadOnlyDiagnostic('opencode', 'context'), false);
+});
+
+test('ordinary native commands are not taken for permission or diagnostic requests', async () => {
+  const promptFrame = agent => agent.written.find(frame => frame.method === 'session/prompt');
+  const blocked = fakeAgent(cooperative({ session: COPILOT_SESSION }));
+  const denied = await collect(turn(blocked, {
+    harness: 'github-copilot', sandbox: 'workspace-write', prompt: '/Permissions now',
+  }));
+  assert.match(denied.end.result.error, /桌面权限/);
+  assert.equal(promptFrame(blocked), undefined);
+
+  // A Copilot skill whose name only starts with a blocked control is still dispatched verbatim.
+  const allowed = fakeAgent(cooperative({ session: COPILOT_SESSION, script(frame, peer) {
+    if (frame.method === 'session/new') {
+      peer.say(update(COPILOT_SESSION.sessionId, {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: [{ name: 'allow-all-extra', input: { hint: 'instructions for the skill' } }],
+      }));
+    }
+    return false;
+  } }));
+  const accepted = await collect(turn(allowed, {
+    harness: 'github-copilot', sandbox: 'workspace-write',
+    prompt: '/allow-all-extra go', slashName: 'allow-all-extra',
+  }));
+  assert.equal(accepted.end.result.ok, true, accepted.end.result.error);
+  assert.deepEqual(promptFrame(allowed).params.prompt, [{ type: 'text', text: '/allow-all-extra go' }]);
+
+  // Grok's diagnostic bypasses the plan prefix but is still the same single prompt.
+  const grok = fakeAgent(cooperative({ capabilities: GROK_CAPABILITIES, session: { sessionId: 'remote' }, script(frame, peer) {
+    if (frame.method === 'session/new') {
+      peer.say(update('remote', {
+        sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'session-info' }],
+      }));
+    }
+    return false;
+  } }));
+  const diagnostic = await collect(turn(grok, {
+    harness: 'grok', launch: { command: 'grok', args: [] }, sandbox: 'read-only',
+    prompt: '/session-info', slashName: 'session-info',
+  }));
+  assert.equal(diagnostic.end.result.ok, true, diagnostic.end.result.error);
+  assert.deepEqual(promptFrame(grok).params.prompt, [{ type: 'text', text: '/session-info' }]);
 });
 
 test('ACP rejects a stale native slash or a text-based plan fallback before prompting', async () => {

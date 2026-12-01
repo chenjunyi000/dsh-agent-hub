@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createEngineEventParser, ENGINE_ADAPTERS } from '../src/engine-events.js';
+import { ACP_LAUNCH } from '../src/acp-harnesses.js';
 import { skillHash } from '../src/codex-skills.js';
 import { createCodexProtocol } from '../src/codex-appserver-driver.js';
 import { createConnectionPool } from '../src/connection-pool.js';
@@ -115,7 +116,7 @@ function fakeSession() {
   };
 }
 
-function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, turnChanges, mcp, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, taskLimits, beforeCodexResume, environmentFor, services: extra } = {}) {
+function makeEngine({ runner = fakeRunner(async () => []), installed, session, sandbox, turnChanges, mcp, models = fakeModels(), store, drivers, harnesses, connections, connectionPool, taskLimits, beforeCodexResume, environmentFor, now, services: extra } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-engine-'));
   const state = store ?? (() => {
     // Only `get()` and `file` are read; a tiny stand-in keeps the test independent of the store.
@@ -123,7 +124,7 @@ function makeEngine({ runner = fakeRunner(async () => []), installed, session, s
     fs.writeFileSync(file, '{}');
     return { file, get: () => ({ profiles: [{ id: 'default', name: 'Core', maxParallel: 2, workers: [{ name: 'Reviewer', provider: 'codex', model: 'gpt' }] }], activeProfileId: 'default' }) };
   })();
-  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, taskLimits, beforeCodexResume, environmentFor, turnChanges, mcp, sessionFile: path.join(dir, 'engine-sessions.json') });
+  const engine = createEngine({ store: state, detector: fakeDetector(installed), runner, models, drivers, harnesses, connections, connectionPool, taskLimits, beforeCodexResume, environmentFor, turnChanges, mcp, sessionFile: path.join(dir, 'engine-sessions.json'), ...(now ? { now } : {}) });
   const services = { sessions: session ? { get: (id) => (id === 'sess-1' ? session : undefined) } : undefined };
   if (sandbox) services.sandboxPolicy = { resolve: () => ({ mode: sandbox }) };
   // Any other host service a test stands in (`agents`, `userQuestions`, …).
@@ -913,11 +914,11 @@ test('changing the named connection starts a fresh native thread and sends the p
   assert.doesNotMatch(calls[2].prompt, /original answer/);
 });
 
-test('Claude recipe commands belong to one session, harness, project and connection revision', async () => {
+test('Claude recipe commands belong to one session, harness, project, program and connection revision', async () => {
   const session = fakeSession();
   let connection = null;
   const connections = { find: () => connection, contextEpoch: () => null, launch: () => null };
-  const { engine } = makeEngine({ session, connections, drivers: { claude() { return {
+  const { engine, state } = makeEngine({ session, connections, drivers: { claude() { return {
     state: { decoded: 1, sessionId: 'native', slashCommands: ['/project:build'] },
     events: { next: async () => ({ done: true, value: { result: { ok: true } } }) },
     stdout: () => '', cancel() {},
@@ -929,6 +930,10 @@ test('Claude recipe commands belong to one session, harness, project and connect
   connection = { id: 'another', revision: 2 };
   assert.equal(engine.recipeSlashCommands('sess-1', 'claude'), null);
   connection = null;
+  // The catalogue came from one program: another executable is another context.
+  state.getSection = () => ({ executablePaths: { claude: 'D:/other/claude' } });
+  assert.equal(engine.recipeSlashCommands('sess-1', 'claude'), null);
+  delete state.getSection;
   session.header.cwd += '-changed';
   assert.equal(engine.recipeSlashCommands('sess-1', 'claude'), null);
 });
@@ -1114,6 +1119,70 @@ test('Pi and Oh My Pi pass published slash prompts unchanged and guard history r
   }
 });
 
+test('ZCode sends a native command as the app-server prompt, never wrapped, and refuses images', async (t) => {
+  // `zcode.rs::zcode_prompt`: the prompt is `session/send.content`, unchanged,
+  // and the app-server resolves a leading custom command itself. Wrapping the
+  // line in `<user_message>` with the transcript is what loses the command.
+  const session = fakeSession();
+  const agent = { session, options: { provider: engineProviderId('zcode') } };
+  const calls = [];
+  const probes = [];
+  const { engine, dir } = makeEngine({
+    session, installed: ['zcode'], sandbox: 'read-only',
+    services: { agents: { get: () => agent }, commands: { list: () => [] } },
+    models: {
+      ...fakeModels(),
+      readPiCommands(id) { probes.push(['pi', id]); return null; },
+      readAcpCommands(id) { probes.push(['acp', id]); return null; },
+    },
+    drivers: { zcode(options) {
+      calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: 'zcode-native' },
+        events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  t.after(() => { engine.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const run = (...messages) => collect(engine.stream({
+    provider: engineProviderId('zcode'), model: 'default', sessionId: 'sess-1', messages,
+  }));
+  const history = [user('old', 'Earlier question'), assistant('reply', 'Earlier reply')];
+  // A command cannot carry the recovered transcript: refuse it before startup
+  // instead of merging the history into the command's prompt.
+  const cold = await run(...history, user('cold', '/local-brief ARG'));
+  assert.equal(finishOf(cold).failure.code, 'AGENT_HUB_ENGINE_CONNECTION');
+  assert.equal(calls.length, 0);
+  const restore = user('restore', 'Continue normally');
+  assert.equal(finishOf(await run(...history, restore)).kind, 'stop');
+  assert.equal(calls[0].sandbox, 'read-only', 'the read-only mode travels to the app-server');
+  assert.match(calls[0].prompt, /Earlier reply/);
+  // The command is the whole prompt: no briefing, transcript or `<user_message>`,
+  // and no side field carries the name.
+  const command = user('command', '/local-brief\tARG  with spaces\nand lines');
+  assert.equal(finishOf(await run(...history, restore, command)).kind, 'stop');
+  assert.equal(calls[1].prompt, '/local-brief ARG  with spaces\nand lines');
+  assert.doesNotMatch(calls[1].prompt, /user_message|Earlier reply/);
+  assert.equal(calls[1].slashName, undefined, 'the app-server reads the prompt text');
+  assert.deepEqual(probes, [], 'ZCode publishes no slash catalogue to probe');
+  // A merged batch cannot dispatch the command either: refuse it instead of
+  // wrapping both messages into one ordinary prompt.
+  const merged = await run(...history, restore, command,
+    user('plain', 'an ordinary message'), user('second', '/local-brief TWO'));
+  assert.equal(finishOf(merged).failure.code, 'AGENT_HUB_ENGINE_COMMAND');
+  assert.match(finishOf(merged).failure.message, /单独发送/);
+  assert.equal(calls.length, 2);
+  // ZCode is text-only: an image never reaches the app-server.
+  const attached = user('attached', '/local-brief ARG');
+  attached.content.push({ type: 'image', attachment: { attachmentId: 'none' } });
+  assert.deepEqual(finishOf(await run(...history, restore, command, attached)), {
+    kind: 'error',
+    failure: { message: 'This provider does not support image attachments', code: 'AGENT_HUB_ENGINE_IMAGE' },
+  });
+  assert.equal(calls.length, 2, 'the image was rejected before the app-server');
+});
+
 test('Claude native slash turns keep team guidance outside the user text and reject maintenance attachments', async () => {
   const session = fakeSession();
   const agent = { session, options: { provider: engineProviderId('claude') } };
@@ -1143,7 +1212,12 @@ test('Claude native slash turns keep team guidance outside the user text and rej
   const usage = user('usage', '/usage');
   usage.content.push({ type: 'image', attachment: { attachmentId: 'none' } });
   assert.match(finishOf(await run(usage)).failure.message, /移除附件/);
-  assert.match(finishOf(await run(user('terminal', '/focus'))).failure.message, /终端处理/);
+  // The app controls (and Claude's terminal-only commands) own these names:
+  // DSH's dispatcher runs the control, so the turn says where the CLI command
+  // lives instead of quietly turning `/model`, `/clear` or `/help` into text.
+  for (const name of ['focus', 'model', 'clear', 'help']) {
+    assert.match(finishOf(await run(user(`control-${name}`, `/${name}`))).failure.message, /终端处理/, name);
+  }
   assert.equal(calls.length, 0);
   assert.equal(finishOf(await run(user('brief', '/brief ARG'))).kind, 'stop');
   assert.equal(calls[0].prompt, '/brief ARG');
@@ -1191,6 +1265,59 @@ test('ACP slash commands use a single text request and enforce each CLI input co
       assert.equal(calls[0].prompt, '/project-brief ARG\nline  two');
     }
     assert.equal(calls[0].slashName, 'project-brief');
+  }
+});
+
+test('every ACP harness except DeepSeek opens its turn on the native slash channel', async () => {
+  // `ACP_HARNESSES` is `Object.keys(ACP_LAUNCH)`, and the engine derives its
+  // slash set from the same table: a new ACP harness cannot be forgotten.
+  assert.deepEqual(Object.keys(ACP_LAUNCH), [
+    'opencode', 'antigravity', 'grok', 'deepseek', 'commandcode', 'cline',
+    'kilo', 'github-copilot', 'devin', 'hermes', 'kimi', 'minimax',
+  ]);
+  for (const harness of Object.keys(ACP_LAUNCH)) {
+    const session = fakeSession();
+    const agent = { session, options: { provider: engineProviderId(harness) } };
+    const calls = [];
+    const probes = [];
+    const { engine, dir } = makeEngine({
+      session, installed: [harness], sandbox: 'workspace-write',
+      services: { agents: { get: () => agent }, commands: { list: () => [] } },
+      models: { ...fakeModels(), readAcpCommands(name, options) {
+        assert.equal(options.forCompletion, true);
+        probes.push(name);
+        return [{ name: 'fixture-command', description: 'Fixture command' }];
+      } },
+      drivers: { [harness](options) {
+        calls.push(options);
+        return {
+          state: { decoded: 1, sessionId: 'native' },
+          events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+          stdout: () => '', cancel() {},
+        };
+      } },
+    });
+    const finished = finishOf(await collect(engine.stream({
+      provider: engineProviderId(harness), model: 'default', sessionId: 'sess-1',
+      messages: [user('cmd', '/fixture-command\tARG one')],
+    })));
+    assert.equal(finished.kind, 'stop', `${harness}: ${JSON.stringify(finished)}`);
+    assert.equal(calls.length, 1, harness);
+    if (harness === 'deepseek') {
+      // DeepSeek scans skill markers from the whole prompt (team guidance and a
+      // read-only prefix ride along), so the engine keeps it off the ACP slash
+      // path and lets its own skill catalogue drive. The text is untouched,
+      // tabs included, because nothing rebuilds it as a command line.
+      assert.equal(calls[0].prompt, '/fixture-command\tARG one', harness);
+      assert.equal(calls[0].slashName, undefined);
+      assert.deepEqual(probes, [], 'DeepSeek reads its skill directories, not the ACP command catalogue');
+    } else {
+      assert.equal(calls[0].prompt, '/fixture-command ARG one', harness);
+      assert.equal(calls[0].slashName, 'fixture-command', harness);
+      assert.deepEqual(probes, [harness], harness);
+    }
+    engine.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -1267,6 +1394,236 @@ test('Muse completion dispatches a skill with exact arguments after recovering t
   assert.equal(calls[1].resumeSessionId, 'muse-native');
   assert.equal(calls[1].prompt, '');
   assert.deepEqual(calls[1].museSkill, { selector: 'project-note', arguments: 'ARG  followed\nby a line' });
+});
+
+test('a native command the cached catalogue does not list still opens the CLI slash channel', async () => {
+  // The catalogue is a completion aid, not the dispatcher: a CLI resolves a
+  // leading `/name` itself. Wrapping the line in `<user_message>` with the team
+  // briefing (or a recovered transcript) is exactly what no CLI dispatcher can
+  // see, so an unlisted/unavailable command must keep its native shape.
+  for (const harness of ['claude', 'pi', 'opencode', 'muse']) {
+    const session = fakeSession();
+    const agent = { session, options: { provider: engineProviderId(harness) } };
+    const calls = [];
+    const empty = [];
+    const mcp = { tools: new Map([['agent_hub_worker_start', { name: 'agent_hub_worker_start' }]]) };
+    const { engine, dir } = makeEngine({
+      session, installed: [harness], sandbox: 'workspace-write', mcp,
+      services: { agents: { get: () => agent }, commands: { list: () => [] } },
+      models: {
+        ...fakeModels(),
+        async readClaudeCommands() { return empty; },
+        async readPiCommands() { return empty; },
+        async readAcpCommands() { return empty; },
+        async readMuseCommands() { return empty; },
+      },
+      drivers: { [harness](options) {
+        // The scratch prompt files live only for the turn: read them now.
+        const promptFlag = options.extraArgs?.indexOf('--append-system-prompt-file') ?? -1;
+        const file = promptFlag === -1 ? '' : options.extraArgs[promptFlag + 1];
+        calls.push({ ...options, instructionsText: options.instructions ? fs.readFileSync(options.instructions, 'utf8') : '',
+          briefingText: file ? fs.readFileSync(file, 'utf8') : '' });
+        return {
+          state: { decoded: 1, sessionId: `${harness}-native` },
+          events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+          stdout: () => '', cancel() {},
+        };
+      } },
+    });
+    try {
+      engine.setSessionTeamProfileId('sess-1', 'default');
+      const run = message => collect(engine.stream({ provider: engineProviderId(harness), model: 'default', sessionId: 'sess-1', messages: [message] }));
+      const finished = finishOf(await run(user('command', '/custom-skill\tARG  two\nline')));
+      assert.equal(finished.kind, 'stop', `${harness}: ${JSON.stringify(finished)}`);
+      assert.equal(calls.length, 1, harness);
+      assert.equal(calls[0].prompt, '/custom-skill ARG  two\nline', `${harness}: the command opens the prompt`);
+      assert.doesNotMatch(calls[0].prompt, /user_message|lead of this DSH/, `${harness}: the briefing never wraps a command`);
+      if (harness === 'claude' || harness === 'opencode') assert.equal(calls[0].slashName, 'custom-skill', harness);
+      if (harness === 'claude') assert.match(calls[0].briefingText, /lead of this DSH Agent Hub team/, 'Claude keeps the briefing in its side channel');
+      if (harness === 'pi') assert.match(calls[0].instructionsText, /lead of this DSH Agent Hub team/, 'Pi keeps the briefing in its side channel');
+      if (harness === 'muse') assert.equal(calls[0].museSkill, undefined, 'Muse resolves the leading skill against its own catalogue');
+    } finally {
+      engine.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('a Codex native command queued while a turn runs is held for its own turn, never steered as text', async (t) => {
+  const session = fakeSession();
+  const opening = user('opening', 'Start.');
+  const command = user('queued-command', '/compact');
+  const agent = { inbox: { nextStep: [command] } };
+  const steers = [];
+  const calls = [];
+  const { engine, dir } = makeEngine({
+    session, installed: ['codex'], services: { agents: { get: () => agent } },
+    drivers: { codex(options) {
+      calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: 'codex-native' }, stdout: () => '', cancel() {},
+        steer(input) { steers.push(input); return { ok: true }; },
+        events: (async function* () { yield { type: 'text', text: 'Running.' }; return { result: { ok: true } }; })(),
+      };
+    } },
+  });
+  t.after(() => { engine.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const call = messages => ({ provider: engineProviderId('codex'), model: 'gpt', sessionId: 'sess-1', messages });
+  assert.deepEqual(finishOf(await collect(engine.stream(call([opening])))), { kind: 'stop' });
+  assert.deepEqual(steers, [], 'the command was not injected into the running model turn');
+  assert.deepEqual(engine.bindingOf('sess-1').steered, [], 'nothing was claimed as delivered');
+  assert.deepEqual(agent.inbox.nextStep.map(message => message.id), [command.id], 'it stays queued for its own turn');
+
+  // DSH opens that step after the turn: the command is then its turn's opening text.
+  session.append('step/end', { turn: 1, step: 1 });
+  session.append('user/message', { id: command.id, content: command.content });
+  session.append('step/start', { turn: 1, step: 2 });
+  assert.deepEqual(finishOf(await collect(engine.stream(call([opening, assistant('a1', 'Running.'), command])))), { kind: 'stop' });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].prompt, '/compact', 'the native command opens the next turn');
+  assert.deepEqual(steers, []);
+
+  // Prose that merely starts with a single slash segment is still an ordinary steer.
+  agent.inbox.nextStep.splice(0); // DSH claimed the command at its step boundary
+  const prose = user('prose', '/tmp/notes are not a command');
+  agent.inbox.nextStep.push(prose);
+  const proseTurn = finishOf(await collect(engine.stream(call([opening, assistant('a1', 'Running.'), command]))));
+  assert.deepEqual(proseTurn, { kind: 'stop' });
+  assert.equal(calls.length, 3);
+  assert.deepEqual(steers, [{ id: prose.id, text: '/tmp/notes are not a command' }]);
+});
+
+test('a native command merged with another fresh message is refused instead of becoming a prompt', async () => {
+  for (const harness of ['pi', 'claude']) {
+    const session = fakeSession();
+    const calls = [];
+    const agent = { session, options: { provider: engineProviderId(harness) } };
+    const catalog = [{ name: 'local-brief', description: 'Brief' }];
+    const { engine, dir } = makeEngine({
+      session, installed: [harness], services: { agents: { get: () => agent }, commands: { list: () => [] } },
+      models: {
+        ...fakeModels(),
+        readPiCommands() { return catalog; },
+        readClaudeCommands() { return catalog; },
+      },
+      drivers: { [harness](options) {
+        calls.push(options);
+        return {
+          state: { decoded: 1, sessionId: `${harness}-native` },
+          events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+          stdout: () => '', cancel() {},
+        };
+      } },
+    });
+    const call = messages => ({ provider: engineProviderId(harness), model: 'm', sessionId: 'sess-1', messages });
+    assert.deepEqual(finishOf(await collect(engine.stream(call([user('q1', 'hello')])))), { kind: 'stop' }, harness);
+    const reply = assistant('a1', 'hi');
+    const finished = finishOf(await collect(engine.stream(call([
+      user('q1', 'hello'), reply, user('p1', 'an ordinary message'), user('p2', '/local-brief ARG'),
+    ]))));
+    assert.equal(finished.kind, 'error', harness);
+    assert.equal(finished.failure.code, 'AGENT_HUB_ENGINE_COMMAND', harness);
+    assert.match(finished.failure.message, /单独发送/, harness);
+    assert.equal(calls.length, 1, `${harness}: the merged command started no second CLI turn`);
+    engine.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the menu keeps a host command name, while a host skill does not stop the CLI command', async (t) => {
+  const session = fakeSession();
+  const agent = { session, options: { provider: engineProviderId('pi') } };
+  const calls = [];
+  const { engine, dir } = makeEngine({
+    session, installed: ['pi'],
+    services: {
+      agents: { get: () => agent },
+      commands: { list: () => [{ name: 'model' }, { name: 'shared' }] },
+      sessionSkillCatalog: { list: () => ({ skills: [{ name: 'brief' }] }) },
+    },
+    models: { ...fakeModels(), async readPiCommands() {
+      return [{ name: 'brief', description: 'Brief' }, { name: 'shared', description: 'Shared' }, { name: 'cli-only', description: 'Only' }];
+    } },
+    drivers: { pi(options) {
+      calls.push(options);
+      return {
+        state: { decoded: 1, sessionId: 'pi-native' },
+        events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  t.after(() => { engine.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  // A registered host command runs before the prompt exists, so the CLI's
+  // same-named command cannot be offered. A host skill dispatches nothing.
+  assert.deepEqual((await engine.slashCompletions('sess-1')).commands.map(row => row.name), ['cli-only']);
+  const sent = await collect(engine.stream({ provider: engineProviderId('pi'), model: 'm', sessionId: 'sess-1', messages: [user('cmd', '/brief ARG')] }));
+  assert.deepEqual(finishOf(sent), { kind: 'stop' });
+  assert.equal(calls[0].prompt, '/brief ARG', 'the CLI catalogue owns the name in execution');
+  assert.equal(calls[0].slashName, undefined, 'Pi dispatches the command from the prompt text');
+});
+
+test('a failed completion probe is retried after its short expiry, not pinned as an empty menu', async (t) => {
+  const session = fakeSession();
+  const agent = { session, options: { provider: engineProviderId('opencode') } };
+  let clock = 1_000_000;
+  let probes = 0;
+  const { engine, dir } = makeEngine({
+    session, installed: ['opencode'], now: () => clock,
+    services: { agents: { get: () => agent }, commands: { list: () => [] } },
+    models: { ...fakeModels(), readAcpCommands() {
+      probes += 1;
+      return probes === 1 ? null : [{ name: 'brief', description: 'Brief' }];
+    } },
+  });
+  t.after(() => { engine.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  assert.deepEqual(await engine.slashCompletions('sess-1'), { harness: 'opencode', commands: [] });
+  clock += 1_999;
+  assert.deepEqual(await engine.slashCompletions('sess-1'), { harness: 'opencode', commands: [] });
+  assert.equal(probes, 1, 'the failed read is shared until its 2 s expiry');
+  clock += 2;
+  assert.deepEqual((await engine.slashCompletions('sess-1')).commands.map(row => row.name), ['brief']);
+  assert.equal(probes, 2, 'the menu recovers without waiting for the 30 s success lifetime');
+  clock += 29_000;
+  assert.deepEqual((await engine.slashCompletions('sess-1')).commands.map(row => row.name), ['brief']);
+  assert.equal(probes, 2, 'a successful read is shared for 30 s');
+  clock += 1_001;
+  await engine.slashCompletions('sess-1');
+  assert.equal(probes, 3);
+});
+
+test('a native catalogue update reported by the driver invalidates the completion menu', async (t) => {
+  const session = fakeSession();
+  const agent = { session, options: { provider: engineProviderId('opencode') } };
+  const catalogs = [[{ name: 'brief', description: 'Brief' }], [{ name: 'brief', description: 'Brief' }, { name: 'fresh', description: 'Fresh' }]];
+  let probes = 0;
+  const { engine, dir } = makeEngine({
+    session, installed: ['opencode'],
+    services: { agents: { get: () => agent }, commands: { list: () => [] } },
+    models: { ...fakeModels(), readAcpCommands() {
+      const value = catalogs[Math.min(probes, catalogs.length - 1)];
+      probes += 1;
+      return value;
+    } },
+    drivers: { opencode(options) {
+      // The conversation's own native session reports `commands_changed`.
+      return {
+        state: { decoded: 1, sessionId: 'native', slashCommands: options.prompt === 'first' ? ['/brief'] : ['/brief', '/fresh'] },
+        events: (async function* () { yield { type: 'text', text: 'ok' }; return { result: { ok: true } }; })(),
+        stdout: () => '', cancel() {},
+      };
+    } },
+  });
+  t.after(() => { engine.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const call = messages => ({ provider: engineProviderId('opencode'), model: 'm', sessionId: 'sess-1', messages });
+  const first = user('first', 'first');
+  await collect(engine.stream(call([first])));
+  assert.deepEqual((await engine.slashCompletions('sess-1')).commands.map(row => row.name), ['brief']);
+  assert.equal(probes, 1);
+  await collect(engine.stream(call([first, assistant('a1', 'ok'), user('second', 'second')])));
+  assert.deepEqual((await engine.slashCompletions('sess-1')).commands.map(row => row.name), ['brief', 'fresh'],
+    'the changed native catalogue is not served from the 30 s cache');
+  assert.equal(probes, 2);
 });
 
 test('DeepSeek completion uses its named skill directory and only fresh user text can activate skills', async (t) => {

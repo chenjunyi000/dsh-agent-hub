@@ -31,7 +31,10 @@
  *    before the prompt or after the run settled, waits in the driver and goes
  *    out as the next prompt of the same process when the run settles. Each is
  *    reported `{ type: 'steer', id, text, status, mode }`: `pending`, then
- *    `delivered` or `failed` (`acp-driver.js` has the same events).
+ *    `delivered` or `failed` (`acp-driver.js` has the same events). A leading
+ *    `/` is refused for omp, whose `steer` bypasses the builtin/custom-command
+ *    dispatch of its prompt; it waits for its own turn, where the prompt path
+ *    runs it as a command.
  *
  * The usage is summed from every assistant message: Pi reports each
  * response's own usage and keeps no running total.
@@ -64,6 +67,13 @@ const ABORT_GRACE_MS = 1500;
 const MAX_STEERS = 16;
 /** `crate::MESSAGE_LIMIT`: the bytes one steering message may take. */
 const STEER_LIMIT = 16 * 1024 * 1024;
+/**
+ * omp's `steer` bypasses the builtin and custom-command dispatch its `prompt`
+ * does, so a leading `/` sent as a steer would become ordinary text. Pi's
+ * `steer` expands prompt/skill templates itself and refuses extension commands
+ * (which then wait for the next turn), so it needs no such refusal.
+ */
+const OMP_COMMAND_STEER_ERROR = 'Native commands run as their own turn; the message stays queued.';
 
 function isRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -194,7 +204,7 @@ function usageOf(usage) {
  * `platform` for tests. `steer({ id, text })` is a message for the running
  * agent (the module comment); it answers `{ ok: true, mode }`, or `{ ok: false,
  * error }` and takes nothing when the run is over, the text is empty or
- * oversized, or too many steers are waiting.
+ * oversized, too many steers are waiting, or omp is handed a leading `/`.
  */
 export function startPiRpcTurn(options = {}) {
   const harness = options.harness === 'omp' ? 'omp' : 'pi';
@@ -340,6 +350,10 @@ export function startPiRpcTurn(options = {}) {
     const body = typeof input?.text === 'string' ? input.text.trim() : '';
     if (finished || cancelling || process === null) return { ok: false, error: 'The turn is over; the message stays queued.' };
     if (body === '' || Buffer.byteLength(body, 'utf8') > STEER_LIMIT) return { ok: false, error: 'Write a steering message under 16 MiB.' };
+    // The engine leaves a refused steer queued and runs it as its own turn;
+    // there omp's prompt path executes the command (module comment). Pi's
+    // steer can take these itself, so it is not refused.
+    if (harness === 'omp' && body.startsWith('/')) return { ok: false, error: OMP_COMMAND_STEER_ERROR };
     if (steers.held.length + steers.live.length + steerRequests.size >= MAX_STEERS) {
       return { ok: false, error: 'Too many steering messages are waiting; the message stays queued.' };
     }

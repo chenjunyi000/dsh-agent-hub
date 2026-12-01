@@ -1096,6 +1096,20 @@ test('The prompt itself can meet a session that is not ready, and is then asked 
   assert.deepEqual(sent(child).filter((frame) => frame.method === 'session/send').map((frame) => [frame.id, frame.params.inputId]), [[6, 'pandacode-1'], [6, 'pandacode-1']], 'the same prompt, not a second one');
 });
 
+test('A native command reaches ZCode as the exact session/send content', async () => {
+  // `zcode.rs::zcode_prompt`: the prompt is `params.content`, unchanged; ZCode's
+  // app-server resolves a leading custom command from that text.
+  const prompt = '/local-brief  ARG with\ttabs\n  and lines ';
+  const agent = start({ prompt }, server((child) => child.say(COMPLETED())));
+  const { outcome } = await collect(agent.driver);
+  assert.deepEqual(outcome.result, OK);
+  assert.deepEqual(sent(agent.child).filter((frame) => frame.method === 'session/send'), [{
+    id: 6,
+    method: 'session/send',
+    params: { sessionId: SESSION, content: prompt, inputId: 'pandacode-1' },
+  }]);
+});
+
 /* ------------------------------------------------------------------ steering */
 
 /** The steer events of a step or a run as `(id, status, mode)`. */
@@ -1129,6 +1143,17 @@ test('A steer for ZCode is held, and goes out as the next prompt of the session 
   assert.equal(failed.receive(CANCELLED()).failure !== null, true);
   assert.deepEqual(steerEvents(failed.steersEnded()), [['lost', 'failed', 'next-turn']]);
   assert.deepEqual(failed.steersEnded().events, []);
+});
+
+test('A native command held for ZCode keeps its exact text as the next session/send', () => {
+  // `steering.rs` holds a ZCode steer for the next prompt; the command text
+  // travels as one content string, so the app-server can resolve it again.
+  const protocol = ready();
+  protocol.steer('cmd', '/local-brief ARG\nsecond line');
+  const step = protocol.receive(COMPLETED());
+  assert.equal(step.write[0].method, 'session/send');
+  assert.equal(step.write[0].params.content, '/local-brief ARG\nsecond line');
+  assert.deepEqual(steerEvents(step), [['cmd', 'delivered', 'next-turn']]);
 });
 
 test('A steer reaches a running ZCode turn as its next prompt, and steers are validated', async () => {

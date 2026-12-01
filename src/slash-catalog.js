@@ -3,6 +3,24 @@ function validSlashName(value) {
     && /^\/?[\p{L}\p{N}_.:?-]+$/u.test(value);
 }
 
+/**
+ * The command a prompt opens with: `/name` plus its arguments, or null.
+ *
+ * A slash path (`/Users/me/src`) and ordinary prose are not commands. The
+ * separator between the name and the arguments is normalized to one space
+ * (Kimi Code's ACP dispatcher needs a literal space), while the name and every
+ * argument character stay as typed. Callers that dispatch through a CLI's own
+ * slash channel use `line` verbatim instead of rebuilding the text.
+ */
+export function parseSlashCommand(value) {
+  if (typeof value !== 'string') return null;
+  const match = /^\s*\/([\p{L}\p{N}_.:?-]+)(?:\s+([\s\S]*))?$/u.exec(value);
+  if (match === null) return null;
+  const name = match[1];
+  const args = match[2] ?? '';
+  return { name, args, line: `/${name}${args ? ' ' + args : ''}` };
+}
+
 /** Names and user-invocable aliases from an installed CLI catalog. */
 export function slashCommandNames(entries, hidden = []) {
   const names = new Set();
@@ -18,18 +36,34 @@ export function slashCommandNames(entries, hidden = []) {
   return [...names];
 }
 
-/** The RPC prompt can run templates, skills, and extension commands. */
+/**
+ * The RPC prompt can run templates, skills, and extension commands; omp also
+ * runs the builtin commands its own menu offers (`/model`), the files, custom
+ * commands and MCP prompts it publishes, and every user-invocable alias as a
+ * spelling of its own. Pi publishes builtins too, but its completion menu
+ * stays on its prompt/skill/extension entries and primary spellings.
+ *
+ * Each source entry is read once and each resulting name once: the first row
+ * wins, aliases of a later duplicate do not replace it, and the menu holds at
+ * most 512 rows however many aliases the catalogue carries.
+ */
 export function piPromptCommands(entries, harness) {
   const commands = new Map();
-  const sources = new Set(['prompt', 'skill', 'extension', ...(harness === 'omp' ? ['file', 'custom', 'mcp_prompt'] : [])]);
+  const omp = harness === 'omp';
+  const sources = new Set(['prompt', 'skill', 'extension', ...(omp ? ['builtin', 'file', 'custom', 'mcp_prompt'] : [])]);
   for (const entry of entries.slice(0, 512)) {
     if (!sources.has(entry?.source) || entry.userInvocable === false
       || !validSlashName(entry.name)) continue;
-    const name = entry.name.replace(/^\//, '');
-    if (commands.has(name)) continue;
+    const primary = entry.name.replace(/^\//, '');
     const description = typeof entry.description === 'string'
       ? entry.description.replace(/\s+/gu, ' ').replace(/\p{Cc}/gu, '').trim().slice(0, 1024) : '';
-    commands.set(name, { name, description, skill: entry.source === 'skill' });
+    const skill = entry.source === 'skill';
+    const aliases = omp && Array.isArray(entry.aliases)
+      ? entry.aliases.slice(0, 16).filter(validSlashName).map(alias => alias.replace(/^\//, '')) : [];
+    for (const name of [primary, ...aliases]) {
+      if (commands.size >= 512) break;
+      if (!commands.has(name)) commands.set(name, { name, description, skill });
+    }
   }
   return [...commands.values()];
 }

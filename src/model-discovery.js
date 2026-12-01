@@ -16,8 +16,8 @@
  *   - pi / omp: `--mode rpc` JSON-lines `get_available_models`.
  *   - muse: `muse serve --no-session-log` JSON-RPC `initialize` → `model/list`.
  *   - zcode: `zcode app-server` JSON-RPC `session/create` (session metadata).
- *   - ACP harnesses (deepseek, commandcode, cline, kilo, github-copilot,
- *     devin, hermes, antigravity, grok): an `initialize` → `session/new`
+ *   - ACP harnesses (minimax, deepseek, commandcode, cline, kilo,
+ *     github-copilot, devin, hermes, antigravity, grok): an `initialize` → `session/new`
  *     exchange whose result advertises the catalog; grok answers from
  *     `initialize` alone.
  *   - glm / mimo: the documented Coding Plan / Token Plan ids
@@ -861,6 +861,20 @@ const ACP_AGENTS = Object.freeze({
     candidates: process.platform === 'win32' ? ['agy_acp_server', 'agy'] : ['agy_acp_server.par', 'agy'],
   },
 });
+
+/**
+ * The ACP harnesses whose native command catalogue a completion probe reads.
+ *
+ * This is the engine's own `ACP_SLASH_HARNESSES`: every row of `ACP_LAUNCH`
+ * except DeepSeek. DeepSeek is ACP too, but `deepseek.rs` finds skills in the
+ * whole prompt text (the team briefing and a read-only prefix travel in that
+ * same text), so its completion catalogue comes from its skill directories
+ * instead. Deriving the set from the launch table keeps a new ACP harness from
+ * being routed here by the engine while this list still forgets it: MiniMax
+ * was missing, so `mcode`'s `/` menu came up empty although the engine already
+ * asked this probe for its catalogue.
+ */
+const ACP_COMMAND_HARNESSES = new Set(Object.keys(ACP_LAUNCH).filter((harness) => harness !== 'deepseek'));
 
 /** Cline's own effort palette (`cline --thinking`); PandaCode adds it to every row. */
 const CLINE_EFFORTS = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh']);
@@ -2231,7 +2245,9 @@ export function createModelDiscovery(options = {}) {
   }
 
   async function readAcpCommands(harness, { cwd, connection, forCompletion = false }) {
-    if (!cwd || !['kimi', 'opencode', 'kilo', 'cline', 'github-copilot', 'hermes', 'antigravity', 'grok', 'commandcode', 'devin'].includes(harness)) return null;
+    // A harness outside the table has no ACP command path at all (`deepseek`
+    // keeps its skill-text path), so this is not a failed probe.
+    if (!cwd || !ACP_COMMAND_HARNESSES.has(harness)) return null;
     const spec = ACP_AGENTS[harness] ?? { command: harness, args: harness === 'grok' ? GROK_ACP_ARGS : ['acp'] };
     const executable = connection?.executable ?? pathOfProbe(harness);
     const baseEnv = mergeChildEnv(process.platform, env, environmentFor?.(harness), connection?.env);
@@ -2442,6 +2458,31 @@ export function createModelDiscovery(options = {}) {
   }
 
   /**
+   * Merge one session's advertised commands with the frames read before it.
+   *
+   * ACP announces a catalogue as `available_commands_update` notifications and
+   * a later frame may repeat or extend an earlier one. An entry keeps its first
+   * position, a repeated name takes the newer details, and a blank frame never
+   * erases what an earlier frame already advertised: an empty update says "no
+   * change", not "no commands". Without this, a blank frame that arrived before
+   * `session/new` overwrote the catalogue already read, and the `/` menu came
+   * up empty although the server had published commands.
+   */
+  function mergeAcpCommands(previous, next) {
+    const merged = new Map();
+    const add = (row) => {
+      const name = typeof row === 'string'
+        ? row
+        : typeof row?.name === 'string' ? row.name : '';
+      const key = name.replace(/^\//, '');
+      if (key.length > 0) merged.set(key, row);
+    };
+    for (const row of previous ?? []) add(row);
+    for (const row of next) add(row);
+    return [...merged.values()];
+  }
+
+  /**
    * `initialize` → `session/new` on an ACP stdio server (PandaCode
    * `acp.rs::inspect_with`). Only metadata is read: a server→client request is
    * declined, and the session is never prompted. `session:false` stops after
@@ -2522,10 +2563,15 @@ export function createModelDiscovery(options = {}) {
           const { update, sessionId } = frame.params ?? {};
           if (!initialize || typeof sessionId !== 'string' || !sessionId || sessionId.length > 256
             || update?.sessionUpdate !== 'available_commands_update' || !Array.isArray(update.availableCommands)) return undefined;
+          // ACP's empty update says "nothing changed", not "no commands": it
+          // must neither end the probe with an empty catalogue (the caller
+          // would cache that for the long success TTL) nor erase one already
+          // read. Only a real frame may answer for the session.
+          if (update.availableCommands.length === 0) return undefined;
           const commands = commandDetails ? acpPromptCommands(update.availableCommands, hiddenCommands, commandDetails) : slashCommandNames(update.availableCommands, hiddenCommands);
           if (owner === sessionId) return finishCatalog(handle, { commands });
           if (!owner && (earlyCatalogs.has(sessionId) || earlyCatalogs.size < 16)) {
-            earlyCatalogs.set(sessionId, commands);
+            earlyCatalogs.set(sessionId, mergeAcpCommands(earlyCatalogs.get(sessionId), commands));
           }
           return undefined;
         }
