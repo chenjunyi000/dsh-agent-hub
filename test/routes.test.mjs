@@ -505,6 +505,69 @@ test('coordination notes routes read and write one scope without leaking another
   assert.deepEqual((await read()).body.notes.map(note => note.value), ['global note']);
 });
 
+test('coordination message routes filter one team scope and refuse an unusable one', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const coordination = createCoordination({ store, now: () => 5000 });
+  const handler = createRouteHandler({ store, detector, runner, coordination });
+  const read = (scope) => handler(request('GET', '/coordination/messages', {},
+    scope === undefined ? new URLSearchParams() : new URLSearchParams({ scope })));
+
+  for (let index = 0; index < 3; index += 1) {
+    coordination.send({ to: 'architect', from: 'user', text: `alpha ${index}` }, { scope: 'team:alpha/architect:a' });
+  }
+  coordination.send({ to: 'architect', from: 'user', text: 'beta' }, { scope: 'team:beta/architect:b' });
+  coordination.send({ to: 'architect', from: 'user', text: 'legacy' });
+
+  // A scoped page is strict: it returns that team's messages, newest first,
+  // and never the unscoped legacy row that belongs to the global mailbox.
+  const alpha = await read('team:alpha/architect:a');
+  assert.deepEqual(alpha.body.messages.map(message => message.text), ['alpha 2', 'alpha 1', 'alpha 0']);
+  assert.deepEqual((await read('  team:alpha/architect:a  ')).body.messages.map(message => message.text),
+    ['alpha 2', 'alpha 1', 'alpha 0'], 'a scope is trimmed');
+  assert.deepEqual((await read('team:beta/architect:b')).body.messages.map(message => message.text), ['beta']);
+
+  // Without a scope (or with a blank one) the former global read is kept.
+  const legacyOrder = ['legacy', 'beta', 'alpha 2', 'alpha 1', 'alpha 0'];
+  assert.deepEqual((await read()).body.messages.map(message => message.text), legacyOrder);
+  assert.deepEqual((await read('   ')).body.messages.map(message => message.text), legacyOrder);
+
+  // `to` still narrows a scoped page.
+  coordination.send({ to: 'worker-a', from: 'architect', text: 'alpha to worker' }, { scope: 'team:alpha/architect:a' });
+  const addressed = await handler(request('GET', '/coordination/messages', {}, new URLSearchParams({
+    scope: 'team:alpha/architect:a', to: 'worker-a',
+  })));
+  assert.deepEqual(addressed.body.messages.map(message => message.text), ['alpha to worker']);
+
+  // An unusable scope is refused before anything is read, and it changes no
+  // other team's view.
+  assert.equal((await read('x'.repeat(513))).status, 400);
+  assert.deepEqual((await read('team:beta/architect:b')).body.messages.map(message => message.text), ['beta']);
+});
+
+test('coordination message route caps a page at 200 and passes a scoped read through', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const seen = [];
+  const coordination = {
+    listMessages(options) { seen.push(options); return []; },
+    listNotes() { return []; },
+  };
+  const handler = createRouteHandler({ store, detector, runner, coordination });
+  const read = (params) => handler(request('GET', '/coordination/messages', {}, params));
+
+  assert.equal((await read(new URLSearchParams({ limit: '999', scope: 'team:alpha/architect:a' }))).status, 200);
+  assert.deepEqual(seen[0], { limit: 200, scope: 'team:alpha/architect:a', strictScope: true });
+
+  assert.equal((await read(new URLSearchParams({ limit: '20' }))).status, 200);
+  assert.deepEqual(seen[1], { limit: '20' });
+  assert.equal((await read(new URLSearchParams())).status, 200);
+  assert.deepEqual(seen[2], {}, 'no limit keeps the coordination default');
+
+  assert.equal((await read(new URLSearchParams({ scope: 'x'.repeat(513) }))).status, 400);
+  assert.equal(seen.length, 3, 'an unusable scope is refused before the mailbox is read');
+});
+
 test('worker session listing filters ownership before applying the global page limit', async (t) => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

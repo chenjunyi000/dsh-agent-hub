@@ -1379,6 +1379,8 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-wtree-form .ah-input{min-width:0;min-height:30px;font-size:12px}
 .ah-wtree-form .ah-btn{min-height:30px;padding:0 10px;font-size:12px}
 .ah-notes{display:flex;flex-direction:column;gap:5px;padding:0 0 8px}
+.ah-load-more{width:100%}
+.ah-loaded-all{padding:4px 8px;text-align:center;color:var(--ah-muted);font-size:12px}
 .ah-note-row{display:flex;align-items:flex-start;gap:6px;min-width:0;padding:6px 8px;border:1px solid var(--ah-line);border-radius:8px;background:var(--ah-card-inner)}
 .ah-note-main{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
 .ah-note-main strong{color:var(--ah-text);font-size:12px;font-weight:500}
@@ -11613,7 +11615,6 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
     function TeamMessagesSection({ overview }) {
       const data = overview.data;
       const coordination = data?.coordination ?? {};
-      const messages = Array.isArray(coordination.messages) ? coordination.messages : [];
       const rawUnread = coordination.unread;
       const unread = Number.isFinite(rawUnread) ? rawUnread : Number(rawUnread?.unread ?? 0);
       // Notes belong to the team's dispatch scope when the overview carries
@@ -11621,19 +11622,49 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       // no `scope` parameter at all.
       const teamScope = typeof data?.teamScope === 'string' && data.teamScope.trim().length > 0
         ? data.teamScope.trim() : '';
-      const [remoteNotes, setRemoteNotes] = useState(null);
+      const [loadedNotes, setLoadedNotes] = useState(null);
+      const [loadedMessages, setLoadedMessages] = useState(null);
+      const [notesLoadedAll, setNotesLoadedAll] = useState(false);
+      const [messagesLoadedAll, setMessagesLoadedAll] = useState(false);
       const [loadError, setLoadError] = useState('');
       const [draft, setDraft] = useState({ key: '', value: '' });
       const [busy, setBusy] = useState('');
       const [error, setError] = useState('');
       const [messagesOpen, setMessagesOpen] = useState(true);
-      const notes = Array.isArray(remoteNotes)
-        ? remoteNotes
+      // A load-more response is only applied to the team that asked for it: the
+      // panel can outlive a team switch, and another scope's mailbox must not
+      // land in this one. The refs also reset the full list on that switch.
+      const teamScopeRef = useRef(teamScope);
+      teamScopeRef.current = teamScope;
+      const loadedScopeRef = useRef(teamScope);
+      // A loaded list keeps the scope it came from, so a stale copy is never
+      // rendered after the panel moves to another team.
+      const notes = loadedNotes && loadedNotes.scope === teamScope && Array.isArray(loadedNotes.items)
+        ? loadedNotes.items
         : (Array.isArray(coordination.notes) ? coordination.notes : []);
+      const messages = loadedMessages && loadedMessages.scope === teamScope && Array.isArray(loadedMessages.items)
+        ? loadedMessages.items
+        : (Array.isArray(coordination.messages) ? coordination.messages : []);
+      const notesAll = notesLoadedAll && loadedNotes?.scope === teamScope;
+      const messagesAll = messagesLoadedAll && loadedMessages?.scope === teamScope;
+      // The initial page stays at 20 entries, exactly as the overview ships
+      // them; a successful load-more shows every entry it returned.
+      const visibleNotes = notesAll ? notes : notes.slice(0, 20);
+      const visibleMessages = messagesAll ? messages : messages.slice(0, 20);
+
+      useEffect(() => {
+        if (loadedScopeRef.current === teamScope) return;
+        loadedScopeRef.current = teamScope;
+        setLoadedMessages(null);
+        setLoadedNotes(null);
+        setNotesLoadedAll(false);
+        setMessagesLoadedAll(false);
+        setLoadError('');
+      }, [teamScope]);
 
       useEffect(() => {
         if (!teamScope) {
-          setRemoteNotes(null);
+          setLoadedNotes(null);
           setLoadError('');
           return undefined;
         }
@@ -11641,7 +11672,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         api(`/coordination/notes?scope=${encodeURIComponent(teamScope)}`).then(
           (answer) => {
             if (cancelled) return;
-            if (Array.isArray(answer?.notes)) setRemoteNotes(answer.notes);
+            if (Array.isArray(answer?.notes)) setLoadedNotes({ scope: teamScope, items: answer.notes });
             setLoadError('');
           },
           (failure) => {
@@ -11653,10 +11684,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
 
       // The shared overview poll already carries the same scoped notes; keep
       // the local copy current when a poll brings a newer list (another
-      // worker's write), without a second timer or a read per render.
+      // worker's write), without a second timer or a read per render. Once the
+      // full scoped list is loaded, the poll's 20-entry page must not shrink it.
       useEffect(() => {
-        if (Array.isArray(coordination.notes)) setRemoteNotes(coordination.notes);
-      }, [coordination.notes]);
+        if (Array.isArray(coordination.notes) && !(notesLoadedAll && loadedNotes?.scope === teamScope)) {
+          setLoadedNotes({ scope: teamScope, items: coordination.notes });
+        }
+      }, [coordination.notes, notesLoadedAll, teamScope]);
 
       const act = useCallback(async (key, runner) => {
         setBusy(key);
@@ -11677,7 +11711,7 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const body = { key, value };
         if (teamScope) body.scope = teamScope;
         const answer = await api('/coordination/notes', { method: 'POST', body });
-        if (Array.isArray(answer?.notes)) setRemoteNotes(answer.notes);
+        if (Array.isArray(answer?.notes)) setLoadedNotes({ scope: teamScope, items: answer.notes });
         setDraft({ key: '', value: '' });
         await overview.reload();
       });
@@ -11686,9 +11720,45 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         const body = { key: note.key };
         if (teamScope) body.scope = teamScope;
         const answer = await api('/coordination/notes', { method: 'DELETE', body });
-        if (Array.isArray(answer?.notes)) setRemoteNotes(answer.notes);
+        if (Array.isArray(answer?.notes)) setLoadedNotes({ scope: teamScope, items: answer.notes });
         await overview.reload();
       });
+
+      // Load the rest of this team's page (the route caps messages at 200) or
+      // every note of its scope. A failure leaves the current lists intact;
+      // `act` reports the server's sentence in the card's error line.
+      const loadMore = (kind) => act(`more:${kind}`, async () => {
+        const requestedScope = teamScope;
+        if (kind === 'notes') {
+          const scoped = requestedScope ? `?scope=${encodeURIComponent(requestedScope)}` : '';
+          const answer = await api(`/coordination/notes${scoped}`);
+          if (teamScopeRef.current !== requestedScope) return;
+          if (!Array.isArray(answer?.notes)) throw new Error('便笺列表读取失败。');
+          setLoadedNotes({ scope: requestedScope, items: answer.notes });
+          setNotesLoadedAll(true);
+          setLoadError('');
+          return;
+        }
+        const scoped = requestedScope ? `&scope=${encodeURIComponent(requestedScope)}` : '';
+        const answer = await api(`/coordination/messages?limit=200${scoped}`);
+        if (teamScopeRef.current !== requestedScope) return;
+        if (!Array.isArray(answer?.messages)) throw new Error('消息列表读取失败。');
+        setLoadedMessages({ scope: requestedScope, items: answer.messages });
+        setMessagesLoadedAll(true);
+      });
+
+      const loadMoreControl = (kind) => {
+        const loadedAll = kind === 'notes' ? notesAll : messagesAll;
+        const total = kind === 'notes' ? notes.length : messages.length;
+        if (loadedAll) return h('div', { className: `ah-loaded-all ah-loaded-all-${kind}` }, '已全部加载');
+        if (total < 20) return null;
+        return h('button', {
+          type: 'button',
+          className: 'ah-btn ah-btn-ghost ah-load-more',
+          disabled: busy === `more:${kind}`,
+          onClick: () => void loadMore(kind),
+        }, kind === 'notes' ? '加载更多便笺' : '加载更多消息');
+      };
 
       return h('section', { className: 'ah-card' },
         h('div', { className: 'ah-card-head' },
@@ -11719,12 +11789,13 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
           }, '保存笔记')),
         h('div', { className: 'ah-notes' }, notes.length === 0
           ? h('div', { className: 'ah-empty' }, overview.loading ? '正在读取团队笔记…' : '还没有共享笔记。加一条，架构师和工作智能体就能读到。')
-          : notes.slice(0, 20).map((note) => h('div', { className: 'ah-note-row', key: note.key },
+          : visibleNotes.map((note) => h('div', { className: 'ah-note-row', key: note.key },
             h('div', { className: 'ah-note-main' },
               h('strong', null, clip(note.key, 60)),
               h('small', null, clip(note.value, 240)),
               note.updatedAt ? h('small', null, relativeTime(note.updatedAt)) : null),
-            h('button', { type: 'button', className: 'ah-icon-btn', disabled: busy === `note:${note.key}`, onClick: () => void deleteNote(note), 'aria-label': `删除笔记 ${note.key}` }, icons.close)))),
+            h('button', { type: 'button', className: 'ah-icon-btn', disabled: busy === `note:${note.key}`, onClick: () => void deleteNote(note), 'aria-label': `删除笔记 ${note.key}` }, icons.close))),
+          loadMoreControl('notes')),
         h('button', { type: 'button', className: 'ah-fold', 'aria-expanded': messagesOpen, onClick: () => setMessagesOpen((value) => !value) },
           h('span', { className: `ah-chevron${messagesOpen ? ' is-open' : ''}` }, icons.chevron),
           '最近消息',
@@ -11732,13 +11803,14 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
         messagesOpen
           ? h('div', { className: 'ah-msg-list' }, messages.length === 0
             ? h('div', { className: 'ah-empty' }, '还没有团队消息。')
-            : messages.slice(0, 20).map((message) => h('div', { className: 'ah-msg-line', key: message.id },
+            : visibleMessages.map((message) => h('div', { className: 'ah-msg-line', key: message.id },
               h('div', { className: 'ah-msg-line-head' },
                 h('b', null, clip(message.from || '未知', 20)),
                 h('span', null, '→'),
                 h('b', null, clip(message.to || 'all', 20)),
                 h('span', { style: { marginLeft: 'auto' } }, relativeTime(message.at))),
-              h('p', null, clip(message.text, 400)))))
+              h('p', null, clip(message.text, 400)))),
+            loadMoreControl('messages'))
           : null);
     }
 

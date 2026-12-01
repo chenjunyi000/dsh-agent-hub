@@ -25,7 +25,7 @@
 | 外部 CLI 架构师 | `POST /architect/start` 或 `agent_hub_architect_start` → `createArchitect.start()` | 成功且团队尚未 `completed` 时写 `waiting`；暂停写 `paused`；失败写 `failed`；只有 `finish_team` 能写 `completed`。 | 会。泵只处理 `waiting` 快照。 |
 | 会话 lead | 用户在 DSH 会话里发消息，由 `engine.js` 跑 CLI | 回合收尾不写 `waiting/paused/failed`；`markDispatch` 可能在首次派发时创建/推进 `running` 快照，`finish_team` 才写 `completed`。 | 不会。泵唤醒的是 `architect.start()`，不是宿主会话。 |
 
-因此：**`overview.team` 的 `waiting` 主要属于外部架构师路径**。会话 lead 的团队卡在首次派发后通常是 `running`，直到 `finish_team` 或路由控制改变它；这是实现现状，不是文档遗漏（见 §8.9）。
+因此：**`overview.team` 的 `waiting` 主要属于外部架构师路径**。会话 lead 的团队卡在首次派发后通常是 `running`，直到 `finish_team` 或路由控制改变它；这是实现现状，不是文档遗漏（见 §8.8）。
 
 ### 1.3 dispatch scope：团队身份字符串
 
@@ -53,11 +53,14 @@ scope 是团队/派发身份的唯一键，不是普通标签。三个来源：
 
 | 执行面 | 入口/实现 | 能看到的工具 | 说明 |
 |---|---|---|---|
-| 外部架构师 / 会话 lead 的可写回合 | `openTurnMcp()` 的完整 catalog（`src/turn-mcp.js:27-57`） | 除 `agent_hub_architect_start` 外的全部已注册工具 | 只读沙箱会再过滤到 `READ_TOOLS`（`src/turn-mcp.js:9-16`）。 |
-| 直接 worker / 子 worker | worker MCP 桥（`src/mcp.js:31-43`） | `agent_hub_run`、`agent_hub_run_parallel`、`agent_hub_subagents`、`agent_hub_worker_start`、`agent_hub_worker_list`、`agent_hub_worker_read`、`agent_hub_worker_cancel`、`agent_hub_checkpoint_worker`、`agent_hub_team_notes`、`agent_hub_team_messages`、`agent_hub_tasks` | **没有** `agent_hub_worker_followup`、`agent_hub_finish_team`、`agent_hub_team_state`；`mcp.js` 的 server 端也只列这个子集，不是靠提示词隐藏。 |
+| 外部架构师 / 会话 lead 的可写回合 | `openTurnMcp()` 的完整 catalog（`src/turn-mcp.js:27-57`） | 除 `agent_hub_architect_start` 外的全部已注册工具，包括 `agent_hub_team_directory` 与 `agent_hub_worker_dispatch` | 只读沙箱会再过滤到 `READ_TOOLS`（`src/turn-mcp.js:9-16`）；该集合只列 agents/models、worker_list/worker_read 和画板只读工具，**不含** `team_directory` 或 `worker_dispatch`。 |
+| 直接 worker | worker MCP 桥（`WORKER_ALLOWED_TOOLS` + 每回合 catalog） | `agent_hub_run`、`agent_hub_run_parallel`、`agent_hub_subagents`、`agent_hub_worker_start`、`agent_hub_worker_list`、`agent_hub_worker_read`、`agent_hub_worker_cancel`、`agent_hub_checkpoint_worker`、`agent_hub_team_notes`、`agent_hub_team_messages`、`agent_hub_team_directory`、`agent_hub_tasks` | **没有** `agent_hub_worker_followup`、`agent_hub_worker_dispatch`、`agent_hub_finish_team`、`agent_hub_team_state`；`mcp.js` 的 server 端也只列这个子集，不是靠提示词隐藏。 |
+| 子 worker | 父 worker 的按回合 catalog | 与父 worker 相同，但**去掉** `agent_hub_subagents` 和 `agent_hub_team_directory` | `src/index.js` 只对非子 worker 的 `catalog` 执行 `unshift`；子 worker“保持原有的工具集合”。 |
 | 宿主浏览器 | `/overview`、`/team/control`、`/coordination/*` | 路由，不是模型工具 | 控制按钮只操作快照，不直接推进架构师回合。 |
 
-`finish_team` 和 `team_state` 的 handler 还会再检查 `exec.worker`，所以即使 worker 绕过 MCP 直接摸到宿主注册表，也会被拒绝（`src/tools.js:2361-2367`、`2430-2436`）。
+`finish_team` 和 `team_state` 的 handler 还会再检查 `exec.worker`，所以即使 worker 绕过 MCP 直接摸到宿主注册表，也会被拒绝（`src/tools.js:2361-2367`、`2430-2436`）。`team_directory` 是例外：它按调用者 scope 只读，worker 可见但看不到别的团队（见 §3.5）。
+
+Claude 系列的直接 worker 还多一条 `openHostTools()` 的每回合 catalog：它只挂 moodboard、`team_notes`/`team_messages`/`checkpoint_worker`，再加 `subagents`/`team_directory`（子 worker 去掉后两个）；stdio 桥（`WORKER_ALLOWED_TOOLS`，其他 harness 和旧 manager）才提供上面整张 W 表。两条路径都看不到 `worker_dispatch`/`worker_followup`/`finish_team`/`team_state`。
 
 ---
 
@@ -73,7 +76,7 @@ scope 是团队/派发身份的唯一键，不是普通标签。三个来源：
 | `running` | 团队有回合在跑，或刚创建/刚恢复。 | `createTeam` 默认；架构师启动；`markDispatch` 首次派发；`/team/control` resume。 | 架构师结束 → `waiting`/`paused`/`failed`；控制 → `paused`；重启恢复 → `interrupted`；`finish_team` → `completed`。 |
 | `waiting` | 外部架构师回合成功结束、团队尚未 `completed`，但还有 worker 未结算，等泵唤醒审查。 | 仅 `architect.js` 收尾（`ok`、未暂停、未完成）。 | 泵唤醒期间由架构师重新写 `running`，或判定 `paused`。 |
 | `paused` | 用户暂停/停止、架构师暂停、泵判定无进展。 | `/team/control`、架构师收尾、泵 `syncPaused`。 | 用户 resume → `running`；`finish_team` → `completed`。 |
-| `completed` | `finish_team` 接受。 | 仅 `team-state.finishTeam` 成功。 | 控制面冻结；pause/stop/resume 都拒绝；`architect.start` 仍可重写（见 §8.18）。 |
+| `completed` | `finish_team` 接受。 | 仅 `team-state.finishTeam` 成功。 | 控制面冻结；pause/stop/resume 都拒绝；`architect.start` 仍可重写（见 §8.16）。 |
 | `failed` | 架构师抛出异常，或最后一次回合失败。 | 架构师 `catch`/收尾。 | 可 `finish_team`（若 worker 都已结算），也可 resume。 |
 | `interrupted` | 上一个进程里是 `running`/`waiting`，重启恢复时改写。 | 仅 `recoverTeams()`。 | 只能显式 resume；不会自动继续。 |
 
@@ -101,13 +104,14 @@ createTeam ──> running
 |---|---|---|---|
 | `generation` | 控制代际。用户 pause/stop、`/team/control` resume、重启恢复各 +1；**架构师正常启动不 +1**，架构师收尾写 `paused` 和泵 `syncPaused` 也不 +1。 | `pauseTeam`/`stopTeam`/`resumeTeam`/`recoverTeams` | 泵在一次 turn 前捕获它，await 返回后不一致就丢弃写回（`finishSuccess`/`finishFailure`），防止旧回调覆盖新代际。 |
 | `round` | 同一 scope 的工作轮次。首次为 1；向已有快照再次启动架构师时 +1。 | `architect.js` 启动段 | 不是锁；只用于展示和判断“新的一轮”。 |
-| `dispatchRevision` | 成功派发的水位。 | `markDispatch`；`finish_team` 成功时再 +1。 | 只统计真正创建/恢复的 worker；失败的调用不推进。 |
+| `dispatchRevision` | 成功派发/结算的水位。 | `markDispatch`；`markWorkerResult`（每个 worker 结算、失败、取消各 +1）；`finish_team` 成功时再 +1。 | 只统计真正创建/恢复的 worker 与真正结算的 worker；失败的调用、重复 key 的 worker 重放不推进。 |
 | `reviewedRevision` | lead 已审查到的派发水位。 | 泵成功唤醒后取 max(current, 捕获值)。 | 如果审查期间又派发了新工作，保留新水位未审查，泵会再唤醒。 |
-| `coordinationRevision` | 协调消息水位。 | **当前没有生产写入者** | 只有模型/测试/手工状态会设置；因此调度器第 7 分支在正常运行时不可达。 |
-| `reviewedCoordinationRevision` | 已审查的协调水位。 | 泵在 `lastTurnKind` 为 `update`/`coordination` 时推进。 | 同样受上面的写入缺口影响。 |
-| `stalledWakes` | 连续无进展唤醒计数。 | `wakeLead` 每次 +1；`consumePendingTurn` 在 `kind === null` 时归零；泵成功唤醒不清零。 | 到 8 时泵在“还有 worker 在跑”的情况下返回 `hold`（见 §8.8）。 |
-| `continuedRevision` | 已经发过“继续”的那次派发水位。 | 泵 reserve `continue` 时写入。 | 阻止同一水位反复发继续提示。 |
+| `coordinationRevision` | 协调消息/检查点水位。 | `markCoordination`：发团队消息、或检查点的 blocker 变化时 +1；只写已存在且未 `completed` 的快照。 | 不是 worker 结算水位；`markWorkerResult` 不碰它。 |
+| `reviewedCoordinationRevision` | 已审查的协调水位。 | 泵在 `lastTurnKind` 为 `update`/`coordination` 时推进。 | §5.3 第 7 分支因此可达，但受 60 秒 `lastWakeAt` 窗口限制。 |
+| `stalledWakes` | 连续无进展唤醒计数。 | `wakeLead` 每次 +1；`consumePendingTurn` 在 `kind === null` 时归零；`resumeTeam()` 归零；泵成功唤醒不清零。 | 到 8 时泵在“还有 worker 在跑”的情况下返回 `hold`（见 §8.17）。 |
+| `continuedRevision` | 已经发过“继续”的那次派发水位。 | 泵 reserve `continue` 时写入；`resumeTeam()` 置 `null`。 | 阻止同一水位反复发继续提示。 |
 | `pendingTurn` | 已保留但尚未消费的 lead 回合。 | 泵 `wakeLead` 写入；`consumePendingTurn` 清空；暂停/停止/恢复/重启恢复清空。 | TTL 60 秒；字段见 §4.3。 |
+| `lastResultAt` | 最近一次 worker 结算的时间。 | `markWorkerResult`。 | 只用于快照内部诊断，不出现在 `team_state` 的公开投影中。 |
 
 ### 2.3 Worker 状态（宿主持久化视角）
 
@@ -124,6 +128,8 @@ createTeam ──> running
 | `interrupted` | 重启时发现上一进程留下 `running` 行；或启动前连接变化。 | `store.js` 的恢复规范化；`runWithReviews` 的连接检查。 | 需要重新提交/恢复；`finish_team` 阻塞。 |
 
 `abandoned` 不是持久化状态，而是**结算模型的布尔标记**：`mapWorkerForFinish()` 把 `cancelled` 映射成 `stopped + abandoned: true`；`settleChildren()` 也会给未结算子行写 `abandoned: true`。`finish_team` 的通过条件是“每个 worker 都是 `completed` 或 `abandoned`”。
+
+每个 worker 行另有 `resultRevision`（`store.js` 规范化，默认 0）：`settleWorker()` 每结算一次 +1，成功、失败、取消、孤儿对账都算；重复取消不再 +1，followup 把行改回 `running` 也不 +1（它只 +`attempt`）。`markWorkerResult` 同时给团队快照的 `dispatchRevision` +1 并写 `lastResultAt`，调度器用 `worker.resultRevision > reviewedRevision` 判断“失败后有没有新结果”。
 
 ```
 新建 ──无排队──> idle ──followup──> running
@@ -181,24 +187,29 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 |---|---|---|---|---|---|
 | `agent_hub_run` | 一次性派发 | `prompt`（必填）、`agent`、`model`、`effort`、`provider_id`、`approval`、`readOnly`、`route_mode`、`files`、`cwd`、`timeout_seconds` | `{id, ok, agent, model, output, error, timedOut, cancelled, …}` | 是 | 是 |
 | `agent_hub_run_parallel` | 批量一次性派发 | `tasks`（1–24，每项含 `prompt`，可选 `key`/`name`/`agent`/`model`/`effort`/`provider_id`/`route_mode`/`files`/`approval`/`readOnly`/`dependsOn`/`replaces`/`replaceReason`/`cwd`/`timeout_seconds`）、`max_concurrency` | `{ok, maxConcurrency, elapsedMs, results, duplicates, failed, pending}` | 是 | 是 |
-| `agent_hub_worker_start` | 启动持久 worker | `prompt`（必填）、`agent`、`model`、`effort`、`provider_id`、`name`、`files`、`read_only`、`cwd`、`timeout_seconds`、`wait` | `{ok, worker}`；`wait:false` 时返回刚启动/排队的行 | 是 | 是 |
-| `agent_hub_worker_followup` | 续接持久 worker | `id`、`prompt`（必填）、`key`、`timeout_seconds`、`wait` | `{ok, worker}` | 是 | **否** |
-| `agent_hub_worker_read` | 读一个 worker | `id` | `{ok, worker}` | 是 | 是 |
-| `agent_hub_worker_list` | 列 worker | 无 | `{ok, workers}`（最多 30） | 是 | 是 |
-| `agent_hub_worker_cancel` | 取消 worker | `id` | `{ok, worker}`；保留 `sessionId` | 是 | 是 |
+| `agent_hub_worker_start` | 启动一个持久 worker | `prompt`（必填）、`agent`、`model`、`effort`、`provider_id`、`name`、`files`、`read_only`、`cwd`、`timeout_seconds`、`wait` | `{ok, worker}`；`wait:false` 时返回刚启动/排队的行 | 是 | 是 |
+| `agent_hub_worker_dispatch` | 批量创建持久 worker（不等待） | `assignments`（1–24，每项 `key`/`prompt` 必填；可选 `name`/`agent`/`model`/`effort`/`provider_id`/`profileId`/`files`/`read_only`/`dependsOn`/`replaces`/`replaceReason`/`cwd`/`timeout_seconds`） | `{ok, workerIds, queued:true, duplicates, pump?}`；拒绝 `{ok:false, error}` | 是 | **否** |
+| `agent_hub_worker_followup` | 续接持久 worker | `id`、`prompt`（必填）、`key`、`files`、`read_only`、`timeout_seconds`、`wait` | `{ok, worker}` | 是 | **否** |
+| `agent_hub_worker_read` | 读一个 worker 的文本窗口 | `id`、`offset`、`limit`（默认 24576，上限 65536）、`checkpoint` | `{ok, worker, text, nextOffset, truncated, checkpoint?}` | 是 | 是 |
+| `agent_hub_worker_list` | 分页列 worker | `offset`、`limit`（默认 20，上限 50）、`include`（`transcript`/`liveOutput`/`checkpoint`/`mcp`） | `{ok, workers, total, nextOffset, hasMore}` | 是 | 是 |
+| `agent_hub_worker_cancel` | 取消 worker | `id`、`reason`（默认 “Cancelled by the lead.”） | `{ok, worker}`；`cancelled + abandoned`，保留 `sessionId` | 是 | 是 |
 | `agent_hub_finish_team` | 结束团队 | `summary`（必填）、可选 `sessionId` | `{ok, completed, summary, scope}`；拒绝时 `{ok:false, completed:false, error, errors, unsettled}` | 是 | **否** |
 | `agent_hub_team_state` | 读团队快照+成员 | 无 | `{ok, scope, completed, status, dispatchRevision, team, members}` | 是 | **否** |
-| `agent_hub_team_directory` | **不存在** | — | — | — | — |
+| `agent_hub_team_directory` | 只读队友目录 | 可选 `parent_id`、`session_id` | `{ok, scope, self, members}`（最多 50）；越权返回空 members | 是 | 是 |
 | `agent_hub_subagents` | 一层子 roster | `action`（`roster/spawn/dispatch/assign/checkpoint/complete/cancel/next/digest`）及对应字段 | 按 action 返回 `{ok, subagent(s), digest, worker, …}` | 是 | 是 |
-| `agent_hub_team_messages` | 团队邮箱 | `action`（`send/read/list`）、`from`、`to`、`text`、`key`、`urgent`、`reply_to`、`agent`、`cursor`、`limit` | send：`{ok, message, messageIds, duplicate, delivery?}`；read：`{ok, messages, cursor, unread}`；list：`{ok, messages}` | 是 | 是 |
-| `agent_hub_team_notes` | 团队便笺 | `action`（`list/get/set/delete`）、`key`、`value` | `{ok, scope, notes\|note\|deleted}` | 是 | 是 |
-| `agent_hub_checkpoint_worker` | 保存 worker 检查点 | `summary`（必填）、`id`、`next`、`blocker`、`key` | `{ok, checkpoint}` | 是 | 是 |
+| `agent_hub_team_messages` | 团队邮箱 | `action`（`send/read/list`）、`from`、`to`/`recipient`、`text`、`key`、`urgent`、`reply_to`、`agent`、`cursor`、`afterId`/`afterSeq`、`offset`、`offsetId`、`limit` | send：`{ok, message, messageIds, duplicate, delivery?}`；read：`{ok, messages, cursor, nextCursor, nextOffset, offsetId, hasMore, unread}`；list：`{ok, messages}` | 是 | 是 |
+| `agent_hub_team_notes` | 团队便笺 | `action`（`list/get/set/delete`）、`key`、`value`、`cursor`、`offset` | `{ok, scope, notes\|note\|deleted, nextCursor, nextOffset, hasMore}` | 是 | 是 |
+| `agent_hub_checkpoint_worker` | 保存 worker 检查点 | `summary`（必填）、`id`、`next`、`blocker`、`key` | `{ok, checkpoint, changed}` | 是 | 是 |
 
 补充：
 
 - `agent_hub_agents`、`agent_hub_route_models`、`agent_hub_architect_start`、`agent_hub_plan`、`agent_hub_profile`、`agent_hub_tasks`、`agent_hub_worktrees`、`agent_hub_approvals`、`agent_hub_models`、`agent_hub_updates` 也在 `registerTools()` 中注册，但不属于本文的团队契约；它们不改变上面的状态机。
 - 所有工具都返回紧凑 JSON 字符串；失败通常是 `{ok:false, error}`，不是抛给模型的异常。
 - `agent_hub_run_parallel` 的 24 项上限、`max_concurrency` 1–8、`timeout_seconds` 1–1800（默认 600）来自工具 schema/`timeoutOf()`。
+- `agent_hub_worker_dispatch` 也是 1–24 项；每项 `dependsOn` 最多 20 个、`key` ≤80 且只允许 `[A-Za-z0-9_-]`、`name` ≤80、`replaceReason` ≤2000；`worker_list` 的 `limit` 超过 50 会被压到 50，`worker_read` 的 `limit` 超过 64 KiB 会被压到 64 KiB。
+- `worker_list`/`worker_read`/`worker_cancel`/`worker_followup` 都按调用者身份做 scope 过滤：lead/架构师看到自己 scope 的 worker；直接 worker 看到同 team/lead/architect 的行，行里没有这三种归属时退回 `worker:<id>`。绑定到 team/lead/architect 的外队 id 与不存在的 id 一样返回 `unknown worker`，不会泄露存在性；无归属的 legacy 行仍按 `selectTeamWorkers` 的旧规则可见（见 §8.20）。无调用者身份的宿主注入调用保留旧的“全量”行为。
+- `worker_read` 把 `transcript` 与 `liveOutput` 合并成一段文本，按**字符**窗口返回；`worker` 快照里的 `transcript`/`liveOutput` 也只保留与窗口相交的部分，所以历史很长的 worker 仍只返回一页加元数据。`checkpoint:true` 才返回完整 checkpoint（`summary`/`next`/`blocker`/`key`/`at`）。
+- `worker_list` 的每行是紧凑投影：状态、agent/model/provider/account、turns/attempt/resultRevision/abandoned、files/readOnly/dependsOn、queueReason、lastOutput/error、bounded checkpoint；行按 store 的新到旧顺序返回，`transcript`/`liveOutput` 默认只留 2 条/500 字的尾巴，`include` 才放大。
 
 ### 3.2 `run_parallel` 的键、依赖与替换
 
@@ -241,20 +252,75 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 
 `dispatch` 的 `key` 是父内幂等键：同父同 key、请求哈希相同返回既有子 worker；不同则报错。`next` 只在 `idle`、依赖全 `done`、文件/队内租约可用时启动，并走 `roster.runTurn()`；`assign`/`complete` 在自动调度管理的行上会被拒绝。
 
-### 3.5 `team_directory` 的现状
+### 3.5 `team_directory`：只读队友目录
 
-当前代码**没有注册** `agent_hub_team_directory`，`WORKER_ALLOWED_TOOLS` 里也没有它。`docs/plan.md:45` 只是把 PandaCode 的参考工具名列出来，不是本仓库的实现。
+`agent_hub_team_directory` 由 `src/tools.js` 注册，也出现在 `src/mcp.js` 的 `WORKER_ALLOWED_TOOLS` 里；`src/index.js` 为**直接 worker** 的回合 catalog 加入 `agent_hub_subagents` 和 `agent_hub_team_directory`，子 worker 则保持原集合（看不到这两个）。可见性上它是 **W（worker 桥）与 S（会话 lead/架构师的完整工具面）都可读**的工具，区别只在 scope；它只读：不写快照、不推进任何水位。
 
-当前可替代的读取面：
-
-| 目的 | 现在用什么 |
+| 项 | 行为 |
 |---|---|
-| 读团队快照和成员 | `agent_hub_team_state` |
-| 读一层子 worker 名单 | `agent_hub_subagents({ action: 'roster' \| 'digest' })` |
-| 浏览器查看团队 | `GET /overview?teamSessionId=…` 的 `team/teamScope/workers` |
-| 浏览器查看子 worker | `GET /subagents?parent_id=…` |
+| 参数 | 都可省略。`parent_id` 读该 worker 行所属的 team/architect/lead scope；`session_id` 读一个 lead 会话；都给时 `session_id` 优先。未知字段 handler 不读取（schema 声明 `additionalProperties:false`）。 |
+| 返回 | `{ ok, scope, self, members }`；异常时 `{ ok:false, scope:null, self, members:[], error }`。`members` 最多 **50** 行（`DIRECTORY_MEMBERS`），沿用 store 的成员顺序，不做额外排序。 |
+| 成员字段 | `id`、`name`、`status`、`provider`、`model`、`readOnly`、`files`、`dependsOn`、`parentWorker`、`teamProfileId`、`leadSessionId`、`updatedAt`、`queueReason`。不含 transcript/liveOutput；checkpoint 正文也不返回。 |
+| 字段上限 | name/parentWorker ≤80，provider ≤64，model ≤200，files ≤50×300，dependsOn ≤20×80，queueReason ≤300，teamProfileId ≤64，lead/architect session ≤300；`readOnly` 也把 `approval: 'plan'` 视为 true。 |
+| scope 构造 | 与 `dispatchScopeOf` 同拼法：`team:<id>` + `/architect:<architectScope>` 或 `/lead:<sessionId>`；没有 team 时是 `architect:…` / `lead:…`；什么都没有时 `global`。用 `parent_id` 找行时可退到 `worker:<id>`。 |
+| scope 隔离 | 显式 `parent_id`/`session_id` 必须过 `directoryRequestAllowed`：绑定 lead 不能跳到别的 lead，worker 不能离开自己的 architect/team；越权请求返回空 `members`，不是错误，也不泄露目标是否存在。worker 调用还会按 `directoryRowVisibleToCaller` 再过滤，并隐藏 `abandoned`/`cancelled`/被替换的行。 |
+| 架构师可用 | 是。外部架构师/会话 lead 走完整工具面，可读自己 scope 的目录；工具自身没有 `exec.worker` 拒绝，因此它不会像 `team_state`/`finish_team` 那样挡住 worker。 |
+| 典型用途 | worker 找同队可协作的队友、读 `queueReason` 判断谁占着文件/名额；lead 用 `session_id` 在同一个团队里查看一个带 lead 绑定的目录。它不能替代 `team_state`（没有 objective/summary/error/水位），也不能写入或结束团队。 |
 
-如果后续补 `team_directory`，应把它定义为“只读写好的 roster/成员投影”，不要让 worker 通过它绕过 `finish_team`/`team_state` 的 lead-only 限制。
+### 3.6 `worker_dispatch`：批量持久队列
+
+`agent_hub_worker_dispatch` 是 `worker_start` 的批量、持久、不等待版本：先把 1–24 条 assignment 校验并写成 `queued`，立刻返回 `workerIds`；真正的启动由常驻泵/队列在依赖、文件租约和团队名额允许时完成。它与 `run_parallel` 的区别是**结果不是一次性输出**：每项是保留原生会话的持久 worker，之后还能 followup。
+
+| 项 | 行为 |
+|---|---|
+| 请求 | `assignments`（1–24）。每条必须有 `key`（≤80，`[A-Za-z0-9_-]`）和 `prompt`；可选 `name`、`agent`、`model`、`effort`、`provider_id`、`profileId`、`files`、`read_only`、`dependsOn`、`replaces`、`replaceReason`、`cwd`、`timeout_seconds`。调用者带受信任的 `teamProfileId` 时，assignment 显式给的 `profileId` 必须与它一致，否则整批拒绝。 |
+| 返回 | `{ ok:true, workerIds, queued:true, duplicates, pump? }`。`workerIds` 与输入逐项对齐；`duplicates` 是 `{index, key, id}`；`pump` 是这一次立即 drain 的 `{started, queued}`（drain 失败时缺省，队列仍持久）。 |
+| 幂等 | 请求哈希 = 工作内容（prompt/agent/model/effort/provider/files/cwd/timeout/readOnly/dependsOn/replaces/replaceReason，其余字段按 `null` 计入）+ `profileId`，存 `dispatches` 段，键是 `(dispatch scope, key)`。同批重复 key、跨调用重复 key 且内容相同 → 返回原 worker id；内容不同 → `idempotency key was already used with different arguments.`。 |
+| 依赖 | `dependsOn` 只能引用**同批更早的 key**或已存在的 worker id；自引用、前向、未知 key 在创建任何行之前拒绝。依赖未结算时行保持 `queued` 并写 `queueReason: {kind:'dependency', name}`；依赖 `failed/cancelled/abandoned` 时依赖者直接结算为 `failed`（`dependency "<id>" failed/cancelled`）。 |
+| 替换 | `replaces` 必须是已存在的 worker；等全部新行创建成功后才取消旧行：`status: cancelled`、`abandoned: true`、`error: replaceReason`（缺省 `replaced by <key>`）、`queuedStart: null`，并把旧行 `resultRevision` 至少 +1。新行 `attempt = 旧 attempt + 1`。 |
+| 失败回滚 | 任何一条校验/创建失败都返回 `{ok:false,error}`，且本批已创建的行逐一 `cancel` 后写 `cancelled + abandoned`，错误是 `The dispatch batch was refused; this worker never started.`；不会留下可运行的半批。 |
+| 水位 | `markDispatch` 只为真正新建的行 +1；重复 key 返回的旧 worker 不重复计数。 |
+| 队列 | 依赖 → `queueGate`（同 checkout 文件冲突/跨队租约 → 团队 `maxParallel` 额度）→ 需要原始 argv 的 `args`。`needsOriginalArgs` 的行留给 `resumePending()`，泵不猜 argv。 |
+| 权限 | handler 先拒绝 `exec.worker`：“Only the architect/lead can dispatch persistent workers; a worker cannot dispatch more workers.”；`WORKER_ALLOWED_TOOLS` 也不列它。 |
+
+| 对比 | `worker_start` | `run_parallel` | `worker_dispatch` |
+|---|---|---|---|
+| 产物 | 1 个持久 worker | 1–24 个一次性结果 | 1–24 个持久 worker |
+| 是否等待 | 默认 `wait:true` | 等整批结果 | 立即返回 id |
+| 谁启动 | 工具直接跑首轮 | 调用内并发跑完 | 持久队列/泵 |
+| 依赖 | 无 | 本批 `dependsOn` | 本批 key 或已有 worker id |
+| 重复 key | 无内建 | `dispatches` 复用结果 | `dispatches` 复用 worker id |
+| 后续续聊 | `followup` | 无（一次性） | `followup` |
+
+### 3.7 架构师 harness 的 MCP 门槛
+
+外部架构师必须能挂载 `agent-hub` 的回合 MCP server；否则它只能规划、不能派发或审查。代码把这个事实放在一个常量里，不在提示词里猜：
+
+- `MCP_CAPABLE_ARCHITECTS`（`src/architect.js`）= `CATALOG.filter(attachesTurnMcp)`。`attachesTurnMcp()` 接受 `claude`、`aliasOf === 'claude'`（GLM/MiMo），以及 `supportsTurnMcp()` 返回 true 的 Codex、Muse、Pi、Oh My Pi 和 `ACP_LAUNCH` 覆盖的 ACP harness。
+- ZCode 在 `EXCLUDED_HARNESSES` 里按名字排除，文案是 `ZCode is excluded as the architect: its headless form cannot attach the agent-hub team tools, so it could not dispatch or review work; …`。
+- `architectHarnesses()` 只返回 `refusalFor(entry) === null && MCP_CAPABLE.has(entry.id)` 的 id；`architect.start()` 在启动任何进程之前再检查一次 `MCP_CAPABLE.has(entry.id)`，拒绝文案是 `"<Name> cannot attach the agent-hub team tools; choose Claude Code, Codex, Muse Code, Pi, Oh My Pi, or another MCP-capable harness."`。
+- 因此“能跑 headless”不等于“能当架构师”：目录里列出但不在集合中的 CLI 不会被交给 `architect.start()`。会话 lead 不受这一条限制，因为它走宿主自己的工具注册表。
+
+### 3.8 `worker_cancel` 与 `worker_followup` 的结算
+
+`worker_cancel`：
+
+| 项 | 行为 |
+|---|---|
+| `reason` | 可选字符串；trim 后 ≤2000；空/缺省用 `Cancelled by the lead.`。写在 `worker.error`，不是单独字段。 |
+| 行状态 | `status: cancelled`、`abandoned: true`，保留 `sessionId`；清 `runId`、`queuedStart`、`queueReason`、`failoverPending`、`failover`、`childReviewPending`、`liveOutput`、`nudged`/`resumePrompt`/`timedOut`。 |
+| 结算 | 第一次取消走 `settleWorker(..., 'cancelled')`，推进一次 `resultRevision` 并触发 `onWorkerResult`（宿主再 `markWorkerResult`）；重复取消只更新行，不再 +1。 |
+| 子智能体 | `children.stop(id)`：运行中的子 worker 先 `workers.cancel`，子 roster 行以 `failed + stopped: true` 结算并写 `reason: 'cancelled: parent worker stopped'`；父行不会留下 parked 的子审查。 |
+| 竞态 | 迟到的 runner 结算若仍是 `cancelled`，`settleWorker()` 保留 `abandoned` 和 lead 写下的 `error`，不会把原因覆盖成空。 |
+
+`worker_followup`：
+
+| 项 | 行为 |
+|---|---|
+| 继承 | `files` 省略时沿用 worker 上一次的 `files`；`read_only` 省略时沿用上一次的 `readOnly`。显式 `read_only: true` 进入 plan；显式 `false` 且上次是 plan 时回到 `ask`。 |
+| 尝试 | 每次成功 resume 都 `attempt + 1`，同时清空 `error`/`abandoned`/`nudged`/`timedOut`/`failover`/`checkpoint`/`lastOutput`，保留 `sessionId`。 |
+| 幂等 | `key`（≤80，`[A-Za-z0-9_-]`）按 `(worker id, key)`：同 key 同内容在进程内返回同一 promise，重启后从 `dispatches`（`kind:'followup'`）返回旧 turn 快照；不同内容报错。`wait` 只决定调用是否等 turn，不影响 key 的去重。 |
+| 运行中 | 未带 key 的 followup 在 `queued/running/parked` 或 `active.has(id)` 时直接报 “worker is still running”；带 key 的相同请求先命中缓存，即使原 turn 还在跑也返回它。 |
 
 ---
 
@@ -316,13 +382,14 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 | 键 | 作用域 | 相同请求 | 不同请求 | 持久化 |
 |---|---|---|---|---|
 | `run_parallel.tasks[].key` | `(dispatch scope, key)` | 返回此前记录/worker，不重复跑 | 报错“already used with different arguments” | store 的 `dispatches` 段（当前 store 已支持，最多 200 条）；无该段的注入 store 退化为进程内 |
-| `worker_followup.key` | `(worker id, key)` | 返回此前那次 turn 的 promise/结果 | 报错 | **仅进程内** `followupKeys`，最多 200 个；重启丢失 |
+| `worker_dispatch.assignments[].key` | `(dispatch scope, key)` | 返回既有 worker id（`duplicates`），不新建 | 报错“idempotency key was already used with different arguments.” | `dispatches` 段；请求哈希额外包含 `profileId`，记录里带 `id`/`workerId` |
+| `worker_followup.key` | `(worker id, key)` | 进程内返回同一 promise；重启后返回 `dispatches` 里保存的 turn 快照 | 报错 | 进程内 `followupKeys`（最多 200）**加** `dispatches` 段（`kind: 'followup'`，最多 200，结果字段有界） |
 | `team_messages.key` | `(scope, from, key)` + 收件人/正文/replyTo | 返回既有 message/messageIds，`duplicate: true` | 报错 | `teamMessages` 段；最多 200 条 |
-| `checkpoint_worker.key` | `(worker id, key)` | 返回此前 checkpoint，不触碰 worker | 报错 | 进程内 ledger（每 worker 50 个 key）+ store 的 `checkpoint.key` 兜底；重启后只有带 `key` 的旧记录可识别 |
+| `checkpoint_worker.key` | `(worker id, key)` | 返回此前 checkpoint，不触碰 worker，`changed:false` | 报错 | 进程内 ledger（每 worker 50 个 key）+ store 的 `checkpoint.key` 兜底；重启后只有带 `key` 的旧记录可识别 |
 | `subagents` 的 assignment `key` | `(parentId, key)` | 返回既有子 worker | 报错“同一 key 属于不同请求” | `subagents` 段，行上保存 `key` 与请求哈希 |
 | `team_notes` 的 `key` | `(note scope, key)` | **不是幂等**：覆盖写 | 不适用 | `teamNotes` 段；空值删除，全局最多 100 条 |
 
-补充：`run_parallel` 的记录只有在**真正到达 runner**后才写入；被依赖阻塞（`neverStarted`）或跨队排队（`pending/queued`）的 unit 不写，避免把未执行的工作当成可复用结果。`replaces` 成功后会更新被替换记录的 `replacedBy`，防止同一条链被重复替换。
+补充：`run_parallel` 的记录只有在**真正到达 runner**后才写入；被依赖阻塞（`neverStarted`）或跨队排队（`pending/queued`）的 unit 不写，避免把未执行的工作当成可复用结果。`replaces` 成功后会更新被替换记录的 `replacedBy`，防止同一条链被重复替换。`worker_dispatch` 的记录在行写出后、`markDispatch` 之前写入，所以重复调用即使泵还没来得及启动也不会再建一份。
 
 ### 4.5 文件租约与文件冲突
 
@@ -330,8 +397,8 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 |---|---|---|
 | 跨队建议性租约 | `src/scope-registry.js` | 按 checkout root 归一化；`files` 用 `scopesOverlap()`（大小写不敏感、`a` 与 `a/b` 视为重叠）；`readOnly` 不取租约；`[]` 表示整个 checkout；未声明 `files`（`undefined`）不取租约。默认 TTL 30 分钟，每次运行续租。 |
 | 同队 scheduler 冲突 | `src/orchestrator/model.js` | `holds()` 只认 `running/waiting/parked` 且非 `readOnly`；`conflicts()` 对父子关系豁免；`queueReason()` 的顺序是**依赖 → 并发名额 → 共享文件**。 |
-| worker 启动闸门 | `src/workers.js:553-669` | 先查同 checkout 的 running/slotReservation/parked 兄弟与 running 子 worker，再查跨队租约；`queueGate()` 返回 `files`/`scope`，然后是 team slot。 |
-| 一次性派发 | `src/tools.js:1199-1227` | `agent_hub_run` 与 `run_parallel` 的每个 unit 在启动前 `blockedBy` + `reserve`，在 `finally` 释放；被租约挡住时 `run` 直接返回 `ok:false`，批处理项转 `queued/pending`。 |
+| worker 启动闸门 | `src/workers.js` `queueGate()` | 先查同 checkout 的 running/slotReservation/parked 兄弟与 running 子 worker，再查跨队租约；返回 `files`/`scope`，最后才是 team `slot`。`pumpQueued()` 另在更前面先判依赖。 |
+| 一次性派发 | `src/tools.js` | `agent_hub_run` 与 `run_parallel` 的每个 unit 在启动前 `blockedBy` + `reserve`，在 `finally` 释放；被租约挡住时 `run` 直接返回 `ok:false`，批处理项转 `queued/pending`。 |
 
 **建议性**的含义：租约只在本进程的 `WeakMap`（按 store 对象）里；它不会阻止另一个 DSH 进程、另一个原生 CLI 或用户自己写文件；进程崩溃后最多靠 30 分钟 TTL 清掉。`workers.holdScope()` 遇到 `reserve()` 返回 `null` 的竞争时选择“照常运行”（注释明确说 advisory），而一次性派发会把 `null` 当阻塞；两者语义略有差异。
 
@@ -340,6 +407,7 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 | 层 | 规则 |
 |---|---|
 | `run_parallel` | `dependsOn` 只能指向本批更早的 key 或既有记录；失败/取消/缺失的依赖让依赖者立即失败且不占名额；运行中/排队中的依赖让依赖者保持 `waiting`，最终 `pending`；依赖完成不自动推进 `dispatchRevision`。 |
+| `worker_dispatch` | `dependsOn` 可指向本批更早 key 或已存在 worker id；前向/未知依赖整批拒绝。行先 `queued`，`pumpQueued()` 每 tick 检查：依赖全 `idle/completed` 才启动；依赖 `failed/cancelled/abandoned` 时依赖者直接 `failed`，错误 `dependency "<id>" failed/cancelled`，不占用并发名额。 |
 | 子 worker | `dependsOn` 只认同父兄弟 id，且必须是此前返回过的；`assign()` 遇未满足依赖写 `blocked`，`complete()` 成功才把依赖者放回 `idle`；失败/取消会传播成 `blocked` 原因；环会被 `cycleFrom()` 拒绝。 |
 | 调度模型 | `nextAction` 的 blocked 子任务优先于新启动；依赖只把 `completed` 视为满足；`failed/stopped` 是终止性的，`interrupted` 映射成 `failed`；`dependsOn` 本身不推进 `dispatchRevision`。 |
 
@@ -364,23 +432,27 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 5. 没有任何“已结算但进程仍在停止”的成员；`FINISH_STOPPING_ERROR` 会点名。
 6. 没有 `failed/running/queued/parked/interrupted/未知` 成员；`FINISH_UNSETTLED_ERROR` 会点名，并要求 followup 或带原因取消。
 
-失败不会删除快照；成功才写 `completed`。`completed` 之后 pause/stop/resume 都返回拒绝。`finish_team` 是**唯一**能把团队写进 `completed` 的工具；架构师回合成功只写 `waiting`。注意 `finishTeam()` 没有再检查当前状态：对已完成团队再次调用且成员仍全部结算时，它会再次写 `completed` 并 `dispatchRevision +1`（当前实现，见 §8.17）。
+失败不会删除快照；成功才写 `completed`。`completed` 之后 pause/stop/resume 都返回拒绝。`finish_team` 是**唯一**能把团队写进 `completed` 的工具；架构师回合成功只写 `waiting`。注意 `finishTeam()` 没有再检查当前状态：对已完成团队再次调用且成员仍全部结算时，它会再次写 `completed` 并 `dispatchRevision +1`（当前实现，见 §8.15）。
 
-### 4.9 重启恢复
+### 4.9 重启恢复、对账与 resume 重排
 
-启动顺序（`src/index.js:117-129`、`1184-1187`）：
+启动顺序（`src/index.js`）：
 
 1. `createTeamState()` 读取 `teams` 段并规范化。
 2. `recoverTeams()` 把 `running`/`waiting` 改成 `interrupted`，`generation +1`，`pendingTurn = null`，错误写 `DSH Agent Hub restarted. Resume explicitly to continue.`；`paused/failed/completed/ready` 不动。
-3. 创建架构师、泵、workers；最后启动泵并调用 `workers.resumePending()`。
-4. `subagentScheduler.restore()` 先于 `resumePending()`：恢复 `parked`/`failoverPending` 的子任务关系，无法恢复的父任务会被 `stop()`。
+3. 创建架构师、泵、workers、子调度器。
+4. `subagentScheduler.restore()`：恢复 `parked`/`failoverPending` 的子任务关系，无法恢复的父任务会被 `stop()`。
+5. `teamPump.start()`，然后 `workers.resumePending()`；泵的第一个 tick 先 `reconcileOrphans()`，再清过期 reservation、drain 持久队列、做 `nextAction`。
 
 行为边界：
 
 - **团队不会自动恢复**：`interrupted` 必须显式 resume；`/team/control` resume 或 `/architect/resume` 才会重新启动。
-- **架构师原生会话**：`architect-sessions.json` 保存 `sessions`、`stalls`、`reviews` 三张表，各最多 40 条。重启后同一 slot 的原生会话可续；待审查批次只在 `sessionId`、goal、connection epoch、architectScope、cwd 都匹配时恢复（`architect.js:626-660`、`915-951`）。如果宿主在领队交回原生 session ID 之前退出，就没有可恢复批次。
-- **worker 队列**：`queued` 且最后一条 transcript 是 `EMPTY_REPLY_PROMPT` → 继续 nudge；有 `queuedStart.timeoutMs` 和原始 prompt → 重放；缺少 prompt 或需要原始 argv → 标 `interrupted`，要求重新提交；`parked` → 续接子任务审查；`running + failoverPending` → 用最后一条 prompt 重试；普通 `running` 在加载时已变成 `interrupted`。
-- **内存幂等丢失**：`worker_followup.key`、checkpoint 的进程内 ledger、`inFlight`/`nudgingTurns` 等在重启后消失。`run_parallel` 的 dispatch ledger 与消息/便笺/子 roster 落盘，通常可跨重启；但依赖 store 是否支持对应 section。
+- **架构师原生会话**：`architect-sessions.json` 保存 `sessions`、`stalls`、`reviews` 三张表，各最多 40 条。重启后同一 slot 的原生会话可续；待审查批次只在 `sessionId`、goal、connection epoch、architectScope、cwd 都匹配时从 `book.reviews`/`reviewBatch` 恢复（`architect.js` 的 `reviewBatch` 恢复段）。如果宿主在领队交回原生 session ID 之前退出，就没有可恢复批次。
+- **worker 队列**：`queued` 且最后一条 transcript 是 `EMPTY_REPLY_PROMPT` → 继续 nudge；有 `queuedStart.timeoutMs` 和原始 prompt → 重放；缺少 prompt 或需要原始 argv → 标 `interrupted`，要求重新提交；`parked` → 续接子任务审查；`running + failoverPending` → 用最后一条 prompt 重试；普通持久 `running` 在 store 加载时已规范化成 `interrupted`（有 `childReviewPending` 时是 `parked`）。
+- **依赖不抢跑**：`queued` 且带 `dependsOn` 的行在 `resumePending()` 里被跳过，留给 `pumpQueued()` 等依赖结算；否则重启会先启动依赖者。
+- **丢失回报的 `running` 是孤儿**：泵每 tick 调 `workers.reconcileOrphans()`，默认 `staleMs = ORPHAN_RUN_MS = 60_000`。行不在本进程 `active`、`runId` 不活跃、且 `updatedAt` 早于阈值（或读不出时间）时，释放租约/名额、停止子任务、把行结算为 `failed`，错误是 `The run ended without reporting back.`，并推进 `resultRevision`。这覆盖同进程内 runner 丢失回报、或注入 store 未做重启规范化的情形；正常重启的 `running` 已在加载时变成 `interrupted`。
+- **resume 重排**：`createTeamState().resumeTeam(scope)` 除了把快照改成 `running`、`generation +1`、`dispatchRevision +1`、清空 `summary/error/pendingTurn/stalledWakes/continuedRevision/leadFailure`（**保留** `reviewedRevision`），还会把 scope 内 `cancelled`/`failed`/`interrupted` 的 worker 重新置 `queued`：`failed`/`interrupted` 的 `attempt +1`，`cancelled` 不 +1；清除 `error/abandoned/runId/nudge/timedOut/failover`，保留 `files`/`dependsOn`/`resultRevision`，并写 `queuedStart` 让旧启动路径重放。路由随后调用 `workers.resumeQueued(requeuedIds)`，有活跃 turn 未退净时用 `resumeIntents` 延后一次启动。`completed` 团队拒绝 resume，且不 requeue 任何行。
+- **幂等边界**：`worker_followup.key` 现在写 `dispatches`，重启后仍能返回旧 turn；checkpoint 的进程内 ledger、`inFlight`/`nudgingTurns` 仍在重启后消失。`run_parallel`/`worker_dispatch` 的 ledger、消息、便笺、子 roster 落盘，通常可跨重启；但依赖 store 是否支持对应 section。
 
 ### 4.10 空回复与静默看门狗
 
@@ -407,12 +479,16 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 | reservation TTL | **60 秒** | `PENDING_TURN_TTL_MS`，`src/team-pump.js:43` |
 | 无进展断路 | 8 次 | `STALLED_WAKE_LIMIT`，`src/orchestrator/scheduler.js:18` |
 | 协调唤醒窗口 | 60 秒 | `WAKE_WINDOW_MS`，`src/orchestrator/scheduler.js:19` |
+| 孤儿 worker 判定 | 60 秒 | `ORPHAN_RUN_MS`，`src/workers.js` |
 | 架构师失败重试延迟 | 60 秒 | `RETRY_DELAY_MS`，`src/architect.js:67` |
 | 架构师静默看门狗 | 20 分钟 | `ARCHITECT_SILENCE_MS`，`src/constants.js:39` |
 | 架构师默认超时 | max(10 分钟, 静默预算 + 1 分钟)，上限 30 分钟 | `architect.js:661-667` |
 | worker 静默看门狗 | 20 分钟 | `WORKER_SILENCE_MS`，`src/workers.js:69-70` |
 | worker 看门狗检查 | 30 秒 | `WORKER_SILENCE_CHECK_MS`，`src/workers.js:72` |
 | 文件租约 TTL | 30 分钟 | `DEFAULT_SCOPE_TTL_MS`，`src/scope-registry.js:21` |
+| 邮箱/便笺单页 | 约 24 KiB | `PAGE_CHARS`，`src/coordination.js` |
+| worker 列表单页 | 默认 20，上限 50 | `WORKER_LIST_DEFAULT_LIMIT` / `WORKER_LIST_MAX_LIMIT`，`src/tools.js` |
+| worker 读单页 | 默认 24576，上限 65536 字符 | `WORKER_READ_DEFAULT_LIMIT` / `WORKER_READ_MAX_LIMIT`，`src/tools.js` |
 | 团队快照上限 | 50 | `MAX_TEAMS`，`src/team-state.js:24` |
 | 派发替换上限 | 3 次尝试 | `DISPATCH_MAX_ATTEMPTS`，`src/tools.js:624` |
 
@@ -422,8 +498,11 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 
 ```
 每 5 秒 tick()
+  ├─ reconcileOrphans()（默认 stale 60 秒；失败只写 lastTickError，不挡唤醒）
   └─ 遍历 listTeams()（teamState.listTeams，或 store 的 teams 段）
-      └─ processScope(team)
+      ├─ current = clearExpiredPendingTurn(team, now)
+      ├─ pumpQueued({ scope })（依赖 → 文件/跨队租约 → 团队名额 → args；启动 queued）
+      └─ processScope(current)
           1. disposed / status !== waiting / inFlight / architectBusy → skip
           2. cooldown 未到 → skip
           3. pendingTurn 新鲜 → skip
@@ -439,6 +518,10 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
          13. wakeLead 保留 pendingTurn；architect.start（同一 resumeArchitectRun）
          14. 成功 → finishSuccess；失败 → finishFailure 清 reservation
 ```
+
+`tick()` 的报告里，`reconciled` 是本次被孤儿对账结算的 id，`pumped` 是本次 drain 启动的 queued id；`pumpError`/`error` 只用于诊断，不改变该 tick 的唤醒决策。
+
+`pumpQueued()` 的启动条件是（按代码顺序）：依赖必须是 `idle`/`completed`；没有依赖失败（否则依赖者直接 `failed`）；`queueGate()` 通过（先同 checkout 文件/跨队租约，再团队 `slot`）；最后跳过 `queuedStart.needsOriginalArgs` 的行。每启动一行先占 `slotReservations`，`runTurn` 持久化 `running` 后再释放这个占位；`report.started/queued/failed/reasons` 会给出每个未启动行的 `{kind, name?}`。注意别和 `orchestrator/model.js` 的 `queueReason()` 顺序混淆：那里是**依赖 → 并发名额 → 共享文件**，而 `pumpQueued()` 的闸门先查文件/跨队租约、最后才查团队名额。
 
 `nextAction` 需要的 live 数据：
 
@@ -458,7 +541,7 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 | 4 | 还有 worker 在跑，且 `stalledWakes >= 8` | `hold` | 是（记录错误 + 冷却） |
 | 5 | `leadFailure` 的重试窗口未过（`heldUntil/until/resetAt` 或 `lastWakeAt` 在 60 秒内） | `null` | 否 |
 | 6 | 还有 worker 在跑、lead 空闲，且有直接 worker 失败且 `resultRevision > reviewedRevision` | `lead`/`failed` | 是（failed 提示） |
-| 7 | 还有 worker 在跑、lead 空闲，`coordinationRevision > reviewedCoordinationRevision`，且 `now - lastWakeAt >= 60s` | `lead`/`update` | 是（但当前没有 `coordinationRevision` 写入者） |
+| 7 | 还有 worker 在跑、lead 空闲，`coordinationRevision > reviewedCoordinationRevision`，且 `now - lastWakeAt >= 60s` | `lead`/`update` | 是（`markCoordination` 让该分支可达） |
 | 8 | 还有 worker 在跑，或 lead 正在跑 | `null` | 否 |
 | 9 | 空闲，且有直接 worker 的依赖已 `failed/stopped` | `failBlocked` | 否 |
 | 10 | 空闲，但仍有未结算 worker | `null` | 否 |
@@ -467,15 +550,18 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 | 13 | `dispatchRevision <= reviewedRevision`（继续也结束但无新工作） | `paused`（ended-without-finishing） | 是（同代际写 paused） |
 | 14 | 其余：有已结算结果待审查 | `lead`/`review` | 是（审查提示） |
 
-`nextAction` 的两个关键前提：
+`nextAction` 的三个关键前提：
 
 - 它只**决策**，不改状态；启动/保留/暂停都由调用方做。
-- 第 1/9 步的 `failBlocked` 和第 2 步的 `launch` 当前没有生产执行者；worker 的实际启动仍走 `agent_hub_run(_parallel)`、`agent_hub_worker_start` 或 `subagentScheduler`。因此不要把它当成“唯一调度器”（见 §8.4）。
+- 第 1/9 步的 `failBlocked` 和第 2 步的 `launch` 仍没有生产执行者；泵只执行 `pumpQueued()` 的**持久队列 drain**，不会替 `nextAction` 启动任意 worker，也不处理 `failBlocked`。worker 的实际启动仍走 `agent_hub_run(_parallel)`、`agent_hub_worker_start`/`worker_dispatch` 或 `subagentScheduler`。因此不要把它当成“唯一调度器”（见 §8.7）。
+- 第 7 分支要求 `coordinationRevision` 真的被推进；该推进只来自团队消息写入或检查点 blocker 变化（`markCoordination`），不是 worker 完成，也不是便笺写入。
 
 ### 5.4 水位、无进展与 stalled
 
-- 成功派发推进 `dispatchRevision`；泵审查成功后把 `reviewedRevision` 推到“审查开始前观察到的值”。如果审查期间又派发了新工作，新水位保留，下次再唤醒。
-- 泵每次 `wakeLead` 都让 `stalledWakes +1`；`consumePendingTurn` 只有在 `kind === null`（普通用户回合）时才归零。**当前没有“worker 完成即清零”的生产写入**，所以连续唤醒 8 次后有 live worker 时，`nextAction` 会返回 `hold`，直到 worker 全部结算或快照被其他路径改写。是否符合预期未验证（见 §8.8）。
+- 成功派发推进 `dispatchRevision`；每个 worker 结算由 `markWorkerResult` 再 +1 并写 `lastResultAt`；泵审查成功后把 `reviewedRevision` 推到“审查开始前观察到的值”。如果审查期间又派发了新工作，新水位保留，下次再唤醒。
+- 失败唤醒不再只看快照水位：`nextAction` 要求直接 worker `failed` 且该行的 `resultRevision > reviewedRevision`，因此一次结算不会因为重复的 `dispatchRevision` 而反复唤醒。
+- 协调唤醒用 `coordinationRevision`/`reviewedCoordinationRevision`：团队消息写入、检查点的 blocker 变化推进前者；泵成功消费 `update`/`coordination` 回合时把后者追平。`lastWakeAt` 保证最多每 60 秒一次。便笺写入本身不推进这个水位。
+- 泵每次 `wakeLead` 都让 `stalledWakes +1`；`consumePendingTurn` 只有在 `kind === null`（普通用户回合）时才归零，`resumeTeam()` 也会归零。**仍然没有“worker 完成即清零”的生产写入**，所以连续唤醒 8 次后有 live worker 时，`nextAction` 会返回 `hold`，直到 worker 全部结算或快照被其他路径改写。是否符合预期未验证（见 §8.17）。
 - `hold` 只记录 `lastWakeError` 并设置冷却，不改变快照状态；`paused` 只在 generation 相同且状态仍是 `running/waiting` 时写入，避免和用户 resume/restart 竞争。
 
 ### 5.5 谁执行什么
@@ -484,7 +570,8 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 |---|---|---|
 | `lead`（review/failed/continue/update） | 泵 → `resumeArchitectRun` → `architect.start` | 只针对 `waiting` 的外部架构师快照。 |
 | `launch` | 工具调用 / `subagentScheduler` | 泵明确跳过；`nextAction` 的 launch 分支是共享决策模型的一部分。 |
-| `failBlocked` | 无生产执行者 | 依赖失败目前由 `run_parallel`/`runDispatchWaves` 和子 roster 自己处理。 |
+| 持久 `queued` 行 | 泵每 tick / `worker_dispatch` 立即 drain | `pumpQueued()` 只启动已写入的 queued 行，不做 `nextAction` 的 launch 决策。 |
+| `failBlocked` | 无生产执行者 | 依赖失败目前由 `run_parallel`/`runDispatchWaves`、`worker_dispatch` 的依赖链和子 roster 自己处理。 |
 | `ready` | 无状态写入 | 泵只跳过；有 sidecar 审查时改判 review。 |
 | `hold` | 泵 | 记录错误 + 冷却。 |
 | `paused` | 泵 | 同代际写 `paused`，不 bump generation。 |
@@ -495,31 +582,37 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 
 ### 6.1 便笺（team blackboard）
 
-- 存储：`teamNotes` 段，全局最多 **100** 条（不是每 scope 100）。
+- 存储：`teamNotes` 段，全局最多 **100** 条（不是每 scope 100），按 `updatedAt` 保留最新 100 条。
+- 一条便笺：`{scope, key, value, updatedAt, rev, author?}`。`rev` 是每 scope 单调递增的版本号（进程内计数器跨删除保留；重载后从现有行最大值继续），不保证跨进程全局唯一。
 - 键：`(scope, key)`；同 key 在不同 scope 是两条独立记录。
 - scope：默认 `global`；工具调用用 `notesScopeOf(exec)`，优先 `team:<id>/architect:<scope>` 或 `team:<id>/lead:<session>`；worker 桥没有团队上下文时退到 `worker:<id>`。scope 最长 512 字符。
-- key ≤80；value ≤8000；空 value 等于删除。`set` 是覆盖写，不提供幂等；`list` 按 `updatedAt` 新到旧、同时间按 key 升序。
+- `author` 由调用面绑定：worker 是自己的 id，lead/架构师是 `architect`；模型不能传 author。
+- key ≤80；value ≤8000；空 value 等于删除。`set` 是覆盖写，不提供幂等。
+- `list` **按 key 升序**（不是按时间），这样分页期间被更新的便笺不会从游标后滑走；游标是上一页最后一个 key（`nextCursor`），也接受 `offset` + `nextOffset`。单页约 **24 KiB**（key+value+author+固定开销），默认最多 100 条，返回 `nextCursor/nextOffset/hasMore`。
+- `objective` 是保留 key：`list` 永不返回它，但 `get` 仍可按名读取；这是应用/领队目标与普通便笺的分界。
 - 遗留行没有 scope 时按 `global` 读；`get/list/delete` 的旧 1/2 参数形式仍操作 `global`。
 
 ### 6.2 消息与 seq
 
 - 存储：`teamMessages` 段，最多 **200** 条；`readMessages()` 在读取时补齐遗留 `seq`，并把重复/倒序的 seq 调成严格递增，保证游标不会吞消息。
-- 一条消息：`{ id: 'msg-xxxxxxxx', seq, from, to, text, at, readBy, replyTo?, key?, requestedTo?, scope?, urgent? }`。
-- 地址只接受 `architect`、`user`、`all`、`worker-<id>`、UUID 队友 id；普通名字会被拒绝，避免拼错后静默丢消息。
+- 一条消息：`{ id: 'msg-xxxxxxxx', seq, from, to, text, at, readBy, replyTo?, key?, requestedTo?, scope?, urgent? }`。正文单条上限 1 MiB；邮箱分页仍按约 24 KiB 切。
+- 地址只接受 `architect`、`user`、`all`、`worker-<id>`、UUID 队友 id；普通名字会被拒绝，避免拼错后静默丢消息。`to` 是旧拼写，`recipient` 是等价别名；两者都给时 **recipient 胜出**。
 - `send()` 是简单追加；`sendTracked()` 带 `key`，按 `(key, from, scope)` 去重；`urgent` 必须走 tracked（工具描述也要求 key）。
 - `from` 由调用面绑定：lead 为 `architect`（用户操作除外），worker 为自己的 id。`to === from` 被拒绝；`replyTo` 必须是“自己收到过”的消息。
-- `to=all` 在团队上下文会 fan-out 到 running/parked 的团队成员；worker 发给 `all` 时还可把 `architect` 加入收件人。每条副本有独立 `id`，但共享 `key` 和 `requestedTo`。
+- `to=all` 不再写一条共享 `all` 行，而是**每个收件人一份副本**：收件人 = 同 scope 未 abandoned 的 worker（scope 里还没有自己的行时退回全部已知 worker），加上 `architect`（发送者不是 architect 时）；store 无法枚举 worker 或没有已知 worker 时才退回 legacy 单行 `all`。每份副本有独立 `id` 和 `seq`，共享 `key`、`requestedTo: 'all'`、scope 与正文；`messageIds` 列出全部副本。
+- **未读按逻辑消息算**：带 key 的广播副本按 `(key, scope, from)` 归并，legacy `all` 行与现代 keyed 副本对同一个 agent 只计 1 条；keyless 的每条收件人副本各算一条（但一个 agent 通常只有自己那份）。`digest().latest` 也包含广播。`unreadBrief()` 取最多 4 条预览提醒 worker。
 
-### 6.3 邮箱游标
+### 6.3 邮箱游标与 24 KiB 分页
 
-`readMailbox({ agent, cursor, limit, scope })`：
+`readMailbox({ agent, cursor, afterId, afterSeq, offset, offsetId, limit, scope })`：
 
-1. `cursor` 默认 0；`afterSeq` 是内部别名，工具 schema 只暴露 `cursor`。
-2. `cursor > 10^12` 视为旧的毫秒时间戳，按 `at > cursor` 读取；否则按 `seq > cursor` 读取。返回的 `cursor` 总是序号水位。
-3. 只取发给 `agent` 或 `all` 的消息；按 seq 升序分页，页大小 1–200（默认 50），返回时整页按新到旧排序。
-4. 页内消息会标记 `readBy`；不截断正文。
-5. `unread` 只统计**直接发给 agent** 的未读，不把广播算进去；`digest()` 的 `latest` 则包含广播。
-6. `scope` 过滤时默认也包含没有 scope 的遗留消息；`strictScope: true` 只留完全匹配的。
+1. `cursor` 默认 0；`afterSeq`/`afterId` 是显式 seq 游标（也接受 message id 字符串），`cursor` 还接受旧的毫秒时间戳。
+2. `cursor > 10^12` 视为旧毫秒时间戳，按 `at > cursor` 读取；否则按 `seq > cursor` 读取。返回的 `cursor`/`nextCursor` 是序号水位。
+3. 只取发给 `agent` 或 `all` 的消息；按 seq 升序向前分页，页大小 1–200（默认 50）。新页返回时按新到旧排列；带 `offset` 续读第二段时保持流顺序（续段在前）。
+4. 单页约 **24 KiB** 正文（每条加 128 字符 JSON 开销）；一条超长消息会被切成 `text` + `truncated:true`，并返回 `nextOffset` 与 `offsetId`。下次用 `offset` + 同一个 `offsetId` 续读；缺少 `offsetId`、offset 属于另一条消息、或越过正文末尾都会被明确拒绝。
+5. 只有整条消息（或它的最后一段）返回后才写 `readBy`；被切开的页不会提前标记已读。
+6. 返回 `{messages, cursor, nextCursor, nextOffset, offsetId, hasMore, unread}`。`unread` 只统计该 agent 的逻辑未读，广播副本不重复计数。
+7. `scope` 过滤时默认也包含没有 scope 的遗留消息；`strictScope: true` 只留完全匹配的。
 
 `team_messages` 的 `read` 会把 `agent` 默认成 `architect`；worker 桥绑定自己的 id。`list` 默认按新到旧，最多 200，不标记已读。
 
@@ -528,8 +621,10 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 - 存在 worker 行的 `checkpoint` 字段：`{ summary, next, blocker, at, key? }`。
 - `summary` 必填 ≤4000；`next` ≤2000；`blocker` ≤1000；`key` ≤80，只允许 `[A-Za-z0-9_-]`。
 - **不是完成信号**：保存检查点不会改 `worker.status`，也不会让 `finish_team` 通过。
-- 带 key 的保存是幂等的：同 key 同内容返回旧记录；同 key 不同内容报错；不带 key 的保存总是覆盖当前 checkpoint，不与任何 keyed ledger 比较。
-- worker 桥只能给自己写；lead 可以用 `id` 给 store 中任意存在的 worker 写（当前没有团队归属校验，见 §8.16）。写入后工具返回的 `checkpoint` 是规范化后的副本。
+- 带 key 的保存是幂等的：同 key 同内容返回旧记录且 `changed:false`；同 key 不同内容报错；不带 key 的保存总是覆盖当前 checkpoint，不与任何 keyed ledger 比较。
+- `changed` 的语义：只有**新出现或变化了的 blocker** 才是 `true`。检查点工具用它把 `markCoordination(scope)` +1，从而给空闲 lead 一次 `update` 唤醒；清空 blocker 或重复同一个 blocker 都不推进水位，避免噪声唤醒。
+- worker 桥只能给自己写；lead 可以用 `id` 给 store 中任意存在的 worker 写（当前没有团队归属校验，见 §8.14）。写入后工具返回的 `checkpoint` 是规范化后的副本。
+- 检查点 blocker 与“worker 失败”是两条路径：前者只推进协调水位，后者由 `resultRevision`/`markWorkerResult` 推进派发水位。
 
 ### 6.5 紧急消息投递
 
@@ -607,7 +702,8 @@ pause/stop 的副作用：
 
 resume 的副作用：
 
-- 调 `teamState.resumeTeam(scope)`：`status: running`、`generation +1`、`error: null`；不清 `stalledWakes`。
+- 调 `teamState.resumeTeam(scope)`：`status: running`、`generation +1`、`dispatchRevision +1`、`error/summary/pendingTurn` 清空、`stalledWakes: 0`、`continuedRevision: null`、`leadFailure: null`；**保留** `reviewedRevision`，让加一的派发水位把新结果再审查一次。
+- `resumeTeam()` 同时把 scope 内 `cancelled`/`failed`/`interrupted` 的 worker 置回 `queued`（`failed`/`interrupted` 的 `attempt +1`，`cancelled` 不 +1），保留 `files`/`dependsOn`/`resultRevision`，清除 error/abandoned/runId/nudge/failover；路由收集这些 id 后调 `workers.resumeQueued()` 立即重排，活跃 turn 尚未退净时用 `resumeIntents` 延后。
 - 若 `architect.start` 可用且该 scope 不在跑，找 `previousArchitectRun(team)`（先 sessionId+goal，后 goal），用 `resumeArchitectRun` **后台**启动；HTTP 立即返回，不等待回合结束。启动失败被 `.catch(() => {})` 吞掉，客户端看不到。
 
 ### 7.3 状态 chip 与控制按钮
@@ -649,6 +745,22 @@ resume 的副作用：
 
 这些文案是**展示层**，不对应宿主持久化状态；不要用它们反推 §2.3 的状态机。
 
+### 7.5 团队面板的四个页签
+
+团队编排弹层（`TeamAction`）把同一个 `/overview` 轮询数据分成 **工作 / 成员 / 任务 / 消息** 四个页签；页签计数是算出来的，不额外请求：
+
+| 页签 | 内容 | 计数/排序 |
+|---|---|---|
+| **工作** | 上段“进行中的工作”（`queued`/`running`/`parked`/`waiting`），下段“结算回传”（其余已结算/会话回传）。 | `activeStatusRows + settledStatusRows`。 |
+| **成员** | 只读成员目录：持久 worker 与会话投影按 id 合并（持久行拥有该行，投影只补 summary），再追加仅存在于投影的回传行。每行显示头像、名称、`#id · provider/model`、状态词、摘要（会话投影 > worker summary > checkpoint summary）、最多 3 个文件 + `+N`、队列原因、checkpoint blocker。 | 按 `memberStatusRank` 排序：`running`(0) → `waiting/parked`(1) → `queued`(2) → `failed/interrupted/cancelled`(3) → 其余(4)；`memberRows.length`。 |
+| **任务** | `TeamWorkSummary`（团队工作中/进行中任务/运行中 worker 的计数）+ 任务标题、`#id`、摘要、stage 或 `taskWorkStatus`。 | `tasks.length`。 |
+| **消息** | `/overview.coordination.messages` 带回的最近 20 条团队消息：`from → to`、相对时间、正文前 240 字；有未读时列表行加 `is-unread`。 | 未读 >0 时显示 `未读/总数`（总数是这一页，最多 20），否则显示这一页数量。 |
+
+- 成员状态词是 `MEMBER_STATUS`：运行中/等待子任务/等待中/排队中/失败/已中断/已取消/已完成/空闲；未知状态显示“状态未知”。
+- 队列原因按 `{kind,name}` 翻译：dependency → “等待依赖 X”，slot/capacity → “等待可用的并发名额”，files → “等待 X 释放共享文件”，scope → “等待 X 释放跨团队文件范围”。
+- 面板只使用共享的 `/overview` 4 秒轮询，没有单独的定时器，也没有服务端 push；这也是 §8.4 的边界。
+- 状态卡的暂停/停止/继续按钮只对 `running/waiting/paused` 渲染；`failed`/`interrupted` 仍没有可见的“继续”，见 §8.10。
+
 ---
 
 ## 8. 已知边界
@@ -657,24 +769,26 @@ resume 的副作用：
 
 | # | 边界 | 现状/影响 | 依据 |
 |---|---|---|---|
-| 8.1 | **启动仲裁仍在旧路径** | `/architect/start`、`/architect/resume`、泵都会直接调 `architect.start()`；没有独立的 admission 队列或持久 token。`/architect/start` 甚至不检查同 scope 是否已在跑，`runningScopes` 只是引用计数。并发两个 start 可以为同一 scope 起两个 CLI 回合，快照最后写入者胜。跨进程/跨实例重叠未验证。 | `src/routes.js:2784-2829`；`src/architect.js:1191-1238`；`src/team-pump.js:91-125` |
-| 8.2 | **真实 worker 派发需要凭据** | 派发会解析真实 catalog、探测可执行文件，并用 provider/account 环境启动；持久 worker 启动还要求原生 resume 能力。CLI 未安装、未登录、密钥缺失或模型不可用都会以普通错误返回；没有“假 worker”兜底。具体哪些 harness 在当前机器可用取决于安装与凭据。 | `src/tools.js:358-599`；`src/workers.js:1335-1348`、`1288-1414` |
-| 8.3 | **跨进程锁是建议性的** | 文件租约在每进程、每 store 的 `WeakMap` 中，TTL 30 分钟；不写 OS 锁，不跨 DSH 进程，不跨用户。崩溃只靠 TTL 清理；并发写入同一 checkout 的另一进程不会被阻止。 | `src/scope-registry.js:1-16`、`100-125` |
-| 8.4 | **泵不执行 `launch` / `failBlocked`** | `nextAction` 能返回 `launch`/`failBlocked`，但泵只处理 `lead`、`hold`、`paused`；worker 启动仍走工具或 `subagentScheduler`。`reserveLead` 分支也被泵的 `pendingTurn:null` 绕过。调度器不是唯一执行者。 | `src/team-pump.js:537-543`；`src/orchestrator/scheduler.js:152-171` |
-| 8.5 | **`ready` 无写入者，`coordinationRevision` 无写入者** | `TEAM_STATUS.ready` 只出现在模型/测试；没有生产代码写它。`coordinationRevision` 只在初始化/规范化/读取中出现，没有递增路径，因此 `nextAction` 的 coordination 唤醒分支正常不可达。 | `src/orchestrator/model.js:10-18`；`src/orchestrator/scheduler.js:186-193`；`src/team-state.js:173`；`src/team-pump.js:501`；`src/tools.js:785` |
-| 8.6 | **`team_directory` 不存在** | 没有注册 `agent_hub_team_directory`；它只出现在 `docs/plan.md:45` 的 PandaCode 参考清单。读取面用 `team_state`、`subagents roster/digest`、`/overview`。 | `src/tools.js` 注册表；`src/mcp.js:31-43` |
-| 8.7 | **`waiting`/`completed`/`stopped` 不是宿主 worker 状态** | 宿主只持久化 `queued/running/parked/idle/failed/cancelled/interrupted`。`waiting/completed/stopped` 是 orchestration 模型和前端投影词汇；跨层比较时必须先 `mapWorkerForFinish()`。 | `src/store.js:504-508`；`src/team-state.js:258-288` |
-| 8.8 | **`stalledWakes` 不随进展自动清零** | 泵每次唤醒 +1；生产路径没有“worker 完成 → 快照 stalledWakes=0”的写入，`resumeTeam` 也保留该字段。连续 8 次唤醒后，只要还有 live worker，`nextAction` 返回 `hold`，可能延迟审查。是否符合预期未验证。 | `src/orchestrator/scheduler.js:230-245`；`src/team-state.js:126-134`、`476-533` |
-| 8.9 | **会话 lead 没有 waiting 生命周期** | 会话 lead 的团队快照在首次由 `worker_start`/`worker_followup` 或 `run_parallel` 派发时由 `markDispatch` 建为 `running`；回合结束不写 `waiting`。泵只处理 `waiting`，也不会唤醒宿主会话。因此团队卡可能长期停在 `running`，直到 `finish_team` 或用户控制。 | `src/index.js` 的 engine 注入；`src/tools.js:1263-1271`；`src/team-pump.js:481` |
-| 8.10 | **`/team/control` resume 是 fire-and-forget** | resume 先把快照写成 `running` 并立即返回；后台 `resumeArchitectRun` 的失败被吞掉。若启动失败，快照可能停在 `running`，而泵只处理 `waiting`，不会自动重试。 | `src/routes.js:2736-2755` |
-| 8.11 | **UI 不提供 failed/interrupted 的继续** | 路由支持 resume，但状态卡只为 `running/waiting/paused` 渲染按钮；`failed`/`interrupted` 没有可见的“继续”。 | `client/client.js:17742-17748` |
-| 8.12 | **幂等键不全跨重启** | dispatch ledger、消息、便笺、子 roster 落盘；`worker_followup.key` 与 checkpoint 的进程内 ledger 只在内存。重启后同一 key 可能重新执行/重新写入。 | `src/workers.js:478-499`；`src/coordination.js:29-33`；`src/store.js:116-147` |
-| 8.13 | **`run`/`subagents` 不推进 team 派发水位** | `markDispatched` 只在 `worker_start`/`worker_followup`（经 `runWorkerTool`）和 `run_parallel` 中调用；`agent_hub_run` 和 `agent_hub_subagents.dispatch` 没有推进 `dispatchRevision`。依赖水位的“ready/continue/paused”判断可能低估已派发工作。 | `src/tools.js:1229-1246`、`1633-1637`；`src/tools.js:1411-1469`、`2539-2565` |
-| 8.14 | **`finish_team` 的成员集来自 store 的 60 行窗口** | `selectTeamWorkers(state.workers, scope)` 只看 store 保留的 worker 行（最多 60）；更早被淘汰的行不会参与 finish。团队快照里的 `workers` 只在 finish 成功后才有映射。 | `src/store.js:572-575`；`src/tools.js:2388-2402` |
-| 8.15 | **`/architect/start` 的 409 只覆盖草稿，不覆盖同 scope** | 草稿有 `startingArchitectDrafts` 去重；普通 start 没有 per-scope 去重。 | `src/routes.js:2789-2805`；`src/architect.js:1197-1211` |
-| 8.16 | **checkpoint 没有团队归属校验** | 非 worker 的 lead 可以用 `id` 写 store 里任意存在的 worker；没有 `selectTeamWorkers()` 检查。worker 桥仍只能写自己。跨团队写检查点目前不阻止。 | `src/tools.js:2323-2341`；`src/coordination.js:481-524` |
-| 8.17 | **`finish_team` 对 completed 没有二次保护** | `finishTeam()` 不检查当前 `team.status`；再次调用且成员仍全部结算时会重写 summary、`dispatchRevision +1`，并覆盖快照成员。控制路由会拒绝 completed，工具不会。是否符合预期未验证。 | `src/team-state.js:476-533`；`src/tools.js:2401-2418` |
-| 8.18 | **`architect.start` 可以把 completed 重新写成 running** | 架构师启动段只 `ensureTeam` 后无条件 `updateTeam({ status: running, round+1 })`，不检查当前是否为 completed。同一 scope（setup/agent/model/cwd/goal 相同）再次启动会复活已完成团队；只有 `/team/control` 会拒绝 completed。 | `src/architect.js:680-697`；`src/team-state.js:440-463` |
+| 8.1 | **启动仲裁仍在旧路径** | `/architect/start`、`/architect/resume`、泵都会直接调 `architect.start()`；没有独立的 admission 队列或持久 token。`/architect/start` 不检查同 scope 是否已在跑，`runningScopes` 只是引用计数；`startingArchitectDrafts` 只去重草稿，不覆盖普通 start。并发两个 start 可以为同一 scope 起两个 CLI 回合，快照最后写入者胜。跨进程/跨实例重叠未验证。 | `routes.js` `/architect/start`；`architect.start()` 的 `runningScopes`；`resumeArchitectRun()` |
+| 8.2 | **真实 worker 派发需要凭据** | 派发会解析真实 catalog、探测可执行文件，并用 provider/account 环境启动；持久 worker 启动还要求原生 resume 能力。CLI 未安装、未登录、密钥缺失或模型不可用都会以普通错误返回；没有“假 worker”兜底。具体哪些 harness 在当前机器可用取决于安装与凭据。 | `tools.js` 的 `agent_hub_run`/`worker_*`；`workers.js` 的 `prepareWorkerRecord()` |
+| 8.3 | **跨进程锁是建议性的** | 文件租约在每进程、每 store 的 `WeakMap` 中，TTL 30 分钟；不写 OS 锁，不跨 DSH 进程，不跨用户。崩溃只靠 TTL 清理；并发写入同一 checkout 的另一进程不会被阻止。 | `scope-registry.js`；`workers.holdScope()` |
+| 8.4 | **线程内进度与 push 事件未实现** | worker 的实时进度不会流进 lead 的原生回合，也没有 SSE/事件推送：团队面板和 worker 行依赖共享的 `/overview` **4 秒轮询**；worker 进展要靠 `worker_read`/`worker_list` 主动拉，或等审查/失败唤醒。`liveOutput` 只是 worker 行上最后 12k 字符的持久缓冲，不是推送通道。 | `client.js` `POLL_MS = 4000`、`useOverview()`；`workers.js` 的 `liveOutput` 写入 |
+| 8.5 | **没有每 worker 审批卡** | 审批仍是任务级（`full` 启动）和工作树级（强制移除），或 CLI 自己的权限模式/宿主会话的审批卡片；没有“每个 worker 一张待批卡”的队列。需要宿主审批的 Claude worker 走 `approveWorker` 注入的 lead 会话审批通道，不是独立的 worker 审批面板。 | `approvals.js`；`workers.js` 的 `approveWorker`；`index.js` 注入 |
+| 8.6 | **泵只 drain 持久队列，不执行 `nextAction` 的 launch/failBlocked** | 泵每 tick 先 `pumpQueued()`，再处理 `lead`/`hold`/`paused`；`nextAction` 的 `launch`/`failBlocked` 仍由工具、`worker_dispatch` 依赖链或 `subagentScheduler` 处理。调度器不是唯一执行者。 | `team-pump.js` 的 `processScope()`/`tick()`；`orchestrator/scheduler.js` |
+| 8.7 | **`ready` 仍无生产写入者** | `TEAM_STATUS.ready` 只出现在模型/测试/前端 chip 兜底；没有生产代码把快照写成 `ready`。`coordinationRevision` 已有写入者（§2.2），所以协调唤醒分支可达，但 `ready` 分支仍只被跳过。 | `orchestrator/model.js`；`orchestrator/scheduler.js` `ready` 分支 |
+| 8.8 | **会话 lead 没有 waiting 生命周期** | 会话 lead 的团队快照在首次由 `worker_start`/`worker_followup`/`worker_dispatch`/`run_parallel` 派发时由 `markDispatch` 建为 `running`；回合结束不写 `waiting`。泵只处理 `waiting`，也不会唤醒宿主会话。因此团队卡可能长期停在 `running`，直到 `finish_team` 或用户控制。 | `index.js` 的 engine 注入；`tools.js` 的 `markDispatched`；`team-pump.js` 的 `processScope()` |
+| 8.9 | **`/team/control` resume 是 fire-and-forget** | resume 先把快照写成 `running` 并立即返回；后台 `resumeArchitectRun` 的失败被吞掉。若启动失败，快照可能停在 `running`，而泵只处理 `waiting`，不会自动重试。 | `routes.js` `/team/control` resume 分支 |
+| 8.10 | **UI 不提供 failed/interrupted 的继续** | 路由支持 resume，但状态卡只为 `running/waiting/paused` 渲染按钮；`failed`/`interrupted` 没有可见的“继续”。 | `client.js` `teamControlButtons` |
+| 8.11 | **幂等键并非全部跨重启** | `run_parallel`/`worker_dispatch`/`followup` 写 `dispatches`，消息、便笺、子 roster 落盘；checkpoint 的进程内 ledger 与 `inFlight`/`nudgingTurns` 仍在重启后消失。重启后同一 checkpoint key 可能重新写入（store 保留 `checkpoint.key` 时是唯一兜底）。 | `workers.js` 的 `followupKeys`/followup ledger；`coordination.js` 的 `checkpointLedgers` |
+| 8.12 | **`run`/`subagents` 不推进 team 派发水位** | `markDispatched` 只在 `worker_start`/`worker_followup`、`worker_dispatch`（仅新建行）和 `run_parallel`（实际到达 runner 的项）中调用；`agent_hub_run` 和 `agent_hub_subagents.dispatch` 不推进 `dispatchRevision`。依赖水位的“ready/continue/paused”判断可能低估已派发工作。 | `tools.js` 的 `runWorkerTool()`、`worker_dispatch`、`run_parallel`；`subagents.js` |
+| 8.13 | **`finish_team` 的成员集来自 store 的 60 行窗口** | `selectTeamWorkers(state.workers, scope)` 只看 store 保留的 worker 行（最多 60）；更早被淘汰的行不会参与 finish。团队快照里的 `workers` 只在 finish 成功后才有映射。 | `store.js` worker 上限；`tools.js` 的 `finish_team`；`team-state.js` `teamMemberOf` 一侧 |
+| 8.14 | **checkpoint 没有团队归属校验** | 非 worker 的 lead 可以用 `id` 写 store 里任意存在的 worker；没有 `selectTeamWorkers()` 检查。worker 桥仍只能写自己。跨团队写检查点目前不阻止。 | `tools.js` 的 `agent_hub_checkpoint_worker`；`coordination.checkpoint()` |
+| 8.15 | **`finish_team` 对 completed 没有二次保护** | `finishTeam()` 不检查当前 `team.status`；再次调用且成员仍全部结算时会重写 summary、`dispatchRevision +1`，并覆盖快照成员。控制路由会拒绝 completed，工具不会。是否符合预期未验证。 | `team-state.js` `finishTeam()`；`tools.js` 的 `agent_hub_finish_team` |
+| 8.16 | **`architect.start` 可以把 completed 重新写成 running** | 架构师启动段只 `ensureTeam` 后无条件 `updateTeam({ status: running, round+1 })`，不检查当前是否为 completed。同一 scope（setup/agent/model/cwd/goal 相同）再次启动会复活已完成团队；只有 `/team/control` 会拒绝 completed。 | `architect.js` 启动段；`team-state.js` `ensureTeam()` |
+| 8.17 | **`stalledWakes` 不随 worker 进展自动清零** | 泵每次唤醒 +1；`resumeTeam()` 会归零，普通用户回合也会归零，但**没有**“worker 完成 → 快照 stalledWakes=0”的生产写入。连续 8 次唤醒后，只要还有 live worker，`nextAction` 返回 `hold`，可能延迟审查。是否符合预期未验证。 | `orchestrator/scheduler.js` `wakeLead()`/`consumePendingTurn()`；`team-state.js` `resumeTeam()` |
+| 8.18 | **`worker_dispatch` 半批拒绝会留下 cancelled 行** | 后续 assignment 校验失败时，本次已创建的行会被 cancel 并写 `cancelled + abandoned`（错误固定为 `The dispatch batch was refused; this worker never started.`）；行不会从 store 删除，会占 60 行窗口，但不会被泵再次启动。 | `tools.js` 的 `agent_hub_worker_dispatch` 回滚段 |
+| 8.19 | **`waiting`/`completed`/`stopped` 不是宿主 worker 状态** | 宿主只持久化 `queued/running/parked/idle/failed/cancelled/interrupted`。`waiting/completed/stopped` 是 orchestration 模型和前端投影词汇；跨层比较时必须先 `mapWorkerForFinish()`。 | `store.js` 的 worker 状态白名单；`team-state.js` `mapWorkerForFinish()` |
+| 8.20 | **无归属 worker 的列表隔离是松的** | 一个没有 team/lead/architect 归属的 worker 会把 scope 退成 `worker:<id>`；`selectTeamWorkers()` 对没有可解析 owner 的 scope 只按“行也没有归属”匹配，所以该 worker 的 `worker_list` 仍可能看到其他无归属 legacy 行。绑定到 team/lead/architect 的 worker 不受影响。`team_directory` 对同一种行单独处理成“只看到自己”，两者不一致。 | `tools.js` `workerCallerScopeOf()`；`team-state.js` `selectTeamWorkers()`；`team_directory` 的 `workerOnly` 分支 |
 
 ---
 
@@ -682,20 +796,21 @@ resume 的副作用：
 
 | 文件 | 职责 | 本文重点 |
 |---|---|---|
-| `src/architect.js` | 外部 CLI 架构师的一次/多轮回合、MCP 桥、看门狗、重试、待审查批次、scope abort。 | §1.2、§2.2、§4.9、§4.10 |
-| `src/workers.js` | 持久 worker 生命周期、队列、租约、空回复、看门狗、失败恢复。 | §2.3、§4.5、§4.10 |
-| `src/tools.js` | 工具注册、`run_parallel` 计划/波次、dispatch scope、团队工具。 | §1.3、§3、§4.4、§4.8 |
-| `src/team-state.js` | 团队快照存储、成员选择、finish、pause/stop/resume、重启恢复。 | §2.1、§2.2、§4.8、§4.9 |
-| `src/team-pump.js` | 5 秒泵、冷却、reservation、nextAction 执行、失败回滚。 | §5 |
+| `src/architect.js` | 外部 CLI 架构师的一次/多轮回合、MCP 桥、harness 门槛、看门狗、重试、待审查批次、scope abort。 | §1.2、§2.2、§3.7、§4.9、§4.10 |
+| `src/workers.js` | 持久 worker 生命周期、持久队列（`createQueued`/`pumpQueued`）、租约、空回复、看门狗、孤儿对账、失败恢复。 | §2.3、§4.5、§4.9、§4.10、§5.2 |
+| `src/tools.js` | 工具注册、`run_parallel` 计划/波次、`worker_dispatch`、`team_directory`、dispatch scope、团队工具。 | §1.3、§3、§4.4、§4.8 |
+| `src/team-state.js` | 团队快照存储、成员选择、finish、pause/stop/resume、resume 重排队、水位推进、重启恢复。 | §2.1、§2.2、§4.8、§4.9 |
+| `src/team-pump.js` | 5 秒泵、孤儿对账、持久队列 drain、冷却、reservation、nextAction 执行、失败回滚。 | §5 |
 | `src/orchestrator/model.js` | 纯状态/结算/队列原因/finish 断言。 | §2.4、§4.5、§4.8 |
-| `src/orchestrator/scheduler.js` | `nextAction` 决策顺序、wakeLead、watermark、纯 resume helpers。 | §5.3、§5.4 |
-| `src/coordination.js` | 便笺、邮箱、seq/游标、检查点。 | §6 |
+| `src/orchestrator/scheduler.js` | `nextAction` 决策顺序、`resultRevision`/`coordinationRevision` 水位、wakeLead、纯 resume helpers。 | §5.3、§5.4 |
+| `src/coordination.js` | 便笺 rev/author/cursor、邮箱 24 KiB 分页、seq/未读、检查点。 | §6 |
 | `src/subagents.js` | 一层子 worker roster、依赖、状态、队列原因。 | §2.5、§4.6 |
-| `src/subagent-scheduler.js` | 子 worker 的自动调度与父会话接回。 | §4.7、§5.5 |
+| `src/subagent-scheduler.js` | 子 worker 的自动调度与父会话接回；取消父 worker 时结算子行。 | §4.7、§5.5 |
+| `src/worker-reviews.js` | 待审查批次与 worker 行 `dispatch` 快照（`beginWorkerReview`）。 | §4.2、§4.9 |
 | `src/scope-registry.js` | 跨队建议性文件租约。 | §4.5、§8.3 |
 | `src/routes.js` | `/overview`、`/team/control`、`/coordination/*` 等浏览器契约。 | §7 |
-| `client/client.js` | 团队状态卡、chip、控制按钮、worker 行。 | §7.3、§7.4 |
-| `src/mcp.js` / `src/turn-mcp.js` | 工具面裁剪、worker 白名单、只读过滤。 | §1.4 |
+| `client/client.js` | 团队状态卡、chip、控制按钮、worker 行、四页签成员面板。 | §7.3、§7.4、§7.5 |
+| `src/mcp.js` / `src/turn-mcp.js` | 工具面裁剪、worker 白名单（含 `team_directory`）、只读过滤。 | §1.4、§3.5 |
 
 ## 附录 B：核对清单
 
@@ -705,5 +820,11 @@ resume 的副作用：
 - [ ] 跨队文件租约是否在启动前检查、在 `finally` 释放？
 - [ ] 重启后团队是否为 `interrupted`，没有自动继续？
 - [ ] `pendingTurn` 是否在 60 秒 TTL 内，且泵冷却为 30 秒？
-- [ ] `run_parallel` 的重复 key 是否返回旧 worker 而不是重跑？
+- [ ] `worker_read`/`worker_list` 是否用 `nextOffset`/`hasMore` 分页，没有一次拉全 transcript？
+- [ ] `worker_dispatch` 的重复 key 是否返回原 `workerIds`，且没有重复推进 `dispatchRevision`？
+- [ ] `team_directory` 是否只返回调用者 scope 内的成员，并隐藏 abandoned/被替换行？
+- [ ] 架构师是否是 `MCP_CAPABLE_ARCHITECTS` 之一；ZCode 是否在启动前被明确拒绝？
+- [ ] 孤儿 `running` 行是否在 60 秒后由泵对账为 `failed`（`The run ended without reporting back.`）？
+- [ ] `coordinationRevision` 是否只在团队消息/新 blocker 时推进，`reviewedCoordinationRevision` 是否在 update 回合后追平？
+- [ ] 团队面板四页签是否都读同一份 `/overview` 轮询，成员排序是否为 running → waiting/parked → queued → failed → 其余？
 - [ ] 前端 chip/control 是否按 `/overview` 的 `team.status` 渲染，而不是本地推断？

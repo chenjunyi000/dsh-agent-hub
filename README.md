@@ -203,7 +203,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - 选择会存到 5 个地方：`defaults.providerId`、profile 的 `architect.providerId` 与每个 `workers[].providerId`、任务（`tasks[].providerId`）及它们启动的 worker 记录（`workers[].providerId`）。
 - 读回时用 `resolveProviderId(state, agentId, value)` 校验“这一行必须存在、启用且属于这个 agent”；不匹配就当没选（回退到该 agent 自己的 provider 行），不会报错，也不会把 GLM 的 Key 送到 DeepSeek。
 - 注入规则：`protocol` 决定 base URL 变量（anthropic → `ANTHROPIC_BASE_URL`、openai → `OPENAI_BASE_URL`、deepseek → `DEEPSEEK_BASE_URL`、xai → `XAI_BASE_URL`、zai → `ZAI_BASE_URL`）；`keyEnv` 决定 Key 变量；当 protocol 是 anthropic 而 `keyEnv` 不是 `ANTHROPIC_API_KEY` 时额外注入 `ANTHROPIC_AUTH_TOKEN`（GLM/MiMo 走这条）。
-- `agent_hub_run`、`agent_hub_run_parallel`（每个 task）、`agent_hub_worker_start`、`agent_hub_tasks`、`agent_hub_architect_start` 都接受 `provider_id`；worker 的后续轮次沿用已存的行（`agent_hub_worker_followup` 不再接受它）。任务切换 `agent` 时，旧的 `providerId` 会被丢弃重算，不会跟着走到新 harness 上。
+- `agent_hub_run`、`agent_hub_run_parallel`（每个 task）、`agent_hub_worker_start`、`agent_hub_worker_dispatch`（每条 assignment）、`agent_hub_tasks`、`agent_hub_architect_start` 都接受 `provider_id`；worker 的后续轮次沿用已存的行（`agent_hub_worker_followup` 不再接受它）。任务切换 `agent` 时，旧的 `providerId` 会被丢弃重算，不会跟着走到新 harness 上。
 
 #### 账号与连接（Codex / Claude）
 
@@ -259,7 +259,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - **团队配置**：选择、保存为…、删除。
 - **架构师 · 计划与审查**：两种模式，由下面一行切换。
   - **在当前会话中运行**（原生会话模式）：和原版 `architect.rs` 里“架构师的默认值取自会话自己的选择”一致。这一行显示当前对话回答用的模型和推理强度，点开列出 DSH 目录里的模型——**包括会话引擎注册的各 CLI 分组**（Claude Code、Codex、OpenCode…），选中即通过宿主接口应用到当前会话，下一条消息起生效，composer 的模型位同步变化。
-  - **外部 CLI**：这一行选一个 CLI 和模型做架构师。它是会话引擎能跑的 CLI 时，对话也切到它（下一条消息起由它回答，同时它负责为派发出去的工作做规划和审查）——选它、或带着已保存的它切到这个模式，都会立刻切换；还不是的时候（未安装，或该 CLI 暂时没有驱动），它只在外部架构师启动时作为规划器（模型、推理强度、提供方一并生效），弹层里会写明这一点。
+  - **外部 CLI**：这一行选一个 CLI 和模型做架构师。它是会话引擎能跑的 CLI 时，对话也切到它（下一条消息起由它回答，同时它负责为派发出去的工作做规划和审查）——选它、或带着已保存的它切到这个模式，都会立刻切换；若该 CLI 没有可用的驱动或不能挂载团队 MCP 工具（如 ZCode），外部架构师启动时会被明确拒绝，不会退化成只能规划、不能派发的回合。
 - 原版里对话可以直接跑在 Claude Code 这个程序上；DSH 这边通过会话引擎做到同一件事（见上面「会话引擎」）。
 - **工作智能体**：编号行、名称、agent、model、增删；同时运行 `无限` 或数字；共享 checkout 提示。
 - 底部 `使用单智能体` / `保存设置`。设置会持久化到当前 profile。
@@ -269,14 +269,17 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 ![持久 Worker](docs/agents-workers.png)
 
 - `agent_hub_worker_start` 创建持久 Worker；第一轮后保留 CLI 原生 session id。
+- `agent_hub_worker_dispatch` 一次把 1–24 个持久 Worker 写入队列并立即返回 `workerIds`；带 `key` 幂等、`dependsOn` 依赖、`replaces` 替换，依赖/额度/文件租约满足后由泵启动，不阻塞调用。与 `run_parallel` 的一次性输出不同，这些 worker 之后还能 follow-up。
 - `agent_hub_worker_followup` 用原生 resume 继续同一个会话：
   - Claude `claude -p --resume <id>`
   - Codex `codex exec resume <id> --json`
   - OpenCode `--session`、Pi `--session-id`、ZCode `--resume`
   - DSH / Grok 没有已验证的 resume，仍走 one-shot
-- `agent_hub_worker_read` / `list` 查看状态、turns、transcript、live output；`cancel` 终止当前轮但保留 session id。
+  - 每次 resume 让 `attempt +1`；省略 `files` / `read_only` 时继承该 worker 上一次的写作用域与只读模式。
+- `agent_hub_worker_read` / `list` 查看状态、turns、transcript、live output：`read` 按字符窗口分页（默认 24 KiB，上限 64 KiB，返回 `nextOffset`/`truncated`），`list` 按 `offset`/`limit` 分页（默认 20，上限 50，返回 `total`/`nextOffset`/`hasMore`）；两者都按调用者 scope 隔离。`read` 的 `checkpoint:true` 才返回完整检查点。
+- `agent_hub_worker_cancel` 终止当前轮并保留 session id；`reason` 写入 `worker.error`，行标 `abandoned: true` 并推进一次 `resultRevision`，其子智能体经调度器一并停止。
 - **Worker 会话**面板：展开看完整 transcript 和实时输出，输入框直接 follow-up，运行中可取消；4 秒轮询。
-- Worker 记录持久化到 `state.json` 的 `workers`；重启后 `running` 变为 `interrupted`，保留 session 以便继续。
+- Worker 记录持久化到 `state.json` 的 `workers`；重启后 `running` 变为 `interrupted`，保留 session 以便继续；残留的 `running` 行在 60 秒后被泵按孤儿结算为失败。
 - 首轮默认 `wait:true`；长任务用 `wait:false`，再用 read 获取输出。
 
 #### 子智能体（roster / dependsOn）
@@ -316,7 +319,8 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - MCP server 绑定 `127.0.0.1` 随机端口，使用随机 token；发现文件 `$DSH_HOME/agent-hub/mcp.json`（0600），`bin/agent-hub-mcp.mjs` 作为 stdio ↔ HTTP bridge。
 - 架构师可自己调用：
   - `agent_hub_agents`、`agent_hub_route_models`
-  - `agent_hub_worker_start/followup/read/list/cancel`
+  - `agent_hub_worker_start/followup/dispatch/read/list/cancel`
+  - `agent_hub_team_directory`（只读队友目录，按 scope 隔离）
   - `agent_hub_run`、`agent_hub_run_parallel`
   - `agent_hub_profile`
 - 系统提示要求它只规划/派发/审查，不直接改文件；worker 的写作用域仍由架构师自己协调。提示词带原版 `architect.rs` 的全部规则（批量派发后审查、每个任务的 key 与验收标准、`readOnly: true`、不用原生 subagent、显式处理失败的 worker）、`Maximum parallel workers: N|unlimited.`，以及团队名单。
@@ -395,8 +399,8 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 - **Discover models**（Provider 页每张卡、`agent_hub_models`）：有 Base URL + Key 时读 OpenAI 兼容的 `GET <baseUrl>/models`；Base URL 或 Key 缺失时回退到该行 harness 的 CLI 探测器（Claude/Codex/OpenCode/Kimi/Pi/omp/Muse/ZCode/Grok/8 个 ACP harness；GLM/MiMo 是静态阵容）。Harbor Agent 明确回答“没有已验证的模型源”。
 - 成功缓存 10 分钟、失败缓存 1 分钟；密钥只用于一次请求，不出现在结果、错误或状态文件里。
-- **Team messages** 区的共享笔记（`teamNotes`）、团队消息（`teamMessages`，带游标/未读/广播）和 Worker checkpoint 都可持久化；CLI 架构师通过 `agent_hub_team_notes` / `agent_hub_team_messages` / `agent_hub_checkpoint_worker` 使用。
-- 模型工具：`agent_hub_models`、`agent_hub_team_notes`、`agent_hub_team_messages`、`agent_hub_checkpoint_worker`。
+- **Team messages** 区的共享笔记（`teamNotes`，带 rev/author/cursor，列表按 key 分页并隐藏保留的 `objective`）、团队消息（`teamMessages`，`recipient` 别名、广播副本、游标/未读/约 24 KiB 分页）和 Worker checkpoint 都可持久化；新出现或变化的 blocker 会推进协调水位，唤醒空闲 lead。CLI 架构师通过 `agent_hub_team_notes` / `agent_hub_team_messages` / `agent_hub_checkpoint_worker` 使用，直接 worker 还能用 `agent_hub_team_directory` 读同队目录。
+- 模型工具：`agent_hub_models`、`agent_hub_team_notes`、`agent_hub_team_messages`、`agent_hub_checkpoint_worker`、`agent_hub_team_directory`。
 
 ### 团队状态卡
 
@@ -418,11 +422,13 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 | `agent_hub_run_parallel` | 一次派发 1–24 个独立任务，按并发上限执行，结果保序 |
 | `agent_hub_route_models` | 预览一个或多个任务的 pick / alternatives / ladder / difficulty |
 | `agent_hub_worker_start` | 创建持久 CLI Worker，保留 native session id |
-| `agent_hub_worker_followup` | 用 resume 继续同一个 Worker |
-| `agent_hub_worker_read` / `list` | 读取状态、turns、transcript、live output |
-| `agent_hub_worker_cancel` | 取消当前轮，保留 session |
+| `agent_hub_worker_dispatch` | 1–24 个持久 Worker 入队，立即返回 `workerIds`；`key` 幂等、`dependsOn` 依赖、`replaces` 替换，由泵按依赖/额度/租约启动 |
+| `agent_hub_worker_followup` | 用 resume 继续同一个 Worker；每次 `attempt+1`，`files`/`read_only` 可继承 |
+| `agent_hub_worker_read` / `agent_hub_worker_list` | 读取状态、turns、transcript、live output；`read` 按字符窗口（24/64 KiB），`list` 按 offset/limit（20/50）分页并按 scope 隔离 |
+| `agent_hub_worker_cancel` | 取消当前轮并保留 session；`reason` 写入被放弃的行，推进一次 `resultRevision` |
 | `agent_hub_architect_start` | 外部 Claude 架构师 + MCP 工具桥，自己派发/审查 worker |
 | `agent_hub_team_state` | 读取当前派发 scope 的团队快照、成员状态与排队原因 |
+| `agent_hub_team_directory` | 只读队友目录：scope 隔离、最多 50 行；架构师/lead 与直接 worker 可用 |
 | `agent_hub_finish_team` | 显式完成团队：全部 worker 已结算或放弃后才允许，并写入 summary |
 | `agent_hub_plan` | 用当前 Architect（CLI 或默认 CLI）产出计划与 JSON 任务清单 |
 | `agent_hub_profile` | 读取当前团队配置、主导指导、Provider、已保存 profiles |
@@ -430,9 +436,10 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 | `agent_hub_worktrees` | 工作树：list/create/status/remove/prune |
 | `agent_hub_approvals` | 审批队列：list/request/decide |
 | `agent_hub_models` | 模型发现：list/discover（Provider 或 CLI） |
-| `agent_hub_team_notes` | 团队共享黑板：list/get/set/delete（按派发 scope 隔离） |
-| `agent_hub_team_messages` | 团队邮箱：send/read/list（单调 seq 游标、未读、广播） |
-| `agent_hub_checkpoint_worker` | 保存 Worker 的 summary / next / blocker（可选 key 幂等，重启后可识别重复） |
+| `agent_hub_updates` | CLI 更新检查：state/check/install（缓存 6 小时；install 只在用户要求时用） |
+| `agent_hub_team_notes` | 团队共享黑板：list/get/set/delete（按派发 scope 隔离；rev/author/cursor/offset，`objective` 保留） |
+| `agent_hub_team_messages` | 团队邮箱：send/read/list（`recipient` 别名、广播副本、单调 seq 游标、未读、约 24 KiB 分页） |
+| `agent_hub_checkpoint_worker` | 保存 Worker 的 summary / next / blocker（可选 key 幂等；新 blocker 推进协调水位，重启后可从行上的 key 识别） |
 | `agent_hub_subagents` | 子智能体：roster/spawn/assign/checkpoint/complete/cancel/next/digest（一层、带 dependsOn） |
 
 ---
@@ -575,9 +582,10 @@ Host plugin                               ▼
                routing / route / accounts* / usage / usage/refresh / workers* / runs /
                health / tasks* / worktrees* / approvals* / models / models/discover /
                coordination/* / subagents* / architect/start / architect/runs
-  tools.js     agents / run / run_parallel / route_models / worker_* / plan / profile
-               tasks / worktrees / approvals / models / team_notes / team_messages /
-               checkpoint_worker / subagents（共 20 个工具）
+  tools.js     agents / run / run_parallel / route_models / worker_*（start/dispatch/followup/
+               read/list/cancel）/ plan / profile / tasks / worktrees / approvals / models / updates /
+               team_notes / team_messages / checkpoint_worker / team_state / team_directory /
+               finish_team / subagents（共 25 个工具）
   prompt.js    built-in rules + lead guidance + roster
   store.js     $DSH_HOME/agent-hub/state.json + getSection/setSection
   secrets.js   $DSH_HOME/agent-hub/secrets.json（0600，Redacted API）
@@ -618,7 +626,7 @@ Host plugin                               ▼
 
 ## 数据与安全
 
-- 状态文件：`$DSH_HOME/agent-hub/state.json`；可用 `DSH_AGENT_HUB_STATE` 覆盖。不会写入项目目录。分节：`defaults / profiles / providers / routing / accounts / activeAccounts / accountPools / workers / architectRuns / runs / tasks / worktrees / approvals / teamNotes / teamMessages / subagents / modelCatalog`。
+- 状态文件：`$DSH_HOME/agent-hub/state.json`；可用 `DSH_AGENT_HUB_STATE` 覆盖。不会写入项目目录。分节：`defaults / profiles / providers / routing / accounts / activeAccounts / accountPools / workers / architectRuns / runs / tasks / worktrees / approvals / teamNotes / teamMessages / teams / dispatches / subagents / modelCatalog`。
 - Provider 密钥：`$DSH_HOME/agent-hub/secrets.json`（尽力 0600），只保存用户主动粘贴的值；API 只返回 `saved / env / none`，不返回明文。删除 Key 会立即从文件移除。模型发现只把 Key 用于一次请求，不写入结果或错误。
 - HTTP 路由只接受 `/plugin/dsh-agent-deck` 前缀；写请求校验 `Origin`/`Host`，跨站 403；body 上限 64 KiB；响应 `no-store`。
 - 账号导入只读取 `auth.json` 中的 email/plan/account id 元数据，**不读取、不复制 access/refresh token**；运行仍由 CLI 使用自己的登录文件。Provider 页只在用户配置 Base URL/Key 时向子进程注入对应环境变量。
@@ -636,13 +644,13 @@ Host plugin                               ▼
 - 全局 CLI `0.2.0-rc.2` 也用于离线/集成测试；目标范围 `0.2.x`。
 - Node `>=22.19.0`；Windows / macOS / Linux。Windows 的 npm 批处理 shim 直接启动包声明的入口。无法验证的批处理启动器会被拒绝；可在设置中指定实际可执行文件或 Node 入口。
 - 原版的 18 个 harness 都能当 worker、架构师和任务来派（Harbor 只有探测器）；续接、强度、图片这些能力各按自己的驱动或 argv 协商（见「能力矩阵」）。
-- CLI worker 的持久会话已可用（`agent_hub_worker_*` + Worker 会话面板），但还不是 PandaCode 那种由原生 Team roster 管理的 worker；没有自动 heartbeat、限额换号和跨机器迁移。
+- CLI worker 的持久会话与持久队列已可用（`agent_hub_worker_*`、`agent_hub_worker_dispatch` + Worker 会话面板），但还不是 PandaCode 那种由原生 Team roster 管理的 worker；没有原生 heartbeat、每 worker 审批卡、服务端 push 事件或跨机器迁移。面板仍走共享的 4 秒 `/overview` 轮询。
 - CLI worker 目前不出现在原生 Agent Teams roster；原生队友用 `spawn_teammate`，CLI 队友用 `agent_hub_worker_*` / `agent_hub_run*`。
 - 模型路由使用 Panda Router 的关键词启发式。候选来自已安装 CLI 的目录，包括已配置的 GLM Coding Plan 和 MiMo Token Plan。两家共用 Claude Code 程序，自动派单时采用各自的端点与密钥。差异见 `docs/ENGINE.md` §7 第 10 条。
 - 架构师的「当前会话」沿用 DSH 会话当前的模型；这个模型可以在 composer 的模型位里切换（见「Composer 模型位」）。
 - Provider 密钥是本地文件（尽力 0600），不是 OS Keychain；共享 Windows 账号的用户需自行保护 home 目录。
 - 任务板、工作树、审批、模型发现和团队协作已接入桌面端；真实 Claude Worker 已完成一次 `full` 审批 → 启动 → `SMOKE_DESKTOP` → 待审查 → 结算的闭环。
-- 外部 CLI 架构师：Claude 这一支带宿主的 MCP 工具（`--mcp-config` + `--strict-mcp-config`，MCP 服务器/桥和调用时间线已验证）；其他 CLI 也能当架构师，只是还不挂宿主的工具。
+- 外部 CLI 架构师：Claude 这一支带宿主的 MCP 工具（`--mcp-config` + `--strict-mcp-config`，MCP 服务器/桥和调用时间线已验证）；Codex、Muse、Pi、Oh My Pi 和 ACP 类 harness 走各自的回合 MCP 桥，也在 `MCP_CAPABLE_ARCHITECTS` 里。不能挂团队工具的 CLI（如 ZCode）在启动前就会被明确拒绝，不会只规划不派发。
 - 没有 OS 级文件锁；写作用域是协调建议。worktree 隔离可用，但不是沙箱。
 - 审批队列是插件级的（full 任务、强制移除 worktree）；CLI 自己的权限提示仍由各 CLI 的原生模式决定。
 - 原生 Agent Teams roster 仍未接入 CLI Worker；需要 DSH 暴露注册 API，当前不猜内部接口。
@@ -783,7 +791,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 
 ### Worker 自带的派发工具（host 侧 scope）
 
-支持宿主工具的内置 CLI worker 每次运行使用独立端点或动态工具连接。直接 worker 可用 `agent_hub_subagents` 批量派出自己的子任务。符合依赖和文件预留的任务自动运行，同批结算后续接父 worker 的原生会话。任务键可以安全重试，依赖只能引用同级任务。替代派单保留旧结果和替换原因，同一条链可以重派两次。子 worker 可使用团队邮件、便笺和自己的检查点。Claude 的临时 MCP 配置会在回合结束后清理。
+支持宿主工具的内置 CLI worker 每次运行使用独立端点或动态工具连接。直接 worker 可用 `agent_hub_subagents` 批量派出自己的子任务，也可用 `agent_hub_team_directory` 读自己团队/lead 范围内的队友目录（子 worker 不继承目录工具）。符合依赖和文件预留的任务自动运行，同批结算后续接父 worker 的原生会话。任务键可以安全重试，依赖只能引用同级任务。替代派单保留旧结果和替换原因，同一条链可以重派两次。子 worker 可使用团队邮件、便笺和自己的检查点。`agent_hub_worker_dispatch` 是 lead/架构师专属：worker 桥不列它，直接调也会被拒绝。Claude 的临时 MCP 配置会在回合结束后清理。
 
 ### 测试与产物
 

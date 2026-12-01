@@ -2728,6 +2728,242 @@ test('team messages request notes in the overview team scope and omit it without
   plainRuntime.unmount();
 });
 
+test('team messages and notes load more inside the current team scope', async () => {
+  const scope = 'team:alpha/lead:session-a';
+  const overviewMessages = Array.from({ length: 20 }, (_, index) => ({
+    id: `overview-message-${index}`, from: 'user', to: 'architect', text: `overview message ${index}`, at: 20 - index,
+  }));
+  const allMessages = Array.from({ length: 25 }, (_, index) => ({
+    id: `message-${index}`, from: 'worker-a', to: 'architect', text: `loaded message ${index}`, at: 100 - index,
+  }));
+  const overviewNotes = Array.from({ length: 20 }, (_, index) => ({
+    scope, key: `overview-note-${index}`, value: `overview note ${index}`, updatedAt: 1,
+  }));
+  const allNotes = Array.from({ length: 25 }, (_, index) => ({
+    scope, key: `note-${index}`, value: `loaded note ${index}`, updatedAt: 1,
+  }));
+  let releaseMessages;
+  const messagesGate = new Promise((resolve) => {
+    releaseMessages = () => resolve(JSON.stringify({ ok: true, messages: allMessages }));
+  });
+  let notesLoads = 0;
+  let releaseNotes;
+  const notesGate = new Promise((resolve) => {
+    releaseNotes = () => resolve(JSON.stringify({ ok: true, scope, notes: allNotes }));
+  });
+  const respond = (url) => {
+    const target = String(url);
+    if (target.includes('/coordination/messages')) return { ok: true, status: 200, text: () => messagesGate };
+    if (target.includes('/coordination/notes')) {
+      notesLoads += 1;
+      // The mount read answers at once; the load-more read is held so the test
+      // can see the button disabled while its request is pending.
+      if (notesLoads === 1) return JSON.stringify({ ok: true, scope, notes: allNotes });
+      return { ok: true, status: 200, text: () => notesGate };
+    }
+    return JSON.stringify({ ok: true });
+  };
+  const runtime = hookRuntime();
+  const { probe, calls } = probeClient(runtime.hooks, { respond });
+  runtime.mount(probe.TeamMessagesSection, { overview: {
+    data: { teamScope: scope, coordination: { notes: overviewNotes, messages: overviewMessages, unread: 0 } },
+    reload: async () => {}, loading: false,
+  } });
+  await flushAsync();
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const rows = (className) => nodes().filter(node => classesOfNode(node).includes(className));
+  const button = (label) => nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run) === label);
+
+  assert.equal(rows('ah-note-row').length, 20, 'the initial notes page is still 20');
+  assert.equal(rows('ah-msg-line').length, 20, 'the initial message page is still 20');
+  assert.ok(button('加载更多便笺'));
+  assert.ok(button('加载更多消息'));
+
+  const beforeNotes = calls.length;
+  button('加载更多便笺')[1].onClick();
+  const loadingNotes = button('加载更多便笺');
+  assert.ok(loadingNotes, 'the notes button stays in place while loading');
+  assert.equal(loadingNotes[1].disabled, true, 'the notes button is disabled while loading');
+  releaseNotes();
+  await flushAsync();
+  const noteCalls = calls.slice(beforeNotes);
+  assert.equal(noteCalls.length, 1);
+  assert.ok(String(noteCalls[0].url).endsWith(`/coordination/notes?scope=${encodeURIComponent(scope)}`),
+    'the notes read asks only for the current team scope');
+  assert.equal(rows('ah-note-row').length, 25, 'every scoped note is shown');
+  assert.ok(nodes().some(node => textOfNode(node, runtime.run) === '已全部加载'));
+  assert.equal(button('加载更多便笺'), undefined, 'a loaded notes list replaces its button');
+  assert.ok(button('加载更多消息'), 'the message list keeps its own button');
+
+  const beforeMessages = calls.length;
+  button('加载更多消息')[1].onClick();
+  const loading = button('加载更多消息');
+  assert.ok(loading, 'the message button stays in place while loading');
+  assert.equal(loading[1].disabled, true, 'the message button is disabled while loading');
+  releaseMessages();
+  await flushAsync();
+  const messageCalls = calls.slice(beforeMessages);
+  assert.equal(messageCalls.length, 1);
+  assert.ok(String(messageCalls[0].url).endsWith(`/coordination/messages?limit=200&scope=${encodeURIComponent(scope)}`),
+    'the message read asks for one 200-entry page of the current team scope');
+  assert.equal(rows('ah-msg-line').length, 25, 'every returned message is shown');
+  assert.equal(nodes().filter(node => textOfNode(node, runtime.run) === '已全部加载').length, 2,
+    'both lists say they are complete');
+  assert.equal(button('加载更多消息'), undefined);
+  assert.equal(button('加载更多便笺'), undefined);
+  runtime.unmount();
+});
+
+test('team messages load more without a team scope sends no scope parameter', async () => {
+  const overviewMessages = Array.from({ length: 20 }, (_, index) => ({
+    id: `plain-overview-${index}`, from: 'user', to: 'architect', text: `plain overview ${index}`, at: 20 - index,
+  }));
+  const overviewNotes = Array.from({ length: 20 }, (_, index) => ({
+    key: `plain-overview-note-${index}`, value: `plain overview note ${index}`, updatedAt: 1,
+  }));
+  const allMessages = Array.from({ length: 22 }, (_, index) => ({
+    id: `plain-message-${index}`, from: 'worker-a', to: 'architect', text: `plain message ${index}`, at: 40 - index,
+  }));
+  const allNotes = Array.from({ length: 22 }, (_, index) => ({
+    key: `plain-note-${index}`, value: `plain note ${index}`, updatedAt: 1,
+  }));
+  const respond = (url) => {
+    const target = String(url);
+    if (target.includes('/coordination/messages')) return JSON.stringify({ ok: true, messages: allMessages });
+    if (target.includes('/coordination/notes')) return JSON.stringify({ ok: true, notes: allNotes });
+    return JSON.stringify({ ok: true });
+  };
+  const runtime = hookRuntime();
+  const { probe, calls } = probeClient(runtime.hooks, { respond });
+  runtime.mount(probe.TeamMessagesSection, { overview: {
+    data: { coordination: { notes: overviewNotes, messages: overviewMessages, unread: 0 } },
+    reload: async () => {}, loading: false,
+  } });
+  await flushAsync();
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const rows = (className) => nodes().filter(node => classesOfNode(node).includes(className));
+  const button = (label) => nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run) === label);
+
+  assert.equal(calls.length, 0, 'no team scope keeps the former panel reads');
+  assert.equal(rows('ah-note-row').length, 20);
+  assert.equal(rows('ah-msg-line').length, 20);
+  assert.ok(button('加载更多便笺'));
+  assert.ok(button('加载更多消息'));
+
+  button('加载更多便笺')[1].onClick();
+  await flushAsync();
+  assert.equal(calls.length, 1);
+  assert.ok(String(calls[0].url).endsWith('/coordination/notes'), 'the notes read has no query at all');
+  assert.equal(String(calls[0].url).includes('scope='), false, 'no team means no scope parameter');
+  assert.equal(rows('ah-note-row').length, 22);
+
+  button('加载更多消息')[1].onClick();
+  await flushAsync();
+  assert.equal(calls.length, 2);
+  assert.ok(String(calls[1].url).endsWith('/coordination/messages?limit=200'));
+  assert.equal(String(calls[1].url).includes('scope='), false, 'no team means no scope parameter');
+  assert.equal(rows('ah-msg-line').length, 22);
+  assert.equal(nodes().filter(node => textOfNode(node, runtime.run) === '已全部加载').length, 2);
+  runtime.unmount();
+});
+
+test('a failed team message load keeps the previous page and shows the error', async () => {
+  const scope = 'team:alpha/lead:session-a';
+  const overviewMessages = Array.from({ length: 20 }, (_, index) => ({
+    id: `kept-${index}`, from: 'user', to: 'architect', text: `kept message ${index}`, at: 20 - index,
+  }));
+  const respond = (url) => {
+    const target = String(url);
+    if (target.includes('/coordination/messages')) {
+      return { ok: false, status: 503, text: async () => JSON.stringify({ ok: false, error: { message: '消息列表暂时不可用。' } }) };
+    }
+    if (target.includes('/coordination/notes')) return JSON.stringify({ ok: true, scope, notes: [] });
+    return JSON.stringify({ ok: true });
+  };
+  const runtime = hookRuntime();
+  const { probe, calls } = probeClient(runtime.hooks, { respond });
+  runtime.mount(probe.TeamMessagesSection, { overview: {
+    data: { teamScope: scope, coordination: { notes: [], messages: overviewMessages, unread: 0 } },
+    reload: async () => {}, loading: false,
+  } });
+  await flushAsync();
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const rows = (className) => nodes().filter(node => classesOfNode(node).includes(className));
+  const button = (label) => nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run) === label);
+
+  const before = calls.length;
+  button('加载更多消息')[1].onClick();
+  await flushAsync();
+  assert.equal(calls.length, before + 1);
+  assert.equal(rows('ah-msg-line').length, 20, 'a refusal does not replace the old page');
+  assert.ok(textOfNode(runtime.tree, runtime.run).includes('消息列表暂时不可用。'), 'the server error is shown');
+  assert.ok(textOfNode(runtime.tree, runtime.run).includes('kept message 19'), 'the old messages stay on screen');
+  assert.equal(nodes().some(node => textOfNode(node, runtime.run) === '已全部加载'), false);
+  const retry = button('加载更多消息');
+  assert.ok(retry, 'the failed list keeps its retry');
+  assert.equal(retry[1].disabled, false);
+  runtime.unmount();
+});
+
+test('a late team message load never lands in another team', async () => {
+  const scopeA = 'team:alpha/lead:session-a';
+  const scopeB = 'team:beta/lead:session-b';
+  const aOverview = Array.from({ length: 20 }, (_, index) => ({
+    id: `alpha-kept-${index}`, from: 'user', to: 'architect', text: `alpha kept ${index}`, at: 20 - index,
+  }));
+  const aLoaded = Array.from({ length: 25 }, (_, index) => ({
+    id: `alpha-loaded-${index}`, from: 'worker-a', to: 'architect', text: `alpha loaded ${index}`, at: 100 - index,
+  }));
+  const bOverview = Array.from({ length: 20 }, (_, index) => ({
+    id: `beta-kept-${index}`, from: 'user', to: 'architect', text: `beta kept ${index}`, at: 20 - index,
+  }));
+  let releaseMessages;
+  const messagesGate = new Promise((resolve) => {
+    releaseMessages = () => resolve(JSON.stringify({ ok: true, messages: aLoaded }));
+  });
+  const respond = (url) => {
+    const target = String(url);
+    if (target.includes('/coordination/messages')) return { ok: true, status: 200, text: () => messagesGate };
+    if (target.includes('/coordination/notes')) return JSON.stringify({ ok: true, notes: [] });
+    return JSON.stringify({ ok: true });
+  };
+  const runtime = hookRuntime();
+  const { probe, calls } = probeClient(runtime.hooks, { respond });
+  let current = {
+    data: { teamScope: scopeA, coordination: { notes: [], messages: aOverview, unread: 0 } },
+    reload: async () => {}, loading: false,
+  };
+  runtime.mount(() => probe.TeamMessagesSection({ overview: current }), {});
+  await flushAsync();
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const rows = () => nodes().filter(node => classesOfNode(node).includes('ah-msg-line'));
+  const button = () => nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run) === '加载更多消息');
+
+  assert.equal(rows().length, 20);
+  assert.ok(button());
+  button()[1].onClick();
+  assert.equal(button()[1].disabled, true);
+
+  // The panel is reused for team B while team A's page is still in flight.
+  current = {
+    data: { teamScope: scopeB, coordination: { notes: [], messages: bOverview, unread: 0 } },
+    reload: async () => {}, loading: false,
+  };
+  runtime.rerender();
+  releaseMessages();
+  await flushAsync();
+
+  assert.equal(String(calls.find(call => String(call.url).includes('/coordination/messages')).url)
+    .includes(`scope=${encodeURIComponent(scopeA)}`), true, 'the pending read asked for team A');
+  assert.equal(rows().length, 20, 'team B keeps its own initial page');
+  assert.ok(textOfNode(runtime.tree, runtime.run).includes('beta kept 19'), 'team B messages are shown');
+  assert.equal(textOfNode(runtime.tree, runtime.run).includes('alpha loaded'), false,
+    'the late team A page is discarded');
+  assert.equal(textOfNode(runtime.tree, runtime.run).includes('alpha kept'), false);
+  assert.equal(button()[1].disabled, false, 'the new team can load its own page');
+  runtime.unmount();
+});
+
 test('session team selection binds and unbinds the current DSH session without writing global profiles', async () => {
   const runtime = hookRuntime();
   const longTeamName = `Incident review and recovery team ${'for extended operations '.repeat(5)}`;

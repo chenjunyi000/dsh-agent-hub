@@ -79,6 +79,7 @@ function isPlainObject(value) {
 }
 
 const NOTE_SCOPE_MAX = 512;
+const MESSAGE_LIMIT_MAX = 200;
 const GLOBAL_NOTE_SCOPE = 'global';
 const TEAM_REPORT_LIMIT = 1_000;
 
@@ -92,6 +93,20 @@ function noteScopeOf(value) {
   if (typeof value !== 'string') return null;
   const scope = value.trim();
   if (scope.length === 0) return GLOBAL_NOTE_SCOPE;
+  return scope.length <= NOTE_SCOPE_MAX ? scope : null;
+}
+
+/**
+ * The message scope a request named. Unlike notes, an omitted or blank value
+ * keeps the legacy unscoped read (the client's "load more" without a team);
+ * an unusable value is `null` so the route can answer 400 instead of silently
+ * reading another team's mailbox.
+ */
+function messageScopeOf(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') return null;
+  const scope = value.trim();
+  if (scope.length === 0) return undefined;
   return scope.length <= NOTE_SCOPE_MAX ? scope : null;
 }
 
@@ -1718,8 +1733,27 @@ export function createRouteHandler({
           const to = query.get('to');
           if (to !== null && to.trim().length > 0) options.to = to.trim();
           const limit = query.get('limit');
-          if (limit !== null && limit.trim().length > 0) options.limit = limit.trim();
-          return result(200, { ok: true, messages: coordination.listMessages(options) });
+          const requested = limit !== null && limit.trim().length > 0 ? limit.trim() : null;
+          const scope = messageScopeOf(query.get('scope'));
+          if (scope === null) return fail(400, 'INVALID_BODY', `scope must be a string of at most ${NOTE_SCOPE_MAX} characters`);
+          // No scope keeps the former unscoped read, including the raw limit
+          // string the coordination layer already parses. A scoped read clamps
+          // its page and is strict: a legacy message that carries no scope
+          // belongs to the global mailbox, never to the team that asked.
+          if (scope === undefined) {
+            if (requested !== null) options.limit = requested;
+            return result(200, { ok: true, messages: coordination.listMessages(options) });
+          }
+          if (requested !== null) {
+            const value = Number(requested);
+            options.limit = Number.isFinite(value) && value > 0
+              ? Math.min(Math.floor(value), MESSAGE_LIMIT_MAX)
+              : requested;
+          }
+          return result(200, {
+            ok: true,
+            messages: coordination.listMessages({ ...options, scope, strictScope: true }),
+          });
         }
         if (pathname === '/subagents') {
           if (!subagents) return missing('sub-agents');
