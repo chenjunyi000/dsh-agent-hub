@@ -729,9 +729,10 @@ test('p6 parity: PandaCode token and geometry layer', () => {
   assert.match(css, /\.ah-switch\.is-on \.ah-knob\{left:16px/);
   assert.match(css, /\.ah-seg\{[^}]*height:32px[^}]*border-top-color:var\(--ah-ds-seg-edge-top\)[^}]*background:var\(--ah-ds-card\)/);
   assert.match(css, /\.ah-seg>button\.is-active\{[^}]*box-shadow:var\(--ah-ds-thumb-shadow\)/);
-  // Popovers: 14px radius, glass fill, 18px blur, one deep shadow.
+  // Popovers: .ah-pop takes the picker's flat .72 glass; the legacy shell rule
+  // is now modal/picker only.
   assert.match(css, /--ah-glass:rgb\(34 34 34 \/ \.82\)/);
-  assert.match(css, /\.ah-pop,\.ah-modal,\.ah-picker\{[^}]*backdrop-filter:blur\(26px\) saturate\(1\.35\)/);
+  assert.match(css, /\.ah-modal,\.ah-picker\{[^}]*backdrop-filter:blur\(26px\) saturate\(1\.35\)/);
   // Two palettes (design-system.css has one per theme). The light rule is the
   // default and the dark values sit under the host's own switch, so a
   // light-theme host never paints dark glass under dark text.
@@ -1819,6 +1820,36 @@ test('p6 parity: WorkersPanel lists persistent workers and wires follow-up and c
   assert.equal(tree.countClass('ah-workers-body'), 0, 'rows start collapsed');
 });
 
+test('p1 workers density: 64px row heads, the 14/12 type scale and 12px mono output', () => {
+  const css = cssSource();
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]+)\\}`))?.[1] ?? '';
+  };
+
+  const head = rule('.ah-workers-head');
+  assert.match(head, /height:64px/, 'the worker row head is a fixed 64px line');
+  assert.match(head, /padding:0 8px/, 'the head uses the PandaCode row inset');
+  assert.match(head, /gap:12px/, 'the head uses the PandaCode row gap');
+
+  const row = rule('.ah-workers-row');
+  assert.match(row, /border:1px solid var\(--ah-ds-border\)/, 'the row keeps one hairline');
+  assert.match(row, /border-radius:var\(--ah-ds-radius-inner\)/, 'the row keeps the inner-card radius');
+  assert.match(row, /background:var\(--ah-ds-inner\)/, 'the row keeps the shared inner surface');
+
+  assert.match(rule('.ah-workers-main strong'), /font-size:14px/, 'row title stays readable at 14px');
+  assert.match(rule('.ah-workers-main small'), /font-size:12px/, 'row subtitle is 12px');
+  assert.match(rule('.ah-workers-state'), /font-size:12px/, 'state text is 12px');
+  assert.match(rule('.ah-workers-meta'), /font-size:12px/, 'meta text is 12px');
+  assert.match(rule('.ah-workers-live'), /font:12px\/1\.5 [^;]*monospace/, 'live output keeps 12px mono');
+  assert.doesNotMatch(rule('.ah-workers-live'), /font:(?:10|11)px/, 'live output never drops to 10/11px');
+  assert.match(rule('.ah-workers-body'), /padding:6px 8px 10px/, 'the expanded body aligns with the head gutter');
+
+  // Only the pure row head is fixed; the turn and follow-up keep content height.
+  assert.doesNotMatch(rule('.ah-workers-turn'), /(?:^|;)height:/, 'turns stay content-sized');
+  assert.doesNotMatch(rule('.ah-workers-followup'), /(?:^|;)height:/, 'the follow-up input stays content-sized');
+});
+
 test('p6 parity: Chinese labels replace the English settings chrome', () => {
   const tabs = source.match(/label: '(智能体框架|提供方|智能体团队|模型路由)' \}/g) ?? [];
   assert.equal(tabs.length, 4, '四个中文 tab');
@@ -2642,6 +2673,44 @@ test('inline member approvals wrap inside 390px and keep the panel token colours
   const mediaStart = css.indexOf('@media(max-width:560px)');
   const media = css.slice(mediaStart, css.indexOf('@media(max-width:400px)', mediaStart));
   assert.match(media, /\.ah-team-member-approvals\{padding-left:18px\}/, 'the 390px breakpoint keeps the strip aligned');
+});
+
+test('p1 approvals share the member hairline, ink and 28px action pair', () => {
+  const css = cssSource();
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]+)\\}`))?.[1] ?? '';
+  };
+
+  // The approval card is the same inset hairline surface as the member strip.
+  const card = rule('.ah-approval');
+  assert.match(card, /border:1px solid var\(--ah-ds-border\)/, 'one shared hairline');
+  assert.match(card, /border-radius:var\(--ah-ds-radius-inner\)/, 'the 10px inner-card radius');
+  assert.match(card, /background:var\(--ah-ds-inner\)/, 'the shared inner surface');
+  assert.doesNotMatch(card, /--ah-line-2|border-radius:18px/, 'no 16% edge or 18px radius survives');
+  assert.doesNotMatch(rule('.ah-approval.is-pending'), /--ah-line-2/, 'pending keeps the same hairline');
+
+  // Allow/deny are the same 28px pair as the inline member approvals.
+  const action = rule('.ah-approval-actions .ah-btn');
+  const member = rule('.ah-team-member-approvals .ah-btn');
+  for (const [body, label] of [[action, 'approval'], [member, 'member']]) {
+    assert.match(body, /min-height:28px/, `${label} action height`);
+    assert.match(body, /height:28px/, `${label} action fixed height`);
+    assert.match(body, /padding:0 12px/, `${label} action inset`);
+    assert.match(body, /border-radius:var\(--ah-ds-radius-control\)/, `${label} action radius`);
+    assert.match(body, /font-size:var\(--ah-ds-text-meta\)/, `${label} action label size`);
+    assert.match(body, /font-weight:500/, `${label} action weight`);
+    assert.match(body, /line-height:1/, `${label} action line box`);
+  }
+  assert.match(rule('.ah-approval-meta'), /color:var\(--ah-ds-faint\)/, 'meta uses the shared faint ink');
+
+  for (const selector of ['.ah-approval-actions .ah-btn-ghost', '.ah-team-member-approvals .ah-btn-ghost']) {
+    const deny = rule(selector);
+    assert.match(deny, /background:var\(--ah-ds-raised\)/, `${selector} is a raised deny`);
+    assert.match(deny, /border-color:var\(--ah-ds-border\)/, `${selector} keeps the shared hairline`);
+    assert.match(deny, /box-shadow:var\(--ah-ds-shadow-raised\)/, `${selector} keeps the raised shadow`);
+    assert.match(deny, /color:var\(--ah-text\)/, `${selector} keeps the ink colour`);
+  }
 });
 
 test('team orchestrator lists preserve intrinsic row heights and scroll within their bounds', () => {
@@ -4785,6 +4854,53 @@ test('p7 picker P1: flat glass, one inset list and 28px rows', () => {
   assert.match(rule('.ah-picker-empty'), /font-size:var\(--ah-ds-text-chip\)/);
   assert.match(rule('.ah-picker-error'), /color:var\(--ah-danger-ink\)/);
   assert.match(rule('.ah-picker-error'), /font-size:var\(--ah-ds-text-chip\)/);
+});
+
+test('p1 flat glass: .ah-pop uses the picker material without moving any box', () => {
+  const css = cssSource();
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]+)\\}`))?.[1] ?? '';
+  };
+  const light = rule('.ah-root');
+  const dark = rule('body[data-ds-dark-theme] .ah-root');
+  assert.match(light, /--ah-ds-glass:rgb\(255 254 250 \/ \.72\)/, 'light .72 fill');
+  assert.match(dark, /--ah-ds-glass:rgb\(34 34 34 \/ \.72\)/, 'dark .72 fill');
+  assert.match(light, /--ah-ds-shadow-deep:rgb\(24 21 10 \/ \.3\)/);
+  assert.match(light, /--ah-ds-shadow-near:rgb\(24 21 10 \/ \.1\)/);
+  assert.match(dark, /--ah-ds-shadow-deep:rgb\(0 0 0 \/ \.6\)/);
+  assert.match(dark, /--ah-ds-shadow-near:rgb\(0 0 0 \/ \.32\)/);
+
+  const pop = rule('.ah-pop');
+  assert.match(pop, /background:var\(--ah-ds-glass\)/, 'one .72 fill');
+  assert.match(pop, /border:1px solid var\(--ah-ds-border\)/, 'a 8%/hairline border token');
+  assert.match(pop, /border-radius:var\(--ah-ds-radius-card\)/, 'the 16px card radius');
+  assert.match(pop, /backdrop-filter:blur\(26px\) saturate\(1\.45\)/, 'the reference blur');
+  assert.match(pop, /box-shadow:0 18px 48px -12px var\(--ah-ds-shadow-deep\),0 4px 12px -5px var\(--ah-ds-shadow-near\)/,
+    'the deep/near shadow pair');
+  assert.doesNotMatch(pop, /inset|glint/, 'no inset top/left highlight');
+  // Geometry is the old contract, not part of this material pass.
+  assert.match(pop, /position:fixed/);
+  assert.match(pop, /width:min\(460px,calc\(100vw - 24px\)\)/);
+  assert.match(pop, /max-height:calc\(100vh - 32px\)/);
+  assert.match(pop, /padding:14px 16px 12px/);
+
+  // The scoped popovers only add structure/placement now; they no longer
+  // restate the bright glass, its gradients, its rounded shells or its glints.
+  const scoped = [
+    '.ah-team-orchestrator.ah-pop', '.ah-progress.ah-pop', '.ah-mood.ah-pop', '.ah-changes.ah-pop',
+    '.ah-recipes.ah-pop', '.ah-thread-find.ah-pop', '.ah-project-search.ah-pop', '.ah-skill-inventory.ah-pop',
+    '.ah-local-services.ah-pop', '.ah-active-sessions-panel.ah-pop', '.ah-export.ah-pop', '.ah-import.ah-pop',
+    '.ah-token-saver.ah-pop',
+  ];
+  for (const selector of scoped) {
+    const body = rule(selector);
+    assert.doesNotMatch(body, /inset 0|inset 1px|gradient|--ah-glass\b|--ah-line-2|border-radius:(?:18|20|22)px/,
+      `${selector} inherits the shared flat material`);
+  }
+  const popRules = css.match(/\.ah-[\w-]+\.ah-pop\{[^}]*\}/g) ?? [];
+  assert.ok(popRules.length >= scoped.length, 'found the scoped popover rules');
+  for (const body of popRules) assert.doesNotMatch(body, /inset (?:0|1px)|gradient|glint/, 'no .ah-pop restates a glint or gradient');
 });
 
 test('p7 picker P2: hairline focus on the search, one quiet active fill', () => {
