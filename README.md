@@ -264,6 +264,13 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - **工作智能体**：编号行、名称、agent、model、增删；同时运行 `无限` 或数字；共享 checkout 提示。
 - 底部 `使用单智能体` / `保存设置`。设置会持久化到当前 profile。
 
+#### 团队面板：成员、内联审批与加载更多
+
+- **四页签**：团队编排弹层把同一份 `/overview` 分成 **工作 / 成员 / 任务 / 消息**；计数都由当前数据算出，不额外请求。
+- **成员行**：持久 worker 与会话回传按 id 合并，显示状态、`#id · provider/model`、摘要（会话投影 > worker summary > checkpoint summary）、最多 3 个文件 + `+N`、队列原因和 checkpoint blocker；按运行中 → 等待/等待子任务 → 排队 → 失败/中断 → 其余排序。
+- **内联审批**：待审批只取 `pending`，先看 `meta.workerId`，没有再经 `meta.taskId` 找任务的 `workerId`；行上显示“待审批 N”和允许/拒绝，分别提交 `approved` / `denied`（`by: "user"`）。busy/error 以 worker 为键，一个成员的慢请求或失败不会禁用别的成员；没有 worker 归属的审批（如强制移除工作树）不显示在成员行。
+- **加载更多**：任务看板右侧“消息”面板默认只显示 20 条便笺/消息；列表达到 20 条时出现“加载更多便笺 / 加载更多消息”，请求带当前 `scope`（消息 `limit=200`），成功后显示“已全部加载”。失败保留当前列表并显示错误；切换团队会清空已展开的列表。
+
 #### 持久 Worker 会话
 
 ![持久 Worker](docs/agents-workers.png)
@@ -277,7 +284,9 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
   - DSH / Grok 没有已验证的 resume，仍走 one-shot
   - 每次 resume 让 `attempt +1`；省略 `files` / `read_only` 时继承该 worker 上一次的写作用域与只读模式。
 - `agent_hub_worker_read` / `list` 查看状态、turns、transcript、live output：`read` 按字符窗口分页（默认 24 KiB，上限 64 KiB，返回 `nextOffset`/`truncated`），`list` 按 `offset`/`limit` 分页（默认 20，上限 50，返回 `total`/`nextOffset`/`hasMore`）；两者都按调用者 scope 隔离。`read` 的 `checkpoint:true` 才返回完整检查点。
+- `agent_hub_checkpoint_worker` 也按 scope 校验：直接 worker 只能写自己；架构师/lead 只能写自己 dispatch scope 内的 worker。外队或未知 id 统一返回 `unknown worker: <id>`，不泄露存在性；带 key 的记录重启后仍可从行上的 key 识别。
 - `agent_hub_worker_cancel` 终止当前轮并保留 session id；`reason` 写入 `worker.error`，行标 `abandoned: true` 并推进一次 `resultRevision`，其子智能体经调度器一并停止。
+- **完成态与继续**：`finish_team` 是一次性决定；`completed` 快照再次 finish 返回 `team <scope> is already completed`，不重写 summary 或水位。`run_parallel` / `worker_start` / `worker_dispatch` 在 `completed` 团队上拒绝新工作；新目标由外部架构师重新启动时打开（`startObjective`：新 generation/轮次/派发水位，清空 summary/error）。`interrupted` 不是终点，仍可显式 resume 或继续派发。
 - **Worker 会话**面板：展开看完整 transcript 和实时输出，输入框直接 follow-up，运行中可取消；4 秒轮询。
 - Worker 记录持久化到 `state.json` 的 `workers`；重启后 `running` 变为 `interrupted`，保留 session 以便继续；残留的 `running` 行在 60 秒后被泵按孤儿结算为失败。
 - 首轮默认 `wait:true`；长任务用 `wait:false`，再用 read 获取输出。
@@ -373,9 +382,9 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 - Board 顶部的 **审批 N / 工作树 N / 工作智能体 N / 消息 N / 架构师** 打开同一个 420px 抽屉。
 - **工作树**：创建、刷新状态（dirty / ahead / missing）、移除；默认只删工作树、保留分支，有未提交改动时拒绝，**不会自动 `--force`**；强制移除先创建审批。
-- **审批**：待审批列表、批准/拒绝、过期时间、历史；完全访问任务与强制移除工作树是真实的单次消费门。
+- **审批**：待审批列表、批准/拒绝、过期时间、历史；完全访问任务与强制移除工作树是真实的单次消费门。成员视图会把带 worker 归属的待审批内联到成员行（见「团队面板」）。
 - **工作智能体**：持久 Worker 列表、transcript、live output、follow-up、cancel、checkpoint。
-- **消息**：共享笔记与团队消息（游标/未读/广播）。
+- **消息**：共享笔记与团队消息（游标/未读/广播）；默认 20 条，带当前 scope 的“加载更多”可展开完整列表。
 - **架构师**：外部 Claude Code 架构师 + MCP 调用时间线。
 - 审批文案使用原版术语：标准 / 自动接受编辑 / 代理审批 / 计划模式 / 完全访问；未映射的 CLI 只能选标准，不会静默降级。
 - 强制移除是真实的第二道门：第二次点击会先在审批队列创建 `worktree.force-remove` 请求，批准并消费后才执行。
@@ -399,7 +408,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 
 - **Discover models**（Provider 页每张卡、`agent_hub_models`）：有 Base URL + Key 时读 OpenAI 兼容的 `GET <baseUrl>/models`；Base URL 或 Key 缺失时回退到该行 harness 的 CLI 探测器（Claude/Codex/OpenCode/Kimi/Pi/omp/Muse/ZCode/Grok/8 个 ACP harness；GLM/MiMo 是静态阵容）。Harbor Agent 明确回答“没有已验证的模型源”。
 - 成功缓存 10 分钟、失败缓存 1 分钟；密钥只用于一次请求，不出现在结果、错误或状态文件里。
-- **Team messages** 区的共享笔记（`teamNotes`，带 rev/author/cursor，列表按 key 分页并隐藏保留的 `objective`）、团队消息（`teamMessages`，`recipient` 别名、广播副本、游标/未读/约 24 KiB 分页）和 Worker checkpoint 都可持久化；新出现或变化的 blocker 会推进协调水位，唤醒空闲 lead。CLI 架构师通过 `agent_hub_team_notes` / `agent_hub_team_messages` / `agent_hub_checkpoint_worker` 使用，直接 worker 还能用 `agent_hub_team_directory` 读同队目录。
+- **Team messages** 区的共享笔记（`teamNotes`，带 rev/author/cursor，列表按 key 分页并隐藏保留的 `objective`）、团队消息（`teamMessages`，`recipient` 别名、广播副本、游标/未读/约 24 KiB 分页）和 Worker checkpoint 都可持久化；新出现或变化的 blocker 会推进协调水位，唤醒空闲 lead。CLI 架构师通过 `agent_hub_team_notes` / `agent_hub_team_messages` / `agent_hub_checkpoint_worker` 使用，直接 worker 还能用 `agent_hub_team_directory` 读同队目录；checkpoint 目标也按同一 scope 校验（外队/未知 id 为 `unknown worker`）。
 - 模型工具：`agent_hub_models`、`agent_hub_team_notes`、`agent_hub_team_messages`、`agent_hub_checkpoint_worker`、`agent_hub_team_directory`。
 
 ### 团队状态卡
@@ -410,6 +419,8 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 - 浮层标题随状态变化：**Ready for review** / **Team is working…** / **Team**；右侧 N tasks + 关闭。
 - 最多 6 个 Worker 行：头像、名称、`agent · model`、`Working… / Done / Needs attention / Failed`；没有 Worker 时显示 `No active workers` + `Architect & workers`。
 - **Team messages** 折叠区显示最近消息与未读数。
+- **继续**：`failed`/`interrupted` 快照显示“继续”（不再显示暂停/停止），走 `/team/control` 的 resume；`failed` 的错误句显示在控制行内，不重复在摘要下。
+- **等待投影**：会话 lead 的回合结束时若仍有未结算成员，团队显示为“等待”；下一条用户消息或新派发回到“进行中”。这只改状态，不改轮次、generation 或派发水位。
 - 底部 **Architect & workers** 打开团队弹层，**任务看板** 打开全屏 Project board，Refresh 复用同一个 overview 轮询（不新增定时器）。
 - 设置页的浮层/状态卡都只使用官方 slot，不依赖第三方扩展的 composer slot。
 
@@ -429,7 +440,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 | `agent_hub_architect_start` | 外部 Claude 架构师 + MCP 工具桥，自己派发/审查 worker |
 | `agent_hub_team_state` | 读取当前派发 scope 的团队快照、成员状态与排队原因 |
 | `agent_hub_team_directory` | 只读队友目录：scope 隔离、最多 50 行；架构师/lead 与直接 worker 可用 |
-| `agent_hub_finish_team` | 显式完成团队：全部 worker 已结算或放弃后才允许，并写入 summary |
+| `agent_hub_finish_team` | 显式完成团队：全部 worker 已结算或放弃后才允许，并写入 summary；`completed` 后再次调用被拒绝，不重写 summary/水位 |
 | `agent_hub_plan` | 用当前 Architect（CLI 或默认 CLI）产出计划与 JSON 任务清单 |
 | `agent_hub_profile` | 读取当前团队配置、主导指导、Provider、已保存 profiles |
 | `agent_hub_tasks` | 任务板：list/get/create/update/start/sync/settle/reopen/stop |
@@ -439,7 +450,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 | `agent_hub_updates` | CLI 更新检查：state/check/install（缓存 6 小时；install 只在用户要求时用） |
 | `agent_hub_team_notes` | 团队共享黑板：list/get/set/delete（按派发 scope 隔离；rev/author/cursor/offset，`objective` 保留） |
 | `agent_hub_team_messages` | 团队邮箱：send/read/list（`recipient` 别名、广播副本、单调 seq 游标、未读、约 24 KiB 分页） |
-| `agent_hub_checkpoint_worker` | 保存 Worker 的 summary / next / blocker（可选 key 幂等；新 blocker 推进协调水位，重启后可从行上的 key 识别） |
+| `agent_hub_checkpoint_worker` | 保存 Worker 的 summary / next / blocker（可选 key 幂等；新 blocker 推进协调水位；worker 只能写自己，架构师/lead 只能写本 scope 成员） |
 | `agent_hub_subagents` | 子智能体：roster/spawn/assign/checkpoint/complete/cancel/next/digest（一层、带 dependsOn） |
 
 ---
@@ -644,7 +655,7 @@ Host plugin                               ▼
 - 全局 CLI `0.2.0-rc.2` 也用于离线/集成测试；目标范围 `0.2.x`。
 - Node `>=22.19.0`；Windows / macOS / Linux。Windows 的 npm 批处理 shim 直接启动包声明的入口。无法验证的批处理启动器会被拒绝；可在设置中指定实际可执行文件或 Node 入口。
 - 原版的 18 个 harness 都能当 worker、架构师和任务来派（Harbor 只有探测器）；续接、强度、图片这些能力各按自己的驱动或 argv 协商（见「能力矩阵」）。
-- CLI worker 的持久会话与持久队列已可用（`agent_hub_worker_*`、`agent_hub_worker_dispatch` + Worker 会话面板），但还不是 PandaCode 那种由原生 Team roster 管理的 worker；没有原生 heartbeat、每 worker 审批卡、服务端 push 事件或跨机器迁移。面板仍走共享的 4 秒 `/overview` 轮询。
+- CLI worker 的持久会话与持久队列已可用（`agent_hub_worker_*`、`agent_hub_worker_dispatch` + Worker 会话面板），但还不是 PandaCode 那种由原生 Team roster 管理的 worker；没有原生 heartbeat、独立的每 worker 审批队列（成员行只有内联批准/拒绝）、服务端 push 事件或跨机器迁移。面板仍走共享的 4 秒 `/overview` 轮询。
 - CLI worker 目前不出现在原生 Agent Teams roster；原生队友用 `spawn_teammate`，CLI 队友用 `agent_hub_worker_*` / `agent_hub_run*`。
 - 模型路由使用 Panda Router 的关键词启发式。候选来自已安装 CLI 的目录，包括已配置的 GLM Coding Plan 和 MiMo Token Plan。两家共用 Claude Code 程序，自动派单时采用各自的端点与密钥。差异见 `docs/ENGINE.md` §7 第 10 条。
 - 架构师的「当前会话」沿用 DSH 会话当前的模型；这个模型可以在 composer 的模型位里切换（见「Composer 模型位」）。
@@ -652,7 +663,7 @@ Host plugin                               ▼
 - 任务板、工作树、审批、模型发现和团队协作已接入桌面端；真实 Claude Worker 已完成一次 `full` 审批 → 启动 → `SMOKE_DESKTOP` → 待审查 → 结算的闭环。
 - 外部 CLI 架构师：Claude 这一支带宿主的 MCP 工具（`--mcp-config` + `--strict-mcp-config`，MCP 服务器/桥和调用时间线已验证）；Codex、Muse、Pi、Oh My Pi 和 ACP 类 harness 走各自的回合 MCP 桥，也在 `MCP_CAPABLE_ARCHITECTS` 里。不能挂团队工具的 CLI（如 ZCode）在启动前就会被明确拒绝，不会只规划不派发。
 - 没有 OS 级文件锁；写作用域是协调建议。worktree 隔离可用，但不是沙箱。
-- 审批队列是插件级的（full 任务、强制移除 worktree）；CLI 自己的权限提示仍由各 CLI 的原生模式决定。
+- 审批队列是插件级的（full 任务、强制移除 worktree）；成员视图的内联审批只是同一队列按 worker 的归并展示，不产生新的审批记录；CLI 自己的权限提示仍由各 CLI 的原生模式决定。
 - 原生 Agent Teams roster 仍未接入 CLI Worker；需要 DSH 暴露注册 API，当前不猜内部接口。
 - 模型发现覆盖 21 个 CLI（每家一个探测器；GLM+MiMo 为静态阵容）+ Provider `/models`；只有 Harbor Agent 明确回答“没有已验证的模型源”。探测器全部依赖本机真的装了那个 CLI，没装就只得到一句错误，不会回退到写死的旧 id。
 - 订阅额度与余额有 7 种可读来源。

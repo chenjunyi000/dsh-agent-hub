@@ -518,6 +518,99 @@ test('turn settlement attributes only terminal workers linked to the host sessio
   fixture.events.get('dispose')();
 });
 
+test('a lead turn end lands a running team in waiting and a new turn restarts it', () => {
+  const fixture = makeFixture();
+  const recorded = [];
+  apply(fixture.ctx, {}, {
+    store: fixture.store, detector: fixture.detector, runner: fixture.runner, teamPump: false,
+    turnChanges: { async finish(args) { recorded.push(args); } },
+  });
+  const teams = createTeamState({ store: fixture.store, now: () => 1000 });
+  const scope = 'team:default/lead:project';
+  const bareLead = 'lead:project';
+  teams.ensureTeam(scope, { sessionId: 'project' });
+  teams.ensureTeam(bareLead, { sessionId: 'project' });
+  // An external architect's snapshot may name the same host session; it is not
+  // the session lead's lifecycle and must keep its own writer.
+  const architectScope = 'team:default/architect:arch-1';
+  teams.ensureTeam(architectScope, { sessionId: 'project' });
+  const seed = (id, status) => fixture.store.upsertWorker({
+    id, name: id, status, leadSessionId: 'project', teamProfileId: 'default',
+  });
+  seed('live', 'running');
+  const event = fixture.events.get('session/event');
+
+  event({ id: 'project' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  assert.equal(teams.getTeam(scope).status, 'waiting', 'unsettled work lands in waiting');
+  assert.equal(teams.getTeam(bareLead).status, 'waiting', 'a team-less lead scope is projected too');
+  assert.equal(teams.getTeam(architectScope).status, 'running', 'an architect scope is not a session flip target');
+  assert.equal(teams.getTeam(scope).generation, 0, 'the projection is not a control transition');
+  assert.equal(teams.getTeam(scope).dispatchRevision, 0);
+  event({ id: 'project' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  assert.equal(teams.getTeam(scope).status, 'waiting', 'a repeated end is idempotent');
+
+  // A new user message starts a new turn: the team is live again.
+  event({ id: 'project' }, { type: 'turn/start' });
+  assert.equal(teams.getTeam(scope).status, 'running');
+  assert.equal(teams.getTeam(bareLead).status, 'running');
+
+  // Everything settled: the turn end does not fake a wait.
+  fixture.store.updateWorker('live', { status: 'idle' });
+  event({ id: 'project' }, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+  assert.equal(teams.getTeam(scope).status, 'running', 'settled work keeps the status');
+
+  // A pause is never undone by a stray turn event.
+  fixture.store.updateWorker('live', { status: 'running' });
+  teams.updateTeam(scope, { status: 'paused' });
+  event({ id: 'project' }, { type: 'turn/start' });
+  assert.equal(teams.getTeam(scope).status, 'paused');
+  event({ id: 'project' }, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } });
+  assert.equal(teams.getTeam(scope).status, 'paused');
+
+  // Another session's turn does not touch this team.
+  event({ id: 'another' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  assert.equal(teams.getTeam(scope).status, 'paused');
+  assert.deepEqual(recorded.map((row) => [row.sessionId, row.turn]),
+    [['project', 1], ['project', 1], ['project', 2], ['project', 3], ['another', 1]],
+    'the hub turn bookkeeping still runs for every turn');
+  fixture.events.get('dispose')();
+});
+
+test('the team turn projection is advisory: a failing or absent snapshot service changes nothing', () => {
+  const runs = [
+    // A snapshot service that explodes on every read.
+    { recoverTeams() { return { count: 0, scopes: [] }; }, listTeams() { throw new Error('state store is gone'); } },
+    // A service that does not know the projection at all.
+    { recoverTeams() { return { count: 0, scopes: [] }; } },
+    // A store without the `teams` section: the write is refused, never thrown.
+    createTeamState({
+      now: () => 1000,
+      store: {
+        getSection: (name) => (name === 'teams'
+          ? { 'team:default/lead:project': { status: 'running', sessionId: 'project' } }
+          : undefined),
+        setSection: () => { throw new Error('unknown state section teams'); },
+        listWorkers: () => [{ id: 'live', status: 'running', leadSessionId: 'project', teamProfileId: 'default' }],
+      },
+    }),
+  ];
+  for (const teamState of runs) {
+    const fixture = makeFixture();
+    const recorded = [];
+    apply(fixture.ctx, {}, {
+      store: fixture.store, detector: fixture.detector, runner: fixture.runner, teamPump: false,
+      teamState,
+      turnChanges: { async finish(args) { recorded.push(args); } },
+    });
+    const event = fixture.events.get('session/event');
+    assert.doesNotThrow(() => event({ id: 'project' }, { type: 'turn/start' }));
+    assert.doesNotThrow(() => event({ id: 'project' },
+      { type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } }));
+    assert.deepEqual(recorded.map((row) => [row.sessionId, row.turn]), [['project', 7]]);
+    fixture.events.get('dispose')();
+  }
+});
+
 test('Token Saver adds context only to claimed human messages and preserves native slash commands', async () => {
   const fixture = makeFixture();
   apply(fixture.ctx, {}, { store: fixture.store, detector: fixture.detector, runner: fixture.runner });

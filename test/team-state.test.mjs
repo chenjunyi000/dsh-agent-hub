@@ -23,6 +23,8 @@ import {
   createTeamState,
   mapWorkerForFinish,
   normalizeTeams,
+  projectTurnEnd,
+  projectTurnStart,
   selectTeamWorkers,
   teamScopeOwner,
   workerScopeOf,
@@ -374,8 +376,19 @@ test('markDispatch raises the scope watermark and creates a missing lead snapsho
   f.state.markDispatch(existing.scope, { count: 4 });
   const kept = f.state.getTeam(existing.scope);
   assert.equal(kept.dispatchRevision, 4);
-  assert.equal(kept.status, 'waiting', 'a dispatch does not decide the team status');
+  assert.equal(kept.status, 'running', 'a dispatch restarts a waiting team');
   assert.equal(kept.objective, 'still working');
+  assert.equal(kept.round, 1, 'a dispatch is not a new round');
+  assert.equal(kept.generation, 0, 'a dispatch is not a control transition');
+
+  // Only `waiting` is restarted; every decided status keeps its value.
+  for (const status of ['completed', 'paused', 'failed', 'interrupted', 'ready']) {
+    const scope = `team:default/lead:${status}`;
+    f.state.ensureTeam(scope, { sessionId: status });
+    f.state.updateTeam(scope, { status });
+    f.state.markDispatch(scope);
+    assert.equal(f.state.getTeam(scope).status, status, `a dispatch leaves ${status} alone`);
+  }
 
   assert.equal(f.state.markDispatch(''), null, 'an unusable scope records nothing');
   assert.equal(f.state.markDispatch('lead:zero', { count: 0 }), null, 'zero does not create a snapshot');
@@ -720,4 +733,107 @@ test('normalizeTeams tolerates unknown shapes and caps the map', () => {
   assert.equal(junk['team:empty'].createdAt, 42);
   assert.deepEqual(normalizeTeams(null, 42), {});
   assert.deepEqual(normalizeTeams('not a map', 42), {});
+});
+
+test('projectTurnEnd and projectTurnStart are pure, status-only and idempotent', () => {
+  const running = { scope: 's', status: 'running', round: 3, generation: 2, dispatchRevision: 5, summary: null };
+  assert.deepEqual(projectTurnEnd(running, { hasUnsettled: true }), { ...running, status: 'waiting' });
+  assert.equal(running.status, 'running', 'the input snapshot is not mutated');
+  assert.equal(projectTurnEnd(running, { hasUnsettled: false }), null, 'settled work does not fake a wait');
+  assert.equal(projectTurnEnd(running), null, 'the unsettled flag defaults to false');
+
+  const waiting = { ...running, status: 'waiting' };
+  assert.equal(projectTurnEnd(waiting, { hasUnsettled: true }), null, 'a second end is a no-op');
+  assert.deepEqual(projectTurnStart(waiting), { ...waiting, status: 'running' });
+  assert.equal(projectTurnStart({ ...running }), null, 'an already running team needs no projection');
+
+  for (const status of ['completed', 'paused', 'failed', 'interrupted', 'ready']) {
+    const team = { ...running, status };
+    assert.equal(projectTurnEnd(team, { hasUnsettled: true }), null, `turn end leaves ${status} alone`);
+    assert.equal(projectTurnStart(team), null, `turn start leaves ${status} alone`);
+  }
+  for (const value of [null, undefined, 'junk', 42, []]) {
+    assert.equal(projectTurnEnd(value, { hasUnsettled: true }), null);
+    assert.equal(projectTurnStart(value), null);
+  }
+});
+
+test('markTurnEnd writes waiting only for a running team with unsettled members', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'ship' });
+  f.state.updateTeam(scope, {
+    round: 3, generation: 2, dispatchRevision: 4, reviewedRevision: 2, summary: 'old summary',
+  });
+  const seed = (id, status, extra = {}) => f.store.upsertWorker({
+    id, name: id, agent: 'claude', model: 'default', cwd: 'C:\work', status,
+    leadSessionId: 'session-1', teamProfileId: 'default', ...extra,
+  });
+
+  // No worker rows at all: nothing is unsettled, so the status is not faked.
+  f.tick(1100);
+  assert.equal(f.state.markTurnEnd(scope), null);
+  assert.equal(f.state.getTeam(scope).status, 'running');
+  assert.equal(f.state.getTeam(scope).updatedAt, 1000, 'a no-op does not touch the snapshot');
+
+  // Each of these still needs a lead decision: they block `finish_team`.
+  for (const status of ['running', 'queued', 'parked', 'failed', 'interrupted']) {
+    seed(`worker-${status}`, status);
+    f.tick(2000);
+    const saved = f.state.markTurnEnd(scope);
+    assert.equal(saved.status, 'waiting', `${status} keeps the team awake`);
+    assert.equal(saved.dispatchRevision, 4, 'the turn boundary is not a dispatch');
+    assert.equal(saved.reviewedRevision, 2);
+    assert.equal(saved.round, 3, 'the round is unchanged');
+    assert.equal(saved.generation, 2, 'the generation is unchanged');
+    assert.equal(saved.summary, 'old summary', 'the summary is unchanged');
+    assert.equal(saved.updatedAt, 2000);
+    assert.equal(f.state.markTurnEnd(scope), null, 'a second end of the same turn is a no-op');
+    f.state.updateTeam(scope, { status: 'running' });
+  }
+
+  // Settled rows (idle, explicitly cancelled/abandoned) do not fake a wait.
+  f.store.updateWorker('worker-running', { status: 'idle' });
+  f.store.updateWorker('worker-queued', { status: 'idle' });
+  f.store.updateWorker('worker-parked', { status: 'idle' });
+  f.store.updateWorker('worker-failed', { status: 'cancelled' });
+  f.store.updateWorker('worker-interrupted', { status: 'cancelled', abandoned: true });
+  f.tick(3000);
+  assert.equal(f.state.markTurnEnd(scope), null, 'all members settled: the status keeps its value');
+  assert.equal(f.state.getTeam(scope).status, 'running');
+  assert.equal(f.state.getTeam(scope).updatedAt, 2000);
+
+  assert.equal(f.state.markTurnEnd(''), null, 'an unusable scope records nothing');
+  assert.equal(f.state.markTurnEnd('team:missing'), null, 'a scope without a snapshot is not created');
+  assert.equal(f.state.getTeam('team:missing'), null);
+});
+
+test('markTurnEnd and markTurnStart never rewrite completed, paused or unknown scopes', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-2';
+  const seed = (id, status) => f.store.upsertWorker({
+    id, name: id, agent: 'claude', model: 'default', cwd: 'C:\work', status,
+    leadSessionId: 'session-2', teamProfileId: 'default',
+  });
+  seed('live', 'running');
+
+  for (const status of ['completed', 'paused', 'failed', 'interrupted', 'ready']) {
+    f.state.ensureTeam(scope, { sessionId: 'session-2' });
+    f.tick(2000);
+    f.state.updateTeam(scope, { status, summary: status, error: null, generation: 4 });
+    const before = f.state.getTeam(scope);
+    assert.equal(before.updatedAt, 2000);
+    assert.equal(f.state.markTurnEnd(scope), null, `${status} keeps its status on a turn end`);
+    assert.equal(f.state.markTurnStart(scope), null, `${status} keeps its status on a turn start`);
+    const team = f.state.getTeam(scope);
+    assert.equal(team.status, status);
+    assert.equal(team.updatedAt, before.updatedAt, `${status} was not rewritten`);
+    assert.equal(team.generation, 4);
+    assert.equal(team.summary, status);
+  }
+
+  // A dispatch only restarts `waiting`, never a decided status.
+  f.state.updateTeam(scope, { status: 'paused' });
+  f.state.markDispatch(scope);
+  assert.equal(f.state.getTeam(scope).status, 'paused');
 });

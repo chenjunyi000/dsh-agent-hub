@@ -322,16 +322,21 @@ function installPreviewApiFixture({ directory, sessionId }) {
   // so the same fixture can show the controls each state offers).
   const teamStatusParam = new URLSearchParams(location.search).get('team');
   const teamScope = 'team:preview/lead:preview';
+  const teamStatus = ['running', 'waiting', 'paused', 'completed', 'failed'].includes(teamStatusParam)
+    ? teamStatusParam
+    : 'running';
   let team = {
     scope: teamScope,
-    status: ['running', 'waiting', 'paused', 'completed', 'failed'].includes(teamStatusParam) ? teamStatusParam : 'running',
+    status: teamStatus,
     round: 2,
     generation: 1,
     dispatchRevision: 5,
     reviewedRevision: 3,
     updatedAt: fixtureNow,
     summary: '两名 worker 已结算，一名在运行',
-    error: null,
+    // A failed team states why it failed inside its control row; the same text
+    // would otherwise be hidden behind the summary line.
+    error: teamStatus === 'failed' ? '架构师回合未取到模型目录：本地预览没有可用的 Codex 会话。' : null,
   };
   // Scoped notes for that team. The `global` blackboard keeps one note that a
   // team-scoped panel must not show; `notesFor` is the only reader of either.
@@ -405,6 +410,7 @@ function installPreviewApiFixture({ directory, sessionId }) {
     makeRichTask('preview-task-06', '\u56fe\u6807\u6587\u4ef6\u8865\u9f50', '\u786e\u8ba4\u9884\u89c8\u4f7f\u7528\u7684\u56fe\u6807\u90fd\u5728\u4ed3\u5e93\u4e2d\u3002', 'pending'),
     makeRichTask('preview-task-07', '\u53d1\u5e03\u8bf4\u660e\u66f4\u65b0', '\u6574\u7406\u672c\u8f6e\u754c\u9762\u548c\u9519\u8bef\u5904\u7406\u6539\u52a8\u3002', 'completed'),
     makeRichTask('preview-task-08', '\u7a7a\u6001\u6587\u6848\u6838\u5bf9', '\u7edf\u4e00\u5217\u8868\u4e3a\u7a7a\u65f6\u7684\u6309\u94ae\u548c\u8bf4\u660e\u3002', 'completed'),
+    makeRichTask('task-approval-demo', '成员审批演示', '为成员视图准备一条待审批任务，验证内联允许与拒绝。', 'in_progress', { workerId: 'worker-preview-active' }),
   ];
   const richMessages = [
     { id: 'preview-message-08', from: 'worker-preview-active', to: 'architect', text: '\u9996\u5c4f\u5360\u4f4d\u5df2\u8865\uff0c\u6b63\u5728\u63a5\u5165\u5ef6\u8fdf\u52a0\u8f7d\u3002', at: fixtureNow - 60_000, readBy: [], replyTo: null, scope: `session:${sessionId}` },
@@ -460,6 +466,20 @@ function installPreviewApiFixture({ directory, sessionId }) {
       workers: richWorkers,
       sessionWorkers: richSessionWorkers,
       tasks: richTasks,
+      approvals: [
+        {
+          id: 'approval-demo-1', status: 'pending', kind: '任务执行审批', title: '允许成员执行待审批任务',
+          summary: '成员视图内联审批演示', detail: '批准或拒绝后，这条审批会从合成队列中移除。',
+          meta: { taskId: 'task-approval-demo' }, createdAt: fixtureNow - 120_000,
+          decidedAt: null, expiresAt: Date.now() + 1_800_000, decidedBy: null, usedAt: null,
+        },
+        {
+          id: 'approval-demo-2', status: 'pending', kind: '工作区写入审批', title: '允许会话工作成员写入文件',
+          summary: '直接关联 preview-return-01 的审批', detail: 'meta.workerId 优先于 taskId 解析成员。',
+          meta: { workerId: 'preview-return-01' }, createdAt: fixtureNow - 60_000,
+          decidedAt: null, expiresAt: Date.now() + 1_800_000, decidedBy: null, usedAt: null,
+        },
+      ],
       architectRuns: [
         { id: 'preview-architect-running', goal: '\u6838\u5bf9\u9996\u9875\u52a0\u8f7d\u548c\u9519\u8bef\u72b6\u6001', status: 'running', output: '', error: null, sessionId, profileId: richProfile.id, model: 'default', agent: null, startedAt: fixtureNow - 120_000, endedAt: null, durationMs: null, toolCalls: [] },
         { id: 'preview-architect-failed', goal: '\u4fee\u590d\u9884\u89c8\u56fe\u6807\u52a0\u8f7d', status: 'failed', output: '', error: '\u9884\u89c8\u7f3a\u5c11\u6d4b\u8bd5\u56fe\u6807\u3002', sessionId, profileId: richProfile.id, model: 'default', agent: null, startedAt: fixtureNow - 600_000, endedAt: fixtureNow - 480_000, durationMs: 120_000, toolCalls: [] },
@@ -490,9 +510,28 @@ function installPreviewApiFixture({ directory, sessionId }) {
     const requestedSession = url.searchParams.get('sessionId') ?? body.sessionId;
     if (requestedSession && requestedSession !== sessionId) return blocked(method, route);
 
-    if (route === 'overview' && method === 'GET') return json(overview);
+    // The header badge counts `pendingApprovals`, the member rows read
+    // `approvals`; the isolated fixture has to keep both in step, including
+    // after an inlined 允许/拒绝 removes one.
+    if (route === 'overview' && method === 'GET') {
+      const approvals = Array.isArray(overview.approvals) ? overview.approvals : [];
+      return json({
+        ...overview,
+        pendingApprovals: approvals.filter((approval) => approval?.status === 'pending').length,
+      });
+    }
     if (route === 'coordination/notes' && method === 'GET') {
       return json({ ok: true, notes: notesFor(url.searchParams.get('scope')) });
+    }
+    if (route === 'approvals/decide' && method === 'POST') {
+      if (body.decision !== 'approved' && body.decision !== 'denied') {
+        return json({ ok: false, error: "decision must be 'approved' or 'denied'" }, 400);
+      }
+      const approvals = Array.isArray(overview.approvals) ? overview.approvals : [];
+      const index = approvals.findIndex((approval) => approval?.id === body.id);
+      if (index === -1) return json({ ok: false, error: 'approval not found' }, 404);
+      approvals.splice(index, 1);
+      return json({ ok: true });
     }
     if (route === 'team/control' && method === 'POST') {
       if (body.action !== 'pause' && body.action !== 'stop' && body.action !== 'resume') return blocked(method, route);

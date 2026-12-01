@@ -144,6 +144,32 @@ export function stopTeam(team, reason = STOP_REASON) {
 }
 
 /**
+ * Pure turn-boundary projection: a lead turn ended on a `running` team that
+ * still has unsettled members, so the snapshot becomes `waiting` — the one
+ * status the resident pump and `nextAction` handle. Nothing else changes: the
+ * revisions, round, generation and summary keep their meaning, and every other
+ * status (completed, paused, failed, interrupted, ready) is left alone and
+ * answers `null`.
+ */
+export function projectTurnEnd(team, { hasUnsettled = false } = {}) {
+  if (!isRecord(team)) return null
+  if (team.status !== TEAM_STATUS.running) return null
+  if (hasUnsettled !== true) return null
+  return { ...team, status: TEAM_STATUS.waiting }
+}
+
+/**
+ * The inverse projection: a `waiting` team starts running again when its lead
+ * begins a new turn (a new user message) or dispatches more work. A team in any
+ * other status is not touched, so a pause is never undone by a stray event.
+ */
+export function projectTurnStart(team) {
+  if (!isRecord(team)) return null
+  if (team.status !== TEAM_STATUS.waiting) return null
+  return { ...team, status: TEAM_STATUS.running }
+}
+
+/**
  * Pure resume transition for the snapshot fields. It is the same shape the
  * orchestrator's resume expects: one new generation, a fresh dispatch watermark
  * (so the settled results are reviewed again), and none of the retry/pending
@@ -526,11 +552,55 @@ export function createTeamState({ store, now = Date.now } = {}) {
     const next = normalizeTeam(key, {
       ...current,
       ...(ownerSession !== null ? { sessionId: ownerSession } : {}),
+      // More work was dispatched, so a `waiting` team is live again. Every
+      // other status keeps its value: a dispatch never completes, pauses or
+      // fails a team.
+      status: projectTurnStart(current)?.status ?? current.status,
       dispatchRevision: countOf(current.dispatchRevision, 0) + increment,
       updatedAt: at,
     }, at)
     writeTeams({ ...teams, [key]: next })
     return next
+  }
+
+  /**
+   * Project one lead-turn end onto the scope. A `running` snapshot whose store
+   * rows still hold unsettled work becomes `waiting`; a team whose workers all
+   * settled keeps its status (the finish/review path is unchanged), and a
+   * completed/paused/failed/interrupted snapshot is never rewritten. Only the
+   * status and `updatedAt` are written. `null` means "no projection".
+   */
+  function markTurnEnd(scope) {
+    const key = scopeKey(scope)
+    if (key.length === 0) return null
+    const teams = readTeams()
+    const current = teams[key]
+    if (!current) return null
+    const next = projectTurnEnd(current, { hasUnsettled: workersForScope(key).some(isUnsettledWorker) })
+    if (!next) return null
+    const at = clock()
+    const saved = normalizeTeam(key, { ...next, updatedAt: at }, at)
+    writeTeams({ ...teams, [key]: saved })
+    return saved
+  }
+
+  /**
+   * Project one lead-turn start onto the scope: a `waiting` team is running
+   * again. Like every other turn-boundary write this is status-only, and an
+   * unknown/invalid scope or a missing snapshot answers `null`.
+   */
+  function markTurnStart(scope) {
+    const key = scopeKey(scope)
+    if (key.length === 0) return null
+    const teams = readTeams()
+    const current = teams[key]
+    if (!current) return null
+    const next = projectTurnStart(current)
+    if (!next) return null
+    const at = clock()
+    const saved = normalizeTeam(key, { ...next, updatedAt: at }, at)
+    writeTeams({ ...teams, [key]: saved })
+    return saved
   }
 
   /**
@@ -775,6 +845,12 @@ export function createTeamState({ store, now = Date.now } = {}) {
     return controlTeam(scope, (team) => stopSnapshot(team, reason))
   }
 
+  /** Whether one stored worker row still needs a finish/review decision. */
+  function isUnsettledWorker(worker) {
+    const mapped = mapWorkerForFinish(worker)
+    return mapped.status !== WORKER_STATUS.completed && mapped.abandoned !== true
+  }
+
   /** The stored worker rows this scope owns, tolerant of a store without them. */
   function workersForScope(key) {
     try {
@@ -867,6 +943,8 @@ export function createTeamState({ store, now = Date.now } = {}) {
     teamForSession,
     updateTeam,
     markDispatch,
+    markTurnStart,
+    markTurnEnd,
     markCoordination,
     markWorkerResult,
     finishTeam,

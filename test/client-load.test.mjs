@@ -2756,7 +2756,8 @@ test('the team card renders the persisted team snapshot line and drops it withou
       .map(node => textOfNode(node, runtime.run));
     const expected = status === 'running' || status === 'waiting'
       ? ['暂停', '停止']
-      : status === 'paused' ? ['继续', '停止'] : [];
+      : status === 'paused' ? ['继续', '停止']
+        : status === 'failed' || status === 'interrupted' ? ['继续'] : [];
     assert.deepEqual(controls, expected, `team controls for ${status}`);
     runtime.unmount();
   }
@@ -2843,6 +2844,173 @@ test('the team card sends pause, stop and resume for the overview team and shows
   assert.deepEqual(controls(), [['pause', '暂停'], ['stop', '停止']], 'buttons stay available after a refusal');
 
   failure = null;
+  runtime.unmount();
+});
+
+test('failed and interrupted team snapshots offer resume while completed keeps no controls', async () => {
+  const scope = 'team:alpha/lead:session-a';
+  const failure = `模型调用失败：${'连接被拒绝，请检查网络与凭据。'.repeat(12)}`;
+  const overviewFor = (status) => ({
+    ok: true, agents: [], workers: [], tasks: [], profiles: [], activeProfileId: null, teamEnabled: false,
+    coordination: { messages: [], unread: 0 },
+    team: {
+      scope, status, round: 2, generation: 1, dispatchRevision: 5, reviewedRevision: 4, updatedAt: 7,
+      summary: null, error: status === 'failed' ? failure : null,
+    },
+    teamScope: scope,
+  });
+  for (const status of ['failed', 'interrupted', 'completed']) {
+    const runtime = hookRuntime();
+    const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overviewFor(status)) });
+    const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+    runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
+    await flushAsync();
+    nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+    const controlRow = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-controls'));
+    const controls = nodes()
+      .filter(node => node[0] === 'button' && node[1]?.['data-team-action'] != null)
+      .map(node => [node[1]['data-team-action'], textOfNode(node, runtime.run)]);
+    if (status === 'completed') {
+      assert.deepEqual(controls, [], 'a completed team has no control');
+      assert.equal(controlRow, undefined, 'a completed team renders no control row');
+    } else {
+      assert.deepEqual(controls, [['resume', '继续']], `${status} offers resume only`);
+      assert.ok(controls.every(([action]) => action !== 'pause' && action !== 'stop'),
+        `${status} offers no pause or stop`);
+      assert.ok(controlRow, `${status} renders the control row`);
+    }
+    if (status === 'failed') {
+      const reason = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-control-reason'));
+      assert.ok(reason, 'the persisted failure reason sits in the control row');
+      assert.ok(walkTree(controlRow, runtime.run).nodes.includes(reason), 'the reason is a child of the control row');
+      assert.equal(textOfNode(reason, runtime.run), `错误：${failure}`);
+      assert.equal(reason[1].title, failure, 'the full server sentence stays in the tooltip');
+      assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot-error')), false,
+        'the reason is not printed twice');
+    }
+    runtime.unmount();
+  }
+  // A long failure sentence wraps and clamps inside the row instead of stretching it.
+  const css = cssSource();
+  const reasonRule = css.match(/\.ah-team-snapshot-control-reason\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(reasonRule, /max-width:100%/);
+  assert.match(reasonRule, /overflow-wrap:anywhere/);
+  assert.match(reasonRule, /-webkit-line-clamp:2/);
+  assert.match(css, /\.ah-team-status-row:has\(\.ah-team-snapshot-control-reason\)\{flex-wrap:wrap\}/,
+    'the failed status row wraps the reason instead of squeezing the status');
+  assert.match(css, /\.ah-team-snapshot-controls:has\(\.ah-team-snapshot-control-reason\)\{flex:1 1 100%/,
+    'the control row and its reason take their own full-width line');
+});
+
+test('a failed or interrupted team resumes through the scoped team control and reloads', async () => {
+  const scope = 'team:alpha/lead:session-a';
+  const failure = '上游连接中断。';
+  for (const initial of ['failed', 'interrupted']) {
+    const runtime = hookRuntime();
+    let status = initial;
+    let overviewReads = 0;
+    const bodies = [];
+    const { probe } = probeClient(runtime.hooks, { respond(url, init) {
+      const target = String(url);
+      if (target.includes('/team/control')) {
+        bodies.push({ method: init.method, body: JSON.parse(init.body) });
+        return JSON.stringify({ ok: true, team: { scope, status: 'running' } });
+      }
+      if (target.includes('/overview')) {
+        overviewReads += 1;
+        return JSON.stringify({
+          ok: true, agents: [], workers: [], tasks: [], profiles: [], activeProfileId: null, teamEnabled: false,
+          coordination: { messages: [], unread: 0 },
+          team: {
+            scope, status, round: 2, generation: status === 'running' ? 1 : 0,
+            dispatchRevision: 3, reviewedRevision: 2, updatedAt: 7, summary: null,
+            error: status === 'failed' ? failure : null,
+          },
+          teamScope: scope,
+        });
+      }
+      return JSON.stringify({ ok: true });
+    } });
+    const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+    const resume = () => nodes().find(node => node[1]?.['data-team-action'] === 'resume');
+    const controls = () => nodes()
+      .filter(node => node[0] === 'button' && node[1]?.['data-team-action'] != null)
+      .map(node => [node[1]['data-team-action'], textOfNode(node, runtime.run)]);
+
+    runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
+    await flushAsync();
+    nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+    assert.deepEqual(controls(), [['resume', '继续']]);
+    const readsBefore = overviewReads;
+    resume()[1].onClick();
+    status = 'running';
+    assert.equal(resume()[1].disabled, true, 'the in-flight resume disables the control');
+    assert.equal(textOfNode(resume(), runtime.run), '继续…');
+    await flushAsync();
+    assert.deepEqual(bodies, [{ method: 'POST', body: { action: 'resume', teamSessionId: 'session-a' } }]);
+    assert.equal(overviewReads, readsBefore + 1, 'the accepted resume reloads the overview');
+    assert.deepEqual(controls(), [['pause', '暂停'], ['stop', '停止']],
+      'the reloaded running snapshot offers pause and stop');
+    runtime.unmount();
+  }
+});
+
+test('a failed team keeps busy and refusal feedback inside its control row', async () => {
+  const scope = 'team:alpha/lead:session-a';
+  const failure = '模型连接中断，团队无法继续。';
+  const refusal = '继续失败：团队已结束。';
+  const runtime = hookRuntime();
+  const pending = Promise.withResolvers();
+  let overviewReads = 0;
+  const { probe } = probeClient(runtime.hooks, { respond(url) {
+    const target = String(url);
+    if (target.includes('/team/control')) return { ok: true, status: 200, text: () => pending.promise };
+    if (target.includes('/overview')) {
+      overviewReads += 1;
+      return JSON.stringify({
+        ok: true, agents: [], workers: [], tasks: [], profiles: [], activeProfileId: null, teamEnabled: false,
+        coordination: { messages: [], unread: 0 },
+        team: {
+          scope, status: 'failed', round: 2, generation: 1, dispatchRevision: 3, reviewedRevision: 2,
+          updatedAt: 7, summary: null, error: failure,
+        },
+        teamScope: scope,
+      });
+    }
+    return JSON.stringify({ ok: true });
+  } });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const resume = () => nodes().find(node => node[1]?.['data-team-action'] === 'resume');
+  const reason = () => nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-control-reason'));
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
+  await flushAsync();
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.equal(textOfNode(reason(), runtime.run), `错误：${failure}`);
+
+  resume()[1].onClick();
+  assert.equal(resume()[1].disabled, true, 'the resume waits on the server');
+  assert.equal(textOfNode(resume(), runtime.run), '继续…');
+  const refresh = nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run) === '刷新');
+  assert.notEqual(refresh[1].disabled, true, 'busy stays scoped to the team control row');
+  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot-control-error')), false,
+    'no refusal before the server answers');
+
+  pending.resolve(JSON.stringify({ ok: false, error: { message: refusal } }));
+  await flushAsync();
+  assert.equal(resume()[1].disabled, false, 'the control returns after a refusal');
+  assert.equal(textOfNode(resume(), runtime.run), '继续');
+  const errorLine = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-control-error'));
+  assert.ok(errorLine, 'the refusal lives in the control row');
+  assert.equal(textOfNode(errorLine, runtime.run), refusal);
+  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-team-snapshot-control-error')).length, 1,
+    'one control row owns the refusal');
+  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-overview-error')), false,
+    'the refusal does not overwrite the overview error');
+  assert.equal(overviewReads, 1, 'a refused control does not reload the overview');
+  assert.equal(textOfNode(reason(), runtime.run), `错误：${failure}`, 'the persisted failure reason survives the refusal');
+  assert.equal(textOfNode(runtime.tree, runtime.run).split(refusal).length - 1, 1,
+    'the refusal sentence appears once on the panel');
   runtime.unmount();
 });
 

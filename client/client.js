@@ -517,6 +517,9 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-team-snapshot-controls .ah-btn:hover{background:var(--ah-ds-row-hover);color:var(--ah-text)}
 .ah-team-snapshot-controls .ah-btn:disabled{opacity:.45;cursor:default}
 .ah-team-snapshot-control-error{flex:1 1 100%;max-width:100%;color:var(--ah-danger);font-size:11.5px;line-height:1.4;overflow-wrap:anywhere}
+.ah-team-snapshot-control-reason{flex:1 1 100%;min-width:0;max-width:100%;color:var(--ah-danger);font-size:11.5px;line-height:1.4;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.ah-team-status-row:has(.ah-team-snapshot-control-reason){flex-wrap:wrap}
+.ah-team-snapshot-controls:has(.ah-team-snapshot-control-reason){flex:1 1 100%;justify-content:flex-start;margin-left:0}
 .ah-team-snapshot-summary,.ah-team-snapshot-error{display:block;min-width:0;padding:0 10px 7px 28px;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ah-team-snapshot-error{color:var(--ah-danger)}
 .ah-team-session{display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;min-height:44px;margin:0;padding:3px 10px;border-radius:8px;color:var(--ah-ds-muted);font-size:12.5px}
@@ -17927,13 +17930,22 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
       const toggle = useCallback(() => setOpen((value) => !value), []);
       // Team-level pause/stop/resume. The persisted snapshot decides which
       // buttons apply; a team without a snapshot renders no extra control row.
+      // A failed or interrupted team is already over: stopping it would only
+      // rewrite that final snapshot as paused, so it offers resume alone. The
+      // backend refuses only `completed`, so resume is valid for either state.
       const teamControlButtons = team
         ? (team.status === 'running' || team.status === 'waiting'
           ? [['pause', '暂停'], ['stop', '停止']]
           : team.status === 'paused'
             ? [['resume', '继续'], ['stop', '停止']]
-            : [])
+            : team.status === 'failed' || team.status === 'interrupted'
+              ? [['resume', '继续']]
+              : [])
         : [];
+      // A failed team states why it failed next to the control that resumes it.
+      // The server's sentence can be long, so it gets its own wrapping line
+      // inside the control row instead of an unbounded inline label.
+      const teamControlReason = team?.status === 'failed' ? teamError : '';
       const controlTeam = async (action) => {
         if (!team || teamControlBusy) return;
         setTeamControlBusy(action);
@@ -18242,9 +18254,15 @@ body[data-ds-dark-theme] .ah-picker.is-anchored{
               disabled: teamControlBusy !== '',
               onClick: () => void controlTeam(action),
             }, teamControlBusy === action ? `${label}…` : label)),
+            teamControlReason ? h('span', {
+              className: 'ah-team-snapshot-control-reason',
+              title: teamControlReason,
+            }, `错误：${teamControlReason}`) : null,
             teamControlError ? h('span', { className: 'ah-team-snapshot-control-error', role: 'alert' }, teamControlError) : null) : null),
           teamSummary ? h('span', { className: 'ah-team-snapshot-summary', title: teamSummary }, `摘要：${oneLineClip(teamSummary, 160)}`) : null,
-          teamError ? h('span', { className: 'ah-team-snapshot-error', title: teamError }, `错误：${oneLineClip(teamError, 160)}`) : null)
+          teamError && !teamControlReason
+            ? h('span', { className: 'ah-team-snapshot-error', title: teamError }, `错误：${oneLineClip(teamError, 160)}`)
+            : null)
         ) : null,
         h('section', { className: 'ah-team-card ah-team-session-card', 'aria-label': '会话与操作' },
           h('div', { className: 'ah-team-inner' },

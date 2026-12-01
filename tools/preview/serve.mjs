@@ -46,7 +46,7 @@ const PROBE_NAMES = [
   'TeamAction', 'ModelPicker', 'TeamMessagesSection', 'ApprovalsSection', 'WorktreeSection', 'useOverview', 'seatStore', 'hostServices',
   'ProjectContentSearchAction',
 ];
-const FACTORY_RETURN = 'return { name: PLUGIN_ID, inject, apply };';
+const FACTORY_RETURN = /return \{ name: (?:PLUGIN_ID|'[^']*'), inject, apply \};/;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -66,11 +66,12 @@ const read = (file) => fs.readFileSync(file, 'utf8');
 /** The client exactly as DSH loads it, plus one line that exposes its components to the stage. */
 function clientSource() {
   const source = read(path.join(repo, 'client', 'client.js'));
-  if (!source.includes(FACTORY_RETURN)) throw new Error('client/client.js: factory return marker not found');
+  const marker = source.match(FACTORY_RETURN);
+  if (!marker) throw new Error('client/client.js: factory return marker not found');
   // A component is declared with `function Name(`, the seat store with `const Name =`.
   const names = PROBE_NAMES.filter((name) => new RegExp(`(?:function ${name}\\(|const ${name} =)`).test(source));
   const probe = `window.__probe = { ${names.join(', ')} }; `;
-  return source.replace(FACTORY_RETURN, probe + FACTORY_RETURN);
+  return source.replace(marker[0], probe + marker[0]);
 }
 
 function startProjectSearch() {

@@ -14,7 +14,7 @@ import { PLUGIN_ID, ROUTE_PREFIX, WORKER_MAX_ATTEMPTS } from './constants.js';
 import { getAgent } from './catalog.js';
 import { supportsResume } from './adapters.js';
 import { createStore, defaultStateFile, namedTeamOf, resolveTeamScope, staffNamedTeam } from './store.js';
-import { createTeamState, workerScopeOf } from './team-state.js';
+import { createTeamState, teamScopeOwner, workerScopeOf } from './team-state.js';
 import { createDetector } from './detect.js';
 import { createRunner } from './runner.js';
 import { createSecrets } from './secrets.js';
@@ -158,6 +158,47 @@ export function apply(ctx, _config = {}, overrides = {}) {
       // Advisory, like every other snapshot write.
     }
   }
+
+  /**
+   * The session-lead scopes of one host session. An external architect's
+   * snapshot carries an `architect:` part even when it names the same session,
+   * so it is never a flip target: only `lead:<session>` scopes are, and the
+   * snapshot's own `sessionId` must match too.
+   */
+  function teamScopesForSession(sessionId) {
+    if (typeof teamState.listTeams !== 'function') return [];
+    try {
+      return teamState.listTeams()
+        .filter((team) => team?.sessionId === sessionId && typeof team.scope === 'string')
+        .map((team) => team.scope)
+        .filter((scope) => scope.length > 0
+          && teamScopeOwner(scope).leadSessionId === sessionId
+          && teamScopeOwner(scope).architectScope === null);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Project a host-session turn boundary onto that session's team snapshots:
+   * `turn/start` restarts a `waiting` team, `turn/end` turns a `running` team
+   * with unsettled members into `waiting`, which is the status the pump and
+   * `nextAction` read. Status-only and advisory: a missing method, a missing
+   * snapshot or a failing store must never change the turn's outcome.
+   */
+  function projectTeamTurn(sessionId, phase) {
+    const method = phase === 'end' ? 'markTurnEnd' : 'markTurnStart';
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return;
+    if (typeof teamState[method] !== 'function') return;
+    for (const scope of teamScopesForSession(sessionId)) {
+      try {
+        teamState[method](scope);
+      } catch {
+        // Advisory, like every other snapshot write.
+      }
+    }
+  }
+
   // The per-harness settings: where a program is taken from when the user chose
   // one, and the environment every process of that harness starts with. The
   // detector is told when a program moves; an injected detector is left alone.
@@ -1150,6 +1191,13 @@ export function apply(ctx, _config = {}, overrides = {}) {
     if (!provisionalModelSelection) taskLimits.event(session, event);
     turnChecks.event(session, event);
     workerReviews.event(session, event);
+    if (event?.type === 'turn/start' && session?.id) projectTeamTurn(session.id, 'start');
+    if (event?.type === 'turn/end' && session?.id) {
+      // The turn ended without writing a team lifecycle status (a session lead
+      // is not the external architect): project it, so a team with unsettled
+      // workers lands in `waiting` and the pump/nextAction can see it.
+      projectTeamTurn(session.id, 'end');
+    }
     if (event?.type === 'turn/end' && session?.id && Number.isSafeInteger(event.data?.turn)) {
       const workers = store.settledWorkersForLead(session.id);
       void turnChanges.finish({ sessionId: session.id, turn: event.data.turn, workers })

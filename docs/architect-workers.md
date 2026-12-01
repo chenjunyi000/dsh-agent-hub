@@ -23,9 +23,9 @@
 | 路径 | 启动 | 回合结束时写什么 | 泵是否唤醒 |
 |---|---|---|---|
 | 外部 CLI 架构师 | `POST /architect/start` 或 `agent_hub_architect_start` → `createArchitect.start()` | 成功且团队尚未 `completed` 时写 `waiting`；暂停写 `paused`；失败写 `failed`；只有 `finish_team` 能写 `completed`。 | 会。泵只处理 `waiting` 快照。 |
-| 会话 lead | 用户在 DSH 会话里发消息，由 `engine.js` 跑 CLI | 回合收尾不写 `waiting/paused/failed`；`markDispatch` 可能在首次派发时创建/推进 `running` 快照，`finish_team` 才写 `completed`。 | 不会。泵唤醒的是 `architect.start()`，不是宿主会话。 |
+| 会话 lead | 用户在 DSH 会话里发消息，由 `engine.js` 跑 CLI | 回合收尾不写 `paused`/`failed`；`turn/end` 在仍有未结算成员时把 `running` 投影为 `waiting`，`turn/start` 或新派发再把 `waiting` 投影回 `running`（只改状态，不动 generation/round/水位）；`markDispatch` 负责首次派发/推进，`finish_team` 才写 `completed`。 | 不会直接唤醒宿主会话；泵看到 `waiting` 后仍走外部架构师路径。 |
 
-因此：**`overview.team` 的 `waiting` 主要属于外部架构师路径**。会话 lead 的团队卡在首次派发后通常是 `running`，直到 `finish_team` 或路由控制改变它；这是实现现状，不是文档遗漏（见 §8.8）。
+因此：**`overview.team` 的 `waiting` 主要属于外部架构师路径**；会话 lead 的团队卡在派发后是 `running`，回合结束仍有未结算成员时由 `markTurnEnd` 投影为 `waiting`，下一条用户回合（`turn/start`）或新派发再回到 `running`，直到 `finish_team` 或路由控制改变它（见 §8.8）。
 
 ### 1.3 dispatch scope：团队身份字符串
 
@@ -73,12 +73,12 @@ Claude 系列的直接 worker 还多一条 `openHostTools()` 的每回合 catalo
 | 状态 | 含义 | 当前谁会写 | 离开该状态 |
 |---|---|---|---|
 | `ready` | 已定义，但**当前没有生产写入者**。调度器可以“判定 ready”，但不会落库。 | 无 | 无（只存在于模型/测试输入）。 |
-| `running` | 团队有回合在跑，或刚创建/刚恢复。 | `createTeam` 默认；架构师启动；`markDispatch` 首次派发；`/team/control` resume。 | 架构师结束 → `waiting`/`paused`/`failed`；控制 → `paused`；重启恢复 → `interrupted`；`finish_team` → `completed`。 |
-| `waiting` | 外部架构师回合成功结束、团队尚未 `completed`，但还有 worker 未结算，等泵唤醒审查。 | 仅 `architect.js` 收尾（`ok`、未暂停、未完成）。 | 泵唤醒期间由架构师重新写 `running`，或判定 `paused`。 |
+| `running` | 团队有回合在跑，或刚创建/刚恢复。 | `createTeam` 默认；架构师启动；`markDispatch` 首次派发（或从 `waiting` 新派发）；`/team/control` resume；`markTurnStart`（会话 lead 的 `turn/start`）。 | 架构师结束 → `waiting`/`paused`/`failed`；会话 lead 的 `turn/end` 且有未结算成员 → `waiting`；控制 → `paused`；重启恢复 → `interrupted`；`finish_team` → `completed`。 |
+| `waiting` | 外部架构师回合成功结束、或会话 lead 的 `turn/end` 后团队尚未 `completed`，但还有 worker 未结算，等泵唤醒审查。 | `architect.js` 收尾；`team-state.markTurnEnd`（会话 lead 的 `turn/end`，仅 `running` 且有未结算成员）。 | 泵唤醒期间由架构师重新写 `running`；会话 lead 的 `turn/start` 或新派发（`markTurnStart`/`markDispatch`）→ `running`；泵判定 → `paused`。 |
 | `paused` | 用户暂停/停止、架构师暂停、泵判定无进展。 | `/team/control`、架构师收尾、泵 `syncPaused`。 | 用户 resume → `running`；`finish_team` → `completed`。 |
-| `completed` | `finish_team` 接受。 | 仅 `team-state.finishTeam` 成功。 | 控制面冻结；pause/stop/resume 都拒绝；`architect.start` 仍可重写（见 §8.16）。 |
+| `completed` | `finish_team` 接受。 | 仅 `team-state.finishTeam` 成功。 | 控制面冻结：pause/stop/resume 拒绝；再次 `finish_team` 返回 `team <scope> is already completed`，不重写 summary 或水位。外部架构师以新目标启动时走 `startObjective`，以新 generation/轮次/派发水位回到 `running`（这是新目标，不是旧目标的继续）。 |
 | `failed` | 架构师抛出异常，或最后一次回合失败。 | 架构师 `catch`/收尾。 | 可 `finish_team`（若 worker 都已结算），也可 resume。 |
-| `interrupted` | 上一个进程里是 `running`/`waiting`，重启恢复时改写。 | 仅 `recoverTeams()`。 | 只能显式 resume；不会自动继续。 |
+| `interrupted` | 上一个进程里是 `running`/`waiting`，重启恢复时改写。 | 仅 `recoverTeams()`。 | 不会自动继续；可显式 resume。`run_parallel`/`worker_start`/`worker_dispatch` 只拒绝 `completed`，`interrupted` 仍可继续派发（重启丢的是执行回合，不是团队身份）。 |
 
 **当前没有 `ready` 的写入路径**：`nextAction` 的 `kind: 'ready'` 只让泵跳过（并在有 sidecar 待审查时改判为 review），不会把快照改成 `ready`（`src/team-pump.js:526-543`）。前端也没有 `ready` 的 chip 映射（见 §7.3）。
 
@@ -95,20 +95,24 @@ createTeam ──> running
                  │
                  ├─用户 pause/stop──> paused
                  │
-                 ├─finish_team ok──> completed（冻结）
+                 ├─finish_team ok──> completed（一次性；再次 finish 拒绝）
+                 │                        │
+                 │                        └─architect.start / startObjective──> running（新目标：generation/轮次/水位重置）
                  │
                  └─重启恢复────────> interrupted ──显式 resume──> running
 ```
 
+会话 lead 不跑 `architect.js` 收尾；宿主 `turn/start`/`turn/end` 只做状态投影（`projectTurnStart`/`projectTurnEnd`）：`markTurnEnd` 仅把 `running` 且仍有未结算成员的快照改成 `waiting`，`markTurnStart` 仅把 `waiting` 改回 `running`。两者都不改 generation/round/水位/summary；`markDispatch` 遇到 `waiting` 也只切回 `running`，不额外推进 generation 或 round。投影只匹配 `scope` 中 `lead:<session>`、快照 `sessionId` 与该会话一致且 `architectScope === null` 的快照，外部架构师的同名 session 不会被翻转。
+
 | 字段 | 语义 | 谁改 | 约束 |
 |---|---|---|---|
-| `generation` | 控制代际。用户 pause/stop、`/team/control` resume、重启恢复各 +1；**架构师正常启动不 +1**，架构师收尾写 `paused` 和泵 `syncPaused` 也不 +1。 | `pauseTeam`/`stopTeam`/`resumeTeam`/`recoverTeams` | 泵在一次 turn 前捕获它，await 返回后不一致就丢弃写回（`finishSuccess`/`finishFailure`），防止旧回调覆盖新代际。 |
-| `round` | 同一 scope 的工作轮次。首次为 1；向已有快照再次启动架构师时 +1。 | `architect.js` 启动段 | 不是锁；只用于展示和判断“新的一轮”。 |
-| `dispatchRevision` | 成功派发/结算的水位。 | `markDispatch`；`markWorkerResult`（每个 worker 结算、失败、取消各 +1）；`finish_team` 成功时再 +1。 | 只统计真正创建/恢复的 worker 与真正结算的 worker；失败的调用、重复 key 的 worker 重放不推进。 |
+| `generation` | 控制代际。用户 pause/stop、`/team/control` resume、重启恢复各 +1；`startObjective` 在 `completed` 快照上再 +1（新目标）。**架构师在非 completed 快照上正常启动不 +1**，架构师收尾写 `paused` 和泵 `syncPaused` 也不 +1。 | `pauseTeam`/`stopTeam`/`resumeTeam`/`recoverTeams`；`startObjective` | 泵在一次 turn 前捕获它，await 返回后不一致就丢弃写回（`finishSuccess`/`finishFailure`），防止旧回调覆盖新代际。 |
+| `round` | 同一 scope 的工作轮次。首次为 1；向已有快照再次启动架构师（含 completed 上的新目标）时 +1。 | `architect.js` 启动段 | 不是锁；只用于展示和判断“新的一轮”。 |
+| `dispatchRevision` | 成功派发/结算的水位。 | `markDispatch`；`markWorkerResult`（每个 worker 结算、失败、取消各 +1）；`finish_team` 成功时再 +1；`startObjective` 在 completed 上再 +1 并把 `reviewedRevision` 追平。 | 只统计真正创建/恢复的 worker 与真正结算的 worker；失败的调用、重复 key 的 worker 重放不推进。 |
 | `reviewedRevision` | lead 已审查到的派发水位。 | 泵成功唤醒后取 max(current, 捕获值)。 | 如果审查期间又派发了新工作，保留新水位未审查，泵会再唤醒。 |
 | `coordinationRevision` | 协调消息/检查点水位。 | `markCoordination`：发团队消息、或检查点的 blocker 变化时 +1；只写已存在且未 `completed` 的快照。 | 不是 worker 结算水位；`markWorkerResult` 不碰它。 |
 | `reviewedCoordinationRevision` | 已审查的协调水位。 | 泵在 `lastTurnKind` 为 `update`/`coordination` 时推进。 | §5.3 第 7 分支因此可达，但受 60 秒 `lastWakeAt` 窗口限制。 |
-| `stalledWakes` | 连续无进展唤醒计数。 | `wakeLead` 每次 +1；`consumePendingTurn` 在 `kind === null` 时归零；`resumeTeam()` 归零；泵成功唤醒不清零。 | 到 8 时泵在“还有 worker 在跑”的情况下返回 `hold`（见 §8.17）。 |
+| `stalledWakes` | 连续无进展唤醒计数。 | `wakeLead` 每次 +1；`consumePendingTurn` 在 `kind === null` 时归零；`resumeTeam()` 归零；泵成功唤醒不清零。 | 到 8 时泵在“还有 worker 在跑”的情况下返回 `hold`（见 §8.13）。 |
 | `continuedRevision` | 已经发过“继续”的那次派发水位。 | 泵 reserve `continue` 时写入；`resumeTeam()` 置 `null`。 | 阻止同一水位反复发继续提示。 |
 | `pendingTurn` | 已保留但尚未消费的 lead 回合。 | 泵 `wakeLead` 写入；`consumePendingTurn` 清空；暂停/停止/恢复/重启恢复清空。 | TTL 60 秒；字段见 §4.3。 |
 | `lastResultAt` | 最近一次 worker 结算的时间。 | `markWorkerResult`。 | 只用于快照内部诊断，不出现在 `team_state` 的公开投影中。 |
@@ -207,7 +211,8 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 - 所有工具都返回紧凑 JSON 字符串；失败通常是 `{ok:false, error}`，不是抛给模型的异常。
 - `agent_hub_run_parallel` 的 24 项上限、`max_concurrency` 1–8、`timeout_seconds` 1–1800（默认 600）来自工具 schema/`timeoutOf()`。
 - `agent_hub_worker_dispatch` 也是 1–24 项；每项 `dependsOn` 最多 20 个、`key` ≤80 且只允许 `[A-Za-z0-9_-]`、`name` ≤80、`replaceReason` ≤2000；`worker_list` 的 `limit` 超过 50 会被压到 50，`worker_read` 的 `limit` 超过 64 KiB 会被压到 64 KiB。
-- `worker_list`/`worker_read`/`worker_cancel`/`worker_followup` 都按调用者身份做 scope 过滤：lead/架构师看到自己 scope 的 worker；直接 worker 看到同 team/lead/architect 的行，行里没有这三种归属时退回 `worker:<id>`。绑定到 team/lead/architect 的外队 id 与不存在的 id 一样返回 `unknown worker`，不会泄露存在性；无归属的 legacy 行仍按 `selectTeamWorkers` 的旧规则可见（见 §8.20）。无调用者身份的宿主注入调用保留旧的“全量”行为。
+- `worker_list`/`worker_read`/`worker_cancel`/`worker_followup`/`checkpoint_worker` 都按调用者身份做 scope 过滤：lead/架构师看到自己 scope 的 worker；直接 worker 看到同 team/lead/architect 的行，行里没有这三种归属时退回 `worker:<id>`。绑定到 team/lead/architect 的外队 id 与不存在的 id 一样返回 `unknown worker`，不会泄露存在性；无归属的 legacy 行仍按 `selectTeamWorkers` 的旧规则可见（见 §8.16）。无调用者身份的宿主注入调用保留旧的“全量”行为。`checkpoint_worker` 的 worker 桥只能写自己，architect/lead 只能写本 scope 成员，外队/未知 id 都返回 `unknown worker`（见 §6.4）。
+- `agent_hub_run_parallel`、`agent_hub_worker_start`、`agent_hub_worker_dispatch` 在创建任何工作之前先检查调用者 scope 的团队快照：`completed` 直接拒绝，错误以 `team <scope> is already completed` 开头并提示 `start a new objective before dispatching more work.`；`interrupted` 不在拒绝之列（重启丢失的工作继续派发是正常用法）。`finish_team` 对 completed 同样拒绝（见 §3.3、§4.8）。
 - `worker_read` 把 `transcript` 与 `liveOutput` 合并成一段文本，按**字符**窗口返回；`worker` 快照里的 `transcript`/`liveOutput` 也只保留与窗口相交的部分，所以历史很长的 worker 仍只返回一页加元数据。`checkpoint:true` 才返回完整 checkpoint（`summary`/`next`/`blocker`/`key`/`at`）。
 - `worker_list` 的每行是紧凑投影：状态、agent/model/provider/account、turns/attempt/resultRevision/abandoned、files/readOnly/dependsOn、queueReason、lastOutput/error、bounded checkpoint；行按 store 的新到旧顺序返回，`transcript`/`liveOutput` 默认只留 2 条/500 字的尾巴，`include` 才放大。
 
@@ -222,15 +227,16 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 
 ### 3.3 `finish_team`
 
-流程（`src/tools.js:2348-2423` → `src/team-state.js:476-533`）：
+流程（`src/tools.js` 的 `agent_hub_finish_team` → `src/team-state.js` 的 `finishTeam()`）：
 
 1. 拒绝 `exec.worker`（worker 不能结束自己所在的团队）。
 2. `summary` 必须非空；存储时按快照上限截到 4000 字符。
-3. 用 `dispatchScopeOf()` 得到 scope；`selectTeamWorkers()` 从 store 的 `workers` 中选成员（store 最多保留 60 行）。
-4. 先 `ensureTeam(scope, …)`，即使随后拒绝，也留下/保留一份可恢复的快照（新建时为 `running`）。
+3. 用 `dispatchScopeOf()` 得到 scope；先读当前快照。若已是 `completed`，立即返回 `{ok:false, completed:false, scope, error:"team <scope> is already completed", errors:[…], unsettled:[]}`，**不调用 `ensureTeam`、不刷新 `updatedAt`、不重写 summary/水位**。
+4. 否则 `selectTeamWorkers()` 从 store 的 `workers` 中选成员（store 最多保留 60 行），再 `ensureTeam(scope, …)`；即使随后拒绝，也留下/保留一份可恢复的快照（新建时为 `running`）。
 5. 对每个成员做“仍在停止”检查：已结算但 session 仍在跑、或 `cancelled` 且 `hasRunningTurn` 为真，都返回 `FINISH_STOPPING_ERROR`。`finishTeam()` 内部还支持 `stoppingTurns`，但当前工具调用没有传这个 option。
 6. `assertFinishable()`：只要有一个非 `completed`/非 `abandoned` 行，就返回 `FINISH_UNSETTLED_ERROR` 并列出未结算者。
 7. 成功：`status: completed`、`summary`、`error: null`、`dispatchRevision +1`、`pendingTurn: null`，并把映射后的成员写入快照。
+8. `finishTeam()` 内部还会再查一次 `completed`（防止绕过工具预检的调用）；命中时返回 `alreadyCompleted: true`，不写快照。
 
 `team_state` 返回的快照字段包括 `scope/sessionId/status/objective/summary/error/round/generation/dispatchRevision/reviewedRevision/coordinationRevision/reviewedCoordinationRevision/stalledWakes/continuedRevision/lastTurnKind/lastWakeAt/timedOut/createdAt/updatedAt/workers`；成员由 `teamMemberOf()` 投影，含 `id/name/status/summary/error/checkpoint/files/readOnly/dependsOn/queueReason`。
 
@@ -427,12 +433,20 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 
 1. 调用者不是 worker。
 2. `summary` 非空。
-3. 成员集由 scope 选出；不属于该 scope 的行不参与。
-4. 所有成员要么 `completed`（宿主 `idle`），要么显式 `abandoned`（宿主 `cancelled`）。
-5. 没有任何“已结算但进程仍在停止”的成员；`FINISH_STOPPING_ERROR` 会点名。
-6. 没有 `failed/running/queued/parked/interrupted/未知` 成员；`FINISH_UNSETTLED_ERROR` 会点名，并要求 followup 或带原因取消。
+3. 当前快照不是 `completed`；finish 是一次性决定，第二次调用不会重写已完成快照。
+4. 成员集由 scope 选出；不属于该 scope 的行不参与。
+5. 所有成员要么 `completed`（宿主 `idle`），要么显式 `abandoned`（宿主 `cancelled`）。
+6. 没有任何“已结算但进程仍在停止”的成员；`FINISH_STOPPING_ERROR` 会点名。
+7. 没有 `failed/running/queued/parked/interrupted/未知` 成员；`FINISH_UNSETTLED_ERROR` 会点名，并要求 followup 或带原因取消。
 
-失败不会删除快照；成功才写 `completed`。`completed` 之后 pause/stop/resume 都返回拒绝。`finish_team` 是**唯一**能把团队写进 `completed` 的工具；架构师回合成功只写 `waiting`。注意 `finishTeam()` 没有再检查当前状态：对已完成团队再次调用且成员仍全部结算时，它会再次写 `completed` 并 `dispatchRevision +1`（当前实现，见 §8.15）。
+失败不会删除快照；成功才写 `completed`。`completed` 之后 pause/stop/resume 都返回拒绝；再次 `finish_team` 返回 `team <scope> is already completed`，不会重写 summary、`dispatchRevision` 或成员。`finish_team` 是**唯一**能把团队写进 `completed` 的工具；架构师回合成功只写 `waiting`。
+
+**新目标与派发闸门**：已完成的团队不是通过再调一次 `finish_team` 复活，而是由外部架构师启动段调用 `startObjective()` 打开新目标：
+
+- 对 `completed` 快照：`status: running`、`generation +1`、`round +1`、`dispatchRevision +1`、`reviewedRevision = 新 dispatchRevision`，清空 `summary/error/pendingTurn/stalledWakes/continuedRevision/leadFailure`；旧 finish 决定不再满足新目标。
+- 对其他状态：走历史的 ensure + running 语义（已有快照则刷新 session/objective、`round +1`、清空 error）。
+
+`agent_hub_run_parallel`、`agent_hub_worker_start`、`agent_hub_worker_dispatch` 在创建任何工作前都会检查 scope 快照：`completed` 直接拒绝，错误里带 `start a new objective before dispatching more work.`；`interrupted` 不拒绝，继续派发是重启后恢复工作的正常路径。
 
 ### 4.9 重启恢复、对账与 resume 重排
 
@@ -561,14 +575,14 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 - 成功派发推进 `dispatchRevision`；每个 worker 结算由 `markWorkerResult` 再 +1 并写 `lastResultAt`；泵审查成功后把 `reviewedRevision` 推到“审查开始前观察到的值”。如果审查期间又派发了新工作，新水位保留，下次再唤醒。
 - 失败唤醒不再只看快照水位：`nextAction` 要求直接 worker `failed` 且该行的 `resultRevision > reviewedRevision`，因此一次结算不会因为重复的 `dispatchRevision` 而反复唤醒。
 - 协调唤醒用 `coordinationRevision`/`reviewedCoordinationRevision`：团队消息写入、检查点的 blocker 变化推进前者；泵成功消费 `update`/`coordination` 回合时把后者追平。`lastWakeAt` 保证最多每 60 秒一次。便笺写入本身不推进这个水位。
-- 泵每次 `wakeLead` 都让 `stalledWakes +1`；`consumePendingTurn` 只有在 `kind === null`（普通用户回合）时才归零，`resumeTeam()` 也会归零。**仍然没有“worker 完成即清零”的生产写入**，所以连续唤醒 8 次后有 live worker 时，`nextAction` 会返回 `hold`，直到 worker 全部结算或快照被其他路径改写。是否符合预期未验证（见 §8.17）。
+- 泵每次 `wakeLead` 都让 `stalledWakes +1`；`consumePendingTurn` 只有在 `kind === null`（普通用户回合）时才归零，`resumeTeam()` 也会归零。**仍然没有“worker 完成即清零”的生产写入**，所以连续唤醒 8 次后有 live worker 时，`nextAction` 会返回 `hold`，直到 worker 全部结算或快照被其他路径改写。是否符合预期未验证（见 §8.13）。
 - `hold` 只记录 `lastWakeError` 并设置冷却，不改变快照状态；`paused` 只在 generation 相同且状态仍是 `running/waiting` 时写入，避免和用户 resume/restart 竞争。
 
 ### 5.5 谁执行什么
 
 | 决策 | 生产执行者 | 备注 |
 |---|---|---|
-| `lead`（review/failed/continue/update） | 泵 → `resumeArchitectRun` → `architect.start` | 只针对 `waiting` 的外部架构师快照。 |
+| `lead`（review/failed/continue/update） | 泵 → `resumeArchitectRun` → `architect.start` | 处理 `waiting` 快照；泵只走外部架构师路径，不会唤醒宿主会话。 |
 | `launch` | 工具调用 / `subagentScheduler` | 泵明确跳过；`nextAction` 的 launch 分支是共享决策模型的一部分。 |
 | 持久 `queued` 行 | 泵每 tick / `worker_dispatch` 立即 drain | `pumpQueued()` 只启动已写入的 queued 行，不做 `nextAction` 的 launch 决策。 |
 | `failBlocked` | 无生产执行者 | 依赖失败目前由 `run_parallel`/`runDispatchWaves`、`worker_dispatch` 的依赖链和子 roster 自己处理。 |
@@ -623,7 +637,7 @@ Worker 没有 `generation` 字段；它用 `turns`（已结算逻辑回合数）
 - **不是完成信号**：保存检查点不会改 `worker.status`，也不会让 `finish_team` 通过。
 - 带 key 的保存是幂等的：同 key 同内容返回旧记录且 `changed:false`；同 key 不同内容报错；不带 key 的保存总是覆盖当前 checkpoint，不与任何 keyed ledger 比较。
 - `changed` 的语义：只有**新出现或变化了的 blocker** 才是 `true`。检查点工具用它把 `markCoordination(scope)` +1，从而给空闲 lead 一次 `update` 唤醒；清空 blocker 或重复同一个 blocker 都不推进水位，避免噪声唤醒。
-- worker 桥只能给自己写；lead 可以用 `id` 给 store 中任意存在的 worker 写（当前没有团队归属校验，见 §8.14）。写入后工具返回的 `checkpoint` 是规范化后的副本。
+- worker 桥只能给自己写；architect/lead 用 `id` 时只能写自己 dispatch scope 内可见的 worker（`workerCallerScopeOf` + `workerVisibleToCaller`）。外队 worker 与不存在的 id 一样返回 `unknown worker: <id>`，不泄露存在性；无调用者身份的 legacy 宿主调用保留旧的全量行为。写入后工具返回的 `checkpoint` 是规范化后的副本。
 - 检查点 blocker 与“worker 失败”是两条路径：前者只推进协调水位，后者由 `resultRevision`/`markWorkerResult` 推进派发水位。
 
 ### 6.5 紧急消息投递
@@ -708,7 +722,7 @@ resume 的副作用：
 
 ### 7.3 状态 chip 与控制按钮
 
-`client/client.js:13722-13730` 的 `TEAM_SNAPSHOT_STATUS`：
+`client/client.js` 的 `TEAM_SNAPSHOT_STATUS`：
 
 | `team.status` | chip 文案 | class |
 |---|---|---|
@@ -720,20 +734,21 @@ resume 的副作用：
 | `interrupted` | 已中断 | `is-warn` |
 | 其他（含 `ready`） | 未知 | `is-warn` |
 
-控制按钮（`client/client.js:17742-17748`）：
+控制按钮（`client/client.js` 的 `teamControlButtons`）：
 
 | `team.status` | 按钮 |
 |---|---|
 | `running` / `waiting` | 暂停、停止 |
 | `paused` | 继续、停止 |
-| `completed` / `failed` / `interrupted` / `ready` / 无快照 | 不显示 |
+| `failed` / `interrupted` | 继续（仅此一个） |
+| `completed` / `ready` / 无快照 | 不显示 |
 
 - 卡片上的稳定选择器：`data-team-status`、`data-round`、`data-dispatch-revision`；按钮带 `data-team-action="pause|stop|resume"`。
-- 忙碌时所有按钮禁用，当前按钮显示“暂停…/停止…/继续…”；失败信息显示在卡片内 `role="alert"`，同时保留卡片内容。
-- 控制成功后 `overview.reload()`，状态 chip 重新从 `/overview` 读取；前端不自行推断状态。
+- 忙碌时所有按钮禁用，当前按钮显示“暂停…/停止…/继续…”；本次动作的拒绝信息显示在控制行内的 `role="alert"`，同时保留卡片内容。`failed` 快照的持久错误句另占控制行的一行（`ah-team-snapshot-control-reason`，title 保留全文，最多两行截断），不再在摘要下重复。
+- 控制成功后 `overview.reload()`，状态 chip 重新从 `/overview` 读取；前端不自行推断状态。`failed`/`interrupted` 的“继续”走同一个 `/team/control` resume。
 - 没有快照时整个状态卡不渲染，只剩“当前会话/全局团队视图”和编排操作。
 
-**前端缺口**：`failed`/`interrupted` 没有“继续”按钮，虽然 `/team/control` 的 resume 接受它们（只拒绝 `completed`）。`ready` 也没有 chip 映射；当前没有写入者，所以正常界面不会出现。
+**仍无 chip 的状态**：`ready` 没有 chip 映射；当前没有生产写入者，所以正常界面不会出现。`completed` 仍不显示控制按钮。
 
 ### 7.4 工作行状态文案
 
@@ -752,14 +767,30 @@ resume 的副作用：
 | 页签 | 内容 | 计数/排序 |
 |---|---|---|
 | **工作** | 上段“进行中的工作”（`queued`/`running`/`parked`/`waiting`），下段“结算回传”（其余已结算/会话回传）。 | `activeStatusRows + settledStatusRows`。 |
-| **成员** | 只读成员目录：持久 worker 与会话投影按 id 合并（持久行拥有该行，投影只补 summary），再追加仅存在于投影的回传行。每行显示头像、名称、`#id · provider/model`、状态词、摘要（会话投影 > worker summary > checkpoint summary）、最多 3 个文件 + `+N`、队列原因、checkpoint blocker。 | 按 `memberStatusRank` 排序：`running`(0) → `waiting/parked`(1) → `queued`(2) → `failed/interrupted/cancelled`(3) → 其余(4)；`memberRows.length`。 |
+| **成员** | 成员目录：持久 worker 与会话投影按 id 合并（持久行拥有该行，投影只补 summary），再追加仅存在于投影的回传行。每行显示头像、名称、`#id · provider/model`、状态词、摘要（会话投影 > worker summary > checkpoint summary）、最多 3 个文件 + `+N`、队列原因、checkpoint blocker；有 worker 归属的 pending 审批内联显示“待审批 N”与允许/拒绝。 | 按 `memberStatusRank` 排序：`running`(0) → `waiting/parked`(1) → `queued`(2) → `failed/interrupted/cancelled`(3) → 其余(4)；`memberRows.length`。 |
 | **任务** | `TeamWorkSummary`（团队工作中/进行中任务/运行中 worker 的计数）+ 任务标题、`#id`、摘要、stage 或 `taskWorkStatus`。 | `tasks.length`。 |
-| **消息** | `/overview.coordination.messages` 带回的最近 20 条团队消息：`from → to`、相对时间、正文前 240 字；有未读时列表行加 `is-unread`。 | 未读 >0 时显示 `未读/总数`（总数是这一页，最多 20），否则显示这一页数量。 |
+| **消息** | `/overview.coordination.messages` 带回的最近 20 条团队消息：`from → to`、相对时间、正文前 240 字；有未读时列表行加 `is-unread`。这个页签不展开，完整列表的入口在任务看板的消息面板（§7.6）。 | 未读 >0 时显示 `未读/总数`（总数是这一页，最多 20），否则显示这一页数量。 |
 
 - 成员状态词是 `MEMBER_STATUS`：运行中/等待子任务/等待中/排队中/失败/已中断/已取消/已完成/空闲；未知状态显示“状态未知”。
 - 队列原因按 `{kind,name}` 翻译：dependency → “等待依赖 X”，slot/capacity → “等待可用的并发名额”，files → “等待 X 释放共享文件”，scope → “等待 X 释放跨团队文件范围”。
+- **成员内联审批**：成员页只取 `pending` 审批，按 worker 归并：`approval.meta.workerId`（trim 后非空）优先；没有时用 `approval.meta.taskId` 经任务的 `workerId` 找到 worker。两者都没有的审批不显示在成员行；没有待审批且没有错误的成员不渲染审批区。
+- 每行显示“待审批 N”chip 与“允许/拒绝”按钮；点击后按顺序对每个审批 `POST /approvals/decide`，body 是 `{id, decision: "approved"|"denied", by: "user"}`，全部成功后 `overview.reload()`。busy 和 error 都以 worker id 为键：一个成员的慢请求/失败只禁用和标记该行，不影响其他成员；中途失败时已提交的记录仍会由下一次 `/overview` 轮询反映。
+- 审批区的稳定选择器：`data-team-member-approvals`（数量）、`data-team-member-approval-count`、`data-team-member-approval-action="allow|deny"`、`data-team-member-approval-error`；处理中该组 `aria-busy="true"`。
 - 面板只使用共享的 `/overview` 4 秒轮询，没有单独的定时器，也没有服务端 push；这也是 §8.4 的边界。
-- 状态卡的暂停/停止/继续按钮只对 `running/waiting/paused` 渲染；`failed`/`interrupted` 仍没有可见的“继续”，见 §8.10。
+- 状态卡的暂停/停止/继续按钮：`running`/`waiting` → 暂停、停止；`paused` → 继续、停止；`failed`/`interrupted` → 只有继续；`completed`/`ready`/无快照 → 不显示（见 §7.3）。
+
+### 7.6 团队消息卡的加载更多
+
+任务看板右侧抽屉的「消息」面板是 `TeamMessagesSection`（`client/client.js`），与团队面板共用 `/overview` 的 4 秒轮询数据，但允许展开：
+
+| 项 | 行为 |
+|---|---|
+| 初始列表 | 便笺和消息都先取 `/overview.coordination` 的当前页，最多渲染 **20** 条（`slice(0, 20)`）。有 `teamScope` 时，便笺还会在挂载时用 `GET /coordination/notes?scope=…` 读一次 scoped 列表；读完仍先只显示 20 条，直到点“加载更多”。 |
+| 按钮 | 当前列表达到 20 条且尚未展开时显示“加载更多便笺/加载更多消息”；该 kind 正在请求时按钮禁用。展开成功后显示“已全部加载”，列表不足 20 条时不显示按钮。 |
+| 请求 | 便笺：`GET /coordination/notes?scope=<teamScope>`（无 `teamScope` 时不带 scope，走 legacy global）；消息：`GET /coordination/messages?limit=200&scope=<teamScope>`（无 `teamScope` 时也不带 scope）。scoped 消息请求的 `limit` 在路由里被压到最多 200。 |
+| scope 竞态 | 请求发出时记录 `teamScope`；响应回来若面板已切到别的团队则丢弃，不写入。切换团队时清空已展开的便笺/消息和“全部加载”标记。 |
+| 失败 | 请求失败只在卡片错误行显示，不覆盖当前列表；`loadedNotes`/`loadedMessages` 只在响应通过数组校验后写入，所以旧列表保留。 |
+| 轮询 | 后台 `/overview` 轮询会更新 scoped 便笺的本地副本，但已全部加载后不会被 20 条的轮询页缩回；消息列表在展开后也只由显式加载更新（轮询不重置 `loadedMessages`）。 |
 
 ---
 
@@ -773,22 +804,18 @@ resume 的副作用：
 | 8.2 | **真实 worker 派发需要凭据** | 派发会解析真实 catalog、探测可执行文件，并用 provider/account 环境启动；持久 worker 启动还要求原生 resume 能力。CLI 未安装、未登录、密钥缺失或模型不可用都会以普通错误返回；没有“假 worker”兜底。具体哪些 harness 在当前机器可用取决于安装与凭据。 | `tools.js` 的 `agent_hub_run`/`worker_*`；`workers.js` 的 `prepareWorkerRecord()` |
 | 8.3 | **跨进程锁是建议性的** | 文件租约在每进程、每 store 的 `WeakMap` 中，TTL 30 分钟；不写 OS 锁，不跨 DSH 进程，不跨用户。崩溃只靠 TTL 清理；并发写入同一 checkout 的另一进程不会被阻止。 | `scope-registry.js`；`workers.holdScope()` |
 | 8.4 | **线程内进度与 push 事件未实现** | worker 的实时进度不会流进 lead 的原生回合，也没有 SSE/事件推送：团队面板和 worker 行依赖共享的 `/overview` **4 秒轮询**；worker 进展要靠 `worker_read`/`worker_list` 主动拉，或等审查/失败唤醒。`liveOutput` 只是 worker 行上最后 12k 字符的持久缓冲，不是推送通道。 | `client.js` `POLL_MS = 4000`、`useOverview()`；`workers.js` 的 `liveOutput` 写入 |
-| 8.5 | **没有每 worker 审批卡** | 审批仍是任务级（`full` 启动）和工作树级（强制移除），或 CLI 自己的权限模式/宿主会话的审批卡片；没有“每个 worker 一张待批卡”的队列。需要宿主审批的 Claude worker 走 `approveWorker` 注入的 lead 会话审批通道，不是独立的 worker 审批面板。 | `approvals.js`；`workers.js` 的 `approveWorker`；`index.js` 注入 |
+| 8.5 | **审批记录仍是任务/工作树级** | 审批队列本身没有“每 worker 一条”的记录：任务级 `task.full` 和 `worktree.force-remove` 仍按原方式创建。成员视图只把带 `meta.workerId` 或 `meta.taskId→task.workerId` 的 pending 审批按 worker 归并并提供内联批准/拒绝；没有 worker 归属的审批（如强制移除工作树）不显示在成员行。需要宿主审批的 Claude worker 仍走 `approveWorker` 注入的 lead 会话审批通道。 | `approvals.js`；`client.js` 的 `pendingApprovalsByWorker()`；`workers.js` 的 `approveWorker` |
 | 8.6 | **泵只 drain 持久队列，不执行 `nextAction` 的 launch/failBlocked** | 泵每 tick 先 `pumpQueued()`，再处理 `lead`/`hold`/`paused`；`nextAction` 的 `launch`/`failBlocked` 仍由工具、`worker_dispatch` 依赖链或 `subagentScheduler` 处理。调度器不是唯一执行者。 | `team-pump.js` 的 `processScope()`/`tick()`；`orchestrator/scheduler.js` |
 | 8.7 | **`ready` 仍无生产写入者** | `TEAM_STATUS.ready` 只出现在模型/测试/前端 chip 兜底；没有生产代码把快照写成 `ready`。`coordinationRevision` 已有写入者（§2.2），所以协调唤醒分支可达，但 `ready` 分支仍只被跳过。 | `orchestrator/model.js`；`orchestrator/scheduler.js` `ready` 分支 |
-| 8.8 | **会话 lead 没有 waiting 生命周期** | 会话 lead 的团队快照在首次由 `worker_start`/`worker_followup`/`worker_dispatch`/`run_parallel` 派发时由 `markDispatch` 建为 `running`；回合结束不写 `waiting`。泵只处理 `waiting`，也不会唤醒宿主会话。因此团队卡可能长期停在 `running`，直到 `finish_team` 或用户控制。 | `index.js` 的 engine 注入；`tools.js` 的 `markDispatched`；`team-pump.js` 的 `processScope()` |
+| 8.8 | **会话 lead 的 waiting 投影不会自动唤回宿主** | 宿主 `turn/end` 在团队 `running` 且仍有未结算成员时把快照写成 `waiting`，`turn/start` 或新派发再写回 `running`；状态卡因此不再长期停在 `running`。投影只改 `status`/`updatedAt`，不推进 generation、round、水位或 summary，也不会把消息推回宿主会话；对 `waiting` 的 lead 回合仍只走 `resumeArchitectRun`/`architect.start` 路径。 | `src/index.js` 的 `projectTeamTurn`；`team-state.js` 的 `markTurnStart`/`markTurnEnd`；`team-pump.js` `processScope()` |
 | 8.9 | **`/team/control` resume 是 fire-and-forget** | resume 先把快照写成 `running` 并立即返回；后台 `resumeArchitectRun` 的失败被吞掉。若启动失败，快照可能停在 `running`，而泵只处理 `waiting`，不会自动重试。 | `routes.js` `/team/control` resume 分支 |
-| 8.10 | **UI 不提供 failed/interrupted 的继续** | 路由支持 resume，但状态卡只为 `running/waiting/paused` 渲染按钮；`failed`/`interrupted` 没有可见的“继续”。 | `client.js` `teamControlButtons` |
-| 8.11 | **幂等键并非全部跨重启** | `run_parallel`/`worker_dispatch`/`followup` 写 `dispatches`，消息、便笺、子 roster 落盘；checkpoint 的进程内 ledger 与 `inFlight`/`nudgingTurns` 仍在重启后消失。重启后同一 checkpoint key 可能重新写入（store 保留 `checkpoint.key` 时是唯一兜底）。 | `workers.js` 的 `followupKeys`/followup ledger；`coordination.js` 的 `checkpointLedgers` |
-| 8.12 | **`run`/`subagents` 不推进 team 派发水位** | `markDispatched` 只在 `worker_start`/`worker_followup`、`worker_dispatch`（仅新建行）和 `run_parallel`（实际到达 runner 的项）中调用；`agent_hub_run` 和 `agent_hub_subagents.dispatch` 不推进 `dispatchRevision`。依赖水位的“ready/continue/paused”判断可能低估已派发工作。 | `tools.js` 的 `runWorkerTool()`、`worker_dispatch`、`run_parallel`；`subagents.js` |
-| 8.13 | **`finish_team` 的成员集来自 store 的 60 行窗口** | `selectTeamWorkers(state.workers, scope)` 只看 store 保留的 worker 行（最多 60）；更早被淘汰的行不会参与 finish。团队快照里的 `workers` 只在 finish 成功后才有映射。 | `store.js` worker 上限；`tools.js` 的 `finish_team`；`team-state.js` `teamMemberOf` 一侧 |
-| 8.14 | **checkpoint 没有团队归属校验** | 非 worker 的 lead 可以用 `id` 写 store 里任意存在的 worker；没有 `selectTeamWorkers()` 检查。worker 桥仍只能写自己。跨团队写检查点目前不阻止。 | `tools.js` 的 `agent_hub_checkpoint_worker`；`coordination.checkpoint()` |
-| 8.15 | **`finish_team` 对 completed 没有二次保护** | `finishTeam()` 不检查当前 `team.status`；再次调用且成员仍全部结算时会重写 summary、`dispatchRevision +1`，并覆盖快照成员。控制路由会拒绝 completed，工具不会。是否符合预期未验证。 | `team-state.js` `finishTeam()`；`tools.js` 的 `agent_hub_finish_team` |
-| 8.16 | **`architect.start` 可以把 completed 重新写成 running** | 架构师启动段只 `ensureTeam` 后无条件 `updateTeam({ status: running, round+1 })`，不检查当前是否为 completed。同一 scope（setup/agent/model/cwd/goal 相同）再次启动会复活已完成团队；只有 `/team/control` 会拒绝 completed。 | `architect.js` 启动段；`team-state.js` `ensureTeam()` |
-| 8.17 | **`stalledWakes` 不随 worker 进展自动清零** | 泵每次唤醒 +1；`resumeTeam()` 会归零，普通用户回合也会归零，但**没有**“worker 完成 → 快照 stalledWakes=0”的生产写入。连续 8 次唤醒后，只要还有 live worker，`nextAction` 返回 `hold`，可能延迟审查。是否符合预期未验证。 | `orchestrator/scheduler.js` `wakeLead()`/`consumePendingTurn()`；`team-state.js` `resumeTeam()` |
-| 8.18 | **`worker_dispatch` 半批拒绝会留下 cancelled 行** | 后续 assignment 校验失败时，本次已创建的行会被 cancel 并写 `cancelled + abandoned`（错误固定为 `The dispatch batch was refused; this worker never started.`）；行不会从 store 删除，会占 60 行窗口，但不会被泵再次启动。 | `tools.js` 的 `agent_hub_worker_dispatch` 回滚段 |
-| 8.19 | **`waiting`/`completed`/`stopped` 不是宿主 worker 状态** | 宿主只持久化 `queued/running/parked/idle/failed/cancelled/interrupted`。`waiting/completed/stopped` 是 orchestration 模型和前端投影词汇；跨层比较时必须先 `mapWorkerForFinish()`。 | `store.js` 的 worker 状态白名单；`team-state.js` `mapWorkerForFinish()` |
-| 8.20 | **无归属 worker 的列表隔离是松的** | 一个没有 team/lead/architect 归属的 worker 会把 scope 退成 `worker:<id>`；`selectTeamWorkers()` 对没有可解析 owner 的 scope 只按“行也没有归属”匹配，所以该 worker 的 `worker_list` 仍可能看到其他无归属 legacy 行。绑定到 team/lead/architect 的 worker 不受影响。`team_directory` 对同一种行单独处理成“只看到自己”，两者不一致。 | `tools.js` `workerCallerScopeOf()`；`team-state.js` `selectTeamWorkers()`；`team_directory` 的 `workerOnly` 分支 |
+| 8.10 | **幂等键并非全部跨重启** | `run_parallel`/`worker_dispatch`/`followup` 写 `dispatches`，消息、便笺、子 roster 落盘；checkpoint 的进程内 ledger 与 `inFlight`/`nudgingTurns` 仍在重启后消失。重启后同一 checkpoint key 可能重新写入（store 保留 `checkpoint.key` 时是唯一兜底）。 | `workers.js` 的 `followupKeys`/followup ledger；`coordination.js` 的 `checkpointLedgers` |
+| 8.11 | **`run`/`subagents` 不推进 team 派发水位** | `markDispatched` 只在 `worker_start`/`worker_followup`、`worker_dispatch`（仅新建行）和 `run_parallel`（实际到达 runner 的项）中调用；`agent_hub_run` 和 `agent_hub_subagents.dispatch` 不推进 `dispatchRevision`。依赖水位的“ready/continue/paused”判断可能低估已派发工作。 | `tools.js` 的 `runWorkerTool()`、`worker_dispatch`、`run_parallel`；`subagents.js` |
+| 8.12 | **`finish_team` 的成员集来自 store 的 60 行窗口** | `selectTeamWorkers(state.workers, scope)` 只看 store 保留的 worker 行（最多 60）；更早被淘汰的行不会参与 finish。团队快照里的 `workers` 只在 finish 成功后才有映射。 | `store.js` worker 上限；`tools.js` 的 `finish_team`；`team-state.js` `teamMemberOf` 一侧 |
+| 8.13 | **`stalledWakes` 不随 worker 进展自动清零** | 泵每次唤醒 +1；`resumeTeam()` 会归零，普通用户回合也会归零，但**没有**“worker 完成 → 快照 stalledWakes=0”的生产写入。连续 8 次唤醒后，只要还有 live worker，`nextAction` 返回 `hold`，可能延迟审查。是否符合预期未验证。 | `orchestrator/scheduler.js` `wakeLead()`/`consumePendingTurn()`；`team-state.js` `resumeTeam()` |
+| 8.14 | **`worker_dispatch` 半批拒绝会留下 cancelled 行** | 后续 assignment 校验失败时，本次已创建的行会被 cancel 并写 `cancelled + abandoned`（错误固定为 `The dispatch batch was refused; this worker never started.`）；行不会从 store 删除，会占 60 行窗口，但不会被泵再次启动。 | `tools.js` 的 `agent_hub_worker_dispatch` 回滚段 |
+| 8.15 | **`waiting`/`completed`/`stopped` 不是宿主 worker 状态** | 宿主只持久化 `queued/running/parked/idle/failed/cancelled/interrupted`。`waiting/completed/stopped` 是 orchestration 模型和前端投影词汇；跨层比较时必须先 `mapWorkerForFinish()`。 | `store.js` 的 worker 状态白名单；`team-state.js` `mapWorkerForFinish()` |
+| 8.16 | **无归属 worker 的列表隔离是松的** | 一个没有 team/lead/architect 归属的 worker 会把 scope 退成 `worker:<id>`；`selectTeamWorkers()` 对没有可解析 owner 的 scope 只按“行也没有归属”匹配，所以该 worker 的 `worker_list` 仍可能看到其他无归属 legacy 行。绑定到 team/lead/architect 的 worker 不受影响。`team_directory` 对同一种行单独处理成“只看到自己”，两者不一致。 | `tools.js` `workerCallerScopeOf()`；`team-state.js` `selectTeamWorkers()`；`team_directory` 的 `workerOnly` 分支 |
 
 ---
 
@@ -796,10 +823,10 @@ resume 的副作用：
 
 | 文件 | 职责 | 本文重点 |
 |---|---|---|
-| `src/architect.js` | 外部 CLI 架构师的一次/多轮回合、MCP 桥、harness 门槛、看门狗、重试、待审查批次、scope abort。 | §1.2、§2.2、§3.7、§4.9、§4.10 |
+| `src/architect.js` | 外部 CLI 架构师的一次/多轮回合、`startObjective` 新目标、MCP 桥、harness 门槛、看门狗、重试、待审查批次、scope abort。 | §1.2、§2.2、§3.7、§4.8、§4.9、§4.10 |
 | `src/workers.js` | 持久 worker 生命周期、持久队列（`createQueued`/`pumpQueued`）、租约、空回复、看门狗、孤儿对账、失败恢复。 | §2.3、§4.5、§4.9、§4.10、§5.2 |
 | `src/tools.js` | 工具注册、`run_parallel` 计划/波次、`worker_dispatch`、`team_directory`、dispatch scope、团队工具。 | §1.3、§3、§4.4、§4.8 |
-| `src/team-state.js` | 团队快照存储、成员选择、finish、pause/stop/resume、resume 重排队、水位推进、重启恢复。 | §2.1、§2.2、§4.8、§4.9 |
+| `src/team-state.js` | 团队快照存储、`startObjective` 新目标、成员选择、`markTurnStart`/`markTurnEnd` 状态投影、finish、pause/stop/resume、resume 重排队、水位推进、重启恢复。 | §2.1、§2.2、§4.8、§4.9 |
 | `src/team-pump.js` | 5 秒泵、孤儿对账、持久队列 drain、冷却、reservation、nextAction 执行、失败回滚。 | §5 |
 | `src/orchestrator/model.js` | 纯状态/结算/队列原因/finish 断言。 | §2.4、§4.5、§4.8 |
 | `src/orchestrator/scheduler.js` | `nextAction` 决策顺序、`resultRevision`/`coordinationRevision` 水位、wakeLead、纯 resume helpers。 | §5.3、§5.4 |
@@ -809,22 +836,29 @@ resume 的副作用：
 | `src/worker-reviews.js` | 待审查批次与 worker 行 `dispatch` 快照（`beginWorkerReview`）。 | §4.2、§4.9 |
 | `src/scope-registry.js` | 跨队建议性文件租约。 | §4.5、§8.3 |
 | `src/routes.js` | `/overview`、`/team/control`、`/coordination/*` 等浏览器契约。 | §7 |
-| `client/client.js` | 团队状态卡、chip、控制按钮、worker 行、四页签成员面板。 | §7.3、§7.4、§7.5 |
+| `client/client.js` | 团队状态卡、chip、控制按钮、worker 行、四页签成员面板、成员内联审批与消息加载更多。 | §7.3、§7.4、§7.5、§7.6 |
 | `src/mcp.js` / `src/turn-mcp.js` | 工具面裁剪、worker 白名单（含 `team_directory`）、只读过滤。 | §1.4、§3.5 |
 
 ## 附录 B：核对清单
 
 - [ ] 团队 scope 是否仍是 `team:<id>/lead:<session>` 或 `team:<id>/architect:architect:<hash>`？
 - [ ] `finish_team` 前是否每个 worker 都是 `completed` 或显式 `abandoned`？
+- [ ] 团队已是 `completed` 时，`finish_team` 是否返回 `team <scope> is already completed` 而不是重写快照；新目标是否走 `startObjective`（新 generation/轮次/派发水位）？
+- [ ] `run_parallel`/`worker_start`/`worker_dispatch` 是否在 `completed` 上拒绝、在 `interrupted` 上允许继续？
 - [ ] 是否还在 `running/queued/parked` 的行会被 `finish_team` 点名？
 - [ ] 跨队文件租约是否在启动前检查、在 `finally` 释放？
 - [ ] 重启后团队是否为 `interrupted`，没有自动继续？
 - [ ] `pendingTurn` 是否在 60 秒 TTL 内，且泵冷却为 30 秒？
 - [ ] `worker_read`/`worker_list` 是否用 `nextOffset`/`hasMore` 分页，没有一次拉全 transcript？
+- [ ] `checkpoint_worker` 是否只允许 worker 写自己、architect/lead 写本 scope 成员，外队/未知 id 统一返回 `unknown worker`？
 - [ ] `worker_dispatch` 的重复 key 是否返回原 `workerIds`，且没有重复推进 `dispatchRevision`？
 - [ ] `team_directory` 是否只返回调用者 scope 内的成员，并隐藏 abandoned/被替换行？
 - [ ] 架构师是否是 `MCP_CAPABLE_ARCHITECTS` 之一；ZCode 是否在启动前被明确拒绝？
 - [ ] 孤儿 `running` 行是否在 60 秒后由泵对账为 `failed`（`The run ended without reporting back.`）？
 - [ ] `coordinationRevision` 是否只在团队消息/新 blocker 时推进，`reviewedCoordinationRevision` 是否在 update 回合后追平？
 - [ ] 团队面板四页签是否都读同一份 `/overview` 轮询，成员排序是否为 running → waiting/parked → queued → failed → 其余？
+- [ ] `failed`/`interrupted` 是否只显示“继续”，`failed` 的原因是否在控制行内且不重复在摘要下？
+- [ ] 会话 lead 的 `turn/end` 是否只在 `running` 且有未结算成员时投影为 `waiting`，`turn/start`/新派发是否恢复 `running` 且不推进水位？
+- [ ] 成员行内联审批是否先看 `meta.workerId`、再经 `meta.taskId→task.workerId` 归并 pending 审批，并按 worker 隔离 busy/error？
+- [ ] 团队消息卡是否默认只显示 20 条、按当前 scope 请求加载更多，且失败时保留旧列表？
 - [ ] 前端 chip/control 是否按 `/overview` 的 `team.status` 渲染，而不是本地推断？
