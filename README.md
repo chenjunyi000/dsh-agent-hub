@@ -780,6 +780,7 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
   - `src-tauri/src/agent_updates.rs`：版本/更新源/缓存。
   - `src-tauri/src/architect.rs`、`src-tauri/src/architect/coordination.rs`：TeamConfig、dispatch、mailbox、watchdog。
 - 本插件的编排契约：[`docs/architect-workers.md`](docs/architect-workers.md)（Architect & workers，按当前实现）。
+- UI 视觉基准来自 PandaCode 0.3.100 的 design-system 令牌层；规格与逐项映射见 [`docs/pandacode-ui-map.md`](docs/pandacode-ui-map.md)。
 - 本插件是独立实现，只借鉴架构与交互；代码为 MIT。
 
 ---
@@ -813,5 +814,5 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 - 0.2.0 发布前的全量 `npm test` 共 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 255 个文件语法检查、客户端 Hook 检查与 `git diff --check` 均通过。
 - 0.3.0 改名为 `dsh-agent-deck` 后重跑全量 `npm test`，同样 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**；`npm run check` 与 `git diff --check` 通过。
 - `npm pack` → `dsh-command-deck-0.3.1.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`docs/`、`tools/preview/vendor-deps/` 都不进包。
-- 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。两套主题下量过的文字对比度最低 4.9:1。
+- 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。文字对比度按用途分两层，不再承诺全局最小值：只读 WCAG 审计测得 muted/faint 家族最低 4.77:1；状态色文字/状态点的前景色改用独立的 `--ah-*-ink` 令牌，取值见 `client/client.js`，映射见 [`docs/pandacode-ui-map.md`](docs/pandacode-ui-map.md)。
 

@@ -415,7 +415,7 @@ node tools/e2e/engine-turn.mjs claude --image <一张 PNG> --resume
 | 4 | 团队弹层比视口高，“保存设置 / 取消”在折叠区之下，没有任何提示 | 底栏 `position: sticky; bottom: 0` |
 | 5 | 设置页“默认模型”行被截成 `opencode-go/dee…`：`.ah-row-value{max-width:64%}` 相对自己所在的列解析，等于自己限制自己 | 列改成 `fit-content(64%)`，容器 `max-width:100%` |
 | 6 | `.ah-team-count` 被团队编辑器的模型计数和 composer 徽标共用，两条规则互相覆盖 | 编辑器计数改名 `ah-team-model-count` |
-| 7 | **浅色主题下所有玻璃面板黑底黑字**（`--ah-glass` 写死深色值）；深色下弱化文字对比度只有 3.7:1 | token 分两套：浅色是默认规则，深色在 `body[data-ds-dark-theme]` 下覆盖；弱化色按原版比例（深 55%、浅 66%）。两套主题量过的文字对比度最低 4.9:1 |
+| 7 | **浅色主题下所有玻璃面板黑底黑字**（`--ah-glass` 写死深色值）；深色下弱化文字对比度只有 3.7:1 | token 分两套：浅色是默认规则，深色在 `body[data-ds-dark-theme]` 下覆盖；弱化色按原版比例（深 55%、浅 66%）。文字对比度不再承诺全局最小值：只读 WCAG 审计测得 muted/faint 家族最低 4.77:1；状态色文字/状态点的前景色改用独立的 `--ah-*-ink` 令牌（见 `client/client.js`、[pandacode-ui-map.md](pandacode-ui-map.md)） |
 
 ### 4.3 选择器对齐原版（`src/model-picker.ts`，已逐条读过两边）
 
@@ -431,6 +431,7 @@ node tools/e2e/engine-turn.mjs claude --image <一张 PNG> --resume
 
 - `npm test` 改成自动发现 `test/*.test.mjs`，`npm run check` 按目录发现并增加 Hook 顺序检查（都改掉了原来手工维护文件清单的做法）。
 - `tools/preview/`：真 React + 宿主真实主题样式表 + 插件真实后端（状态的副本）。用法见 README「本地预览」。
+- UI 视觉基准来自 PandaCode 0.3.100 的 design-system 令牌层；规格与逐项映射见 [pandacode-ui-map.md](pandacode-ui-map.md)。
 
 ### 4.5 架构师 = 当前对话（用户要求“按 PandaCode 的做法”）——**结论已更正，见 §9**
 

@@ -694,14 +694,14 @@ test('p5 sections live in the four-tab settings surface', () => {
 
 test('p6 parity: PandaCode token and geometry layer', () => {
   const css = cssSource();
-  // Tokens (spec §1): DSH label primary with the measured fallback, muted/faint mixes, the card steps.
-  assert.match(css, /--ah-text:var\(--dsw-alias-label-primary,#f3f4f6\)/);
-  assert.match(css, /--ah-muted:color-mix\(in srgb,var\(--ah-text\) 60%,transparent\)/);
+  // Tokens (spec §1): DSH label primary with the light ink fallback, muted/faint mixes, the card steps.
+  assert.match(css, /--ah-text:var\(--dsw-alias-label-primary,#1f2328\)/);
+  assert.match(css, /--ah-muted:color-mix\(in srgb,var\(--ah-text\) 62%,transparent\)/);
   // Faint text keeps the reference's own ratio to the text colour in each
   // palette (styles.css: --faint is 55% of --text in dark, and a deep grey on
   // white in light), so hints stay readable on both.
   assert.match(css, /\.ah-root\{[^}]*--ah-faint:color-mix\(in srgb,var\(--ah-text\) 66%,transparent\)/);
-  assert.match(css, /body\[data-ds-dark-theme\] \.ah-root\{--ah-faint:color-mix\(in srgb,var\(--ah-text\) 55%,transparent\)/);
+  assert.match(css, /body\[data-ds-dark-theme\] \.ah-root\{--ah-text:var\(--dsw-alias-label-primary,#f9fafb\);[^}]*--ah-faint:color-mix\(in srgb,var\(--ah-text\) 55%,transparent\)/);
   assert.match(css, /--ah-card:color-mix\(in srgb,var\(--ah-text\) 2%,transparent\)/);
   assert.match(css, /--ah-card-inner:color-mix\(in srgb,var\(--ah-text\) 3\.5%,transparent\)/);
   assert.match(css, /--ah-line:color-mix\(in srgb,var\(--ah-text\) 7%,transparent\)/);
@@ -720,12 +720,15 @@ test('p6 parity: PandaCode token and geometry layer', () => {
   assert.match(css, /\.ah-row-label strong\{font-size:15px/);
   assert.match(css, /\.ah-row-label small\{font-size:13px/);
   assert.match(css, /\.ah-heading\{[^}]*min-height:28px;margin:24px 0 6px;padding:0 10px[^}]*font-size:13px/);
-  // Controls: 34px buttons, a 37x24 toggle, a 32px segmented track with a raised thumb.
-  assert.match(css, /\.ah-btn\{[^}]*min-height:34px[^}]*border-radius:8px/);
+  // Controls: the shared 36px button, 32px fields, a 37x24 toggle and a
+  // 32px recessed segmented track with a raised hairline thumb.
+  assert.match(css, /\.ah-btn\{appearance:none;[^}]*min-height:var\(--ah-ds-btn-h\)[^}]*border-radius:var\(--ah-ds-radius-inner\)[^}]*background:var\(--ah-ds-raised\)/);
+  assert.match(css, /\.ah-select,\.ah-input,\.ah-textarea\{[^}]*min-height:32px/);
+  assert.match(css, /\.ah-select,\.ah-input,\.ah-textarea\{[^}]*border-radius:var\(--ah-ds-radius-control\)/);
   assert.match(css, /\.ah-switch\{[^}]*width:37px;height:24px/);
   assert.match(css, /\.ah-switch\.is-on \.ah-knob\{left:16px/);
-  assert.match(css, /\.ah-seg\{[^}]*height:32px/);
-  assert.match(css, /\.ah-seg>button\.is-active\{[^}]*box-shadow:var\(--ah-shadow-thumb\)/);
+  assert.match(css, /\.ah-seg\{[^}]*height:32px[^}]*border-top-color:var\(--ah-ds-seg-edge-top\)[^}]*background:var\(--ah-ds-card\)/);
+  assert.match(css, /\.ah-seg>button\.is-active\{[^}]*box-shadow:var\(--ah-ds-thumb-shadow\)/);
   // Popovers: 14px radius, glass fill, 18px blur, one deep shadow.
   assert.match(css, /--ah-glass:rgb\(34 34 34 \/ \.82\)/);
   assert.match(css, /\.ah-pop,\.ah-modal,\.ah-picker\{[^}]*backdrop-filter:blur\(26px\) saturate\(1\.35\)/);
@@ -749,6 +752,177 @@ test('p6 parity: PandaCode token and geometry layer', () => {
   assert.ok(source.includes("className: 'ah-team-model-count'"), 'the editor counts with its own class');
   // No literal greys outside the token block: the old #fff/#111/#0d0e10 fills are gone.
   assert.doesNotMatch(css, /#0d0e10|background:#111|background:#fff|color:#111/);
+});
+
+test('PandaCode shared tokens: one layer for every panel, light and dark', () => {
+  const css = cssSource();
+  const exactRule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]+)\\}`))?.[1] ?? '';
+  };
+  const light = exactRule('.ah-root');
+  const dark = exactRule('body[data-ds-dark-theme] .ah-root');
+  assert.ok(light && dark, 'both palettes define the shared layer');
+
+  // The canonical PandaCode tokens, the old aliases and the geometry/type/motion scales.
+  for (const token of [
+    '--ah-ds-card-inner:', '--ah-ds-card-inset:', '--ah-ds-border-strong:', '--ah-ds-chip-border:',
+    '--ah-ds-glyph-faint:', '--ah-ds-title-ink:', '--ah-ds-row-ink:', '--ah-ds-row-tracking:',
+    '--ah-ds-row-press:', '--ah-ds-fill:', '--ah-ds-fill-hover:', '--ah-ds-track:', '--ah-ds-seg-edge-top:',
+    '--ah-ds-seg-edge-bottom:', '--ah-ds-seg-shadow:', '--ah-ds-thumb:', '--ah-ds-thumb-shadow:',
+    '--ah-ds-primary-bg:', '--ah-ds-primary-fg:', '--ah-ds-primary-hover:', '--ah-ds-primary-shadow:',
+    '--ah-ds-shadow-card:', '--ah-ds-shadow-raised:', '--ah-ds-radius-card:', '--ah-ds-radius-inner:',
+    '--ah-ds-radius-control:', '--ah-ds-radius-chip:',
+    '--ah-ds-card-pad:', '--ah-ds-row-h:', '--ah-ds-row-h-sub:', '--ah-ds-row-pad-y:',
+    '--ah-ds-row-pad-x:', '--ah-ds-row-gap:', '--ah-ds-btn-h:', '--ah-ds-section-gap:',
+    '--ah-ds-text-title:', '--ah-ds-text-row-lg:', '--ah-ds-text-body:', '--ah-ds-text-head:', '--ah-ds-text-sub:',
+    '--ah-ds-text-ui:', '--ah-ds-text-meta:', '--ah-ds-text-chip:', '--ah-ds-ease-in:',
+    '--ah-ds-ease-out:', '--ah-ds-ease-in-curve:', '--ah-ds-ease-out-curve:', '--ah-ds-spring:',
+    '--ah-ds-press:', '--ah-ds-inner:', '--ah-ds-radius:', '--ah-ds-shadow:', '--ah-ds-muted:', '--ah-ds-faint:',
+  ]) assert.ok(light.includes(token), `shared light token ${token}`);
+  assert.ok(light.includes('--ah-ds-card:color-mix(in srgb,var(--ah-text) 3%,transparent)'), 'light card step');
+  assert.ok(light.includes('--ah-ds-border:color-mix(in srgb,var(--ah-text) 9%,transparent)'));
+  assert.ok(light.includes('--ah-ds-row-hover:color-mix(in srgb,var(--ah-text) 5%,transparent)'));
+  assert.ok(light.includes('--ah-ds-primary-bg:var(--ah-text)'));
+  assert.ok(light.includes('--ah-ds-primary-fg:var(--ah-bg)'));
+  for (const token of [
+    '--ah-ds-radius-card:16px', '--ah-ds-radius-inner:10px', '--ah-ds-radius-control:8px',
+    '--ah-ds-radius-chip:6px', '--ah-ds-btn-h:36px', '--ah-ds-row-h:38px',
+    '--ah-ds-row-h-sub:48px', '--ah-ds-text-title:19px', '--ah-ds-text-head:15.5px', '--ah-ds-text-ui:14px',
+    '--ah-ds-text-chip:12.5px', '--ah-ds-ease-in:120ms', '--ah-ds-ease-out:180ms', '--ah-ds-press:.98',
+  ]) assert.ok(light.includes(token), `shared scale value ${token}`);
+  // The old --ah-* names stay available at the same layer.
+  for (const token of [
+    '--ah-bg:', '--ah-card:', '--ah-card-inner:', '--ah-line:', '--ah-line-2:', '--ah-raised:',
+    '--ah-hover:', '--ah-press:', '--ah-accent:', '--ah-success:', '--ah-danger:', '--ah-warn:', '--ah-info:',
+    '--ah-radius-card:', '--ah-radius-inner:', '--ah-radius-control:',
+    '--ah-shadow-card:', '--ah-shadow-raised:', '--ah-shadow-track:', '--ah-shadow-thumb:',
+  ]) assert.ok(light.includes(token), `legacy token ${token}`);
+
+  // Dark carries the reference's dark steps and keeps geometry shared.
+  assert.ok(dark.includes('--ah-ds-card:color-mix(in srgb,var(--ah-text) 2%,transparent)'));
+  assert.ok(dark.includes('--ah-ds-card-inner:color-mix(in srgb,var(--ah-text) 2.5%,transparent)'));
+  assert.ok(dark.includes('--ah-ds-border:color-mix(in srgb,var(--ah-text) 7%,transparent)'));
+  assert.ok(dark.includes('--ah-ds-title-ink:color-mix(in srgb,var(--ah-text) 25%,white)'));
+  assert.ok(dark.includes('--ah-ds-primary-bg:color-mix(in srgb,var(--ah-text) 60%,white)'));
+  assert.ok(dark.includes('--ah-ds-seg-edge-top:rgb(0 0 0 / .62)'));
+  assert.ok(dark.includes('--ah-ds-thumb-shadow:inset 0 1px 0'));
+  assert.equal(dark.includes('--ah-ds-radius-card:'), false, 'geometry is shared, not per theme');
+  assert.doesNotMatch(exactRule('.ah-team-orchestrator'), /--ah-ds-(card|inner|radius|shadow)/, 'the ladder is not panel-local');
+
+  // Buttons: 36px base, shared radius, raised fill, press scale and colour steps.
+  assert.match(exactRule('.ah-btn'), /min-height:var\(--ah-ds-btn-h\)/);
+  assert.match(exactRule('.ah-btn'), /border-radius:var\(--ah-ds-radius-inner\)/);
+  assert.match(exactRule('.ah-btn'), /background:var\(--ah-ds-raised\)/);
+  assert.match(exactRule('.ah-btn'), /scale var\(--ah-ds-spring-duration\)/);
+  assert.match(exactRule('.ah-btn:not(:disabled):hover'), /background:color-mix\(in srgb,var\(--ah-text\) 4%,var\(--ah-ds-raised\)\)/);
+  assert.match(exactRule('.ah-btn:not(:disabled):active'), /background:var\(--ah-ds-row-press\)/);
+  assert.match(exactRule('.ah-btn:not(:disabled,[aria-haspopup]):active'), /scale:var\(--ah-ds-press\)/);
+  assert.match(exactRule('.ah-btn-primary'), /background:var\(--ah-ds-primary-bg\)/);
+  assert.match(exactRule('.ah-btn-primary'), /color:var\(--ah-ds-primary-fg\)/);
+  assert.match(exactRule('.ah-btn-primary:not(:disabled):active'), /background:var\(--ah-ds-primary-hover\)/);
+
+  // Fields: 32px, shared radius, visible 2px ring at 1px offset.
+  assert.match(exactRule('.ah-select,.ah-input,.ah-textarea'), /min-height:32px/);
+  assert.match(exactRule('.ah-select,.ah-input,.ah-textarea'), /border-radius:var\(--ah-ds-radius-control\)/);
+  assert.match(exactRule('.ah-input:focus-visible,.ah-select:focus-visible,.ah-textarea:focus-visible'), /outline:2px solid var\(--ah-accent\)/);
+  assert.match(exactRule('.ah-input:focus-visible,.ah-select:focus-visible,.ah-textarea:focus-visible'), /outline-offset:1px/);
+
+  // Segmented control: recessed track, edge tones and a hairline raised thumb.
+  assert.match(exactRule('.ah-seg'), /border-top-color:var\(--ah-ds-seg-edge-top\)/);
+  assert.match(exactRule('.ah-seg'), /border-bottom-color:var\(--ah-ds-seg-edge-bottom\)/);
+  assert.match(exactRule('.ah-seg'), /background:var\(--ah-ds-card\)/);
+  assert.match(exactRule('.ah-seg'), /box-shadow:var\(--ah-ds-seg-shadow\)/);
+  assert.match(exactRule('.ah-seg>button.is-active'), /background:var\(--ah-ds-thumb\)/);
+  assert.match(exactRule('.ah-seg>button.is-active'), /box-shadow:var\(--ah-ds-thumb-shadow\)/);
+
+  // Chip: one fill + one hairline for every panel.
+  assert.match(exactRule('.ah-chip'), /height:24px/);
+  assert.match(exactRule('.ah-chip'), /border-radius:var\(--ah-ds-radius-chip\)/);
+  assert.match(exactRule('.ah-chip'), /background:var\(--ah-ds-fill\)/);
+  assert.match(exactRule('.ah-chip'), /box-shadow:inset 0 0 0 1px var\(--ah-ds-chip-border\)/);
+
+  // Status dots: enabled/done states use the ink that clears the chip and card
+  // surfaces; the other tones keep their raw state colour as a solid dot.
+  for (const [selector, color] of [
+    ['.ah-dot.is-on', '--ah-ok-ink'], ['.ah-dot.is-busy', '--ah-accent'], ['.ah-dot.is-warn', '--ah-warn'],
+    ['.ah-dot.is-danger', '--ah-danger'], ['.ah-dot.is-info', '--ah-info'], ['.ah-dot.is-done', '--ah-ok-ink'],
+    ['.ah-status-dot.is-running', '--ah-info'], ['.ah-status-dot.is-done,.ah-status-dot.is-ok', '--ah-ok-ink'],
+    ['.ah-status-dot.is-warn', '--ah-warn'], ['.ah-status-dot.is-danger', '--ah-danger'],
+    ['.ah-team-status-dot.is-ok', '--ah-ok-ink'],
+  ]) {
+    const value = color.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(exactRule(selector), new RegExp(`background:var\\(${value}\\)`), `${selector} keeps a state colour`);
+  }
+
+  // Keyboard focus is never suppressed, and reduced motion removes the press scale.
+  assert.match(css, /\.ah-root :focus-visible\{outline:2px solid var\(--ah-accent\);outline-offset:2px\}/);
+  assert.match(exactRule('.ah-worker-name:focus-visible'), /outline:2px solid var\(--ah-accent\)/);
+  assert.match(exactRule('.ah-board-project-query input:focus-visible'), /outline:2px solid var\(--ah-accent\)/);
+  assert.match(exactRule('.ah-picker.is-anchored .ah-picker-search-input:focus-visible'), /outline:2px solid var\(--ah-accent\)/);
+  assert.match(css, /@media \(prefers-reduced-motion:reduce\)\{\.ah-root\{--ah-ds-press:1\}/);
+});
+
+test('status inks, fallback polarity and the remaining contrast fixes', () => {
+  const css = cssSource();
+  const exactRule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]+)\\}`))?.[1] ?? '';
+  };
+  const light = exactRule('.ah-root');
+  const dark = exactRule('body[data-ds-dark-theme] .ah-root');
+
+  // Three status inks, each the theme's own state hue pulled toward its text.
+  assert.match(light, /--ah-ok-ink:color-mix\(in srgb,var\(--ah-success\) 55%,var\(--ah-text\)\)/);
+  assert.match(light, /--ah-danger-ink:color-mix\(in srgb,var\(--ah-danger\) 85%,var\(--ah-text\)\)/);
+  assert.match(light, /--ah-warn-ink:color-mix\(in srgb,var\(--ah-warn\) 78%,var\(--ah-text\)\)/);
+  // One recipe serves both themes: its vars re-resolve under the dark switch.
+  assert.equal(dark.includes('--ah-ok-ink:'), false, 'the dark palette reuses the ink recipe');
+
+  // Every status *text* position uses an ink; raw state hues stay on borders,
+  // fills and the solid dot fills (whose color matches their background).
+  const nonDotCss = css.split('\n')
+    .filter((line) => !/^\.ah-(dot|status-dot|team-status-dot)[.{]/.test(line))
+    .join('\n');
+  assert.doesNotMatch(nonDotCss, /color:var\(--ah-(success|danger|warn)\)/, 'no raw state hue is used as text');
+  for (const selector of [
+    '.ah-chip.is-ok', '.ah-chip.is-warn',
+    '.ah-team-header-chip.is-ok,.ah-team-snapshot-state.is-ok',
+    '.ah-team-header-chip.is-warn,.ah-team-snapshot-state.is-warn',
+    '.ah-team-header-chip.is-danger,.ah-team-snapshot-state.is-danger',
+    '.ah-team-member-approval-chip', '.ah-team-member-queue-kind', '.ah-team-member-blocker',
+    '.ah-error', '.ah-board-detail-error', '.ah-key-warn', '.ah-subagent-state.is-blocked',
+  ]) {
+    assert.match(exactRule(selector), /color:var\(--ah-(ok|danger|warn)-ink\)/, `${selector} uses a status ink`);
+  }
+
+  // The off dot no longer fades the faint ink below the 3:1 graphical step.
+  const off = exactRule('.ah-dot.is-off');
+  assert.match(off, /background:var\(--ah-muted\)/);
+  assert.ok(Number(off.match(/opacity:([\d.]+)/)?.[1] ?? 0) >= .72, 'the off dot keeps at least .72 opacity');
+
+  // The fallback palette has one polarity: light ink on a light page, and an
+  // explicit dark ink and dark page under the host's dark switch.
+  assert.match(light, /--ah-text:var\(--dsw-alias-label-primary,#1f2328\)/);
+  assert.match(light, /--ah-page:var\(--dsw-alias-bg-layer-1,#ffffff\)/);
+  assert.match(dark, /--ah-text:var\(--dsw-alias-label-primary,#f9fafb\)/);
+  assert.match(dark, /--ah-page:var\(--dsw-alias-bg-layer-1,#151515\)/);
+
+  // Muted moved to 62%, and every text field pins its placeholder ink rather
+  // than inheriting the UA's own opacity.
+  assert.match(light, /--ah-muted:color-mix\(in srgb,var\(--ah-text\) 62%,transparent\)/);
+  const placeholder = exactRule('.ah-input::placeholder,.ah-select::placeholder,.ah-textarea::placeholder');
+  assert.match(placeholder, /color:var\(--ah-muted\)/);
+  assert.match(placeholder, /opacity:1/);
+
+  // The light raised surface is ink over the page instead of an
+  // almost-invisible alpha of the page over itself; dark keeps its own step.
+  assert.ok(light.includes('--ah-ds-raised:color-mix(in srgb,var(--ah-text) 5%,var(--ah-bg))'));
+  assert.ok(dark.includes('--ah-ds-raised:color-mix(in srgb,var(--ah-text) 4.2%,transparent)'));
+
+  // The effort track never renders a thumb node; no inert thumb styles survive.
+  assert.equal(css.includes('.ah-seg-thumb'), false, 'no .ah-seg-thumb rule');
+  assert.doesNotMatch(css, /:has\(> \.ah-seg-thumb\)/);
 });
 
 test('p6 parity: Agents, Providers and Routing panels mirror the Chinese PandaCode labels', () => {
@@ -2458,9 +2632,11 @@ test('inline member approvals wrap inside 390px and keep the panel token colours
   assert.match(strip, /min-width:0/);
   assert.match(strip, /padding:2px 0 5px 34px/);
   assert.match(rule('.ah-team-member-approval-chip'), /background:var\(--ah-ds-fill\)/);
-  assert.match(rule('.ah-team-member-approval-chip'), /color:var\(--ah-warn\)/);
-  assert.match(rule('.ah-team-member-approvals .ah-btn'), /min-height:24px/);
-  assert.match(rule('.ah-team-member-approval-error'), /color:var\(--ah-danger\)/);
+  assert.match(rule('.ah-team-member-approval-chip'), /color:var\(--ah-warn-ink\)/);
+  assert.match(rule('.ah-team-member-approvals .ah-btn'), /min-height:28px/);
+  assert.match(rule('.ah-team-member-approvals .ah-btn'), /padding:0 12px/);
+  assert.match(rule('.ah-team-member-approvals .ah-btn'), /border-radius:var\(--ah-ds-radius-control\)/);
+  assert.match(rule('.ah-team-member-approval-error'), /color:var\(--ah-danger-ink\)/);
   assert.match(rule('.ah-team-member-approval-error'), /overflow-wrap:anywhere/);
   const mediaStart = css.indexOf('@media(max-width:560px)');
   const media = css.slice(mediaStart, css.indexOf('@media(max-width:400px)', mediaStart));
@@ -2491,17 +2667,19 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
     return css.match(new RegExp(escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
   };
 
-  // The surface ladder is scoped to this panel and derived from the host ink.
-  const tokens = rule('.ah-team-orchestrator');
+  // The surface ladder is shared by every .ah-root panel now (the team card
+  // still reads the old aliases, which map to the same values).
+  const tokens = rule('.ah-root');
   assert.match(tokens, /--ah-ds-card:color-mix\(in srgb,var\(--ah-text\) 3%,transparent\)/);
-  assert.match(tokens, /--ah-ds-inner:color-mix\(in srgb,var\(--ah-bg\) 92%,transparent\)/);
+  assert.match(tokens, /--ah-ds-inner:var\(--ah-ds-card-inner\)/);
   assert.match(tokens, /--ah-ds-border:color-mix\(in srgb,var\(--ah-text\) 9%,transparent\)/);
   assert.match(tokens, /--ah-ds-border-strong:color-mix\(in srgb,var\(--ah-text\) 14%,transparent\)/);
-  assert.match(tokens, /--ah-ds-radius:16px/);
+  assert.match(tokens, /--ah-ds-radius:var\(--ah-ds-radius-card\)/);
   assert.match(tokens, /--ah-ds-radius-inner:10px/);
   assert.match(tokens, /--ah-ds-row-hover:color-mix\(in srgb,var\(--ah-text\) 5%,transparent\)/);
   assert.match(tokens, /--ah-ds-muted:var\(--ah-muted\)/);
   assert.match(tokens, /--ah-ds-shadow:var\(--ah-shadow-card\)/);
+  assert.doesNotMatch(rule('.ah-team-orchestrator'), /--ah-ds-(card|inner|radius|shadow)/, 'the ladder is not panel-local');
   assert.doesNotMatch(rule('.ah-team-orchestrator.ah-pop'), /gradient/, 'the panel keeps a flat PandaCode surface');
 
   // Outer card → inner card → row.
@@ -2520,9 +2698,10 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
   assert.match(rowRule, /border-radius:8px/);
   assert.match(rule('.ah-team-orchestrator .ah-status-row:hover'), /var\(--ah-ds-row-hover\)/);
   assert.match(rule('.ah-team-section-head'), /min-height:32px/);
-  assert.match(rule('.ah-team-section-head'), /font-size:13px/);
-  assert.match(rule('.ah-team-orchestrator .ah-status-main strong'), /font-size:14\.5px/);
-  assert.match(rule('.ah-team-orchestrator .ah-status-main small'), /font-size:12\.5px/);
+  assert.match(rule('.ah-team-section-head'), /font-size:var\(--ah-ds-text-head\)/);
+  assert.match(rule('.ah-team-orchestrator .ah-status-main strong'), /font-size:var\(--ah-ds-text-body\)/);
+  assert.match(rule('.ah-team-orchestrator .ah-status-main strong'), /font-weight:450/);
+  assert.match(rule('.ah-team-orchestrator .ah-status-main small'), /font-size:var\(--ah-ds-text-sub\)/);
   assert.match(rule('.ah-team-orchestrator .ah-team-empty'), /min-height:48px/);
 
   // Segmented track with a sliding thumb, plus the 390px-safe rules.
@@ -2543,7 +2722,7 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
   assert.match(rule('.ah-team-member-files'), /flex-wrap:wrap/);
   assert.match(rule('.ah-team-member-file'), /max-width:100%/);
   assert.match(rule('.ah-team-member-file'), /text-overflow:ellipsis/);
-  assert.match(rule('.ah-team-member-blocker'), /color:var\(--ah-danger\)/);
+  assert.match(rule('.ah-team-member-blocker'), /color:var\(--ah-danger-ink\)/);
   assert.match(rule('.ah-team-member-details'), /padding:0 0 3px 34px/);
 
   for (const className of [
@@ -2613,6 +2792,96 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
   const tabsNode = find('ah-team-tabs');
   assert.equal(tabsNode[1].style['--ah-team-tab-index'], 2, 'the thumb follows the selected section');
   runtime.unmount();
+});
+
+test('team P0 rows, group heads, chips, approval actions and thumb motion follow the PandaCode scale', () => {
+  const css = cssSource();
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp('(?:^|\\n)' + escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
+  };
+
+  // One 16/450 title, 15 muted subtitle and 13 faint tabular meta scale for every team row card.
+  assert.match(rule('.ah-root'), /--ah-ds-text-head:15\.5px/, 'the 15.5px group-head step is a token');
+  for (const selector of [
+    '.ah-team-snapshot-state', '.ah-team-config-main strong',
+    '.ah-team-orchestrator .ah-status-main strong', '.ah-team-orchestrator .ah-team-task strong',
+  ]) {
+    assert.match(rule(selector), /font-size:var\(--ah-ds-text-body\)/, `${selector} uses the 16px row title`);
+    assert.match(rule(selector), /font-weight:450/, `${selector} uses the 450 row title weight`);
+  }
+  for (const selector of [
+    '.ah-team-snapshot-meta', '.ah-team-config-main small',
+    '.ah-team-orchestrator .ah-status-main small', '.ah-team-orchestrator .ah-team-task small',
+  ]) {
+    assert.match(rule(selector), /font-size:var\(--ah-ds-text-sub\)/, `${selector} uses the 15px subtitle`);
+    assert.match(rule(selector), /color:var\(--ah-ds-muted\)/, `${selector} keeps the muted subtitle ink`);
+  }
+  assert.match(rule('.ah-team-snapshot-meta'), /font-variant-numeric:tabular-nums/);
+  for (const selector of ['.ah-team-header-count', '.ah-team-section-head .ah-team-section-count', '.ah-team-member-more']) {
+    assert.match(rule(selector), /font-size:var\(--ah-ds-text-meta\)/, `${selector} uses the 13px meta step`);
+    assert.match(rule(selector), /font-variant-numeric:tabular-nums/, `${selector} aligns figures`);
+  }
+
+  // The group head steps up to 15.5 without changing its 32px row height.
+  assert.match(rule('.ah-team-section-head'), /min-height:32px/);
+  assert.match(rule('.ah-team-section-head'), /font-size:var\(--ah-ds-text-head\)/);
+
+  // Chips grow to 12.5 inside the same 24px pill and still clip at 100% width.
+  for (const selector of [
+    '.ah-team-header-chip,.ah-team-chip', '.ah-team-orchestrator .ah-status-state',
+    '.ah-team-orchestrator .ah-team-task-state', '.ah-team-member-approval-chip',
+  ]) {
+    assert.match(rule(selector), /font-size:var\(--ah-ds-text-chip\)/, `${selector} uses the 12.5px chip step`);
+    assert.match(rule(selector), /min-height:24px/, `${selector} keeps the 24px chip height`);
+    assert.doesNotMatch(rule(selector), /font-size:11\.5px/, `${selector} no longer uses 11.5px`);
+  }
+  for (const selector of [
+    '.ah-team-header-chip,.ah-team-chip', '.ah-team-orchestrator .ah-status-state',
+    '.ah-team-orchestrator .ah-team-task-state',
+  ]) {
+    assert.match(rule(selector), /max-width:100%/, `${selector} caps its width`);
+    assert.match(rule(selector), /text-overflow:ellipsis/, `${selector} ellipsizes`);
+  }
+
+  // Approval pairs: 28px tall, 12px inset, 8px radius; deny is raised rather than a bare ghost.
+  for (const selector of ['.ah-approval-actions .ah-btn', '.ah-team-member-approvals .ah-btn']) {
+    const buttons = rule(selector);
+    assert.match(buttons, /min-height:28px/, `${selector} uses the 28px approval height`);
+    assert.match(buttons, /padding:0 12px/, `${selector} uses the 12px inset`);
+    assert.match(buttons, /border-radius:var\(--ah-ds-radius-control\)/, `${selector} uses the 8px compact radius`);
+    assert.match(buttons, /font-size:var\(--ah-ds-text-meta\)/, `${selector} uses the 13px approval label`);
+  }
+  assert.match(rule('.ah-team-member-approvals .ah-btn'), /height:28px/);
+  for (const selector of ['.ah-approval-actions .ah-btn-ghost', '.ah-team-member-approvals .ah-btn-ghost']) {
+    const deny = rule(selector);
+    assert.match(deny, /background:var\(--ah-ds-raised\)/, `${selector} gets a raised fill`);
+    assert.match(deny, /border-color:var\(--ah-ds-border\)/, `${selector} gets a hairline`);
+    assert.match(deny, /box-shadow:var\(--ah-ds-shadow-raised\)/, `${selector} gets the raised shadow`);
+  }
+
+  // The tab thumb paints its first frame without motion, then slides on the
+  // spring only while engaged.
+  assert.match(rule('.ah-team-tabs-thumb'), /transition:none/);
+  assert.match(
+    rule('.ah-team-tabs:hover .ah-team-tabs-thumb,.ah-team-tabs:focus-within .ah-team-tabs-thumb'),
+    /translate var\(--ah-ds-spring-duration\) var\(--ah-ds-spring\)/,
+    'the tab thumb springs only after hover or focus',
+  );
+  assert.match(rule('.ah-team-tabs button:hover'), /transition-duration:var\(--ah-ds-ease-in\)/);
+  // The effort track never renders a thumb node, so its rules and the :has()
+  // gate are gone; the chosen level keeps its own raised fill.
+  assert.equal(css.includes('.ah-seg-thumb'), false, 'the unused effort thumb CSS is gone');
+  assert.doesNotMatch(css, /:has\(> \.ah-seg-thumb\)/);
+  assert.doesNotMatch(css, /data-segmented-motion/);
+
+  // The shared button radius moved to 10px, while intentionally pill-shaped buttons stay pills.
+  assert.match(rule('.ah-btn'), /border-radius:var\(--ah-ds-radius-inner\)/);
+  for (const selector of ['.ah-team-snapshot-controls .ah-btn', '.ah-team-actions .ah-btn']) {
+    assert.match(rule(selector), /border-radius:var\(--ah-ds-radius-inner\)/);
+  }
+  assert.match(rule('.ah-recipes.ah-pop .ah-btn'), /border-radius:999px/);
+  assert.match(rule('.ah-btn.ah-skill-compare-btn'), /border-radius:999px/);
 });
 
 test('team orchestrator Escape closes and restores keyboard focus to its header trigger', async () => {
