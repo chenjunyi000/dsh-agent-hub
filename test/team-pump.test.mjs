@@ -148,6 +148,30 @@ function makeHarness(options = {}) {
   };
 }
 
+/**
+ * A team whose durable queue would visibly start. The injected drain flips the
+ * queued row to `running`, exactly as `workers.pumpQueued` does after a real
+ * launch, so the row itself is the assertion surface for the pump's gate.
+ */
+function drainHarness(status) {
+  const queued = { id: 'worker-queued', status: 'queued' };
+  const drained = [];
+  const harness = makeHarness({
+    team: { status, workers: [queued, { id: 'work-a', status: 'idle' }] },
+    pumpQueued: ({ scope }) => {
+      drained.push(scope);
+      queued.status = 'running';
+      return { started: [queued.id], queued: [], failed: [], reasons: {} };
+    },
+  });
+  return {
+    harness,
+    drained,
+    queuedStatus: () => (harness.teamNow()?.workers ?? [])
+      .find((worker) => worker.id === queued.id)?.status ?? null,
+  };
+}
+
 test('settled workers wake the waiting architect once through the shared resume path', async () => {
   const harness = makeHarness({
     runs: [{
@@ -573,6 +597,54 @@ test('a tick drains durable queued workers before deciding, then still wakes the
   assert.deepEqual(outcome.pumped, ['worker-queued']);
   assert.deepEqual(outcome.started, [harness.scope]);
   assert.deepEqual(order, ['start']);
+});
+
+test('the durable queue drain is gated by the team snapshot status', async () => {
+  // A pause/stop/settlement can leave a queued row behind: the control route's
+  // cancel sweep is best effort, and other writers can set the snapshot
+  // directly. The pump must therefore gate the drain on the snapshot itself.
+  for (const status of ['paused', 'completed', 'failed', 'interrupted', 'ready', undefined]) {
+    const { harness, drained, queuedStatus } = drainHarness(status);
+    const outcome = await harness.pump.tick();
+    assert.deepEqual(drained, [], `${status} must not drain`);
+    assert.deepEqual(outcome.pumped, [], `${status} reports no pumped worker`);
+    assert.equal(queuedStatus(), 'queued', `${status} leaves the queued row untouched`);
+    assert.equal(harness.calls.length, 0, `${status} wakes no lead`);
+    // The existing `skipped` field carries the status that gated the drain.
+    assert.equal(
+      outcome.skipped.find((entry) => entry.scope === harness.scope)?.skipped,
+      `status:${status ?? 'unknown'}`,
+      `${status}`,
+    );
+  }
+
+  // `running` is a live dispatch: queued work may start, but the pump still
+  // never wakes the architect for it (that is the dispatch path's own turn).
+  const running = drainHarness('running');
+  let outcome = await running.harness.pump.tick();
+  assert.deepEqual(running.drained, [running.harness.scope]);
+  assert.deepEqual(outcome.pumped, ['worker-queued']);
+  assert.equal(running.queuedStatus(), 'running');
+  assert.equal(running.harness.calls.length, 0);
+  assert.equal(
+    outcome.skipped.find((entry) => entry.scope === running.harness.scope)?.skipped,
+    'status:running',
+  );
+
+  // `waiting` is a lead between turns, not a stopped team: a row the lead
+  // already dispatched must still be launched when a slot frees. The drain is
+  // before the decision, so the now-live row is then seen as live work and no
+  // duplicate lead turn is started.
+  const waiting = drainHarness('waiting');
+  outcome = await waiting.harness.pump.tick();
+  assert.deepEqual(waiting.drained, [waiting.harness.scope]);
+  assert.deepEqual(outcome.pumped, ['worker-queued']);
+  assert.equal(waiting.queuedStatus(), 'running');
+  assert.deepEqual(outcome.started, []);
+  assert.equal(
+    outcome.skipped.find((entry) => entry.scope === waiting.harness.scope)?.skipped,
+    'workers-live',
+  );
 });
 
 test('a failing queue drain does not block the waiting team from waking', async () => {

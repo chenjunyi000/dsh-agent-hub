@@ -27,6 +27,8 @@ import { createArchitect } from '../src/architect.js';
 import { createSubagents } from '../src/subagents.js';
 import { createSubagentScheduler } from '../src/subagent-scheduler.js';
 import { createScopeRegistry } from '../src/scope-registry.js';
+import { createTeamState } from '../src/team-state.js';
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from '../src/constants.js';
 import { fakeClock, tick, waitFor } from './helpers.mjs';
 
 function fixture(options = {}) {
@@ -1525,6 +1527,76 @@ test('resumeQueued waits out a stopping turn instead of losing the requeue', asy
   assert.equal(settled.lastOutput, 'recovered');
   assert.equal(settled.resultRevision, 3, 'the cancel, its late settlement and the retry are three results');
   assert.equal(calls[1].prompt, 'First attempt');
+});
+
+test('cancel then a team resume keeps the timeout team-control reads', async (t) => {
+  const { store, workers } = fixture();
+  t.after(() => { workers.dispose(); store.dispose(); });
+  const teamState = createTeamState({ store });
+
+  for (const seconds of [60, 180]) {
+    const leadId = `lead-timeout-${seconds}`;
+    const scope = `team:default/lead:${leadId}`;
+    teamState.ensureTeam(scope, { sessionId: leadId });
+    const worker = workers.createQueued({
+      key: `timeout-${seconds}`,
+      name: `Timeout ${seconds}`,
+      agent: 'claude',
+      prompt: 'Do the long task',
+      cwd: process.cwd(),
+      leadSessionId: leadId,
+      teamProfileId: 'default',
+      timeoutSeconds: seconds,
+    });
+    assert.equal(worker.lastTimeoutMs, seconds * 1000, 'the queued row stores its real bound');
+
+    const cancelled = workers.cancel(worker.id, 'stop before launch');
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.queuedStart, undefined, 'cancel still clears queuedStart');
+    assert.equal(cancelled.lastTimeoutMs, seconds * 1000, 'the bound outlives the settlement');
+
+    assert.equal(teamState.resumeTeam(scope).status, 'running');
+    const row = store.getWorker(worker.id);
+    assert.equal(row.status, 'queued');
+    assert.equal(row.attempt, worker.attempt, 'a cancel still does not consume an attempt');
+    // Exactly the value tools/e2e/team-control.mjs compares after resume.
+    assert.equal(workers.read(worker.id).queuedStart.timeoutMs, seconds * 1000);
+    assert.equal(row.queuedStart.timeoutMs, seconds * 1000);
+    assert.equal(row.queuedStart.needsOriginalArgs, false);
+    workers.cancel(worker.id);
+  }
+});
+
+test('a real turn records its bounded timeout and a settlement keeps it', async (t) => {
+  const { store, workers } = fixture();
+  t.after(() => { workers.dispose(); store.dispose(); });
+
+  const worker = await workers.start({
+    agent: 'claude', prompt: 'Bound the turn', cwd: process.cwd(), timeoutSeconds: 180,
+  });
+  assert.equal(worker.status, 'idle');
+  assert.equal(store.getWorker(worker.id).lastTimeoutMs, 180_000);
+  assert.equal(workers.cancel(worker.id).lastTimeoutMs, 180_000);
+
+  // The launcher clamps an oversized request at the same upper bound the
+  // requeue reader enforces.
+  const oversized = await workers.start({
+    agent: 'claude', prompt: 'Clamp the turn', cwd: process.cwd(), timeoutSeconds: 99_999,
+  });
+  assert.equal(store.getWorker(oversized.id).lastTimeoutMs, MAX_TIMEOUT_MS);
+  workers.cancel(oversized.id);
+
+  // A row with no timeout history still falls back to the default on requeue.
+  store.upsertWorker({
+    id: 'worker-legacy-timeout', name: 'Legacy', agent: 'claude', model: 'default', cwd: process.cwd(),
+    status: 'cancelled', abandoned: true, leadSessionId: 'lead-legacy', teamProfileId: 'default',
+    transcript: [{ role: 'user', text: 'Legacy task', at: 1 }],
+  });
+  const teamState = createTeamState({ store });
+  teamState.ensureTeam('team:default/lead:lead-legacy', { sessionId: 'lead-legacy' });
+  teamState.resumeTeam('team:default/lead:lead-legacy');
+  assert.equal(store.getWorker('worker-legacy-timeout').queuedStart.timeoutMs, DEFAULT_TIMEOUT_MS);
+  assert.equal(store.getWorker('worker-legacy-timeout').lastTimeoutMs, DEFAULT_TIMEOUT_MS);
 });
 
 /* ----------------------------------------- P13: sub-tool plumbing (argv/MCP) */

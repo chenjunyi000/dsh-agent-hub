@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createStore, defaultProfile, defaultState, normalizeProfile, normalizeState } from '../src/store.js';
-import { MAX_TEAMS, TEAM_SECTION } from '../src/team-state.js';
+import { MAX_TIMEOUT_MS } from '../src/constants.js';
+import { MAX_TEAMS, MIN_WORKER_TIMEOUT_MS, TEAM_SECTION } from '../src/team-state.js';
 import { DEFAULT_PROVIDERS } from '../src/providers.js';
 
 function tempFile() {
@@ -199,6 +200,74 @@ test('worker retry/settlement fields normalize, persist and tolerate old records
   assert.equal(clamped.abandoned, false, 'only a real boolean true marks abandonment');
   assert.equal(clamped.timedOut, false);
   assert.equal(clamped.nudged, false);
+});
+
+test('a worker keeps its last real turn timeout through settle and reload', () => {
+  const file = tempFile();
+  const store = createStore({ file, now: () => 1000 });
+  const saved = store.upsertWorker({
+    id: 'worker-timeout',
+    name: 'Timeout worker',
+    agent: 'claude',
+    status: 'cancelled',
+    abandoned: true,
+    attempt: 2,
+    lastTimeoutMs: 60_000,
+  });
+  assert.equal(saved.lastTimeoutMs, 60_000, 'the bound is visible on the row');
+  assert.equal(saved.queuedStart, undefined, 'a settled row still has no queuedStart');
+
+  const cancelled = store.updateWorker('worker-timeout', {
+    status: 'cancelled', queuedStart: null, error: 'stopped by the lead',
+  });
+  assert.equal(cancelled.lastTimeoutMs, 60_000, 'cancel does not erase the history');
+  assert.equal(cancelled.queuedStart, undefined);
+
+  const reloaded = createStore({ file, now: () => 2000 }).getWorker('worker-timeout');
+  assert.equal(reloaded.lastTimeoutMs, 60_000, 'the field survives a restart');
+  assert.equal(reloaded.queuedStart, undefined);
+
+  // Every settlement that can precede a team resume keeps the history.
+  for (const status of ['failed', 'interrupted']) {
+    const settled = store.updateWorker('worker-timeout', { status, queuedStart: null, error: `${status} turn` });
+    assert.equal(settled.lastTimeoutMs, 60_000, `${status} does not erase the history`);
+  }
+
+  // A queued row still keeps `queuedStart` under the existing rules, and a
+  // settlement drops it while the timeout history stays.
+  const queued = store.upsertWorker({
+    id: 'worker-queued-timeout',
+    name: 'Queued',
+    agent: 'claude',
+    status: 'queued',
+    lastTimeoutMs: 180_000,
+    queuedStart: { timeoutMs: 180_000, needsOriginalArgs: true },
+  });
+  assert.deepEqual(queued.queuedStart, { timeoutMs: 180_000, needsOriginalArgs: true });
+  const settled = store.updateWorker('worker-queued-timeout', { status: 'failed' });
+  assert.equal(settled.queuedStart, undefined, 'the queuedStart rule is unchanged');
+  assert.equal(settled.lastTimeoutMs, 180_000);
+
+  // Only a value the launcher could have produced is history. Invalid values
+  // are omitted, not clamped here; readers clamp, and an old row without the
+  // field keeps its previous fallback.
+  const invalid = [0, -1, 999, 1.5, '60000', 'not-a-number', MAX_TIMEOUT_MS + 1, NaN];
+  for (const [index, value] of invalid.entries()) {
+    const id = `worker-invalid-timeout-${index}`;
+    const row = store.upsertWorker({
+      id, name: id, agent: 'claude', status: 'failed', lastTimeoutMs: value,
+    });
+    assert.equal(Object.hasOwn(row, 'lastTimeoutMs'), false, `${String(value)} is not persisted`);
+    assert.equal(Object.hasOwn(store.getWorker(id), 'lastTimeoutMs'), false);
+  }
+  const legacy = store.upsertWorker({
+    id: 'worker-legacy-timeout', name: 'Legacy', agent: 'claude', status: 'cancelled',
+  });
+  assert.equal(Object.hasOwn(legacy, 'lastTimeoutMs'), false, 'an old row gains no field');
+  assert.equal(Object.hasOwn(createStore({ file, now: () => 3000 }).getWorker('worker-legacy-timeout'), 'lastTimeoutMs'), false);
+
+  // The lower bound is inclusive and is the same source as the requeue clamp.
+  assert.equal(store.updateWorker('worker-legacy-timeout', { lastTimeoutMs: MIN_WORKER_TIMEOUT_MS }).lastTimeoutMs, 1_000);
 });
 
 test('session architect keeps optional agent, model and effort metadata', () => {

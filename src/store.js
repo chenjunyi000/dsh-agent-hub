@@ -30,7 +30,7 @@ import {
   STATE_FILE,
   WORKER_MAX_ATTEMPTS,
 } from './constants.js';
-import { MAX_TEAMS, TEAM_SECTION, normalizeTeams } from './team-state.js';
+import { MAX_TEAMS, MIN_WORKER_TIMEOUT_MS, TEAM_SECTION, normalizeTeams } from './team-state.js';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -542,6 +542,14 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
       ? (Array.isArray(input.childReviewPending) && input.childReviewPending.length ? 'parked' : 'interrupted') : status,
     ...(status === 'queued' && Number.isSafeInteger(launchTimeout) && launchTimeout > 0 && launchTimeout <= MAX_TIMEOUT_MS
       ? { queuedStart: { timeoutMs: launchTimeout, needsOriginalArgs: input.queuedStart.needsOriginalArgs === true } } : {}),
+    // The last real turn's timeout survives a cancel/failed settlement (which
+    // clears `queuedStart`), so a team resume can requeue the worker with its
+    // original bound. Only a value the launcher could have produced is kept;
+    // an old row without it stays byte-identical (no key at all).
+    ...(Number.isSafeInteger(input.lastTimeoutMs)
+      && input.lastTimeoutMs >= MIN_WORKER_TIMEOUT_MS
+      && input.lastTimeoutMs <= MAX_TIMEOUT_MS
+      ? { lastTimeoutMs: input.lastTimeoutMs } : {}),
     turns: Number.isFinite(input.turns) ? Math.max(0, Math.trunc(input.turns)) : 0,
     // Retry/settlement metadata (`src/orchestrator/scheduler.js`): an attempt is
     // always at least one, and the older records that never stored these fields

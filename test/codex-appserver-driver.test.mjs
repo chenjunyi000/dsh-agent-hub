@@ -891,6 +891,176 @@ const drain = async (driver) => {
 
 const tick = (ms = 10) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
+test('a handshake that never returns a native thread fails fast with its last request and stderr', async () => {
+  // The real 0.169 answer is `{ thread: { id } }`; this is the failure a
+  // version that never answers at all leaves, and it must not consume the
+  // worker's whole budget in silence.
+  const output = [];
+  const spawnImpl = fakeCodex({
+    on(child, frame) {
+      if (frame.method === 'initialize') child.stderr.emit('data', 'Error: version mismatch\n');
+      return true;
+    },
+  });
+  const began = Date.now();
+  const { events, final } = await drain(start(spawnImpl, {
+    startupTimeoutMs: 40,
+    firstOutputTimeoutMs: 0,
+    onEvent: (event) => output.push(event),
+  }));
+  assert.equal(final.result.ok, false);
+  assert.equal(final.result.timedOut, false);
+  assert.match(final.result.error, /did not return a native session within 1s/);
+  assert.match(final.result.error, /the last request was initialize/);
+  assert.match(final.result.error, /initialize answered: no/);
+  assert.match(final.result.error, /Error: version mismatch/);
+  assert.equal(events.some(({ type }) => type === 'text'), false);
+  assert.ok(output.some(({ type, text }) => type === 'stderr' && text.includes('version mismatch')));
+  assert.ok(Date.now() - began < 3000, 'the gate failed before the worker budget');
+});
+
+test('older thread and turn answers, and a thread/started notification, still open the session', async () => {
+  // Shapes older versions may use: the thread is announced before the answer,
+  // the answer names threadId at the top level, and the turn is `{ turnId }`.
+  const spawnImpl = fakeCodex({
+    on(child, frame, reply) {
+      if (frame.method === 'initialize') {
+        reply({});
+        return true;
+      }
+      if (frame.method === 'thread/start') {
+        child.say({ method: 'thread/started', params: { thread: { id: 'legacy-thread' } } });
+        reply({ threadId: 'legacy-thread' });
+        return true;
+      }
+      if (frame.method === 'turn/start') {
+        reply({ turnId: 'legacy-turn' });
+        queueMicrotask(() => child.say({
+          method: 'turn/completed',
+          params: { turnId: 'legacy-turn', status: 'completed' },
+        }));
+        return true;
+      }
+      return false;
+    },
+  });
+  const driver = start(spawnImpl, { startupTimeoutMs: 1000, firstOutputTimeoutMs: 0 });
+  const { events, final } = await drain(driver);
+  assert.deepEqual(events.filter(({ type }) => type === 'session'), [{ type: 'session', id: 'legacy-thread' }]);
+  assert.deepEqual(final.result, {
+    ok: true, error: null, cancelled: false, timedOut: false, sessionId: 'legacy-thread',
+  });
+  assert.equal(driver.state.sessionId, 'legacy-thread');
+});
+
+test('a turn with no assistant activity fails at its own gate, naming the last app-server frame', async () => {
+  // The real block: the handshake, thread and turn all succeed, then the
+  // model request retries "workspace routing discovery timed out" forever.
+  const output = [];
+  const spawnImpl = fakeCodex({
+    turn(child, frame, done) {
+      done();
+      for (const retry of [2, 3]) {
+        child.say({ method: 'error', params: {
+          threadId: THREAD,
+          turnId: TURN,
+          willRetry: true,
+          error: {
+            message: `Reconnecting... ${retry}/5`,
+            codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } },
+            additionalDetails: 'workspace routing discovery timed out',
+          },
+        } });
+      }
+    },
+  });
+  const began = Date.now();
+  const { events, final } = await drain(start(spawnImpl, {
+    startupTimeoutMs: 1000,
+    firstOutputTimeoutMs: 50,
+    onEvent: (event) => output.push(event),
+  }));
+  assert.equal(final.result.ok, false);
+  assert.equal(final.result.timedOut, false);
+  assert.match(final.result.error, /produced no assistant text, reasoning or tool activity within 1s/);
+  assert.ok(final.result.error.includes(
+    'Last app-server frame: error: Reconnecting... 3/5 (workspace routing discovery timed out) [will retry]',
+  ));
+  assert.equal(events.some(({ type }) => type === 'text'), false, 'no fake reply');
+  assert.ok(output.some(({ type, text }) => type === 'stdout' && text.includes('workspace routing discovery timed out')));
+  assert.ok(Date.now() - began < 3000);
+});
+
+test('app-server output is bounded and redacted, and a live-output observer cannot fail the turn', async () => {
+  const output = [];
+  const spawnImpl = fakeCodex({
+    turn(child, frame, done) {
+      child.stderr.emit('data', 'Authorization: Bearer sk-fixture-secret-123456\n');
+      child.stderr.emit('data', `${'x'.repeat(6000)}\n`);
+      child.say(turnStarted());
+      child.say(delta('answer', 'ok'));
+      done();
+      child.say(turnCompleted());
+    },
+  });
+  const driver = start(spawnImpl, {
+    startupTimeoutMs: 1000,
+    firstOutputTimeoutMs: 1000,
+    onEvent: (event) => {
+      output.push(event);
+      throw new Error('the observer must not break the turn');
+    },
+  });
+  const { final } = await drain(driver);
+  assert.equal(final.result.ok, true);
+  assert.equal(driver.state.error, null);
+  assert.equal(output.some(({ type }) => type === 'stderr'), true);
+  const forwarded = output.map(({ text }) => text).join('');
+  assert.equal(forwarded.includes('fixture-secret'), false);
+  assert.equal(forwarded.includes('Bearer sk-'), false);
+  assert.ok(output.every(({ text }) => text.length <= 2049), 'each live line is bounded');
+  assert.ok(forwarded.includes('[Credential detail omitted]'));
+  const kept = driver.diagnostics();
+  assert.ok(kept.includes('[Credential detail omitted]'), 'the failure-message copy redacts too');
+  assert.ok(kept.length <= 16 * 1024 + 4096, 'the kept copy is bounded');
+});
+
+test('the idle watch reports the last frame and stderr instead of an empty timeout', async () => {
+  const spawnImpl = fakeCodex({
+    turn: (child, frame, done) => {
+      child.stderr.emit('data', 'Error: model refresh timed out\n');
+      done();
+    },
+  });
+  const { final } = await drain(start(spawnImpl, { timeoutMs: 30, firstOutputTimeoutMs: 0 }));
+  assert.equal(final.result.timedOut, true);
+  assert.match(final.result.error, /^timed out after 30ms/);
+  assert.match(final.result.error, /Last app-server frame: response #3/);
+  assert.match(final.result.error, /stderr: Error: model refresh timed out/);
+  assert.doesNotMatch(final.result.error, /^timed out after 30ms$/);
+});
+
+test('a configured gate yields to the existing cancel signal', async () => {
+  const controller = new AbortController();
+  const spawnImpl = fakeCodex({
+    // The handshake is left unanswered; the interrupt is the one request it answers.
+    on: (child, frame) => frame.method !== 'turn/interrupt',
+    interrupt: (child) => child.exit(0),
+  });
+  const driver = start(spawnImpl, {
+    startupTimeoutMs: 30,
+    firstOutputTimeoutMs: 0,
+    signal: controller.signal,
+  });
+  const run = drain(driver);
+  await tick(5);
+  controller.abort();
+  const { final } = await run;
+  assert.equal(final.result.cancelled, true);
+  assert.equal(final.result.error, 'cancelled');
+  assert.doesNotMatch(final.result.error, /native session/);
+});
+
 test('Codex app-server confirms goal continuation only after the bound resumed thread starts', async () => {
   let current = { threadId: THREAD, objective: 'Continue the saved work', status: 'active', tokensUsed: 0,
     timeUsedSeconds: 0, createdAt: 1, updatedAt: 1, tokenBudget: null };

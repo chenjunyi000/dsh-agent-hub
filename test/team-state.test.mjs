@@ -12,10 +12,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createStore } from '../src/store.js';
+import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from '../src/constants.js';
 import {
   FINISH_STOPPING_ERROR,
   FINISH_UNSETTLED_ERROR,
   MAX_TEAMS,
+  MIN_WORKER_TIMEOUT_MS,
   PAUSE_REASON,
   RESTART_ERROR,
   STOP_REASON,
@@ -575,6 +577,109 @@ test('resumeTeam requeues the scope workers and clears their settled state', () 
   f.store.updateWorker('worker-foreign', { status: 'failed' });
   assert.equal(f.state.resumeTeam(other), null);
   assert.equal(f.store.getWorker('worker-foreign').status, 'failed');
+});
+
+test('resume keeps the last real turn timeout after cancel (60 s and 180 s)', () => {
+  const f = fixture(1000);
+  const scope = 'team:default/lead:session-1';
+  f.state.ensureTeam(scope, { sessionId: 'session-1', objective: 'ship' });
+  const seed = (id, seconds, attempt) => f.store.upsertWorker({
+    id,
+    name: id,
+    agent: 'claude',
+    model: 'default',
+    cwd: 'C:\\work',
+    status: 'cancelled',
+    abandoned: true,
+    error: 'stopped by the lead',
+    attempt,
+    leadSessionId: 'session-1',
+    teamProfileId: 'default',
+    lastTimeoutMs: seconds * 1000,
+    transcript: [{ role: 'user', text: `do ${id}`, at: 1 }],
+  });
+  const sixty = seed('worker-60', 60, 2);
+  const oneEighty = seed('worker-180', 180, 1);
+
+  f.tick(2000);
+  assert.equal(f.state.resumeTeam(scope).status, 'running');
+
+  const after60 = f.store.getWorker(sixty.id);
+  assert.equal(after60.status, 'queued');
+  assert.equal(after60.queuedStart.timeoutMs, 60_000, 'a 60 s turn is not widened to the 10 minute default');
+  assert.equal(after60.queuedStart.needsOriginalArgs, false);
+  assert.equal(after60.lastTimeoutMs, 60_000);
+  assert.equal(after60.attempt, 2, 'an explicit cancel still does not consume an attempt');
+
+  const after180 = f.store.getWorker(oneEighty.id);
+  assert.equal(after180.status, 'queued');
+  assert.equal(after180.queuedStart.timeoutMs, 180_000, 'a 180 s turn keeps its own bound');
+  assert.equal(after180.attempt, 1);
+});
+
+test('requeue timeout prefers queuedStart, then lastTimeout, and clamps both', () => {
+  const scope = 'team:default/lead:session-1';
+  const rows = [
+    // A queuedStart left by a race/custom store wins over a newer history.
+    { id: 'from-start', status: 'cancelled', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default',
+      queuedStart: { timeoutMs: 60_000, needsOriginalArgs: true }, lastTimeoutMs: 180_000 },
+    { id: 'from-history', status: 'failed', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default',
+      lastTimeoutMs: MAX_TIMEOUT_MS + 1 },
+    { id: 'too-small', status: 'cancelled', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default',
+      lastTimeoutMs: 1 },
+    { id: 'illegal', status: 'interrupted', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default',
+      lastTimeoutMs: 'not-a-number' },
+    { id: 'illegal-boolean', status: 'cancelled', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default',
+      lastTimeoutMs: true },
+    { id: 'illegal-array', status: 'cancelled', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default',
+      lastTimeoutMs: [60_000] },
+    { id: 'legacy', status: 'cancelled', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default' },
+    { id: 'queued-small', status: 'cancelled', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default',
+      queuedStart: { timeoutMs: 1 } },
+    { id: 'queued-big', status: 'cancelled', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default',
+      queuedStart: { timeoutMs: MAX_TIMEOUT_MS + 1 } },
+    { id: 'foreign', status: 'cancelled', attempt: 1, leadSessionId: 'session-2', teamProfileId: 'default' },
+    { id: 'settled', status: 'idle', attempt: 1, leadSessionId: 'session-1', teamProfileId: 'default' },
+  ];
+  const store = {
+    getSection(name) {
+      if (name !== TEAM_SECTION) return undefined;
+      return { [scope]: { sessionId: 'session-1', status: 'paused', createdAt: 1, updatedAt: 1 } };
+    },
+    setSection() { return true; },
+    listWorkers() { return rows; },
+    updateWorker(id, patch) {
+      const row = rows.find((candidate) => candidate.id === id);
+      if (!row) return null;
+      Object.assign(row, patch);
+      return { ...row };
+    },
+  };
+  const state = createTeamState({ store, now: () => 2000 });
+  assert.equal(state.resumeTeam(scope).status, 'running');
+
+  const timeoutOf = (id) => rows.find((row) => row.id === id).queuedStart.timeoutMs;
+  assert.equal(timeoutOf('from-start'), 60_000, 'queuedStart is the first source');
+  assert.equal(timeoutOf('from-history'), MAX_TIMEOUT_MS, 'an oversized history clamps down');
+  assert.equal(timeoutOf('too-small'), MIN_WORKER_TIMEOUT_MS, 'a sub-second history clamps up');
+  assert.equal(timeoutOf('illegal'), DEFAULT_TIMEOUT_MS, 'a non-numeric history falls back');
+  assert.equal(timeoutOf('illegal-boolean'), DEFAULT_TIMEOUT_MS, 'a boolean is not a timeout');
+  assert.equal(timeoutOf('illegal-array'), DEFAULT_TIMEOUT_MS, 'a one-element array is not a timeout');
+  assert.equal(timeoutOf('legacy'), DEFAULT_TIMEOUT_MS, 'a row with no history falls back');
+  assert.equal(timeoutOf('queued-small'), MIN_WORKER_TIMEOUT_MS);
+  assert.equal(timeoutOf('queued-big'), MAX_TIMEOUT_MS);
+  assert.equal(rows.find((row) => row.id === 'from-start').queuedStart.needsOriginalArgs, false,
+    'a requeue still never replays per-turn argv');
+  assert.equal(rows.find((row) => row.id === 'from-history').attempt, 2, 'a failed turn consumes one attempt');
+  assert.equal(rows.find((row) => row.id === 'illegal').attempt, 2, 'an interrupted turn consumes one attempt');
+  assert.equal(rows.find((row) => row.id === 'from-start').attempt, 1, 'a cancel does not');
+  assert.equal(rows.find((row) => row.id === 'foreign').status, 'cancelled', 'another lead row is untouched');
+  assert.equal(rows.find((row) => row.id === 'settled').status, 'idle', 'settled work is not requeued');
+  for (const id of ['from-start', 'from-history', 'too-small', 'illegal', 'illegal-boolean', 'illegal-array', 'legacy']) {
+    const row = rows.find((candidate) => candidate.id === id);
+    assert.equal(row.status, 'queued');
+    assert.equal(row.lastTimeoutMs, row.queuedStart.timeoutMs, 'the requeue writes the same history forward');
+  }
 });
 
 test('markWorkerResult and markCoordination advance only their own watermarks', () => {

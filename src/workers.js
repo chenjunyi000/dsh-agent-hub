@@ -50,7 +50,7 @@ import { attachClaudeTurnMcp } from './hub-mcp.js';
 import { removeAgentTemp } from './acp-harnesses.js';
 import { filesOf, scopeInstruction, scopesOverlap, workerCheckoutKey } from './file-scopes.js';
 import { scopeRegistryFor } from './scope-registry.js';
-import { selectTeamWorkers, teamScopeOwner } from './team-state.js';
+import { selectTeamWorkers, teamScopeOwner, MIN_WORKER_TIMEOUT_MS } from './team-state.js';
 import { PI_RPC_HARNESSES } from './harness-drivers.js';
 
 /* ------------------------------------------------ worker reliability */
@@ -129,6 +129,20 @@ function timeoutOf(seconds) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value < 1) throw fail('timeout_seconds must be at least 1');
   return Math.min(Math.trunc(value * 1000), MAX_TIMEOUT_MS);
+}
+
+/**
+ * A remembered turn timeout clamped into the launcher's accepted range, or
+ * `null` when the value cannot be a timeout at all. Used for the worker's
+ * `lastTimeoutMs` history and for relaunching a row whose stored
+ * `queuedStart.timeoutMs` was hand-edited or written by an older build.
+ */
+function timeoutWithinBounds(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (value === '') return null;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return null;
+  return Math.min(Math.max(Math.trunc(number), MIN_WORKER_TIMEOUT_MS), MAX_TIMEOUT_MS);
 }
 
 function cwdOf(value, exec) {
@@ -1076,11 +1090,16 @@ export function createWorkers({
     const env = managed || !accountEnv ? provider.env : { ...provider.env, ...accountEnv };
     const runId = `wrun-${randomUUID().slice(0, 12)}`;
     activeRuns.add(runId);
+    // The one place every launch records the turn's real bound. A settlement
+    // never rewrites it, so a later team resume can reuse it after `cancel`
+    // dropped `queuedStart`.
+    const turnTimeoutMs = timeoutWithinBounds(timeoutMs);
     store.updateWorker(worker.id, {
       status: 'running',
       runId,
       queuedStart: null,
       queueReason: null,
+      ...(turnTimeoutMs === null ? {} : { lastTimeoutMs: turnTimeoutMs }),
       failoverPending: false,
       error: null,
       liveOutput: '',
@@ -1433,10 +1452,12 @@ export function createWorkers({
     const crossTeamHeld = !rosterChild && worker.status !== 'queued'
       && Boolean(crossTeamScopeBlocker(worker, workerCheckoutKey(worker.cwd)));
     if (crossTeamHeld) {
+      const queuedTimeoutMs = timeoutWithinBounds(options.timeoutMs);
       store.updateWorker(worker.id, {
         status: 'queued',
+        ...(queuedTimeoutMs === null ? {} : { lastTimeoutMs: queuedTimeoutMs }),
         queuedStart: worker.queuedStart ?? {
-          timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          timeoutMs: queuedTimeoutMs ?? DEFAULT_TIMEOUT_MS,
           needsOriginalArgs: false,
         },
       });
@@ -1537,6 +1558,14 @@ export function createWorkers({
         try {
           const current = store.getWorker(worker.id);
           if (current && ['cancelled', 'failed', 'interrupted'].includes(current.status)) {
+            // The team resume's queued row may have been overwritten by this
+            // turn's late settlement. Keep the timeout the row had, then the
+            // stopped turn's own bound, before falling back to the default.
+            const requeueTimeoutMs = timeoutWithinBounds(current.queuedStart?.timeoutMs)
+              ?? timeoutWithinBounds(current.lastTimeoutMs)
+              ?? timeoutWithinBounds(worker.lastTimeoutMs)
+              ?? timeoutWithinBounds(options.timeoutMs)
+              ?? DEFAULT_TIMEOUT_MS;
             store.updateWorker(worker.id, {
               status: 'queued',
               runId: null,
@@ -1546,9 +1575,10 @@ export function createWorkers({
               nudged: false,
               resumePrompt: null,
               timedOut: false,
-              queuedStart: current.queuedStart ?? {
-                timeoutMs: DEFAULT_TIMEOUT_MS,
-                needsOriginalArgs: false,
+              lastTimeoutMs: requeueTimeoutMs,
+              queuedStart: {
+                timeoutMs: requeueTimeoutMs,
+                needsOriginalArgs: current.queuedStart?.needsOriginalArgs === true,
               },
               updatedAt: now(),
             });
@@ -1677,6 +1707,10 @@ export function createWorkers({
       accountId: account?.id ?? null,
       cwd: workRoot,
       status: queue ? 'queued' : 'idle',
+      // The real bound this worker was launched with. It outlives `queuedStart`,
+      // which a cancel/failed settlement clears, so a team resume can requeue
+      // the worker with its original timeout instead of the default.
+      lastTimeoutMs: timeoutMs,
       ...(queue ? { queuedStart: { timeoutMs, needsOriginalArgs: Boolean(passthrough.length && acceptsExtraArgs(entry)) },
         connectionEpoch: connections?.contextEpoch(id) ?? null } : {}),
       approval: mode,
@@ -1954,11 +1988,13 @@ export function createWorkers({
     if (PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' && passthrough.length > 0) {
       throw fail(`The ${entry.name} RPC permission bridge cannot enforce approval mode "${mode}" with extra CLI arguments.`);
     }
+    const followupTimeoutMs = timeoutWithinBounds(timeoutMs);
     const next = store.updateWorker(id, {
       status: 'running',
       // Every resume is a new attempt; the previous turn's settlement state is
       // cleared while the native session is kept.
       attempt: (Number(worker.attempt) || 1) + 1,
+      ...(followupTimeoutMs === null ? {} : { lastTimeoutMs: followupTimeoutMs }),
       failovers: 0,
       failover: null,
       failoverPending: false,
@@ -2189,10 +2225,9 @@ export function createWorkers({
       }, 'interrupted');
       return false;
     }
-    const requested = Number(worker.queuedStart?.timeoutMs);
-    const timeoutMs = Number.isFinite(requested) && requested > 0
-      ? Math.min(Math.trunc(requested), MAX_TIMEOUT_MS)
-      : DEFAULT_TIMEOUT_MS;
+    const timeoutMs = timeoutWithinBounds(worker.queuedStart?.timeoutMs)
+      ?? timeoutWithinBounds(worker.lastTimeoutMs)
+      ?? DEFAULT_TIMEOUT_MS;
     void queueTurn(worker, prompt, { timeoutMs, mcp: worker.mcp });
     return true;
   }
@@ -2304,7 +2339,12 @@ export function createWorkers({
             store.updateWorker(worker.id, { status: 'interrupted', queuedStart: null, error: 'Resubmit the worker to apply its original launch options.' });
             continue;
           }
-          void queueTurn(worker, prompt, { timeoutMs: worker.queuedStart.timeoutMs, mcp: worker.mcp });
+          void queueTurn(worker, prompt, {
+            timeoutMs: timeoutWithinBounds(worker.queuedStart.timeoutMs)
+              ?? timeoutWithinBounds(worker.lastTimeoutMs)
+              ?? DEFAULT_TIMEOUT_MS,
+            mcp: worker.mcp,
+          });
         } else if (children && worker.status === 'parked') void queueTurn(worker, null, { timeoutMs: DEFAULT_TIMEOUT_MS });
         else if (children && worker.status === 'running' && worker.failoverPending) {
           const prompt = worker.transcript.findLast(({ role }) => role === 'user')?.text;

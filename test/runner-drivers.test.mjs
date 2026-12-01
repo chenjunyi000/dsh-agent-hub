@@ -114,7 +114,10 @@ test('A harness with a driver runs through it and reports a RunResult', async ()
     env: null,
     envRemove: null,
     extraArgs: [],
+    // A protocol driver reports its own wire lines through this listener.
+    onEvent: started[0].onEvent,
   });
+  assert.equal(typeof started[0].onEvent, 'function');
   // The live output the worker shows: the reply, and a sign of life for the rest.
   assert.deepEqual(events.map((event) => event.type), ['stdout', 'stdout', 'stdout', 'stdout']);
   assert.deepEqual(events.filter((event) => event.text).map((event) => event.text), ['Hello ', 'there.']);
@@ -306,4 +309,39 @@ test('guarded Pi routing refuses untrusted drivers, raw reentry, and permission-
   await assert.rejects(trusted.run(input), /RPC permission bridge/);
   assert.equal((await trusted.run({ ...input, requireSubagentApproval: false })).output, 'replacement');
   assert.equal((await missing.run({ ...input, requireSubagentApproval: false })).output, 'raw');
+});
+
+test('a driver that reports its own output lines reaches the run listener once', async () => {
+  // The Codex app-server calls `options.onEvent` directly instead of pushing
+  // `text` events, so the runner has to pass the listener down; a driver that
+  // uses the stream must not be forwarded twice.
+  const started = [];
+  const seen = [];
+  const drivers = {
+    codex: fakeDriver(started, () => [{ type: 'session', id: 'srv-sess' }, { type: 'text', text: 'served' }]),
+    pi: fakeDriver(started, () => [{ type: 'text', text: 'stream-text' }]),
+  };
+  const runner = withDrivers({ async run() { assert.fail('driver-backed turns must not reach the raw CLI'); } }, { drivers });
+  const result = await runner.run({ id: 'wire', entry: getAgent('codex'), prompt: 'go', timeoutMs: 1000,
+    onEvent: (event) => seen.push(event) });
+  assert.equal(result.ok, true, result.error);
+  // The listener is handed to the driver so it can report its own protocol lines.
+  assert.equal(typeof started[0].onEvent, 'function');
+  started[0].onEvent({ type: 'stdout', text: 'app-server: turn/started\n' });
+  started[0].onEvent({ type: 'stderr', text: 'backend closed\n' });
+  // The stream's own text arrives once, then the driver's protocol lines: no
+  // line is forwarded twice and none is dropped.
+  assert.deepEqual(seen.map((event) => `${event.type}:${event.text}`),
+    ['stdout:served', 'stdout:app-server: turn/started\n', 'stderr:backend closed\n']);
+
+  // A listener-less run still works, and a stream driver's text event produces
+  // exactly one stdout line for the same listener.
+  const silent = await runner.run({ id: 'wire-none', entry: getAgent('codex'), prompt: 'go', timeoutMs: 1000 });
+  assert.equal(silent.ok, true, silent.error);
+  seen.length = 0;
+  const streamed = await runner.run({ id: 'wire-pi', entry: getAgent('pi'), prompt: 'go', timeoutMs: 1000,
+    onEvent: (event) => seen.push(event) });
+  assert.equal(streamed.ok, true, streamed.error);
+  assert.equal(streamed.output, 'stream-text');
+  assert.deepEqual(seen.filter((event) => event.type === 'stdout').map((event) => event.text), ['stream-text']);
 });

@@ -9,6 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { BY_ID } from '../src/catalog.js';
+import { parseOutput } from '../src/adapters.js';
 import { createRunner } from '../src/runner.js';
 import {
   CHILD_SHELL_HOLD_MS,
@@ -566,6 +567,48 @@ test('the handshake, then the prompt as a user message on stream input; a finish
   assert.equal(text(events), 'OK', 'streamed once; the result does not repeat it');
   assert.deepEqual([end.result.ok, end.result.sessionId, end.result.cancelled], [true, 'ses_1', false]);
   assert.deepEqual(driver.steer({ id: 'late', text: 'too late' }), { ok: false, error: 'The turn is over; the message stays queued.' });
+});
+
+test('control frames and result metadata never become the reply text', async () => {
+  const fake = fakeClaude(HANDSHAKE);
+  const driver = startClaudeTurn({ ...TURN, runner: fake.runner });
+  const run = collect(driver);
+  await waitFor(() => fake.children[0]?.written.length >= 2, { label: 'the prompt' });
+  const child = fake.children[0];
+  // The handshake's control response came first; these follow it. Protocol
+  // frames advance the run, but only the assistant's own text is a reply.
+  child.say({ type: 'control_response', response: { subtype: 'success', request_id: 'unasked', response: {} } });
+  child.say(init());
+  // A tool-only message is a card and usage, never a reply; only the text is.
+  child.say({ type: 'assistant', message: { id: 'm0', role: 'assistant', usage: { input_tokens: 12, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, content: [{ type: 'tool_use', id: 'toolu_keep', name: 'Read', input: { file_path: 'a' } }] }, session_id: SESSION, parent_tool_use_id: null });
+  child.say(reply('m1', 'ANSWER'));
+  child.say(result('ANSWER'));
+  child.exit(0);
+  const { events, end } = await run;
+  assert.equal(text(events), 'ANSWER');
+  assert.equal(end.result.ok, true);
+  assert.ok(events.some((event) => event.type === 'tool-start' && event.callId === 'toolu_keep'), 'the tool card survives');
+  assert.ok(events.some((event) => event.type === 'usage' && event.usage?.outputTokens === 2), 'the usage survives');
+  assert.doesNotMatch(driver.stdout(), /control_response|"subtype":"init"/,
+    'the fallback output keeps reply lines, not control or system frames');
+  assert.doesNotMatch(driver.stdout(), /toolu_keep/, 'a tool-only message has no reply text to keep');
+  assert.equal(parseOutput('claude', driver.stdout()).trim(), 'ANSWER', "the engine's fallback reads the reply, not protocol JSON");
+});
+
+test('a run that ends after only a control response fails without quoting it as the reply', async () => {
+  const fake = fakeClaude(HANDSHAKE);
+  const driver = startClaudeTurn({ ...TURN, runner: fake.runner });
+  const run = collect(driver);
+  await waitFor(() => fake.children[0]?.written.length >= 2, { label: 'the prompt' });
+  const child = fake.children[0];
+  assert.ok(child.written[0].includes('control_request'), 'the handshake went out');
+  child.exit(0);
+  const { events, end } = await run;
+  assert.equal(text(events), '', 'no assistant text arrived');
+  assert.equal(driver.stdout(), '', 'the control response is protocol, not reply text');
+  assert.equal(end.result.ok, false);
+  assert.match(end.result.error, /Agent exited before completing its response/);
+  assert.equal(parseOutput('claude', driver.stdout()).trim(), '', 'the fallback has nothing to quote');
 });
 
 test('a Claude worker keeps native Plan permissions and acknowledges urgent input on the existing process', async () => {

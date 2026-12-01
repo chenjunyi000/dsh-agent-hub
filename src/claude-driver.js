@@ -162,6 +162,31 @@ export function childTranscript(frame) {
 }
 
 /**
+ * Whether a line may carry the reply the final-text fallback reads: an
+ * assistant message with a text block, a successful `result` that repeats its
+ * text, or a plain line an older CLI printed. Control frames
+ * (`control_response`, `control_request`, `control_cancel_request`), system
+ * frames, replayed user messages, a tool-only assistant message and a
+ * `result`'s metadata are protocol, not the assistant's words: they must never
+ * become reply text when nothing was decoded.
+ */
+function replyLine(frame) {
+  if (frame === null) return true;
+  const type = text(frame.type);
+  if (type === 'assistant') {
+    // A tool-only message has no words to read: the parser's tool card covers
+    // it, and its JSON must not stand in for a reply.
+    const message = isRecord(frame.message) ? frame.message : frame;
+    const content = message.content;
+    if (typeof content === 'string') return content.trim() !== '';
+    return Array.isArray(content) && content.some((block) => isRecord(block)
+      && (block.type === undefined || block.type === 'text') && text(block.text).trim() !== '');
+  }
+  if (type !== 'result') return false;
+  return frame.is_error !== true && !field(frame, 'subtype').startsWith('error') && text(frame.result).trim() !== '';
+}
+
+/**
  * createClaudeProtocol({ prompt, images, resumeSessionId, now, prompted, opened, cloud }) -> the protocol
  *
  * `config` is `{ prompt, images, resumeSessionId, now }`; `now` is the clock
@@ -731,6 +756,7 @@ export function startClaudeTurn(options = {}) {
   const id = typeof options.id === 'string' && options.id.length > 0 ? options.id : `claude-turn-${Date.now().toString(36)}`;
   const protocol = createClaudeProtocol({ prompt: options.prompt ?? '', images: options.images ?? [],
     resumeSessionId: options.resumeSessionId ?? '', slashName: options.slashName, mcpPrompt: options.mcpPrompt });
+  /** The reply-bearing lines (assistant text, a successful result), for the engine's fallbacks. */
   let stdout = '';
   /** The program's input, once the runner handed it over. */
   let input = null;
@@ -824,10 +850,14 @@ export function startClaudeTurn(options = {}) {
     graceTimer.unref?.();
   };
 
+  /** Keep one line for the final-text fallback; control and system frames never enter it. */
+  const keepReplyLine = (line) => {
+    stdout += `${line}\n`;
+    if (stdout.length > STDOUT_KEEP_BYTES) stdout = stdout.slice(-STDOUT_KEEP_BYTES);
+  };
+
   /** One stdout chunk: complete lines go to the reader and to the protocol, in order. */
   const onStdout = (chunk) => {
-    stdout += chunk;
-    if (stdout.length > STDOUT_KEEP_BYTES) stdout = stdout.slice(-STDOUT_KEEP_BYTES);
     pending += chunk;
     let end = pending.indexOf('\n');
     while (end !== -1) {
@@ -849,6 +879,8 @@ export function startClaudeTurn(options = {}) {
     }
     // Child transcripts share stdout but are not the parent's response.
     if (frame !== null && childTranscript(frame)) return;
+    // Only a line that may carry the reply is kept for the engine's fallback.
+    if (line.trim().length > 0 && replyLine(frame)) keepReplyLine(line);
     for (const event of parser.push(`${line}\n`)) stream.push(event);
     if (frame === null || line.trim().length === 0) return;
     // PandaCode slash_commands/claude.rs accepts full replacements, including an empty list.

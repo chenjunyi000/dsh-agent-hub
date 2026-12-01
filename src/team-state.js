@@ -23,6 +23,13 @@ import {
 export const TEAM_SECTION = 'teams'
 /** How many team snapshots the state file keeps; the oldest settled one is evicted first. */
 export const MAX_TEAMS = 50
+/**
+ * The shortest turn timeout the launcher accepts (`timeout_seconds >= 1`).
+ * Worker rows and requeues clamp a remembered timeout into
+ * `[MIN_WORKER_TIMEOUT_MS, MAX_TIMEOUT_MS]`; the store persists the field only
+ * when it is already inside that range.
+ */
+export const MIN_WORKER_TIMEOUT_MS = 1_000
 /** The message a restarted process leaves on every active team. */
 export const RESTART_ERROR = 'DSH Agent Hub restarted. Resume explicitly to continue.'
 /** Dedicated finish refusal while a cancelled worker's turn is still winding down. */
@@ -85,6 +92,20 @@ function countOf(value, fallback) {
   const number = Number(value)
   if (!Number.isFinite(number) || number < 0) return fallback
   return Math.trunc(number)
+}
+
+/**
+ * A remembered turn timeout clamped into the launcher's accepted range, or
+ * `null` when the value cannot be a timeout at all. This is the last-resort
+ * reader for hand-edited/legacy state: the store already drops out-of-range
+ * values, but a row can reach the requeue path without that normalization.
+ */
+function timeoutWithinBounds(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null
+  if (value === '') return null
+  const number = Number(value)
+  if (!Number.isFinite(number) || number <= 0) return null
+  return Math.min(Math.max(Math.trunc(number), MIN_WORKER_TIMEOUT_MS), MAX_TIMEOUT_MS)
 }
 
 function stampOf(value, fallback) {
@@ -868,6 +889,12 @@ export function createTeamState({ store, now = Date.now } = {}) {
    * not. Each requeued row drops its error, watchdog/nudge/failover markers and
    * stale run id, and gets a `queuedStart` so the existing start/drain path can
    * relaunch it without replaying per-turn argv.
+   *
+   * The timeout chain is `queuedStart.timeoutMs` (a still-queued row), then
+   * `lastTimeoutMs` (the last real turn, kept through a cancel/interrupt/failed
+   * settlement), then `DEFAULT_TIMEOUT_MS`. Before this field existed a cancel
+   * nulled `queuedStart`, so a `--timeout 60` worker silently resumed with the
+   * ten-minute default.
    */
   function requeueWorkersForScope(key, at) {
     const requeued = []
@@ -875,16 +902,18 @@ export function createTeamState({ store, now = Date.now } = {}) {
       if (!REQUEUE_WORKER_STATUS.has(worker.status)) continue
       if (typeof worker.id !== 'string' || worker.id.length === 0) continue
       const retry = worker.status === 'failed' || worker.status === 'interrupted'
-      const previousTimeout = Number(worker.queuedStart?.timeoutMs)
-      const timeoutMs = Number.isFinite(previousTimeout) && previousTimeout > 0
-        ? Math.min(Math.trunc(previousTimeout), MAX_TIMEOUT_MS)
-        : DEFAULT_TIMEOUT_MS
+      const timeoutMs = timeoutWithinBounds(worker.queuedStart?.timeoutMs)
+        ?? timeoutWithinBounds(worker.lastTimeoutMs)
+        ?? DEFAULT_TIMEOUT_MS
       const patch = {
         status: 'queued',
         attempt: attemptOf(worker.attempt) + (retry ? 1 : 0),
         abandoned: false,
         error: null,
         runId: null,
+        // A requeued row remembers the timeout it will launch with, so a
+        // cancel-before-launch still has history for the next resume.
+        lastTimeoutMs: timeoutMs,
         queuedStart: { timeoutMs, needsOriginalArgs: false },
         failovers: 0,
         failover: null,

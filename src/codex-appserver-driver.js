@@ -57,6 +57,13 @@ const STARTUP_STEP_MS = 120_000;
 const STARTUP_LIMIT_MS = 300_000;
 const FINISH_GRACE_MS = 1000;
 const STOP_GRACE_MS = 3000;
+/** How long the app-server may take to return a native thread before the turn fails with a diagnosis. */
+const STARTUP_SESSION_MS = 20_000;
+/** How long an open turn may go without assistant text, reasoning or tool activity. */
+const FIRST_OUTPUT_MS = 60_000;
+/** The maximum text one forwarded diagnostic event carries, and how much of it is kept for failure messages. */
+const DIAGNOSTIC_LIMIT = 2048;
+const DIAGNOSTIC_KEEP = 16 * 1024;
 
 /** `command_operations.rs::fast_tier_with`: Fast is an advertised catalog tier. */
 export function codexFastTier(model) {
@@ -101,6 +108,25 @@ function field(value, key) {
 /** A JSON number that is a whole `u64`, or null (`serde_json::Value::as_u64`). */
 function unsigned(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/**
+ * The native thread of a `thread/start` (or `thread/resume`) result. Codex
+ * 0.169 wraps it as `{ thread: { id, sessionId } }`; older and intermediate
+ * versions also used a top-level `threadId`/`sessionId`, so every shape is read
+ * rather than failing a turn over it.
+ */
+function threadIdOf(result) {
+  if (!isRecord(result)) return '';
+  const thread = isRecord(result.thread) ? result.thread : {};
+  return field(thread, 'id') || field(result, 'threadId') || field(result, 'sessionId')
+    || field(thread, 'sessionId') || field(result, 'id');
+}
+
+/** The turn id of a response or notification: `{ turn: { id } }`, `{ turnId }`, or `{ id }` inside a turn. */
+function turnIdOf(params) {
+  if (!isRecord(params)) return '';
+  return field(params.turn, 'id') || field(params, 'turnId') || field(params, 'id');
 }
 
 /** `providers.rs` `short`: the first 4000 characters. */
@@ -614,6 +640,45 @@ function tail(text, limit) {
   return `…${chars.slice(chars.length - limit).join('')}`;
 }
 
+/**
+ * The home directories of this launch, longest first: forwarded app-server
+ * output names the config and session files it is using, and those paths carry
+ * the account name. They are shown as `~`, as the end-to-end tooling does.
+ */
+function diagnosticHomes() {
+  const homes = new Set();
+  for (const name of ['USERPROFILE', 'HOME', 'CODEX_HOME']) {
+    const value = process.env[name];
+    if (typeof value === 'string' && path.isAbsolute(value)) homes.add(value.replace(/[\\/]+$/, ''));
+  }
+  const own = homeDirectory(process.env, process.platform);
+  if (own) homes.add(own.replace(/[\\/]+$/, ''));
+  return [...homes].filter((home) => home.length > 1).sort((a, b) => b.length - a.length);
+}
+
+const DIAGNOSTIC_SECRETS = [
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[redacted-jwt]'],
+  [/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}/g, '[redacted-key]'],
+  [/\bAIza[0-9A-Za-z_-]{20,}/g, '[redacted-key]'],
+  [/\bxox[baprs]-[A-Za-z0-9-]{8,}/g, '[redacted-token]'],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer ***'],
+  [/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|secret)\s*[:=]\s*(["']?)[^\s"',;]{4,}\2/gi, '$1=***'],
+  [/\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@/gi, 'https://***@'],
+];
+
+/** App-server output as it may be shown: no escapes, no credentials, no home path, bounded. */
+function redactDiagnostic(value) {
+  let text = cleanDiagnostic(String(value ?? '')).replace(/\r\n/g, '\n');
+  for (const home of diagnosticHomes()) text = text.split(home).join('~');
+  for (const [pattern, replacement] of DIAGNOSTIC_SECRETS) text = text.replace(pattern, replacement);
+  return text;
+}
+
+function clipText(value, limit = DIAGNOSTIC_LIMIT) {
+  const chars = Array.from(value);
+  return chars.length <= limit ? value : `${chars.slice(0, Math.max(0, limit - 1)).join('')}…`;
+}
+
 /** `diagnostics.rs` `failure`: the error, the cause stderr names, and the end of stderr. */
 function diagnosticsFailure(error, diagnostic) {
   const cleanError = cleanDiagnostic(error);
@@ -790,6 +855,7 @@ export function createCodexProtocol(config = {}, out = {}) {
   let target = null;
   let openingInput = 'unsent';
   let observedTurnActivity = false;
+  let sessionEmitted = false;
   const hostTools = new Set();
   const permissions = (turn) => codexPermissions(mode, { turn, cwd });
   const emit = (event) => {
@@ -948,6 +1014,24 @@ export function createCodexProtocol(config = {}, out = {}) {
 
   function emitText(update) {
     if (update) emit({ type: 'text', text: update.text, ...(update.boundary ? { boundary: true } : {}) });
+  }
+
+  /**
+   * The thread this turn runs on, reported once. A `thread/started`
+   * notification can carry it before the `thread/start` answer (some versions
+   * do), and older answers name it at the top level; both are accepted.
+   */
+  function noteSession(value) {
+    const id = typeof value === 'string' ? value : '';
+    if (id.length === 0) return false;
+    // A child thread must never replace the session this turn runs on.
+    if (p.remoteId.length > 0 && p.remoteId !== id) return false;
+    p.remoteId = id;
+    if (!sessionEmitted) {
+      sessionEmitted = true;
+      emit({ type: 'session', id });
+    }
+    return true;
   }
 
   function thinking(text) {
@@ -1274,7 +1358,11 @@ export function createCodexProtocol(config = {}, out = {}) {
 
   /** `goals.rs` `goal_turn_completed`: the turn's own status ends the run, unless a goal asks to be read first. */
   function goalTurnCompleted(params, into) {
-    const turn = isRecord(params.turn) ? params.turn : {};
+    // 0.169 sends `{ turn: { id, status, error } }`; older answers put the
+    // status beside the turn id. Both are read, so a version change is not a
+    // failed turn.
+    const turn = isRecord(params.turn) ? params.turn
+      : { id: field(params, 'turnId'), status: field(params, 'status'), error: params.error };
     const failed = field(turn, 'status') === 'failed';
     const credits = failed && workspaceCreditsMessage(turn.error);
     if (credits) reportWorkspaceCredits(turn.error, into);
@@ -1851,10 +1939,10 @@ export function createCodexProtocol(config = {}, out = {}) {
           codexBootstrap(into);
           break;
         case 2:
-          p.remoteId = field(result?.thread, 'id');
+          p.remoteId = threadIdOf(result) || p.remoteId;
           if (!p.remoteId) throw new ProtocolError('Codex did not return a thread ID');
           p.threadLoaded = true;
-          emit({ type: 'session', id: p.remoteId });
+          noteSession(p.remoteId);
           if (typeof result?.model === 'string') p.activeModel = result.model;
           goals.resolvedEffort = typeof result?.reasoningEffort === 'string' ? result.reasoningEffort : null;
           // Only an effort that was asked for needs the catalog, to be checked against the model.
@@ -1863,10 +1951,16 @@ export function createCodexProtocol(config = {}, out = {}) {
           break;
         case 3:
           // Compaction acknowledges with {}, and notifications can precede the answer: never erase a started turn.
-          if (typeof result?.turn?.id === 'string') {
-            if (openingInput === 'pending' && result.turn.id) openingInput = 'accepted';
-            p.turnId = result.turn.id;
-            goals.turnRunning = true;
+          // Older versions answered `{ turnId }` instead of `{ turn: { id } }`.
+          {
+            const started = turnIdOf(result);
+            if (typeof result?.turn?.id === 'string') {
+              if (openingInput === 'pending' && result.turn.id) openingInput = 'accepted';
+            }
+            if (started) {
+              p.turnId = started;
+              goals.turnRunning = true;
+            }
           }
           break;
         case 6:
@@ -1887,15 +1981,26 @@ export function createCodexProtocol(config = {}, out = {}) {
       case 'thread/tokenUsage/updated':
         if (field(params, 'threadId') === p.remoteId) reportUsage(params.tokenUsage);
         break;
+      case 'thread/started': {
+        // Some versions announce the thread before answering `thread/start`.
+        // A child thread carries a parent and is never this turn's session.
+        const thread = isRecord(params.thread) ? params.thread : {};
+        const child = Boolean(field(thread, 'parentThreadId') || field(params, 'parentThreadId'))
+          || thread.source?.subAgent !== undefined;
+        if (!child) noteSession(field(thread, 'id') || field(params, 'threadId') || field(thread, 'sessionId'));
+        break;
+      }
       case 'turn/started':
         {
-          const turnId = field(params.turn, 'id');
+          const turnId = turnIdOf(params);
+          const threadId = field(params, 'threadId');
+          const sameThread = threadId === '' || threadId === p.remoteId;
           const newTurn = p.turnId !== turnId;
-          if (openingInput === 'pending' && p.threadLoaded && field(params, 'threadId') === p.remoteId && turnId) {
+          if (openingInput === 'pending' && p.threadLoaded && sameThread && turnId) {
             openingInput = 'accepted';
           }
-          goalTurnStarted(turnId);
-          if (newTurn && field(params, 'threadId') === p.remoteId && turnId) {
+          if (turnId) goalTurnStarted(turnId);
+          if (newTurn && sameThread && turnId) {
             try { out.turnStarted?.({ threadId: p.remoteId, turnId }); } catch { /* observers cannot break the protocol */ }
           }
         }
@@ -2241,7 +2346,16 @@ const TRANSPORT_CODES = new Set(['CLOSED', 'IDLE', 'ABORTED', 'SPAWN']);
  * One prompt turn, in the shape `engine-driver.js` documents. `sandbox` is
  * the DSH session's mode, or a PandaCode one. `launch` is `{ command, args?,
  * env? }`. `timeoutMs` is the transport's idle watch: no frame for that long
- * ends the turn with `timedOut`. `images` are the stored images of the prompt
+ * ends the turn with `timedOut`. `startupTimeoutMs` (default 20 s) bounds the
+ * wait for a native thread, and `firstOutputTimeoutMs` (default 60 s) bounds
+ * an open turn with no assistant text, reasoning or tool activity; `0`
+ * disables either, and both fail with the last frame and the recent
+ * app-server output instead of waiting for an outer budget. `onEvent({ type,
+ * text })` receives the bounded, redacted app-server `stdout`/`stderr` lines
+ * (the same text `driver.diagnostics()` keeps) as they arrive, so a caller can
+ * put them in a worker's live output; it is called directly and cannot break
+ * the turn.
+ * `images` are the stored images of the prompt
  * as `{ type: 'localImage', path }` (`images.js`), sent ahead of its text.
  * `steer({ id, text })` is a message for the running turn (`steering.rs`
  * `steer` for codex): `turn/steer` on the active turn; one Codex refuses, or
@@ -2278,6 +2392,17 @@ export function startCodexAppServerTurn(options = {}) {
   const platform = options.platform ?? process.platform;
   const readFileSync = typeof options.readFileSync === 'function' ? options.readFileSync : fs.readFileSync;
   const idleMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 0;
+  /**
+   * The two gates that keep a real-but-stalled app-server from consuming the
+   * whole worker budget in silence. `0` turns either off; they are options so
+   * a slow machine or a deliberately quiet model can be given more time.
+   */
+  const startupMs = Number.isFinite(options.startupTimeoutMs) && options.startupTimeoutMs >= 0
+    ? options.startupTimeoutMs : STARTUP_SESSION_MS;
+  const firstOutputMs = Number.isFinite(options.firstOutputTimeoutMs) && options.firstOutputTimeoutMs >= 0
+    ? options.firstOutputTimeoutMs : FIRST_OUTPUT_MS;
+  /** Raw app-server stdout/stderr, bounded and redacted, for the caller's live output. */
+  const onOutput = typeof options.onEvent === 'function' ? options.onEvent : null;
   const effort = typeof options.effort === 'string' && options.effort.length > 0 ? options.effort : null;
   const model = typeof options.model === 'string' ? options.model : '';
   const prompt = typeof options.prompt === 'string' ? options.prompt : '';
@@ -2301,6 +2426,13 @@ export function startCodexAppServerTurn(options = {}) {
   let harness = false; // the process was started, so stderr is worth reading (`reached_harness`)
   let watchdog = null;
   let goalTimer = null;
+  let sessionTimer = null;
+  let outputTimer = null;
+  let initializeAnswered = false;
+  let lastRequest = '';
+  let lastFrame = '';
+  const diagnostics = [];
+  let diagnosticChars = 0;
   let stopRequested = false;
   let stopped = false;
   let finished = false;
@@ -2309,6 +2441,8 @@ export function startCodexAppServerTurn(options = {}) {
   const ended = new Promise((resolve) => { resolveEnded = resolve; });
   const driver = {
     state, events, stdout: () => stdout, cancel: stop, steer: steerInput, waitsForExitOnCancel: true,
+    /** The bounded, redacted app-server output kept for a failure message. */
+    diagnostics: () => diagnostics.map(({ kind, text }) => `${kind}: ${text}`).join('\n'),
     controlGoal: (action, options) => requestLive((reply) => protocol.controlGoal(action, reply, options)),
     controlSettings: (action, enabled) => requestLive((reply) => protocol.controlSettings(action, enabled, reply)),
     backgroundJobs: (jobId, isCurrent) => requestLive((reply) => protocol.backgroundJobs(jobId, reply, isCurrent)),
@@ -2319,16 +2453,239 @@ export function startCodexAppServerTurn(options = {}) {
     if (event.type === 'text') state.textEvents += 1;
     else if (event.type === 'tool-start') state.toolCalls += 1;
     else if (event.type === 'usage') state.usage = event.usage;
-    else if (event.type === 'session') state.sessionId = event.id;
-    else if (event.type === 'error') state.error = event.message;
+    else if (event.type === 'session') {
+      state.sessionId = event.id;
+      clearSessionTimer();
+    } else if (event.type === 'error') state.error = event.message;
+    if (event.type === 'text' || event.type === 'reasoning' || event.type === 'tool-start'
+      || event.type === 'tool-end' || event.type === 'usage' || event.type === 'session') {
+      noteAgentActivity();
+    }
     queue.push(event);
   };
+
+  /**
+   * One line of app-server output, bounded and redacted. It is kept for a
+   * failure message and handed to `options.onEvent` as an engine-style
+   * `stdout`/`stderr` event, which is what a worker's live output reads. The
+   * callback cannot break the turn.
+   */
+  function noteOutput(kind, value, problem = false) {
+    const text = clipText(redactDiagnostic(value).trimEnd(), DIAGNOSTIC_LIMIT);
+    if (text.trim().length === 0) return;
+    diagnostics.push({ kind, text, problem });
+    diagnosticChars += text.length;
+    while (diagnosticChars > DIAGNOSTIC_KEEP && diagnostics.length > 1) {
+      diagnosticChars -= diagnostics.shift().text.length;
+    }
+    try {
+      onOutput?.({ type: kind, text: `${text}\n` });
+    } catch {
+      // A live-output observer must never fail the turn.
+    }
+  }
+
+  let stderrLine = '';
+  function noteStderr(chunk) {
+    stderrLine += String(chunk);
+    let end = stderrLine.indexOf('\n');
+    while (end !== -1) {
+      const line = stderrLine.slice(0, end).replace(/\r$/, '');
+      stderrLine = stderrLine.slice(end + 1);
+      noteOutput('stderr', line, true);
+      end = stderrLine.indexOf('\n');
+    }
+    // A line that never ends must not grow without bound.
+    if (stderrLine.length > 8192) {
+      noteOutput('stderr', stderrLine.slice(-8192), true);
+      stderrLine = '';
+    }
+  }
+
+  let stdoutLine = '';
+  function noteStdout(chunk) {
+    stdoutLine += String(chunk);
+    let end = stdoutLine.indexOf('\n');
+    while (end !== -1) {
+      const line = stdoutLine.slice(0, end).replace(/\r$/, '');
+      stdoutLine = stdoutLine.slice(end + 1);
+      noteFrame(line);
+      end = stdoutLine.indexOf('\n');
+    }
+    if (stdoutLine.length > 16 * 1024) {
+      // The frame reader skips a line this long; so does the diagnostic tap.
+      stdoutLine = stdoutLine.slice(-16 * 1024);
+    }
+  }
+
+  /** A compact, redacted description of one app-server line, for live output and failure messages. */
+  function noteFrame(line) {
+    let frame = null;
+    try {
+      frame = JSON.parse(line);
+    } catch {
+      frame = null;
+    }
+    const clean = clipText(redactDiagnostic(line).trim(), 600);
+    if (!isRecord(frame)) {
+      lastFrame = clean;
+      noteOutput('stdout', clean, /\b(error|fatal|fail(?:ed|ure)?|timed out)\b/i.test(clean));
+      return;
+    }
+    const method = field(frame, 'method');
+    const frameProblem = method === 'error' || method === 'warning'
+      || (method === 'mcpServer/startupStatus/updated' && field(frame.params, 'status') === 'failed')
+      || (method === '' && isRecord(frame.error));
+    let summary = '';
+    let forward = false;
+    let problem = frameProblem;
+    if (method === 'error') {
+      const error = frame.params?.error;
+      const message = typeof error === 'string' ? error : field(error, 'message');
+      const detail = field(error, 'additionalDetails');
+      const retrying = frame.params?.willRetry === true ? ' [will retry]' : '';
+      summary = `error: ${message}${detail ? ` (${detail})` : ''}${retrying}`;
+      forward = true;
+    } else if (method === 'warning') {
+      summary = `warning: ${field(frame.params, 'message')}`;
+      forward = true;
+    } else if (method === 'thread/started') {
+      const thread = isRecord(frame.params?.thread) ? frame.params.thread : {};
+      summary = `thread/started ${field(thread, 'id') || field(frame.params, 'threadId')}`;
+      forward = true;
+    } else if (method === 'turn/started' || method === 'turn/completed') {
+      summary = `${method} ${turnIdOf(frame.params)} ${field(frame.params.turn, 'status')}`.trim();
+      forward = true;
+    } else if (method === 'item/started' || method === 'item/completed') {
+      const item = isRecord(frame.params?.item) ? frame.params.item : {};
+      summary = `${method} ${field(item, 'type')} ${field(item, 'id')}`.trim();
+      forward = true;
+    } else if (method === 'mcpServer/startupStatus/updated') {
+      const status = field(frame.params, 'status');
+      if (status === 'failed') {
+        summary = `mcp ${field(frame.params, 'name')} failed: ${field(frame.params, 'error')}`;
+        forward = true;
+      } else {
+        return;
+      }
+    } else if (method === '') {
+      if (isRecord(frame.error)) {
+        summary = `response #${String(frame.id)} error: ${field(frame.error, 'message')}`;
+        forward = true;
+      } else {
+        summary = `response #${String(frame.id)}`;
+        if (frame.id === 2) {
+          const threadId = threadIdOf(frame.result);
+          if (threadId) summary += ` thread ${threadId}`;
+        }
+      }
+    } else {
+      return;
+    }
+    lastFrame = summary;
+    if (forward) noteOutput('stdout', summary, problem);
+  }
+
+  function recentProblems(limit = 8, { stderr = true } = {}) {
+    return diagnostics.filter((entry) => entry.problem && (stderr || entry.kind !== 'stderr'))
+      .slice(-limit).map(({ kind, text }) => `${kind}: ${text}`).join('\n');
+  }
+
+  function lastFrameText() {
+    return lastFrame ? `Last app-server frame: ${clipText(lastFrame, 600)}` : 'The app-server sent no frame.';
+  }
+
+  function sessionTimeoutMessage() {
+    const seconds = Math.max(1, Math.round(startupMs / 1000));
+    const stage = lastRequest ? `the last request was ${lastRequest}` : 'the handshake was starting';
+    let message = `Codex app-server did not return a native session within ${seconds}s (${stage}; `
+      + `initialize answered: ${initializeAnswered ? 'yes' : 'no'}). ${lastFrameText()}`;
+    const problems = clipText(recentProblems(4, { stderr: false }), 2000);
+    if (problems) message += `\nRecent app-server output:\n${problems}`;
+    return `${message}\nCheck \`codex login status\` and the app-server configuration; `
+      + 'run `codex app-server` in a terminal to see the same error.';
+  }
+
+  function firstOutputTimeoutMessage() {
+    const seconds = Math.max(1, Math.round(firstOutputMs / 1000));
+    const problems = clipText(recentProblems(4, { stderr: false }), 2000);
+    let message = `Codex started a turn but produced no assistant text, reasoning or tool activity within ${seconds}s. `
+      + lastFrameText();
+    if (problems) message += `\nRecent app-server output:\n${problems}`;
+    return `${message}\nThe app-server connection is healthy, so this is its model/workspace backend or a turn that never streamed. `
+      + 'Check `codex login status` and retry.';
+  }
+
+  function idleTimeoutMessage() {
+    const base = `timed out after ${idleMs}ms${state.sessionId ? '' : ' before a native session was returned'}`;
+    const problems = clipText(recentProblems(6), 2400);
+    if (problems.length === 0) return base;
+    return `${base} with no app-server frame. ${lastFrameText()}\nRecent app-server output:\n${problems}`;
+  }
+
+  function clearSessionTimer() {
+    if (sessionTimer !== null) clearTimeout(sessionTimer);
+    sessionTimer = null;
+  }
+
+  function clearOutputTimer() {
+    if (outputTimer !== null) clearTimeout(outputTimer);
+    outputTimer = null;
+  }
+
+  function armSessionGate() {
+    clearSessionTimer();
+    if (startupMs === 0 || finished) return;
+    sessionTimer = setTimeout(() => {
+      sessionTimer = null;
+      if (finished || state.sessionId) return;
+      fail(sessionTimeoutMessage());
+    }, startupMs);
+    sessionTimer.unref?.();
+  }
+
+  /** An open `turn/start` with no agent activity yet; the notification and the answer both arm it. */
+  let outputGate = false;
+  function armOutputGate() {
+    if (outputGate || finished || firstOutputMs === 0) return;
+    outputGate = true;
+    clearOutputTimer();
+    outputTimer = setTimeout(() => {
+      outputTimer = null;
+      if (finished || !outputGate) return;
+      outputGate = false;
+      fail(firstOutputTimeoutMessage());
+    }, firstOutputMs);
+    outputTimer.unref?.();
+  }
+
+  function closeOutputGate() {
+    outputGate = false;
+    clearOutputTimer();
+  }
+
+  function noteAgentActivity() {
+    if (!outputGate) return;
+    outputGate = false;
+    clearOutputTimer();
+  }
 
   function clearTimers() {
     if (watchdog !== null) clearTimeout(watchdog);
     if (goalTimer !== null) clearTimeout(goalTimer);
     watchdog = null;
     goalTimer = null;
+    clearSessionTimer();
+    closeOutputGate();
+    // Flush a diagnostic line that never got its newline before the process ends.
+    if (stderrLine.trim().length > 0) {
+      noteOutput('stderr', stderrLine, true);
+      stderrLine = '';
+    }
+    if (stdoutLine.trim().length > 0) {
+      noteFrame(stdoutLine);
+      stdoutLine = '';
+    }
   }
 
   function endWith(value) {
@@ -2338,7 +2695,7 @@ export function startCodexAppServerTurn(options = {}) {
     clearTimers();
     // `steers_ended`: an accepted live steer was taken by a run that ended well; the rest never reached Codex.
     // (The protocol's events are sunk as they are made.)
-    protocol.steersEnded(value?.ok === true);
+    protocol?.steersEnded(value?.ok === true);
     resolveEnded();
   }
 
@@ -2370,6 +2727,9 @@ export function startCodexAppServerTurn(options = {}) {
 
   function send(message) {
     if (message.method !== undefined) {
+      lastRequest = message.method;
+      if (message.method === 'turn/start' || message.method === 'thread/compact/start'
+        || message.method === 'review/start') armOutputGate();
       if (message.id === undefined) {
         client.notify(message.method, message.params);
         return;
@@ -2425,6 +2785,12 @@ export function startCodexAppServerTurn(options = {}) {
     // Frames read after Stop are skipped, as the run loop does.
     if (stopped || finished) return;
     answered = true;
+    if (frame.id === 1 && frame.method === undefined && Object.hasOwn(frame, 'result')) initializeAnswered = true;
+    // A child thread's turn must not arm or close this turn's first-output gate.
+    const eventThread = field(frame.params, 'threadId');
+    const ownThread = eventThread === '' || eventThread === state.sessionId;
+    if (frame.method === 'turn/started' && ownThread) armOutputGate();
+    else if (frame.method === 'turn/completed' && ownThread) closeOutputGate();
     if (protocol.phase === 0) arm(Math.min(now() + STARTUP_STEP_MS, startedAt + STARTUP_LIMIT_MS));
     let into;
     try {
@@ -2655,6 +3021,7 @@ export function startCodexAppServerTurn(options = {}) {
       platform,
       onStderr: (chunk) => {
         stderr = Buffer.concat([stderr, Buffer.from(chunk)]).subarray(-STDERR_LIMIT);
+        noteStderr(chunk);
       },
     });
   } catch (error) {
@@ -2662,13 +3029,20 @@ export function startCodexAppServerTurn(options = {}) {
     void teardown();
     return driver;
   }
-  // The raw output so far, for the engine's final-text fallback.
+  // The raw output so far, for the engine's final-text fallback; the same tap
+  // is compacted and redacted for the caller's live output and diagnostics.
   child?.stdout?.on?.('data', (chunk) => {
-    stdout += String(chunk);
+    const text = String(chunk);
+    stdout += text;
     if (stdout.length > STDOUT_KEEP_BYTES) stdout = stdout.slice(-STDOUT_KEEP_BYTES);
+    noteStdout(text);
   });
   client.onNotification((method, params) => receive({ method, params }));
   client.onRequest((method, params) => {
+    // The turn is waiting for the client (an approval, a question, a host
+    // tool), not stalled: the first-output gate must not fire while the user
+    // is deciding.
+    noteAgentActivity();
     // The transport answers with the frame's own id; the protocol needs one of its own to reply to.
     requestSequence += 1;
     const rpcId = `request-${requestSequence}`;
@@ -2685,7 +3059,7 @@ export function startCodexAppServerTurn(options = {}) {
     }
     const cause = closed.error;
     if (cause?.code === 'IDLE') {
-      endWith({ ok: false, error: `timed out after ${idleMs}ms`, cancelled: false, timedOut: true });
+      endWith({ ok: false, error: idleTimeoutMessage(), cancelled: false, timedOut: true });
     } else if (cause?.code === 'SPAWN') {
       fail(`Could not start codex: ${cause.message}`);
     } else if (cause !== null) {
@@ -2712,6 +3086,7 @@ export function startCodexAppServerTurn(options = {}) {
   signal?.addEventListener?.('abort', stop, { once: true });
   arm(startedAt + STARTUP_STEP_MS);
   send(protocol.initial());
+  armSessionGate();
   void ended.then(teardown);
   return driver;
 }

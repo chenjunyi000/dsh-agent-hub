@@ -14,7 +14,8 @@
  *  - `createTeamPump` ticks over persisted team snapshots, asks `nextAction`
  *    for each waiting team, and wakes only a `lead` action (review, failed,
  *    continue or update). `launch` is left to the dispatch path, and `ready`,
- *    `hold` and `paused` never launch a turn; the pump never starts a worker.
+ *    `hold` and `paused` never launch a turn. The pump itself starts no
+ *    worker; it only lets the worker manager drain a live team's durable queue.
  *  - The lead turn is reserved through `wakeLead`, then resumed, consumed and
  *    `reviewedRevision` advanced.
  *
@@ -22,6 +23,11 @@
  *  - Each tick first asks the injected worker manager to reconcile orphaned
  *    runs, then drops an expired `pendingTurn` (> TTL), then decides. The sweep
  *    makes a dead `running` row a real failed result before the review.
+ *  - The durable-queue drain is gated on the snapshot status: only a `running`
+ *    or `waiting` team may drain. `paused`, `completed`, `failed`,
+ *    `interrupted` and any unknown status are skipped even when the control
+ *    route's cancel sweep has not settled the rows; `pumped` stays empty and
+ *    the existing `skipped` entry carries `status:<status>`.
  *  - `inFlight` keeps one resume per scope at a time.
  *  - The snapshot's `generation` is captured before a turn and compared after
  *    the awaited launch; a restart/pause/resume in between means the old
@@ -58,6 +64,14 @@ const SCHEDULER_LIVE = new Set([
 // scheduler's `runningSessionIds`. A settled row keeps its session id, so it
 // must not be mistaken for live work.
 const RUNNING_STATUS = new Set([WORKER_STATUS.running, WORKER_STATUS.waiting])
+// The only snapshot statuses whose durable queue the pump may drain. `running`
+// is a live dispatch and `waiting` is a lead between turns whose dispatched
+// rows may still need a freed slot; both are active teams. `paused`,
+// `completed`, `failed`, `interrupted` and any unknown status are a control or
+// settlement decision, so the pump must not launch a worker for them even when
+// the row is still `queued`. The drain itself (`workers.pumpQueued`) keeps its
+// semantics; only this call site is gated.
+const PUMPABLE_TEAM_STATUS = new Set([TEAM_STATUS.running, TEAM_STATUS.waiting])
 
 function isRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -273,13 +287,17 @@ function sameReservation(left, right) {
  * `reconcileOrphans` is the worker manager's orphan sweep, called once at the
  * start of every tick when supplied. It must be safe to call repeatedly; its
  * returned ids are reported as `reconciled` on that tick. `pumpQueued` is the
- * worker manager's durable-queue drain: it is called once per team scope
- * before that team's `nextAction`, and its started ids are reported as
- * `pumped`. Both are advisory, so a throwing sweep or queue drain never blocks
- * a lead wake; `timer` is `{ setInterval, clearInterval }` and tests pass a fake
- * one. The default is the process timer, and its handle is always `unref`d so a
- * loaded plugin never keeps Node alive by itself. `isCrossTeamBlocked` is
- * optional and is forwarded to `nextAction` only when supplied.
+ * worker manager's durable-queue drain: it is called once per tick for each
+ * `running` or `waiting` team scope before that team's `nextAction`, and its
+ * started ids are reported as `pumped`. A snapshot in any other status (or
+ * with no readable status) is never drained: a pause, settlement or unknown
+ * state must not start new workers even when the control route's cancel sweep
+ * has not run. Both are advisory, so a throwing sweep or queue drain never
+ * blocks a lead wake; `timer` is `{ setInterval, clearInterval }` and tests
+ * pass a fake one. The default is the process timer, and its handle is always
+ * `unref`d so a loaded plugin never keeps Node alive by itself.
+ * `isCrossTeamBlocked` is optional and is forwarded to `nextAction` only when
+ * supplied.
  */
 export function createTeamPump({
   architect,
@@ -632,13 +650,15 @@ export function createTeamPump({
   }
 
   /**
-   * One pass over the persisted waiting teams. Returns a small report for
+   * One pass over the persisted team snapshots. Returns a small report for
    * tests and diagnostics; it never rejects because of one bad scope.
    *
    * Order matters and is deliberate: reconcile orphaned worker runs first (so
-   * their failure is already visible), then drop expired lead reservations, then
-   * ask `nextAction`. The timer stays the single 5 s interval; this method does
-   * not start another one.
+   * their failure is already visible), then drop expired lead reservations,
+   * then drain a live team's durable queue, then ask `nextAction`. A paused or
+   * settled snapshot is never drained; its existing `skipped` entry reports the
+   * status. The timer stays the single 5 s interval; this method does not start
+   * another one.
    */
   async function tick() {
     if (disposed) return { checked: 0, started: [], skipped: [], error: null }
@@ -678,7 +698,14 @@ export function createTeamPump({
         // Durable queued workers are launched before the scheduler decides, so
         // nextAction sees them as live work. The drain is advisory: a failure
         // is reported on this tick but never blocks a due lead wake.
-        if (pumpInjected) {
+        //
+        // The snapshot itself is the gate. A pause (or a settlement) must not
+        // start the scope's queued rows even when the control route's cancel
+        // sweep has not settled them yet; an unknown status is treated the same
+        // way. Only a live team may drain. The skip remains visible through the
+        // existing report fields: `processScope` reports `status:<status>` in
+        // `skipped`, and `pumped` stays empty. No new report field is added.
+        if (pumpInjected && PUMPABLE_TEAM_STATUS.has(current.status)) {
           try {
             const drained = pumpQueued({ scope: current.scope })
             if (Array.isArray(drained?.started)) {

@@ -114,6 +114,12 @@ export function withDrivers(runner, {
       model: input.model ?? null,
       effort: input.effort ?? null,
       cwd: input.cwd ?? null,
+      // A protocol driver that speaks its own wire (the Codex app-server) reports
+      // bounded, redacted output lines through `options.onEvent` instead of the
+      // event stream, so a worker's live output shows what its session is doing.
+      // The CLI drivers keep using the stream's `text` events; both reach the
+      // same listener and neither is forwarded twice.
+      ...(typeof input.onEvent === 'function' ? { onEvent: input.onEvent } : {}),
       resumeSessionId: input.resumeSessionId ?? null,
       approval: input.approval ?? null,
       ...(input.liveInput === true && runner.supportsStreamInput === true ? { liveInput: true,
