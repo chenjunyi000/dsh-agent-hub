@@ -1785,8 +1785,13 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
 /* A bare 38px search line on the glass (model-picker.css .model-menu-search). */
 .ah-picker-search{display:flex;align-items:center;gap:10px;flex:0 0 auto;height:38px;padding:0 14px}
 .ah-picker-search-icon{display:inline-flex;flex:none;color:var(--ah-faint)}
-.ah-picker-search-input{flex:1;min-width:0;height:30px;padding:0;border:0;background:transparent;color:var(--ah-text);font-size:var(--ah-ds-text-meta)}
+.ah-picker-search-input{flex:1;min-width:0;height:30px;padding:0;border:0;background:transparent;color:var(--ah-text);font-size:var(--ah-ds-text-meta);outline:none}
 .ah-picker-search-input::placeholder{color:var(--ah-faint)}
+/* The picker autofocuses this field, so :focus-visible matches on the first frame:
+   the browser's 2px ring would turn the bare search line into a boxed control (the
+   reference draws none, model-picker.css). The field keeps a 1px hairline at its own
+   edge instead, in both the anchored and the centred picker (WCAG 2.4.7). */
+.ah-picker-search-input:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--ah-ds-border-strong);border-radius:7px}
 /* The rail is 160px of bare glass; the list beside it is the only inset panel. */
 .ah-picker-body{display:grid;grid-template-columns:160px minmax(0,1fr);gap:6px;padding:0 6px 6px;flex:1;min-height:0}
 .ah-codex-activity{padding:0 12px;max-height:36vh;overflow:auto}
@@ -1839,14 +1844,14 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
 .ah-picker-side-head{display:flex;align-items:center;gap:6px;min-height:26px;padding:8px 8px 2px;color:var(--ah-faint);font-size:12px}
 .ah-picker-side-item{display:flex;align-items:center;gap:8px;width:100%;min-height:28px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--ah-text);font-size:var(--ah-ds-text-meta);text-align:left;cursor:pointer}
 .ah-picker-side-item:hover{background:var(--ah-hover)}
-.ah-picker-side-item.is-active{background:var(--ah-accent-soft)}
+.ah-picker-side-item.is-active{background:var(--ah-ds-fill-hover);color:var(--ah-text);font-weight:500}
 .ah-picker-side-count{margin-left:auto;color:var(--ah-faint);font-size:12px}
 /* Rail rows and model rows are one line each, as in model-picker.css: the name
    gives way first, the meta after it stays whole (at most 45% of the row). */
 .ah-picker-harness{display:flex;align-items:center;gap:8px;width:100%;min-height:28px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--ah-text);font-size:var(--ah-ds-text-meta);text-align:left;cursor:pointer}
 .ah-picker-harness[hidden]{display:none}
 .ah-picker-harness:hover{background:var(--ah-hover)}
-.ah-picker-harness.is-active{background:var(--ah-accent-soft)}
+.ah-picker-harness.is-active{background:var(--ah-ds-fill-hover);color:var(--ah-text);font-weight:500}
 /* The name and the state are laid out in the row itself, so the in-use dot
    (has-current) can sit right after the name and the state at the right. */
 .ah-picker-harness-main{display:contents}
@@ -1892,6 +1897,9 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
 .ah-picker-effort-option[data-model-default]::after{content:"";position:absolute;left:50%;bottom:2px;width:3px;height:3px;margin-left:-1.5px;border-radius:50%;background:var(--ah-faint)}
 .ah-picker-effort-note{padding-left:8px;grid-column:2}
 .ah-picker-effort-option:disabled{opacity:.4;cursor:default}
+/* A focused level is the chosen thumb itself: 1px insidering, not the 2px accent
+   ring of a row (its raised fill already marks the state). */
+.ah-picker-effort-option:focus-visible{outline:1px solid var(--ah-ds-border-strong);outline-offset:-1px}
 .ah-picker-effort-hint{color:var(--ah-faint);font-size:12px}
 /* Live-discovery state line: '正在读取…' / error / timestamp + refresh link. */
 .ah-picker-live{display:flex;align-items:center;gap:8px;min-height:26px;padding:2px 8px 6px;color:var(--ah-faint);font-size:12px}
@@ -1943,11 +1951,10 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
 .ah-picker-query{flex:1;min-width:0;display:flex;align-items:center;gap:9px}
 .ah-picker.is-anchored .ah-picker-search{padding:0 14px;border:0;gap:8px}
 .ah-picker.is-anchored .ah-picker-query{gap:8px;padding:0 10px;border:1px solid var(--ah-picker-edge);border-radius:10px;background:var(--ah-picker-well);transition:border-color .15s}
-.ah-picker.is-anchored .ah-picker-query:focus-within{border-color:var(--ah-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--ah-accent) 17%,transparent)}
-.ah-picker.is-anchored .ah-picker-query:has(.ah-picker-search-input:focus-visible){box-shadow:none}
-.ah-picker.is-anchored .ah-picker-search-input{height:30px;border:0;border-radius:0;background:transparent;font-size:var(--ah-ds-text-meta);outline:none;box-shadow:none}
-.ah-picker.is-anchored .ah-picker-search-input:focus{outline:none;box-shadow:none}
-.ah-picker.is-anchored .ah-picker-search-input:focus-visible{outline:2px solid var(--ah-accent);outline-offset:1px;box-shadow:none}
+/* Focus is the input's own 1px hairline in both layouts: the well keeps its quiet
+   border and gains no accent ring or glow on the first frame. */
+.ah-picker.is-anchored .ah-picker-search-input{height:30px;border:0;border-radius:0;background:transparent;font-size:var(--ah-ds-text-meta);outline:none}
+.ah-picker.is-anchored .ah-picker-search-input:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--ah-ds-border-strong);border-radius:7px}
 .ah-picker.is-anchored .ah-icon-btn{flex:none;border-radius:50%}
 .ah-picker.is-anchored .ah-picker-tools{display:flex;align-items:center;gap:4px 14px;flex-wrap:wrap;padding:0 14px}
 .ah-picker.is-anchored .ah-picker-tools:has(>*){padding-bottom:7px}
@@ -1987,14 +1994,13 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
 .ah-picker.is-anchored .ah-picker-model-check{height:19px;width:19px;flex:0 0 auto;align-items:center;justify-content:center;border-radius:50%;color:var(--ah-accent);background:color-mix(in srgb,var(--ah-accent) 11%,transparent)}
 .ah-picker.is-anchored .ah-picker-model-check svg{width:13px;height:13px}
 .ah-picker.is-anchored .ah-picker-group{margin-top:7px}
-.ah-picker.is-anchored .ah-picker-effort{flex-wrap:wrap;gap:6px 8px;min-height:40px;padding:8px 12px;overflow:visible}
+.ah-picker.is-anchored .ah-picker-effort{flex-wrap:wrap;gap:6px 8px;min-height:38px;padding:0 12px 8px;border-top:0;overflow:visible}
 .ah-picker.is-anchored .ah-picker-effort-options{height:auto;min-height:29px;flex:1 1 auto;max-width:100%;border-radius:10px;background:var(--ah-hover);box-shadow:none}
 .ah-picker.is-anchored .ah-picker-effort-option{flex:1 1 auto;padding:2px 6px;line-height:1.25;white-space:normal;overflow:visible;overflow-wrap:anywhere;border-radius:7px}
 .ah-picker.is-anchored .ah-picker-effort-hint{font-size:11px}
 .ah-picker:not(.is-anchored) :is(.ah-picker-glyph,.ah-picker-effort-label>svg){display:none}
 .ah-picker.is-anchored .ah-picker-search-icon svg{width:16px;height:16px}
 .ah-picker.is-anchored .ah-picker-harness .ah-picker-mark,.ah-picker.is-anchored .ah-picker-side-item .ah-picker-mark{width:19px;height:19px}
-.ah-picker.is-anchored .ah-picker-harness.is-active,.ah-picker.is-anchored .ah-picker-side-item.is-active{background:color-mix(in srgb,var(--ah-accent) 13%,var(--ah-card));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ah-accent) 17%,transparent)}
 .ah-picker.is-anchored .ah-picker-main-head{min-height:32px;padding:0 5px}
 .ah-picker.is-anchored .ah-picker-main-head strong{font-size:15px}.ah-picker.is-anchored .ah-picker-main-head .ah-picker-mark{width:24px;height:24px}
 .ah-picker.is-anchored .ah-picker-live{padding:2px 5px 7px;min-height:28px;color:var(--ah-muted)}
@@ -2006,7 +2012,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
 .ah-picker.is-anchored .ah-picker-live>.ah-link-btn svg{width:12px;height:12px}
 .ah-picker.is-anchored .ah-picker-effort-options[data-segment-ready]>.ah-picker-effort-option.is-active{background:color-mix(in srgb,var(--ah-glass-solid) 90%,var(--ah-accent));box-shadow:inset 0 0 0 1px var(--ah-line-2),0 1px 2px rgb(0 0 0 / .08)}
 .ah-picker.is-anchored .ah-picker-model.is-active .ah-picker-glyph,.ah-picker.is-anchored .ah-picker-model-check{color:var(--ah-accent)}
-.ah-picker.is-anchored .ah-picker-model:focus-visible,.ah-picker.is-anchored .ah-picker-side button:focus-visible,.ah-picker.is-anchored .ah-picker-effort-option:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
+.ah-picker.is-anchored .ah-picker-model:focus-visible,.ah-picker.is-anchored .ah-picker-side button:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
 .ah-picker.is-anchored .ah-picker-effort-label{display:inline-flex;align-items:center;gap:5px}
 .ah-picker.is-anchored .ah-picker-effort-label>svg{display:block;width:14px;height:14px}
 @media(prefers-reduced-transparency:reduce){.ah-pop,.ah-modal,.ah-picker,.ah-picker.is-anchored,.ah-picker-composer-settings-panel{background:var(--ah-glass-solid);backdrop-filter:none}.ah-picker-overlay,.ah-overlay{backdrop-filter:none}}

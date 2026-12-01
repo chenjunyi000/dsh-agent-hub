@@ -859,7 +859,8 @@ test('PandaCode shared tokens: one layer for every panel, light and dark', () =>
   assert.match(css, /\.ah-root :focus-visible\{outline:2px solid var\(--ah-accent\);outline-offset:2px\}/);
   assert.match(exactRule('.ah-worker-name:focus-visible'), /outline:2px solid var\(--ah-accent\)/);
   assert.match(exactRule('.ah-board-project-query input:focus-visible'), /outline:2px solid var\(--ah-accent\)/);
-  assert.match(exactRule('.ah-picker.is-anchored .ah-picker-search-input:focus-visible'), /outline:2px solid var\(--ah-accent\)/);
+  assert.match(exactRule('.ah-picker-search-input:focus-visible'), /box-shadow:inset 0 0 0 1px var\(--ah-ds-border-strong\)/);
+  assert.match(exactRule('.ah-picker.is-anchored .ah-picker-search-input:focus-visible'), /box-shadow:inset 0 0 0 1px var\(--ah-ds-border-strong\)/);
   assert.match(css, /@media \(prefers-reduced-motion:reduce\)\{\.ah-root\{--ah-ds-press:1\}/);
 });
 
@@ -4784,6 +4785,69 @@ test('p7 picker P1: flat glass, one inset list and 28px rows', () => {
   assert.match(rule('.ah-picker-empty'), /font-size:var\(--ah-ds-text-chip\)/);
   assert.match(rule('.ah-picker-error'), /color:var\(--ah-danger-ink\)/);
   assert.match(rule('.ah-picker-error'), /font-size:var\(--ah-ds-text-chip\)/);
+});
+
+test('p7 picker P2: hairline focus on the search, one quiet active fill', () => {
+  const css = cssSource();
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]+)\\}`))?.[1] ?? '';
+  };
+
+  // The picker autofocuses its search, so :focus-visible matches on the first
+  // frame. Both layouts answer with one 1px hairline at the field edge (WCAG
+  // 2.4.7), never the 2px accent outline of a form control.
+  assert.match(rule('.ah-picker-search-input'), /outline:none/);
+  const searchFocus = rule('.ah-picker-search-input:focus-visible');
+  assert.match(searchFocus, /outline:none/, 'the browser ring is off');
+  assert.match(searchFocus, /box-shadow:inset 0 0 0 1px var\(--ah-ds-border-strong\)/, 'one 1px inset hairline remains');
+  assert.match(searchFocus, /border-radius:7px/);
+  assert.doesNotMatch(searchFocus, /outline:2px|--ah-accent/, 'no accent box around the bare search line');
+  const anchoredFocus = rule('.ah-picker.is-anchored .ah-picker-search-input:focus-visible');
+  assert.match(anchoredFocus, /box-shadow:inset 0 0 0 1px var\(--ah-ds-border-strong\)/, 'the anchored well uses the same mark');
+  assert.doesNotMatch(anchoredFocus, /outline:2px|--ah-accent/);
+  assert.doesNotMatch(css, /\.ah-picker\.is-anchored \.ah-picker-query:focus-within\{/, 'the well draws no focus ring of its own');
+  assert.doesNotMatch(css, /\.ah-picker\.is-anchored \.ah-picker-search-input:focus\{/, 'no second focus rule dims the hairline');
+
+  // 38px line, 30px field, both centred: 4px above and below.
+  assert.match(rule('.ah-picker-search'), /height:38px/);
+  assert.match(rule('.ah-picker-search'), /align-items:center/);
+  assert.match(rule('.ah-picker-search-input'), /height:30px/);
+  assert.match(rule('.ah-picker.is-anchored .ah-picker-search-input'), /height:30px/);
+
+  // The rail's selected row speaks the model row's language: fill-hover, 500,
+  // text ink. Counts and installed/state colours stay as they were.
+  for (const selector of ['.ah-picker-side-item.is-active', '.ah-picker-harness.is-active']) {
+    const active = rule(selector);
+    assert.match(active, /background:var\(--ah-ds-fill-hover\)/, `${selector} uses the quiet fill`);
+    assert.match(active, /color:var\(--ah-text\)/, `${selector} keeps the text ink`);
+    assert.match(active, /font-weight:500/, `${selector} is medium like the model row`);
+    assert.doesNotMatch(active, /--ah-accent|--ah-accent-soft/, `${selector} is not an accent chip`);
+  }
+  assert.match(rule('.ah-picker-model.is-active'), /background:var\(--ah-ds-fill-hover\)/);
+  assert.match(rule('.ah-picker-model.is-active'), /font-weight:500/);
+  assert.doesNotMatch(css, /\.ah-picker\.is-anchored \.ah-picker-(?:side-item|harness)\.is-active\{/, 'anchored inherits the quiet active fill');
+  assert.match(rule('.ah-picker-side-count'), /color:var\(--ah-faint\)/, 'the count chip keeps its own tone');
+  assert.match(css, /\.ah-picker-harness-state\{/, 'the installed state stays');
+
+  // The effort thumb carries its raised fill; keyboard focus on it is a 1px
+  // insidering, not the 2px accent ring the rows use.
+  const effortFocus = rule('.ah-picker-effort-option:focus-visible');
+  assert.match(effortFocus, /outline:1px solid var\(--ah-ds-border-strong\)/);
+  assert.match(effortFocus, /outline-offset:-1px/);
+  assert.doesNotMatch(effortFocus, /outline:2px|--ah-accent/);
+  assert.match(css, /\.ah-picker\.is-anchored \.ah-picker-model:focus-visible,\.ah-picker\.is-anchored \.ah-picker-side button:focus-visible\{outline:2px solid var\(--ah-accent\)/,
+    'rows keep their 2px keyboard ring');
+  assert.doesNotMatch(css, /\.ah-picker\.is-anchored[^{]*\.ah-picker-effort-option:focus-visible[^{]*\{[^}]*outline:2px/,
+    'the effort thumb is not ringed at 2px');
+
+  // Anchored footer: no stray divider and no 8px of padding between the inset
+  // list's bottom and the effort strip; the track sits 6px under the card.
+  const effortFooter = rule('.ah-picker.is-anchored .ah-picker-effort');
+  assert.match(effortFooter, /border-top:0/, 'the footer does not draw a divider under the list');
+  assert.match(effortFooter, /padding:0 12px 8px/, 'the track starts at the footer edge');
+  assert.match(effortFooter, /min-height:38px/);
+  assert.match(rule('.ah-picker-effort'), /border-top:1px solid var\(--ah-line\)/, 'the centred picker keeps its footer line');
 });
 
 test('p7 picker: FrameworkTab opens it, searches and posts defaults with the effort', async () => {
