@@ -850,7 +850,7 @@ test('PandaCode shared tokens: one layer for every panel, light and dark', () =>
     ['.ah-dot.is-danger', '--ah-danger'], ['.ah-dot.is-info', '--ah-info'], ['.ah-dot.is-done', '--ah-ok-ink'],
     ['.ah-status-dot.is-running', '--ah-info'], ['.ah-status-dot.is-done,.ah-status-dot.is-ok', '--ah-ok-ink'],
     ['.ah-status-dot.is-warn', '--ah-warn'], ['.ah-status-dot.is-danger', '--ah-danger'],
-    ['.ah-team-status-dot.is-ok', '--ah-ok-ink'],
+    ['.ah-team-head-dot.is-ok', '--ah-ok-ink'],
   ]) {
     const value = color.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     assert.match(exactRule(selector), new RegExp(`background:var\\(${value}\\)`), `${selector} keeps a state colour`);
@@ -884,14 +884,14 @@ test('status inks, fallback polarity and the remaining contrast fixes', () => {
   // Every status *text* position uses an ink; raw state hues stay on borders,
   // fills and the solid dot fills (whose color matches their background).
   const nonDotCss = css.split('\n')
-    .filter((line) => !/^\.ah-(dot|status-dot|team-status-dot)[.{]/.test(line))
+    .filter((line) => !/(^|[ ,])\.ah-(dot|status-dot|team-status-dot|team-head-dot|team-row-mark)[.{, ]/.test(line))
     .join('\n');
   assert.doesNotMatch(nonDotCss, /color:var\(--ah-(success|danger|warn)\)/, 'no raw state hue is used as text');
   for (const selector of [
     '.ah-chip.is-ok', '.ah-chip.is-warn',
-    '.ah-team-header-chip.is-ok,.ah-team-snapshot-state.is-ok',
-    '.ah-team-header-chip.is-warn,.ah-team-snapshot-state.is-warn',
-    '.ah-team-header-chip.is-danger,.ah-team-snapshot-state.is-danger',
+    '.ah-team-orchestrator .ah-team-row-status.is-done',
+    '.ah-team-orchestrator .ah-team-row-status.is-warn',
+    '.ah-team-orchestrator .ah-team-row-status.is-danger',
     '.ah-team-member-approval-chip', '.ah-team-member-queue-kind', '.ah-team-member-blocker',
     '.ah-error', '.ah-board-detail-error', '.ah-key-warn', '.ah-subagent-state.is-blocked',
   ]) {
@@ -1112,38 +1112,46 @@ test('p6 parity: Architect & workers popover keeps the profile, lead and worker 
   }
 });
 
-test('p6 parity: status card mirrors 待审查 and the team messages fold', () => {
+test('p6 parity: the team overlay keeps the shared counts and opens the board, messages and settings', () => {
   const css = cssSource();
   const start = source.indexOf('function TeamAction(');
   const end = source.indexOf('function ComposerControls(');
   assert.ok(start > 0 && end > start, 'TeamAction slice');
   const card = source.slice(start, end);
 
-  for (const label of ['待审查', '进行中 ', '团队消息', '当前没有进行中的工作', '架构师与工作智能体', '刷新', '工作中…', '完成', '需要关注', '失败', '任务 ', '消息 ']) {
+  for (const label of [
+    '架构师正在工作', '等待审查', '工作智能体', '团队消息', '当前没有工作智能体',
+    '架构师与工作智能体', '任务看板', '完成', '运行中', '失败', '工作摘要', '检查点', '会话地址',
+  ]) {
     assert.ok(source.includes(label), `missing label ${label}`);
   }
   assert.ok(!source.includes("'CLI 团队'"), 'old CLI 团队 trigger label removed');
-  assert.ok(card.includes('activeStatusRows.map(renderStatusRow)'), 'active worker rows render without a count cap');
-  assert.ok(card.includes('settledStatusRows.map(renderStatusRow)'), 'settled return rows render without a count cap');
-  assert.ok(card.includes('messages.map((message)'), 'all coordination messages stay browsable');
-  assert.ok(card.includes('coordination.messages'), 'team messages come from coordination');
-  assert.ok(card.includes('overview.reload()'), 'refresh reloads the overview');
-  // One shared rule drives both team badges (p14): the status card heading and
-  // the composer badge read the same counts, so the two numbers cannot disagree.
+  assert.ok(card.includes('agentRows.map(renderRow)'), 'one merged list renders every working agent once');
+  assert.ok(card.includes('activeStatusRows') && card.includes('settledStatusRows'),
+    'both status feeds still contribute rows');
+  assert.ok(card.includes('memberRows'), 'the member directory is the same list');
+  assert.ok(card.includes('overview.reload()'), 'team control and approvals reload the overview');
+  // One shared rule drives both team badges (p14): the header count and the
+  // composer badge read the same overview, so the two numbers cannot disagree.
   const countRule = source.slice(source.indexOf('function teamCounts('), source.indexOf('function teamCountNode('));
-  assert.ok(countRule.includes("task.stage === 'review'"), 'review stage drives the heading');
-  assert.ok(card.includes('待审查 ${counts.reviewTasks} 项'), 'the heading displays the shared review count');
+  assert.ok(countRule.includes("task.stage === 'review'"), 'review stage drives the header status');
+  assert.ok(card.includes("counts.reviewTasks > 0"), 'the header states a pending review');
   assert.ok(card.includes("teamCountNode(counts, 'ah-trigger-count')"), 'the header badge is the shared count node');
+  assert.ok(card.includes('data-team-item-count'), 'the overlay states its own item count');
   assert.ok(card.includes('setTeamOpen(true)'), 'opens the 架构师与工作智能体 popover');
+  assert.ok(card.includes('setBoardOpen(true)'), 'opens the project board');
+  assert.ok(card.includes("'data-team-panel': 'messages'"), 'the message icon opens the message view');
+  assert.ok(card.includes('TeamMessagesSection'), 'the message view reuses the existing section');
   assert.ok(card.includes("title: '团队'"), 'trigger tooltip');
   assert.ok(card.includes('icons.team'), 'people icon trigger');
-  assert.ok(card.includes('relativeTime(message.at)'), 'messages are timestamped');
 
-  for (const className of ['ah-status-list', 'ah-status-row', 'ah-status-state', 'ah-team-empty', 'ah-team-btn']) {
+  for (const className of ['ah-team-row', 'ah-team-row-mark', 'ah-team-row-status', 'ah-team-empty', 'ah-team-btn']) {
     assert.ok(css.includes(`.${className}{`), `missing css .${className}`);
     assert.match(source, new RegExp("className: [(`'\"][^`'\"\\n]*\\b" + className + "\\b"), `missing class usage ${className}`);
   }
-  assert.ok(card.includes("className: `ah-root ah-trigger"), 'header trigger carries the ah-root token scope');
+  assert.ok(card.includes('className: `ah-root ah-trigger'), 'header trigger carries the ah-root token scope');
+  assert.equal(css.includes('.ah-team-tabs'), false, 'the segmented tabs are gone');
+  assert.equal(css.includes('.ah-team-config-section'), false, 'the team config card is gone');
 });
 
 test('p6 parity: Project board is a full-page overlay with stages, cards, detail and dialog', () => {
@@ -2224,14 +2232,16 @@ test('the team card requests its own session and opens the native child address'
   runtime.mount(probe.TeamAction, { sessionId: 'conversation-a' });
   await flushAsync();
   get('ah-trigger')[1].onClick();
-  get('ah-status-open')[1].onClick();
+  get('ah-team-row')[1].onClick();
+  walkTree(runtime.tree, runtime.run).nodes
+    .find(node => node[1]?.['data-team-detail-action'] === 'open')[1].onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), [address]);
   assert.deepEqual(refreshed, ['conversation-a']);
   runtime.unmount();
   runtime.mount(probe.TeamAction, { sessionId: 'conversation-b' });
   await flushAsync();
   get('ah-trigger')[1].onClick();
-  assert.equal(get('ah-status-row'), undefined);
+  assert.equal(get('ah-team-row'), undefined);
   assert.ok(get('ah-team-empty'));
   assert.deepEqual(calls.map(({ url }) => new URL(url, 'http://localhost').searchParams.get('teamSessionId')),
     ['conversation-a', 'conversation-b']);
@@ -2266,59 +2276,71 @@ test('the team card renders current-session worker returns without changing task
   const opened = [];
   probe.hostServices.openSession = address => opened.push(address);
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
-  const rows = () => nodes().filter(node => classesOfNode(node).includes('ah-status-row'));
-  const row = id => rows().find(node => node[1].key === id);
-  const rowButton = id => walkTree(row(id), runtime.run).nodes.find(node => classesOfNode(node).includes('ah-status-open'));
+  const rows = () => nodes().filter(node => node[1]?.['data-team-row'] === 'true');
+  const row = id => rows().find(node => node[1]['data-worker-id'] === id);
+  const detailAction = () => nodes().find(node => node[1]?.['data-team-detail-action'] === 'open');
+  const back = () => nodes().find(node => classesOfNode(node).includes('ah-team-detail-back'))[1].onClick();
   const text = () => textOfNode(runtime.tree, runtime.run);
 
   runtime.mount(probe.TeamAction, { sessionId: 'session-current' });
   await flushAsync();
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
 
-  assert.match(text(), /团队编排/);
-  assert.match(text(), /当前会话/);
-  assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-trigger-count')), runtime.run), '3',
-    'the badge includes native running and waiting workers without counting the shared ID twice');
-  assert.equal(nodes().some(node => node[1]?.['data-task-state']), false, 'task summaries stay in the secondary task view');
-  assert.equal(rows().filter(node => node[1]['data-worker-id'] === 'worker-shared').length, 1, 'existing worker id is not duplicated');
-  assert.equal(row('worker-shared')[0], 'article', 'the existing worker row remains intact');
-  assert.equal(textOfNode(row('worker-shared'), runtime.run).includes('Duplicate report'), false);
+  assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-head-text')), runtime.run),
+    '有工作智能体失败', 'the header summarizes the failed return');
+  assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-header-count')), runtime.run),
+    '8 项');
+  assert.equal(nodes().some(node => node[1]?.['data-task-state']), false,
+    'tasks stay on the project board, not in the list');
+  assert.equal(rows().length, 8, 'every current-session return is browsable beyond the former six-row limit');
+  assert.equal(rows().filter(node => node[1]['data-worker-id'] === 'worker-shared').length, 1,
+    'existing worker id is not duplicated');
+  assert.equal(row('worker-shared')[0], 'button', 'the merged row is one clickable button');
   assert.match(textOfNode(row('worker-shared'), runtime.run), /Persistent worker row/);
   assert.match(textOfNode(row('worker-shared'), runtime.run), /persistent-model/);
-  assert.match(textOfNode(row('worker-shared'), runtime.run), /Unique backend summary from the matching projection\./);
-  assert.equal(text().split('Unique backend summary from the matching projection.').length - 1, 2,
-    'the matching projection has a short preview and an expandable full copy');
-  assert.ok(classesOfNode(walkTree(row('worker-shared'), runtime.run).nodes.find(node =>
-    classesOfNode(node).includes('ah-status-state'))).includes('is-running'), 'the original worker status is preserved');
-  assert.equal(rows().length, 8, 'every current-session return is browsable beyond the former six-row limit');
+  assert.match(textOfNode(row('worker-shared'), runtime.run), /运行中/);
+  const sharedStatus = walkTree(row('worker-shared'), runtime.run).nodes
+    .find(node => classesOfNode(node).includes('ah-team-row-status'));
+  assert.ok(classesOfNode(sharedStatus).includes('is-running'), 'the original worker status is preserved');
+  assert.equal(textOfNode(row('worker-shared'), runtime.run).includes('Duplicate report'), false);
+  assert.equal(textOfNode(row('worker-shared'), runtime.run).includes('Unique backend summary'), false,
+    'the list keeps two lines; the summary lives in the detail view');
+
+  row('worker-shared')[1].onClick();
+  assert.match(text(), /Unique backend summary from the matching projection\./);
+  assert.match(text(), /#worker-shared/);
+  back();
+
   assert.ok(row('settled-return-five'));
   assert.ok(row('settled-return-six'));
   assert.ok(row('settled-return-seven'));
-  assert.match(textOfNode(row('host-return'), runtime.run), /当前会话 · Host/);
-  assert.match(textOfNode(row('host-return'), runtime.run), /已完成/);
-  assert.match(textOfNode(row('codex-return'), runtime.run), /当前会话 · Codex/);
-  assert.match(textOfNode(row('codex-return'), runtime.run), /工作中…/);
+  assert.match(textOfNode(row('host-return'), runtime.run), /完成/);
+  assert.match(textOfNode(row('host-return'), runtime.run), /Host/);
+  assert.match(textOfNode(row('codex-return'), runtime.run), /运行中/);
+  assert.match(textOfNode(row('codex-return'), runtime.run), /Codex/);
   assert.match(textOfNode(row('subagent-return'), runtime.run), /等待中/);
-  assert.equal(rowButton('codex-return'), undefined, 'non-host addresses are readable but not navigable');
-  assert.equal(rowButton('subagent-return'), undefined, 'subagent return is not opened as a host session');
-  assert.equal(rowButton('invalid-host-address'), undefined, 'malformed host addresses are not opened');
-  assert.match(textOfNode(row('host-return'), runtime.run), /#host-return/);
-  assert.match(textOfNode(row('host-return'), runtime.run), /查看完整摘要/);
-  const hostSummary = walkTree(row('host-return'), runtime.run).nodes.find(node => node[0] === 'small'
-    && classesOfNode(node).includes('ah-status-recovery'));
-  assert.equal(textOfNode(hostSummary, runtime.run).length, 181, 'summary is collapsed and clipped to 180 characters plus ellipsis');
 
-  nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
-    && textOfNode(node, runtime.run).startsWith('任务'))[1].onClick();
-  assert.equal(nodes().find(node => node[1]?.['data-task-state'] === 'running')[1]['aria-label'], '运行中 2');
-  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-team-task')).length, 2);
-  nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
-    && textOfNode(node, runtime.run).startsWith('工作'))[1].onClick();
+  row('codex-return')[1].onClick();
+  assert.equal(detailAction(), undefined, 'non-host addresses are readable but not navigable');
+  back();
+  row('subagent-return')[1].onClick();
+  assert.equal(detailAction(), undefined, 'a subagent return is not opened as a host session');
+  back();
+  row('invalid-host-address')[1].onClick();
+  assert.equal(detailAction(), undefined, 'malformed host addresses are not opened');
+  assert.match(text(), /The report stays readable\./);
+  back();
 
-  rowButton('host-return')[1].onClick();
+  row('host-return')[1].onClick();
+  assert.match(text(), /Settled parent-session work with a readable result\./);
+  const hostSummary = nodes().find(node => classesOfNode(node).includes('ah-team-detail-text'));
+  assert.ok(textOfNode(hostSummary, runtime.run).length > 181, 'the detail keeps the full summary');
+  detailAction()[1].onClick();
   assert.deepEqual(JSON.parse(JSON.stringify(opened)), [hostAddress]);
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  rowButton('worker-shared')[1].onClick();
+  row('worker-shared')[1].onClick();
+  assert.ok(detailAction(), 'the persistent worker keeps a detail action');
+  detailAction()[1].onClick();
   assert.ok(nodes().some(node => node?.[1]?.role === 'dialog'),
     'the persistent worker still opens its worker details');
   runtime.unmount();
@@ -2327,27 +2349,26 @@ test('the team card renders current-session worker returns without changing task
   await flushAsync();
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
   assert.equal(row('host-return'), undefined, 'session-only returns stay out of the global panel');
-  assert.equal(rowButton('worker-shared')[0], 'button', 'the global persistent worker list is unchanged');
+  assert.equal(row('worker-shared')[0], 'button', 'the global persistent worker row is unchanged');
   runtime.unmount();
 
   runtime.mount(probe.TeamAction, { sessionId: 'session-current' });
   await flushAsync();
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  const tab = label => nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
-    && textOfNode(node, runtime.run).startsWith(label));
-  tab('消息')[1].onClick();
+  const messageButton = () => nodes().find(node => node[1]?.['data-team-panel'] === 'messages');
+  assert.equal(messageButton()[1]['aria-label'], '团队消息，2 条未读');
+  assert.equal(nodes().find(node => classesOfNode(node).includes('ah-team-msg-badge'))[1]['data-team-message-unread'], '2');
+  messageButton()[1].onClick();
+  assert.ok(nodes().some(node => node[1]?.['data-team-messages'] === 'true'));
   assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-msg-line')).length, 10,
-    'all messages are available in the secondary view');
+    'the existing message section keeps every message');
   assert.match(text(), /Coordination update 10/);
-  tab('任务')[1].onClick();
-  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-team-task')).length, 2,
-    'the task tab retains the scoped task list');
-  assert.match(text(), /task-current-a/);
-  assert.match(text(), /Review latest return/);
+  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-row')), false,
+    'the message view replaces the list');
   runtime.unmount();
 });
 
-test('the member view merges both worker feeds, sorts live status first and renders files, queues and blockers', async () => {
+test('the merged list sorts live status first and its detail renders files, queues and blockers', async () => {
   const runtime = hookRuntime();
   const overview = {
     ok: true,
@@ -2382,23 +2403,19 @@ test('the member view merges both worker feeds, sorts live status first and rend
   const { probe, calls } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   const text = () => textOfNode(runtime.tree, runtime.run);
-  const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
-  const tab = (label) => tabs().find((node) => textOfNode(node, runtime.run).startsWith(label));
-  const member = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
-  const memberNodes = (id) => walkTree(member(id), runtime.run).nodes;
+  const row = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const detailNodes = (id) => walkTree(nodes().find((node) => node[1]?.['data-team-detail'] === id), runtime.run).nodes;
+  const open = (id) => { row(id)[1].onClick(); return detailNodes(id); };
+  const back = () => nodes().find((node) => classesOfNode(node).includes('ah-team-detail-back'))[1].onClick();
 
   runtime.mount(probe.TeamAction, { sessionId: 'session-members' });
   await flushAsync();
   const reads = calls.length;
   nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [true, false, false, false],
-    'the work view remains the default while the member tab is visible');
-  assert.ok(tab('成员'), 'the member tab is part of the segmented control');
-  assert.match(textOfNode(tab('成员'), runtime.run), /^成员 10$/, 'the count uses the deduplicated directory');
-
-  tab('成员')[1].onClick();
-  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [false, true, false, false]);
-  assert.equal(nodes().find((node) => classesOfNode(node).includes('ah-team-tabs'))[1].style['--ah-team-tab-index'], 1);
+  assert.equal(nodes().filter((node) => classesOfNode(node).includes('ah-team-tab')).length, 0,
+    'the four tabs are gone');
+  assert.equal(textOfNode(nodes().find((node) => classesOfNode(node).includes('ah-team-header-count')), runtime.run),
+    '10 项', 'the header count uses the deduplicated directory');
   assert.deepEqual(nodes().filter((node) => node[1]?.['data-team-member-id']).map((node) => node[1]['data-team-member-id']), [
     'member-running', 'member-waiting', 'session-waiting',
     'member-queued-files', 'member-queued-slot', 'member-queued-scope', 'member-queued-dependency',
@@ -2407,44 +2424,69 @@ test('the member view merges both worker feeds, sorts live status first and rend
 
   assert.equal(nodes().filter((node) => node[1]?.['data-team-member-id'] === 'member-running').length, 1,
     'a session projection does not duplicate its persisted worker');
-  assert.match(textOfNode(member('member-running'), runtime.run), /Running member/);
-  assert.match(textOfNode(member('member-running'), runtime.run), /Projection summary for the running member\./,
-    'the session summary wins on the shared row');
-  assert.doesNotMatch(textOfNode(member('member-running'), runtime.run), /已完成/, 'the persisted running status is preserved');
-  assert.match(textOfNode(member('member-running'), runtime.run), /#member-running · Codex · gpt-5/);
-  assert.match(textOfNode(member('member-running'), runtime.run), /运行中/);
-  const fileChips = memberNodes('member-running').filter((node) => classesOfNode(node).includes('ah-team-member-file'));
+  assert.match(textOfNode(row('member-running'), runtime.run), /Running member/);
+  assert.doesNotMatch(textOfNode(row('member-running'), runtime.run), /已完成/,
+    'the persisted running status is preserved');
+  assert.match(textOfNode(row('member-running'), runtime.run), /运行中/);
+
+  let running = open('member-running');
+  assert.match(textOfNode(running.find((node) => classesOfNode(node).includes('ah-team-detail-meta')), runtime.run),
+    /#member-running · Codex · gpt-5/);
+  assert.match(textOfNode(running.find((node) => classesOfNode(node).includes('ah-team-detail-text')), runtime.run),
+    /Projection summary for the running member\./, 'the session summary wins on the shared row');
+  const fileChips = running.filter((node) => classesOfNode(node).includes('ah-team-member-file'));
   assert.equal(fileChips.length, 3, 'files are capped at three');
   assert.deepEqual(fileChips.map((node) => node[1]['data-team-member-file']), ['src/a.js', 'src/b.js', 'src/c.js']);
-  const more = memberNodes('member-running').find((node) => classesOfNode(node).includes('ah-team-member-more'));
+  const more = running.find((node) => classesOfNode(node).includes('ah-team-member-more'));
   assert.equal(textOfNode(more, runtime.run), '+1');
   assert.equal(more[1].title, 'src/d.js');
-  assert.equal(textOfNode(member('member-running'), runtime.run).includes('src/d.js'), false);
+  assert.equal(textOfNode(row('member-running'), runtime.run).includes('src/d.js'), false);
+  const blocker = running.find((node) => classesOfNode(node).includes('ah-team-detail-text')
+    && classesOfNode(node).includes('is-error'));
+  assert.equal(textOfNode(blocker, runtime.run), 'Missing credential');
+  back();
 
-  assert.match(textOfNode(member('member-queued-files'), runtime.run), /等待 Running member 释放共享文件/);
-  assert.match(textOfNode(member('member-queued-files'), runtime.run), /files/);
-  assert.equal(memberNodes('member-queued-files').find((node) => classesOfNode(node).includes('ah-team-member-queue'))[1]['data-team-queue-kind'], 'files');
-  assert.match(textOfNode(member('member-queued-slot'), runtime.run), /等待可用的并发名额/);
-  assert.match(textOfNode(member('member-queued-slot'), runtime.run), /slot/);
-  assert.match(textOfNode(member('member-queued-scope'), runtime.run), /等待 Other team 释放跨团队文件范围/);
-  assert.match(textOfNode(member('member-queued-scope'), runtime.run), /scope/);
-  assert.match(textOfNode(member('member-queued-dependency'), runtime.run), /等待依赖 Task A/);
-  assert.match(textOfNode(member('member-queued-dependency'), runtime.run), /dependency/);
+  let queued = open('member-queued-files');
+  assert.match(textOfNode(queued.find((node) => classesOfNode(node).includes('ah-team-member-queue')), runtime.run),
+    /等待 Running member 释放共享文件/);
+  assert.match(textOfNode(queued.find((node) => classesOfNode(node).includes('ah-team-member-queue')), runtime.run), /files/);
+  back();
+  queued = open('member-queued-slot');
+  assert.match(textOfNode(queued.find((node) => classesOfNode(node).includes('ah-team-member-queue')), runtime.run),
+    /等待可用的并发名额/);
+  assert.match(textOfNode(queued.find((node) => classesOfNode(node).includes('ah-team-member-queue')), runtime.run), /slot/);
+  back();
+  queued = open('member-queued-scope');
+  assert.match(textOfNode(queued.find((node) => classesOfNode(node).includes('ah-team-member-queue')), runtime.run),
+    /等待 Other team 释放跨团队文件范围/);
+  assert.match(textOfNode(queued.find((node) => classesOfNode(node).includes('ah-team-member-queue')), runtime.run), /scope/);
+  back();
+  queued = open('member-queued-dependency');
+  assert.match(textOfNode(queued.find((node) => classesOfNode(node).includes('ah-team-member-queue')), runtime.run),
+    /等待依赖 Task A/);
+  assert.match(textOfNode(queued.find((node) => classesOfNode(node).includes('ah-team-member-queue')), runtime.run), /dependency/);
+  back();
 
-  const blocker = memberNodes('member-running').find((node) => classesOfNode(node).includes('ah-team-member-blocker'));
-  assert.equal(textOfNode(blocker, runtime.run), '受阻 · Missing credential');
-  assert.equal(memberNodes('member-completed').some((node) => classesOfNode(node).includes('ah-team-member-blocker')), false);
-  assert.match(textOfNode(member('member-completed'), runtime.run), /已完成/);
-  assert.match(textOfNode(member('session-waiting'), runtime.run), /当前会话 · Host/);
-  assert.match(textOfNode(member('session-waiting'), runtime.run), /Host child still waiting\./);
-  assert.equal(calls.length, reads, 'the member view adds no network request');
+  assert.match(textOfNode(row('member-completed'), runtime.run), /完成/);
+  const completed = open('member-completed');
+  assert.equal(completed.some((node) => classesOfNode(node).includes('ah-team-member-blocker')), false);
+  back();
+  const sessionWaiting = open('session-waiting');
+  assert.match(textOfNode(sessionWaiting.find((node) => classesOfNode(node).includes('ah-team-detail-meta')), runtime.run),
+    /Host/);
+  assert.match(textOfNode(sessionWaiting.find((node) => classesOfNode(node).includes('ah-team-detail-text')), runtime.run),
+    /Host child still waiting\./);
+  back();
+  assert.equal(calls.length, reads, 'the merged list adds no network request');
 
-  memberNodes('member-running').find((node) => classesOfNode(node).includes('ah-status-open'))[1].onClick();
-  assert.ok(nodes().some((node) => node[1]?.role === 'dialog'), 'the persisted member row still opens its worker details');
+  running = open('member-running');
+  running.find((node) => node[1]?.['data-team-detail-action'] === 'open')[1].onClick();
+  assert.ok(nodes().some((node) => node[1]?.role === 'dialog'),
+    'the persistent member detail still opens its worker details');
   runtime.unmount();
 });
 
-test('the member view keeps an empty session state and leaves the other views unchanged', async () => {
+test('the list keeps an empty session state and opens the board and messages from the header', async () => {
   const runtime = hookRuntime();
   const overview = {
     ok: true,
@@ -2454,37 +2496,36 @@ test('the member view keeps an empty session state and leaves the other views un
     tasks: [{ id: 'task-empty-view', title: 'Task stays', stage: 'pending' }],
     coordination: { messages: [{ id: 'message-empty-view', from: 'architect', to: 'worker', text: 'Message stays.', at: 1 }], unread: 0 },
   };
-  const { probe, calls } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
+  const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   const text = () => textOfNode(runtime.tree, runtime.run);
-  const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
-  const tab = (label) => tabs().find((node) => textOfNode(node, runtime.run).startsWith(label));
 
   runtime.mount(probe.TeamAction, { sessionId: 'session-empty-members' });
   await flushAsync();
-  const reads = calls.length;
   nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  assert.deepEqual(tabs().map((node) => textOfNode(node, runtime.run).split(' ')[0]), ['工作', '成员', '任务', '消息']);
-
-  tab('成员')[1].onClick();
-  assert.match(text(), /当前会话还没有工作成员/);
+  assert.equal(nodes().filter((node) => classesOfNode(node).includes('ah-team-tab')).length, 0,
+    'the tab bar stays hidden');
+  assert.equal(textOfNode(nodes().find((node) => classesOfNode(node).includes('ah-team-header-count')), runtime.run),
+    '0 项');
+  assert.match(text(), /当前没有工作智能体。/);
   assert.equal(nodes().some((node) => node[1]?.['data-team-member-id']), false);
-  assert.equal(nodes().some((node) => node[1]?.['data-task-state']), false, 'the member view does not leak task rows');
+  assert.equal(nodes().some((node) => node[1]?.['data-task-state']), false,
+    'tasks are not duplicated into the list');
 
-  tab('任务')[1].onClick();
-  assert.ok(nodes().some((node) => node[1]?.['data-task-state']), 'the task view is unchanged');
-  assert.match(text(), /Task stays/);
-  tab('消息')[1].onClick();
-  assert.match(text(), /Message stays\./, 'the message view is unchanged');
-  tab('工作')[1].onClick();
-  assert.match(text(), /当前没有进行中的工作。/);
-  assert.match(text(), /还没有结算回传。/);
+  nodes().find((node) => node[1]?.['data-team-panel'] === 'board')[1].onClick();
+  assert.ok(nodes().some((node) => node[1]?.role === 'region' && node[1]?.['aria-label'] === '任务看板'),
+    'the board icon opens the existing task board');
+  nodes().find((node) => node[1]?.['aria-label'] === '关闭任务看板')[1].onClick();
+
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  nodes().find((node) => node[1]?.['data-team-panel'] === 'messages')[1].onClick();
+  assert.ok(nodes().some((node) => node[1]?.['data-team-messages'] === 'true'));
+  assert.match(text(), /Message stays\./, 'the message view reuses the existing section');
   assert.equal(nodes().some((node) => node[1]?.['data-team-member-id']), false);
-  assert.equal(calls.length, reads, 'switching tabs never adds a request');
   runtime.unmount();
 });
 
-test('the empty work tab names the dispatch tools and counts workers left in other sessions', async () => {
+test('the empty list names the dispatch tools and counts workers left in other sessions', async () => {
   const emptyOverview = (workerSessions) => JSON.stringify({
     ok: true, agents: [], workers: [], sessionWorkers: [], tasks: [], profiles: [],
     activeProfileId: null, teamEnabled: false,
@@ -2513,10 +2554,12 @@ test('the empty work tab names the dispatch tools and counts workers left in oth
   assert.doesNotMatch(text, /当前没有进行中的工作。/);
   assert.doesNotMatch(text, /还没有结算回传。/);
   const notes = empty.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty-note'));
-  assert.equal(notes.length, 2, 'one explanation line in each empty card');
+  assert.equal(notes.length, 1, 'one dispatch explanation under the lead line');
   assert.equal(notes[0][1].className, 'ah-team-empty ah-team-empty-note');
-  assert.equal(textOfNode(notes[0], empty.runtime.run), '本会话还没有通过 Agent Hub 派发的工作。');
-  const dispatchLine = textOfNode(notes[1], empty.runtime.run);
+  assert.equal(textOfNode(notes[0], empty.runtime.run).startsWith('只有 agent_hub_run'), true);
+  assert.equal(empty.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty')).length, 2,
+    'the lead line and the dispatch note share the same empty block');
+  const dispatchLine = textOfNode(notes[0], empty.runtime.run);
   assert.match(dispatchLine, /^只有 agent_hub_run .*自己 shell 起的 CLI 子进程不会被记录。CLI 自己起的后台子代理（例如 Claude Code 的 Agent\/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。$/);
   assert.doesNotMatch(dispatchLine, /其他会话还有/);
   empty.runtime.unmount();
@@ -2528,7 +2571,7 @@ test('the empty work tab names the dispatch tools and counts workers left in oth
   assert.match(otherText, /其他会话还有 31 个工作智能体，可在全局面板查看。/);
   assert.doesNotMatch(otherText, /其他会话还有 99\+/);
   const otherNotes = other.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty-note'));
-  assert.match(textOfNode(otherNotes[1], other.runtime.run),
+  assert.match(textOfNode(otherNotes[0], other.runtime.run),
     /只在该 CLI 自己的会话里。 其他会话还有 31 个工作智能体，可在全局面板查看。$/);
   other.runtime.unmount();
 
@@ -2540,17 +2583,16 @@ test('the empty work tab names the dispatch tools and counts workers left in oth
   many.runtime.unmount();
 
   // The global view has no current session to explain and shows every worker
-  // it holds, so an empty global page keeps the plain short cards.
+  // it holds, so an empty global page keeps the plain short line.
   const global = await mountEmpty(emptyOverview(31), null);
   const globalText = textOfNode(global.runtime.tree, global.runtime.run);
-  assert.match(globalText, /当前没有进行中的工作。/);
-  assert.match(globalText, /还没有结算回传。/);
+  assert.match(globalText, /当前没有工作智能体。/);
   assert.doesNotMatch(globalText, /本会话还没有通过 Agent Hub 派发的工作。/);
   assert.equal(global.nodes().some((node) => classesOfNode(node).includes('ah-team-empty-note')), false);
   global.runtime.unmount();
 });
 
-test('the empty work tab explains CLI-native background subagents and reads the host diagnostic defensively', async () => {
+test('the empty list explains CLI-native background subagents and reads the host diagnostic defensively', async () => {
   const overviewFor = (extra = {}) => JSON.stringify({
     ok: true, agents: [], workers: [], sessionWorkers: [], tasks: [], profiles: [],
     activeProfileId: null, teamEnabled: false,
@@ -2573,11 +2615,12 @@ test('the empty work tab explains CLI-native background subagents and reads the 
   // The settled explanation now covers both invisible children and stays short.
   const plain = await mountEmpty(overviewFor());
   const plainNotes = notesOf(plain);
-  const dispatchLine = textOfNode(plainNotes[1], plain.runtime.run);
+  assert.equal(plainNotes.length, 1, 'one dispatch note');
+  const dispatchLine = textOfNode(plainNotes[0], plain.runtime.run);
   assert.match(dispatchLine, /CLI 自己起的后台子代理（例如 Claude Code 的 Agent\/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。/);
   assert.ok(dispatchLine.length <= 260, `the dispatch explanation stays within 260 characters (was ${dispatchLine.length})`);
   assert.doesNotMatch(dispatchLine, /本次没读到原生子会话目录/);
-  assert.equal(walkTree(plainNotes[1], plain.runtime.run).nodes.filter((node) => node[0] === 'br').length, 0,
+  assert.equal(walkTree(plainNotes[0], plain.runtime.run).nodes.filter((node) => node[0] === 'br').length, 0,
     'a missing diagnostic adds no line');
   plain.runtime.unmount();
 
@@ -2600,14 +2643,14 @@ test('the empty work tab explains CLI-native background subagents and reads the 
   const unavailableText = textOfNode(unavailable.runtime.tree, unavailable.runtime.run);
   assert.match(unavailableText, /本次没读到原生子会话目录。/);
   assert.doesNotMatch(unavailableText, /ENOENT|\/home\/u/);
-  const unavailableNote = notesOf(unavailable)[1];
+  const unavailableNote = notesOf(unavailable)[0];
   assert.match(textOfNode(unavailableNote, unavailable.runtime.run),
     /只在该 CLI 自己的会话里。 本次没读到原生子会话目录。$/);
   assert.equal(walkTree(unavailableNote, unavailable.runtime.run).nodes.filter((node) => node[0] === 'br').length, 1,
-    'the hint is one additional line inside the same card');
+    'the hint is one additional line inside the same note');
   assert.ok(textOfNode(unavailableNote, unavailable.runtime.run).length <= 260,
     'the note with the host hint stays within 260 characters');
-  assert.equal(notesOf(unavailable).length, 2, 'the hint does not add a third empty card line');
+  assert.equal(notesOf(unavailable).length, 1, 'the hint does not add a second empty note');
   unavailable.runtime.unmount();
 
   // The named field works directly too, and a global view has no session scope
@@ -2623,41 +2666,24 @@ test('the empty work tab explains CLI-native background subagents and reads the 
   global.runtime.unmount();
 });
 
-test('a failed overview keeps its error and falls back to the short empty cards', async () => {
+test('a failed overview keeps its error and falls back to the short empty line', async () => {
   const runtime = hookRuntime();
-  let failed = false;
   const { probe, calls } = probeClient(runtime.hooks, { respond: (url) => {
     if (!String(url).includes('/overview')) return JSON.stringify({ ok: true });
-    if (failed) {
-      return { ok: false, status: 503, text: async () => JSON.stringify({
-        ok: false, error: { message: '读取团队概览失败' },
-      }) };
-    }
-    return JSON.stringify({
-      ok: true, agents: [], workers: [], sessionWorkers: [], tasks: [], profiles: [],
-      activeProfileId: null, teamEnabled: false,
-      coordination: { messages: [], unread: 0 }, stats: { workerSessions: 0 },
-    });
+    return { ok: false, status: 503, text: async () => JSON.stringify({
+      ok: false, error: { message: '读取团队概览失败' },
+    }) };
   } });
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   runtime.mount(probe.TeamAction, { sessionId: 'session-empty-error' });
   await flushAsync();
   nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  assert.match(textOfNode(runtime.tree, runtime.run), /本会话还没有通过 Agent Hub 派发的工作。/);
-
-  failed = true;
-  const refresh = nodes().find((node) => node[0] === 'button'
-    && textOfNode(node, runtime.run) === '刷新');
-  assert.ok(refresh, 'the session card reloads the overview');
-  refresh[1].onClick();
-  await flushAsync();
-  assert.equal(calls.filter(({ url }) => String(url).includes('/overview')).length, 2, 'the refresh read the overview again');
+  assert.equal(calls.filter(({ url }) => String(url).includes('/overview')).length, 1);
   const text = textOfNode(runtime.tree, runtime.run);
   assert.match(text, /读取团队概览失败/, 'the failure stays visible');
   assert.doesNotMatch(text, /本会话还没有通过 Agent Hub 派发的工作。/, 'the explanation never covers the error');
   assert.doesNotMatch(text, /只有 agent_hub_run/);
-  assert.match(text, /当前没有进行中的工作。/);
-  assert.match(text, /还没有结算回传。/);
+  assert.match(text, /当前没有工作智能体。/);
   const errorLine = nodes().find((node) => classesOfNode(node).includes('ah-team-overview-error'));
   assert.equal(textOfNode(errorLine, runtime.run), '读取团队概览失败');
   runtime.unmount();
@@ -2719,35 +2745,39 @@ test('member rows surface only their own pending approvals, preferring meta.work
 
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   const text = () => textOfNode(runtime.tree, runtime.run);
-  const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
-  const tab = (label) => tabs().find((node) => textOfNode(node, runtime.run).startsWith(label));
-  const member = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
-  const memberNodes = (id) => walkTree(member(id), runtime.run).nodes;
-  const action = (id, name) => memberNodes(id).find((node) => node[1]?.['data-team-member-approval-action'] === name);
+  const row = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const detailNodes = (id) => walkTree(nodes().find((node) => node[1]?.['data-team-detail'] === id), runtime.run).nodes;
+  const open = (id) => { row(id)[1].onClick(); return detailNodes(id); };
+  const back = () => nodes().find((node) => classesOfNode(node).includes('ah-team-detail-back'))[1].onClick();
+  const action = (id, name) => detailNodes(id).find((node) => node[1]?.['data-team-member-approval-action'] === name);
 
   runtime.mount(probe.TeamAction, { sessionId: 'session-inline-approvals' });
   await flushAsync();
   const reads = calls.length;
   nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  assert.deepEqual(tabs().map((node) => textOfNode(node, runtime.run).split(' ')[0]), ['工作', '成员', '任务', '消息']);
-  tab('成员')[1].onClick();
+  assert.equal(nodes().filter((node) => classesOfNode(node).includes('ah-team-tab')).length, 0);
 
   for (const [id, count] of [['worker-inline-a', 2], ['worker-inline-b', 1], ['worker-inline-c', 1]]) {
-    const group = memberNodes(id).find((node) => classesOfNode(node).includes('ah-team-member-approvals'));
-    assert.ok(group, `${id} shows its approval strip`);
+    const group = open(id).find((node) => classesOfNode(node).includes('ah-team-member-approvals'));
+    assert.ok(group, `${id} shows its approval strip in detail`);
     assert.equal(group[1]['data-team-member-approvals'], String(count));
-    const chip = memberNodes(id).find((node) => classesOfNode(node).includes('ah-team-member-approval-chip'));
+    const chip = detailNodes(id).find((node) => classesOfNode(node).includes('ah-team-member-approval-chip'));
     assert.equal(textOfNode(chip, runtime.run), `待审批 ${count}`);
     assert.equal(textOfNode(action(id, 'allow'), runtime.run), '允许');
     assert.equal(textOfNode(action(id, 'deny'), runtime.run), '拒绝');
+    back();
   }
-  assert.equal(memberNodes('worker-inline-none').some((node) => classesOfNode(node).includes('ah-team-member-approvals')), false,
+  open('worker-inline-a');
+  assert.equal(detailNodes('worker-inline-a').filter((node) => node[1]?.['data-team-member-approval-action']).length, 2,
+    'the detail exposes exactly one allow/deny pair');
+  back();
+  open('worker-inline-none');
+  assert.equal(detailNodes('worker-inline-none').some((node) => classesOfNode(node).includes('ah-team-member-approvals')), false,
     'a member without a pending approval gets no actions');
   assert.equal(action('worker-inline-none', 'allow'), undefined);
-  assert.equal(nodes().filter((node) => node[1]?.['data-team-member-approval-action']).length, 6,
-    'exactly the three linked members expose a pair of buttons');
-  assert.equal(calls.length, reads, 'rendering the member approvals adds no request');
-  assert.match(text(), /成员 4/);
+  back();
+  assert.equal(calls.length, reads, 'rendering the approvals adds no request');
+  assert.match(text(), /4 项/);
   runtime.unmount();
 });
 
@@ -2790,10 +2820,12 @@ test('inline member approval decisions post per worker, disable while busy, relo
   const { probe, calls } = probeClient(runtime.hooks, { respond });
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   const text = () => textOfNode(runtime.tree, runtime.run);
-  const member = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
-  const memberNodes = (id) => walkTree(member(id), runtime.run).nodes;
-  const action = (id, name) => memberNodes(id).find((node) => node[1]?.['data-team-member-approval-action'] === name);
-  const errors = (id) => memberNodes(id).filter((node) => classesOfNode(node).includes('ah-team-member-approval-error'));
+  const row = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const detailNodes = (id) => walkTree(nodes().find((node) => node[1]?.['data-team-detail'] === id), runtime.run).nodes;
+  const open = (id) => { row(id)[1].onClick(); return detailNodes(id); };
+  const back = () => nodes().find((node) => classesOfNode(node).includes('ah-team-detail-back'))[1].onClick();
+  const action = (id, name) => detailNodes(id).find((node) => node[1]?.['data-team-member-approval-action'] === name);
+  const errors = (id) => detailNodes(id).filter((node) => classesOfNode(node).includes('ah-team-member-approval-error'));
   const decideCalls = () => calls.filter((call) => String(call.url).includes('/approvals/decide'));
   const decideBodies = () => plain(decideCalls().map((call) => JSON.parse(call.init.body)));
 
@@ -2801,28 +2833,27 @@ test('inline member approval decisions post per worker, disable while busy, relo
   await flushAsync();
   assert.equal(overviewReads, 1);
   nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  nodes().find((node) => textOfNode(node, runtime.run) === '成员 2')[1].onClick();
+  open('worker-inline-a');
 
   action('worker-inline-a', 'allow')[1].onClick();
   assert.equal(action('worker-inline-a', 'allow')[1].disabled, true, 'the clicked member is busy');
   assert.equal(action('worker-inline-a', 'deny')[1].disabled, true, 'both decisions pause while the post is in flight');
-  assert.equal(action('worker-inline-b', 'allow')[1].disabled, false, 'another member stays interactive');
   await flushAsync();
   assert.deepEqual(decideBodies(), [
     { id: 'approval-inline-a', decision: 'approved', by: 'user' },
     { id: 'approval-inline-a2', decision: 'approved', by: 'user' },
   ], 'one member decision settles every pending approval owned by that member');
   assert.equal(overviewReads, 2, 'a successful decision reloads the overview');
-  assert.equal(action('worker-inline-a', 'allow'), undefined, 'the settled row loses its buttons');
-  assert.ok(action('worker-inline-b', 'allow'), 'the other member keeps its own pending approval');
+  assert.equal(action('worker-inline-a', 'allow'), undefined, 'the settled detail loses its buttons');
   assert.equal(errors('worker-inline-a').length, 0);
+  back();
+  assert.ok(open('worker-inline-b'), 'the other member keeps its own pending approval');
 
   refusal = '审批已被另一个入口处理。';
   action('worker-inline-b', 'allow')[1].onClick();
   assert.equal(action('worker-inline-b', 'deny')[1].disabled, true, 'a refused post also holds the row busy');
   await flushAsync();
   assert.equal(overviewReads, 2, 'a refused decision does not reload the overview');
-  assert.equal(errors('worker-inline-a').length, 0, 'the error never crosses to another member row');
   assert.equal(errors('worker-inline-b').length, 1, 'the refusal stays on the member that posted');
   assert.equal(textOfNode(errors('worker-inline-b')[0], runtime.run), refusal);
   assert.equal(action('worker-inline-b', 'allow')[1].disabled, false, 'the refused row can try again');
@@ -2840,7 +2871,8 @@ test('inline member approval decisions post per worker, disable while busy, relo
   assert.equal(overviewReads, 3);
   assert.equal(action('worker-inline-b', 'deny'), undefined);
   assert.equal(errors('worker-inline-b').length, 0, 'a retried decision clears the row error');
-  assert.match(text(), /成员 2/);
+  back();
+  assert.match(text(), /2 项/);
   runtime.unmount();
 });
 
@@ -2905,23 +2937,42 @@ test('p1 approvals share the member hairline, ink and 28px action pair', () => {
   }
 });
 
-test('team orchestrator lists preserve intrinsic row heights and scroll within their bounds', () => {
+test('team list, detail and messages own the only scrolling inside a fixed header', () => {
   const css = cssSource();
-  const rowRule = css.match(/\.ah-team-orchestrator \.ah-status-row,\.ah-team-orchestrator \.ah-team-task,\.ah-team-orchestrator \.ah-msg-line\{([^}]+)\}/)?.[1] ?? '';
-  const coreRule = css.match(/\.ah-team-orchestrator \.ah-status-core\{([^}]+)\}/)?.[1] ?? '';
-  assert.match(rowRule, /flex:0 0 auto/, 'status, task, and message rows keep their intrinsic height');
-  assert.match(coreRule, /flex:0 0 auto/, 'the status row core cannot compress its contents');
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp('(?:^|\\n)' + escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
+  };
 
-  for (const [rule, label] of [
-    [css.match(/\.ah-team-orchestrator \.ah-status-list\{([^}]+)\}/)?.[1] ?? '', 'status list'],
-    [css.match(/\.ah-team-task-list\{([^}]+)\}/)?.[1] ?? '', 'task list'],
-    [css.match(/\.ah-team-orchestrator \.ah-msg-list\{([^}]+)\}/)?.[1] ?? '', 'message list'],
+  const overlay = rule('.ah-team-orchestrator.ah-pop');
+  assert.match(overlay, /display:flex/);
+  assert.match(overlay, /flex-direction:column/);
+  assert.match(overlay, /width:min\(480px,calc\(100vw - 24px\)\)/);
+  assert.match(overlay, /max-height:min\(680px,calc\(100dvh - 120px\)\)/);
+  assert.match(overlay, /padding:0/);
+  assert.match(overlay, /overflow:hidden/, 'the shell itself never scrolls');
+  assert.doesNotMatch(overlay, /gradient/, 'the panel keeps a flat PandaCode surface');
+
+  const head = rule('.ah-team-orchestrator>.ah-pop-head');
+  assert.match(head, /flex:0 0 auto/);
+  assert.match(head, /min-height:56px/);
+  assert.match(head, /border-bottom:1px solid var\(--ah-ds-border\)/);
+
+  for (const [selector, label] of [
+    ['.ah-team-orchestrator .ah-team-list', 'list'],
+    ['.ah-team-detail-body', 'detail'],
+    ['.ah-team-messages-body', 'messages'],
   ]) {
-    assert.match(rule, /max-height:[^;]+;overflow:auto/, `${label} owns bounded scrolling`);
+    const body = rule(selector);
+    assert.match(body, /flex:1 1 auto/, `${label} fills the shell`);
+    assert.match(body, /min-height:0/, `${label} can shrink inside the shell`);
+    assert.match(body, /overflow:auto/, `${label} owns scrolling`);
   }
+  assert.match(rule('.ah-team-orchestrator .ah-team-list'), /overscroll-behavior:contain/);
+  assert.match(rule('.ah-team-detail-body'), /overscroll-behavior:contain/);
 });
 
-test('team orchestrator uses the PandaCode card ladder, status chips and segmented tabs', async () => {
+test('team overlay uses one list, a 56px header and a detail view in place of the tabs', async () => {
   const css = cssSource();
   const card = source.slice(source.indexOf('function TeamAction('), source.indexOf('function ComposerControls('));
   const rule = (selector) => {
@@ -2929,78 +2980,48 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
     return css.match(new RegExp(escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
   };
 
-  // The surface ladder is shared by every .ah-root panel now (the team card
-  // still reads the old aliases, which map to the same values).
-  const tokens = rule('.ah-root');
-  assert.match(tokens, /--ah-ds-card:color-mix\(in srgb,var\(--ah-text\) 3%,transparent\)/);
-  assert.match(tokens, /--ah-ds-inner:var\(--ah-ds-card-inner\)/);
-  assert.match(tokens, /--ah-ds-border:color-mix\(in srgb,var\(--ah-text\) 9%,transparent\)/);
-  assert.match(tokens, /--ah-ds-border-strong:color-mix\(in srgb,var\(--ah-text\) 14%,transparent\)/);
-  assert.match(tokens, /--ah-ds-radius:var\(--ah-ds-radius-card\)/);
-  assert.match(tokens, /--ah-ds-radius-inner:10px/);
-  assert.match(tokens, /--ah-ds-row-hover:color-mix\(in srgb,var\(--ah-text\) 5%,transparent\)/);
-  assert.match(tokens, /--ah-ds-muted:var\(--ah-muted\)/);
-  assert.match(tokens, /--ah-ds-shadow:var\(--ah-shadow-card\)/);
-  assert.doesNotMatch(rule('.ah-team-orchestrator'), /--ah-ds-(card|inner|radius|shadow)/, 'the ladder is not panel-local');
-  assert.doesNotMatch(rule('.ah-team-orchestrator.ah-pop'), /gradient/, 'the panel keeps a flat PandaCode surface');
-
-  // Outer card → inner card → row.
-  const cardRule = rule('.ah-team-card');
-  assert.match(cardRule, /border:1px solid var\(--ah-ds-border\)/);
-  assert.match(cardRule, /border-radius:var\(--ah-ds-radius\)/);
-  assert.match(cardRule, /background:var\(--ah-ds-card\)/);
-  assert.match(cardRule, /box-shadow:var\(--ah-ds-shadow\)/);
-  const innerRule = rule('.ah-team-inner');
-  assert.match(innerRule, /padding:2px/);
-  assert.match(innerRule, /border-radius:var\(--ah-ds-radius-inner\)/);
-  assert.match(innerRule, /background:var\(--ah-ds-inner\)/);
-  const rowRule = rule('.ah-team-orchestrator .ah-status-row');
-  assert.match(rowRule, /min-height:48px/);
-  assert.match(rowRule, /padding:3px 10px/);
-  assert.match(rowRule, /border-radius:8px/);
-  assert.match(rule('.ah-team-orchestrator .ah-status-row:hover'), /var\(--ah-ds-row-hover\)/);
-  assert.match(rule('.ah-team-section-head'), /min-height:32px/);
-  assert.match(rule('.ah-team-section-head'), /font-size:var\(--ah-ds-text-head\)/);
-  assert.match(rule('.ah-team-orchestrator .ah-status-main strong'), /font-size:var\(--ah-ds-text-body\)/);
-  assert.match(rule('.ah-team-orchestrator .ah-status-main strong'), /font-weight:450/);
-  assert.match(rule('.ah-team-orchestrator .ah-status-main small'), /font-size:var\(--ah-ds-text-sub\)/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-empty'), /min-height:48px/);
-
-  // Segmented track with a sliding thumb, plus the 390px-safe rules.
-  assert.match(rule('.ah-team-tabs'), /grid-template-columns:repeat\(4,minmax\(0,1fr\)\)/);
-  assert.match(rule('.ah-team-tabs'), /height:38px/);
-  assert.match(rule('.ah-team-tabs-thumb'), /width:calc\(\(100% - 6px\) \/ 4\)/);
-  assert.match(rule('.ah-team-tabs-thumb'), /translate:calc\(var\(--ah-team-tab-index,0\) \* 100%\) 0/);
-  const mediaStart = css.indexOf('@media(max-width:560px)');
-  const media = css.slice(mediaStart, css.indexOf('@media(max-width:400px)', mediaStart));
-  assert.ok(mediaStart > 0, 'mobile breakpoint exists');
-  assert.match(media, /width:calc\(100vw - 24px\)/);
-  assert.match(media, /max-height:calc\(100dvh - 24px\)/);
-  assert.match(media, /\.ah-team-status-row\{flex-wrap:wrap\}/);
-  assert.match(media, /\.ah-team-snapshot-controls\{flex:1 1 100%/);
-  assert.match(media, /\.ah-team-member-details\{padding-left:18px\}/, 'member details stay inside 390px');
-  const memberListRule = css.match(/\.ah-team-orchestrator \.ah-team-member-list\{([^}]+)\}/)?.[1] ?? '';
-  assert.match(memberListRule, /max-height:[^;]+;overflow:auto/, 'the member list scrolls within its card');
-  assert.match(rule('.ah-team-member-files'), /flex-wrap:wrap/);
-  assert.match(rule('.ah-team-member-file'), /max-width:100%/);
-  assert.match(rule('.ah-team-member-file'), /text-overflow:ellipsis/);
-  assert.match(rule('.ah-team-member-blocker'), /color:var\(--ah-danger-ink\)/);
-  assert.match(rule('.ah-team-member-details'), /padding:0 0 3px 34px/);
+  // The row is the whole target: 72px, 16px side padding, no rules between rows.
+  const rowRule = rule('.ah-team-orchestrator .ah-team-row');
+  assert.match(rowRule, /min-height:72px/);
+  assert.match(rowRule, /padding:0 16px/);
+  assert.match(rowRule, /border:0/);
+  assert.match(rowRule, /background:transparent/);
+  assert.match(rowRule, /text-align:start/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row:hover'), /background:var\(--ah-ds-row-hover\)/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /width:32px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /height:32px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /border-radius:50%/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-size:16px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-weight:450/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /font-size:14px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /color:var\(--ah-ds-muted\)/);
+  assert.match(rule('.ah-team-detail-back'), /width:32px/);
+  assert.match(rule('.ah-team-detail-back'), /height:32px/);
+  assert.match(rule('.ah-team-detail-back'), /border-radius:50%/);
+  assert.match(rule('.ah-team-detail-text'), /white-space:pre-wrap/);
+  assert.match(rule('.ah-team-detail-text'), /overflow-wrap:anywhere/);
+  assert.match(rule('.ah-team-msg-badge'), /position:absolute/);
 
   for (const className of [
-    'ah-team-header-chip', 'ah-team-status-card', 'ah-team-status-dot', 'ah-team-tabs-thumb',
-    'ah-status-glyph', 'ah-status-main', 'ah-status-state', 'ah-status-chevron',
-    'ah-team-member-list', 'ah-team-member-blocker',
+    'ah-team-head-state', 'ah-team-head-dot', 'ah-team-head-text', 'ah-team-header-count',
+    'ah-team-row', 'ah-team-row-mark', 'ah-team-row-title', 'ah-team-row-sub', 'ah-team-row-status',
+    'ah-team-row-chevron', 'ah-team-detail-back', 'ah-team-detail-body', 'ah-team-msg-badge',
   ]) {
     assert.ok(card.includes(className), `TeamAction uses ${className}`);
   }
-  assert.ok(card.includes("emptyTeamCard('当前没有进行中的工作。')"), 'the work view empty state uses the card helper');
-  assert.ok(card.includes('data-team-status') && card.includes('data-round') && card.includes('data-dispatch-revision'));
-  assert.ok(card.includes("'aria-label': `团队状态：${teamSnapshotStatus.text}`"));
-  assert.ok(card.includes("'data-team-action': action"), 'control hooks stay intact');
-  assert.ok(card.includes("'aria-pressed': activeTab === 'work'"), 'tab pressed state stays intact');
-  assert.ok(card.includes("className: 'ah-btn ah-btn-primary'"), 'one primary action');
-  assert.ok(card.includes("className: 'ah-btn ah-btn-ghost'"), 'secondary actions stay ghost');
+  assert.ok(card.includes("'data-team-item-count': String(agentRows.length)"), 'the header states the item count');
+  assert.ok(card.includes("'data-team-state': headStatus.className"), 'the header exposes its state tone');
+  assert.ok(card.includes("'data-team-row': 'true'"), 'the row is an inspectable target');
+  assert.ok(card.includes("'data-team-detail-action': 'open'"), 'the detail keeps its primary action');
+  assert.ok(card.includes("'data-team-panel': 'board'") && card.includes("'data-team-panel': 'messages'"),
+    'board and messages moved to header icons');
+  assert.ok(card.includes("'data-team-action': action"), 'pause/stop/resume controls stay intact');
+  assert.equal(card.includes('activeTab'), false, 'the tab state is gone');
+  assert.equal(card.includes('ah-team-tabs'), false, 'the segmented control is gone');
+  assert.equal(css.includes('.ah-team-tabs'), false);
+  assert.equal(card.includes('ah-team-config-section'), false, 'the config card is gone');
+  assert.equal(card.includes('ah-team-session-card'), false, 'the session/action card is gone');
+  assert.equal(card.includes('ah-team-status-card'), false, 'the status card is gone');
 
   const runtime = hookRuntime();
   const overview = {
@@ -3011,7 +3032,12 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
     }],
     activeProfileId: 'team-ui', sessionTeamProfileId: 'team-ui', teamEnabled: true,
     agents: [{ id: 'codex', name: 'Codex' }],
-    workers: [{ id: 'worker-running', name: 'Running worker', agent: 'codex', model: 'gpt-5', status: 'running' }],
+    workers: [
+      { id: 'worker-running', name: 'Running worker', agent: 'codex', model: 'gpt-5', status: 'running',
+        summary: 'Working on the release.' },
+      { id: 'worker-done', name: 'Settled worker', agent: 'codex', model: 'gpt-5', status: 'completed',
+        summary: 'Finished the release.', checkpoint: { next: 'Ship it' } },
+    ],
     tasks: [{ id: 'task-1', title: 'Check the card', stage: 'review' }],
     coordination: { messages: [{ id: 'message-1', from: 'worker', to: 'architect', text: 'Ready.', at: 1 }], unread: 1 },
     team: { scope: 'team:ui', status: 'running', round: 2, dispatchRevision: 5, summary: 'All good', error: null },
@@ -3024,86 +3050,181 @@ test('team orchestrator uses the PandaCode card ladder, status chips and segment
   const find = (className) => nodes().find((node) => classesOfNode(node).includes(className));
   nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
 
-  const statusCard = find('ah-team-status-card');
-  assert.ok(statusCard, 'the status card is an outer card');
-  assert.equal(statusCard[1]['data-team-status'], 'running');
-  assert.equal(statusCard[1]['data-round'], '2');
-  assert.equal(statusCard[1]['data-dispatch-revision'], '5');
-  assert.equal(statusCard[1]['aria-label'], '团队状态：进行中');
-  assert.equal(textOfNode(find('ah-team-header-chip'), runtime.run), '进行中', 'the header chip states the same status');
-  assert.ok(find('ah-team-status-dot'), 'the status card starts with a state dot');
-  assert.ok(find('ah-team-tabs-thumb'), 'the segmented control has a thumb');
+  assert.equal(textOfNode(find('ah-team-head-text'), runtime.run), '架构师正在工作…');
+  assert.equal(find('ah-team-head-state')[1]['data-team-state'], 'is-running');
+  assert.ok(classesOfNode(find('ah-team-head-dot')).includes('is-running'));
+  assert.equal(textOfNode(find('ah-team-header-count'), runtime.run), '2 项');
+  assert.equal(nodes().some((node) => classesOfNode(node).includes('ah-team-tab')), false);
+  assert.equal(nodes().some((node) => classesOfNode(node).includes('ah-team-config-section')), false);
 
-  const activeRow = nodes().find((node) => classesOfNode(node).includes('ah-status-row')
-    && node[1]?.['data-worker-id'] === 'worker-running');
-  const rowNodes = walkTree(activeRow, runtime.run).nodes;
-  for (const className of ['ah-status-glyph', 'ah-status-main', 'ah-status-state', 'ah-status-chevron']) {
-    assert.ok(rowNodes.some((node) => classesOfNode(node).includes(className)), `the work row has ${className}`);
-  }
-  assert.match(textOfNode(activeRow, runtime.run), /Running worker/);
-  assert.match(textOfNode(activeRow, runtime.run), /工作中…/);
-  assert.ok(nodes().some((node) => node[1]?.['data-team-action'] === 'pause'), 'pause stays available');
-  assert.ok(nodes().some((node) => node[1]?.['data-team-action'] === 'stop'), 'stop stays available');
-  assert.ok(find('ah-team-empty'), 'the settled section keeps its card empty state');
+  const rows = () => nodes().filter((node) => node[1]?.['data-team-row'] === 'true');
+  const row = (id) => rows().find((node) => node[1]['data-worker-id'] === id);
+  assert.equal(rows().length, 2);
+  assert.match(textOfNode(row('worker-running'), runtime.run), /Running worker/);
+  assert.match(textOfNode(row('worker-running'), runtime.run), /运行中/);
+  assert.match(textOfNode(row('worker-running'), runtime.run), /Codex/);
+  assert.match(textOfNode(row('worker-running'), runtime.run), /gpt-5/);
+  assert.ok(classesOfNode(row('worker-running')).includes('is-active'));
+  assert.ok(classesOfNode(walkTree(row('worker-running'), runtime.run).nodes
+    .find((node) => classesOfNode(node).includes('ah-team-row-mark'))).includes('is-running'));
+  assert.ok(classesOfNode(walkTree(row('worker-running'), runtime.run).nodes
+    .find((node) => classesOfNode(node).includes('ah-team-row-status'))).includes('is-running'));
+  assert.ok(classesOfNode(walkTree(row('worker-done'), runtime.run).nodes
+    .find((node) => classesOfNode(node).includes('ah-team-row-mark'))).includes('is-done'));
+  assert.equal(textOfNode(walkTree(row('worker-done'), runtime.run).nodes
+    .find((node) => classesOfNode(node).includes('ah-team-row-status')), runtime.run), '完成');
 
-  const tabs = () => nodes().filter((node) => classesOfNode(node).includes('ah-team-tab'));
-  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [true, false, false, false]);
-  const tasksTab = tabs().find((node) => textOfNode(node, runtime.run).startsWith('任务'));
-  tasksTab[1].onClick();
-  assert.deepEqual(tabs().map((node) => node[1]['aria-pressed']), [false, false, true, false]);
-  const tabsNode = find('ah-team-tabs');
-  assert.equal(tabsNode[1].style['--ah-team-tab-index'], 2, 'the thumb follows the selected section');
+  row('worker-running')[1].onClick();
+  assert.equal(find('ah-team-detail-body')[1]['data-team-detail'], 'worker-running');
+  assert.equal(textOfNode(find('ah-team-detail-title'), runtime.run), 'Running worker');
+  assert.ok(find('ah-team-detail-back'), 'the detail starts with the round back button');
+  assert.match(textOfNode(find('ah-team-detail-body'), runtime.run), /Working on the release\./);
+  assert.match(textOfNode(find('ah-team-detail-body'), runtime.run), /运行中/);
+  find('ah-team-detail-back')[1].onClick();
+  assert.ok(find('ah-team-row'), 'back returns to the list');
+
+  row('worker-done')[1].onClick();
+  assert.match(textOfNode(find('ah-team-detail-body'), runtime.run), /Finished the release\./);
+  assert.match(textOfNode(find('ah-team-detail-body'), runtime.run), /下一步：Ship it/);
+  assert.ok(nodes().find((node) => node[1]?.['data-team-detail-action'] === 'open'),
+    'a persistent worker can still open its conversation');
+  find('ah-team-detail-back')[1].onClick();
+
+  assert.equal(find('ah-team-msg-badge')[1]['data-team-message-unread'], '1');
+  const messageButton = nodes().find((node) => node[1]?.['data-team-panel'] === 'messages');
+  messageButton[1].onClick();
+  assert.ok(find('ah-team-messages-body'), 'the message icon opens the existing section');
+  find('ah-team-detail-back')[1].onClick();
+  assert.ok(find('ah-team-row'), 'the message view returns to the list');
+
+  nodes().find((node) => node[1]?.['data-team-settings'] === 'true')[1].onClick();
+  assert.ok(nodes().some((node) => node[1]?.role === 'dialog' && node[1]?.['aria-label'] === '架构师与工作智能体'),
+    'the gear opens the existing team settings');
   runtime.unmount();
 });
 
-test('team P0 rows, group heads, chips, approval actions and thumb motion follow the PandaCode scale', () => {
+test('row click enters detail and the back button restores the list scroll position', async () => {
+  const runtime = hookRuntime();
+  const overview = {
+    ok: true,
+    agents: [{ id: 'codex', name: 'Codex' }],
+    workers: [
+      { id: 'row-running', name: 'Running row', agent: 'codex', model: 'gpt-5', status: 'running',
+        summary: 'Live detail summary.' },
+      { id: 'row-done', name: 'Done row', agent: 'codex', model: 'gpt-5', status: 'completed' },
+      { id: 'row-failed', name: 'Failed row', agent: 'codex', model: 'gpt-5', status: 'failed', error: 'Worker failed.' },
+      { id: 'row-idle', name: 'Idle row', agent: 'codex', model: 'gpt-5', status: 'idle' },
+    ],
+    tasks: [], coordination: { messages: [], unread: 0 }, nativeTeam: { addresses: {} },
+  };
+  const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify(overview) });
+  runtime.mount(probe.TeamAction, { sessionId: 'session-statuses' });
+  await flushAsync();
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const row = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const rowNodes = (id) => walkTree(row(id), runtime.run).nodes;
+  const marker = (id) => rowNodes(id).find((node) => classesOfNode(node).includes('ah-team-row-mark'));
+  const statusWord = (id) => rowNodes(id).find((node) => classesOfNode(node).includes('ah-team-row-status'));
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+
+  for (const [id, markerClass, statusClass, word] of [
+    ['row-running', 'is-running', 'is-running', '运行中'],
+    ['row-done', 'is-done', 'is-done', '完成'],
+    ['row-failed', 'is-danger', 'is-danger', '失败'],
+    ['row-idle', 'is-idle', 'is-idle', '空闲'],
+  ]) {
+    assert.ok(classesOfNode(marker(id)).includes(markerClass), `${id} marker ${markerClass}`);
+    assert.ok(classesOfNode(statusWord(id)).includes(statusClass), `${id} status ${statusClass}`);
+    assert.equal(textOfNode(statusWord(id), runtime.run), word);
+  }
+
+  const list = nodes().find((node) => classesOfNode(node).includes('ah-team-list'));
+  const scroll = { scrollTop: 180 };
+  list[1].ref.current = scroll;
+  row('row-done')[1].onClick();
+  assert.equal(nodes().some((node) => classesOfNode(node).includes('ah-team-list')), false,
+    'the detail replaces the list');
+  assert.equal(nodes().find((node) => node[1]?.['data-team-detail'] === 'row-done')[1]['data-team-detail'], 'row-done');
+  nodes().find((node) => classesOfNode(node).includes('ah-team-detail-back'))[1].onClick();
+  runtime.flushEffects();
+  assert.equal(scroll.scrollTop, 180, 'the list returns to the scroll offset it left');
+  assert.ok(nodes().some((node) => classesOfNode(node).includes('ah-team-list')));
+  runtime.unmount();
+});
+
+test('the team overlay and its rows stay inside 390px without horizontal overflow', () => {
+  const css = cssSource();
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return css.match(new RegExp('(?:^|\\n)' + escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
+  };
+  const mediaStart = css.indexOf('@media(max-width:560px)');
+  const mediaEnd = css.indexOf('@media(prefers-reduced-transparency', mediaStart);
+  const media = css.slice(mediaStart, mediaEnd);
+  assert.ok(mediaStart > 0 && mediaEnd > mediaStart, 'the 390px breakpoint exists');
+  assert.match(media, /\.ah-team-orchestrator\.ah-pop\{[^}]*width:calc\(100vw - 24px\)/);
+  assert.match(media, /max-height:calc\(100dvh - 24px\)/);
+  assert.match(media, /\.ah-team-orchestrator \.ah-team-row\{padding-inline:12px/);
+  assert.doesNotMatch(css, /@media\(max-width:400px\)\{\.ah-team-header-count\{display:none/,
+    'the item count stays visible at 390px');
+
+  assert.match(rule('.ah-team-orchestrator.ah-pop'), /width:min\(480px,calc\(100vw - 24px\)\)/);
+  assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /min-width:0/);
+  assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /text-overflow:ellipsis/);
+  assert.match(rule('.ah-team-header-count'), /white-space:nowrap/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row'), /width:100%/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-main'), /min-width:0/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /text-overflow:ellipsis/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /text-overflow:ellipsis/);
+  assert.match(rule('.ah-team-detail-body'), /overflow:auto/);
+  assert.match(rule('.ah-team-detail-text'), /overflow-wrap:anywhere/);
+  assert.match(rule('.ah-team-member-files'), /flex-wrap:wrap/);
+  assert.match(rule('.ah-team-member-approvals'), /flex-wrap:wrap/);
+  assert.equal(css.includes('min-width:480px'), false, 'nothing pins a fixed 480px width');
+});
+
+test('team row state markers and status words render with the shared scale', () => {
   const css = cssSource();
   const rule = (selector) => {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return css.match(new RegExp('(?:^|\\n)' + escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
   };
 
-  // One 16/450 title, 15 muted subtitle and 13 faint tabular meta scale for every team row card.
-  assert.match(rule('.ah-root'), /--ah-ds-text-head:15\.5px/, 'the 15.5px group-head step is a token');
-  for (const selector of [
-    '.ah-team-snapshot-state', '.ah-team-config-main strong',
-    '.ah-team-orchestrator .ah-status-main strong', '.ah-team-orchestrator .ah-team-task strong',
-  ]) {
-    assert.match(rule(selector), /font-size:var\(--ah-ds-text-body\)/, `${selector} uses the 16px row title`);
-    assert.match(rule(selector), /font-weight:450/, `${selector} uses the 450 row title weight`);
-  }
-  for (const selector of [
-    '.ah-team-snapshot-meta', '.ah-team-config-main small',
-    '.ah-team-orchestrator .ah-status-main small', '.ah-team-orchestrator .ah-team-task small',
-  ]) {
-    assert.match(rule(selector), /font-size:var\(--ah-ds-text-sub\)/, `${selector} uses the 15px subtitle`);
-    assert.match(rule(selector), /color:var\(--ah-ds-muted\)/, `${selector} keeps the muted subtitle ink`);
-  }
-  assert.match(rule('.ah-team-snapshot-meta'), /font-variant-numeric:tabular-nums/);
-  for (const selector of ['.ah-team-header-count', '.ah-team-section-head .ah-team-section-count', '.ah-team-member-more']) {
-    assert.match(rule(selector), /font-size:var\(--ah-ds-text-meta\)/, `${selector} uses the 13px meta step`);
-    assert.match(rule(selector), /font-variant-numeric:tabular-nums/, `${selector} aligns figures`);
-  }
+  // One 16/450 title, 14 muted subtitle and 13 faint tabular meta scale.
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-size:16px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-weight:450/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /font-size:14px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /color:var\(--ah-ds-muted\)/);
+  assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /font-size:15px/);
+  assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /font-weight:500/);
+  assert.match(rule('.ah-team-header-count'), /font-size:var\(--ah-ds-text-meta\)/);
+  assert.match(rule('.ah-team-header-count'), /font-variant-numeric:tabular-nums/);
+  assert.match(rule('.ah-team-member-more'), /font-size:var\(--ah-ds-text-meta\)/);
+  assert.match(rule('.ah-team-member-more'), /font-variant-numeric:tabular-nums/);
 
-  // The group head steps up to 15.5 without changing its 32px row height.
-  assert.match(rule('.ah-team-section-head'), /min-height:32px/);
-  assert.match(rule('.ah-team-section-head'), /font-size:var\(--ah-ds-text-head\)/);
-
-  // Chips grow to 12.5 inside the same 24px pill and still clip at 100% width.
-  for (const selector of [
-    '.ah-team-header-chip,.ah-team-chip', '.ah-team-orchestrator .ah-status-state',
-    '.ah-team-orchestrator .ah-team-task-state', '.ah-team-member-approval-chip',
+  // Marker tones: green check, dashed running ring, red exclamation, grey dot.
+  for (const [selector, expected] of [
+    ['.ah-team-orchestrator .ah-team-row-mark.is-done', /background:var\(--ah-ok-ink\)/],
+    ['.ah-team-orchestrator .ah-team-row-mark.is-danger', /color:var\(--ah-danger-ink\)/],
+    ['.ah-team-orchestrator .ah-team-row-mark.is-running', /border-color:var\(--ah-info\)/],
+    ['.ah-team-orchestrator .ah-team-row-mark.is-idle', /color:var\(--ah-ds-faint\)/],
   ]) {
-    assert.match(rule(selector), /font-size:var\(--ah-ds-text-chip\)/, `${selector} uses the 12.5px chip step`);
-    assert.match(rule(selector), /min-height:24px/, `${selector} keeps the 24px chip height`);
-    assert.doesNotMatch(rule(selector), /font-size:11\.5px/, `${selector} no longer uses 11.5px`);
+    assert.match(rule(selector), expected, `${selector} paints its state`);
   }
-  for (const selector of [
-    '.ah-team-header-chip,.ah-team-chip', '.ah-team-orchestrator .ah-status-state',
-    '.ah-team-orchestrator .ah-team-task-state',
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark.is-done::after'), /border-left:2px solid currentColor/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark.is-done::after'), /border-bottom:2px solid currentColor/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark.is-danger::after'), /content:"!"/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /border:1.5px dashed var\(--ah-ds-border-strong\)/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark.is-idle::after'), /border-radius:50%/);
+
+  // Status words use ink, never raw hues.
+  for (const [selector, ink] of [
+    ['.ah-team-orchestrator .ah-team-row-status.is-done', '--ah-ok-ink'],
+    ['.ah-team-orchestrator .ah-team-row-status.is-running', '--ah-info'],
+    ['.ah-team-orchestrator .ah-team-row-status.is-danger', '--ah-danger-ink'],
+    ['.ah-team-orchestrator .ah-team-row-status.is-warn', '--ah-warn-ink'],
   ]) {
-    assert.match(rule(selector), /max-width:100%/, `${selector} caps its width`);
-    assert.match(rule(selector), /text-overflow:ellipsis/, `${selector} ellipsizes`);
+    assert.match(rule(selector), new RegExp(`color:var\\(${ink.replace(/-/g, '\\-')}\\)`), `${selector} keeps its ink`);
   }
 
   // Approval pairs: 28px tall, 12px inset, 8px radius; deny is raised rather than a bare ghost.
@@ -3122,26 +3243,14 @@ test('team P0 rows, group heads, chips, approval actions and thumb motion follow
     assert.match(deny, /box-shadow:var\(--ah-ds-shadow-raised\)/, `${selector} gets the raised shadow`);
   }
 
-  // The tab thumb paints its first frame without motion, then slides on the
-  // spring only while engaged.
-  assert.match(rule('.ah-team-tabs-thumb'), /transition:none/);
-  assert.match(
-    rule('.ah-team-tabs:hover .ah-team-tabs-thumb,.ah-team-tabs:focus-within .ah-team-tabs-thumb'),
-    /translate var\(--ah-ds-spring-duration\) var\(--ah-ds-spring\)/,
-    'the tab thumb springs only after hover or focus',
-  );
-  assert.match(rule('.ah-team-tabs button:hover'), /transition-duration:var\(--ah-ds-ease-in\)/);
   // The effort track never renders a thumb node, so its rules and the :has()
   // gate are gone; the chosen level keeps its own raised fill.
   assert.equal(css.includes('.ah-seg-thumb'), false, 'the unused effort thumb CSS is gone');
   assert.doesNotMatch(css, /:has\(> \.ah-seg-thumb\)/);
   assert.doesNotMatch(css, /data-segmented-motion/);
 
-  // The shared button radius moved to 10px, while intentionally pill-shaped buttons stay pills.
+  // The shared button radius stays 10px; intentionally pill-shaped buttons stay pills.
   assert.match(rule('.ah-btn'), /border-radius:var\(--ah-ds-radius-inner\)/);
-  for (const selector of ['.ah-team-snapshot-controls .ah-btn', '.ah-team-actions .ah-btn']) {
-    assert.match(rule(selector), /border-radius:var\(--ah-ds-radius-inner\)/);
-  }
   assert.match(rule('.ah-recipes.ah-pop .ah-btn'), /border-radius:999px/);
   assert.match(rule('.ah-btn.ah-skill-compare-btn'), /border-radius:999px/);
 });
@@ -3214,44 +3323,53 @@ test('team status uses task and approval fields, shows the configured team and p
   } });
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   const text = () => textOfNode(runtime.tree, runtime.run);
+  const row = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const headText = () => textOfNode(nodes().find((node) => classesOfNode(node).includes('ah-team-head-text')), runtime.run);
   runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
   await flushAsync();
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.equal(headText(), '有工作智能体失败');
   assert.match(text(), /model-with-a-long-provider-specific-name-and-revision-2026/);
-  assert.match(text(), /Failover: previous model failed; retried on Codex with the current model\./);
-  const tasksTab = nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
-    && textOfNode(node, runtime.run).startsWith('任务'));
-  tasksTab[1].onClick();
-  const summary = () => nodes().filter(node => classesOfNode(node).includes('ah-work-summary-item'));
-  assert.deepEqual(Object.fromEntries(summary().map(node => [node[1]['data-task-state'], node[1]['aria-label'].split(' ').at(-1)])), {
-    approval: '1', dispatch: '1', running: '1', waiting: '0', attention: '0', failed: '1', review: '1',
-  });
-  assert.match(text(), /Review team/);
-  assert.match(text(), /Review specialist/);
-  assert.doesNotMatch(text(), /Unrelated approval/);
-  const settings = nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run).includes('架构师与工作智能体'));
-  assert.ok(settings, 'the existing team settings entry stays available');
-  settings[1].onClick();
-  assert.ok(nodes().some(node => node[1]?.role === 'dialog' && node[1]?.['aria-label'] === '架构师与工作智能体'));
+  assert.match(text(), /4 项/);
+  assert.match(text(), /Running worker/);
+  assert.match(text(), /Failed worker/);
+  assert.doesNotMatch(text(), /Unrelated approval/, 'the list never leaks another worker approval');
+  assert.doesNotMatch(text(), /Failover: previous model failed/, 'runtime details stay in the detail view');
+
+  row('worker-running')[1].onClick();
+  assert.match(text(), /Failover: previous model failed; retried on Codex with the current model\./,
+    'the detail keeps the full failover sentence');
+  assert.match(text(), new RegExp(longModel));
+  nodes().find(node => classesOfNode(node).includes('ah-team-detail-back'))[1].onClick();
+
+  nodes().find(node => node[1]?.['data-team-panel'] === 'board')[1].onClick();
+  assert.ok(nodes().some(node => node[1]?.role === 'region' && node[1]?.['aria-label'] === '任务看板'),
+    'tasks moved to the project board');
+  nodes().find(node => node[1]?.['aria-label'] === '关闭任务看板')[1].onClick();
+
+  nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  nodes().find(node => node[1]?.['data-team-settings'] === 'true')[1].onClick();
+  assert.ok(nodes().some(node => node[1]?.role === 'dialog' && node[1]?.['aria-label'] === '架构师与工作智能体'),
+    'the configured team stays reachable through the existing settings dialog');
 
   runtime.unmount();
   runtime.mount(probe.TeamAction, { sessionId: 'session-b' });
   await flushAsync();
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  nodes().find(node => node[0] === 'button' && node[1]?.['aria-pressed'] != null
-    && textOfNode(node, runtime.run).startsWith('任务'))[1].onClick();
-  assert.match(text(), /单智能体 \/ 未选团队/);
+  assert.equal(headText(), '等待审查', 'a review task states the waiting state');
+  assert.match(text(), /0 项/);
   assert.doesNotMatch(text(), /Review team|Review specialist|model-with-a-long-provider-specific-name/);
-  assert.equal(summary().find(node => node[1]['data-task-state'] === 'approval')[1]['aria-label'], '等待审批 0');
+  assert.doesNotMatch(text(), /Needs approval|Full task failure explanation/);
   assert.deepEqual(calls.map(({ url }) => new URL(url, 'http://localhost').searchParams.get('teamSessionId')), ['session-a', 'session-b']);
 });
 
-test('the team card renders the persisted team snapshot line and drops it without a team', async () => {
+test('the team header states every persisted snapshot and drops it without a team', async () => {
   const statuses = [
-    ['running', '进行中'], ['waiting', '等待'], ['paused', '已暂停'],
-    ['completed', '已完成'], ['failed', '失败'], ['interrupted', '已中断'],
+    ['running', '架构师正在工作…', 'is-running'], ['waiting', '等待审查', 'is-warn'],
+    ['paused', '已暂停', 'is-warn'], ['completed', '已完成', 'is-ok'],
+    ['failed', '失败', 'is-danger'], ['interrupted', '已中断', 'is-warn'],
   ];
-  for (const [status, label] of statuses) {
+  for (const [status, label, tone] of statuses) {
     const runtime = hookRuntime();
     const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify({
       ok: true, agents: [], workers: [], tasks: [], profiles: [], activeProfileId: null, teamEnabled: false,
@@ -3267,33 +3385,32 @@ test('the team card renders the persisted team snapshot line and drops it withou
     await flushAsync();
     const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
     nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-    const line = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot'));
-    assert.ok(line, `snapshot line for ${status}`);
-    assert.equal(line[1]['data-team-status'], status);
-    assert.equal(line[1]['data-round'], '2');
-    assert.equal(line[1]['data-dispatch-revision'], '5');
-    const text = textOfNode(line, runtime.run);
-    assert.match(text, new RegExp(label));
-    assert.match(text, /第 2 轮/);
-    assert.match(text, /派发 5/);
-    assert.match(text, /摘要：/);
-    assert.match(text, /错误：/);
-    const summary = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-summary'));
-    assert.ok(summary, 'summary line');
-    assert.ok(textOfNode(summary, runtime.run).length <= 170, 'the summary stays one clipped line');
-    assert.ok(textOfNode(summary, runtime.run).endsWith('…'));
+    const state = nodes().find(node => classesOfNode(node).includes('ah-team-head-state'));
+    assert.ok(state, `header state for ${status}`);
+    assert.equal(state[1]['data-team-state'], tone);
+    assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-head-text')), runtime.run), label);
+    assert.ok(classesOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-head-dot'))).includes(tone));
+    assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-header-count')), runtime.run), '0 项');
+    assert.match(state[1].title, /第 2 轮/);
+    assert.match(state[1].title, /派发 5/);
+    assert.match(state[1].title, /summary for/);
     const controls = nodes()
       .filter(node => node[0] === 'button' && node[1]?.['data-team-action'] != null)
-      .map(node => textOfNode(node, runtime.run));
+      .map(node => [node[1]['data-team-action'], node[1]['aria-label']]);
     const expected = status === 'running' || status === 'waiting'
-      ? ['暂停', '停止']
-      : status === 'paused' ? ['继续', '停止']
-        : status === 'failed' || status === 'interrupted' ? ['继续'] : [];
+      ? [['pause', '暂停'], ['stop', '停止']]
+      : status === 'paused' ? [['resume', '继续'], ['stop', '停止']]
+        : status === 'failed' || status === 'interrupted' ? [['resume', '继续']] : [];
     assert.deepEqual(controls, expected, `team controls for ${status}`);
+    const reason = nodes().find(node => classesOfNode(node).includes('ah-team-control-reason'));
+    assert.ok(reason, `${status} keeps its persisted error`);
+    assert.match(textOfNode(reason, runtime.run), new RegExp(`^错误：error for ${status}`));
+    assert.match(reason[1].title, new RegExp(`error for ${status}`));
+    assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot')), false);
     runtime.unmount();
   }
 
-  // No snapshot: no extra status row and the existing empty work state stays.
+  // No snapshot: no control strip, just the short empty line.
   const runtime = hookRuntime();
   const { probe } = probeClient(runtime.hooks, { respond: () => JSON.stringify({
     ok: true, agents: [], workers: [], tasks: [], profiles: [], activeProfileId: null, teamEnabled: false,
@@ -3303,12 +3420,12 @@ test('the team card renders the persisted team snapshot line and drops it withou
   await flushAsync();
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot')), false);
-  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot-controls')), false,
-    'no team keeps the former layout');
+  assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-head-text')), runtime.run),
+    '暂无工作智能体');
   assert.equal(nodes().some(node => node[1]?.['data-team-action'] != null), false);
+  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-control-reason')), false);
   assert.ok(nodes().some(node => classesOfNode(node).includes('ah-team-empty')));
-  assert.ok(nodes().some(node => classesOfNode(node).includes('ah-team-session')));
+  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-session')), false);
   runtime.unmount();
 });
 
@@ -3342,7 +3459,7 @@ test('the team card sends pause, stop and resume for the overview team and shows
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   const controls = () => nodes()
     .filter(node => node[0] === 'button' && node[1]?.['data-team-action'] != null)
-    .map(node => [node[1]['data-team-action'], textOfNode(node, runtime.run)]);
+    .map(node => [node[1]['data-team-action'], node[1]['aria-label']]);
   const post = () => calls.filter(call => String(call.url).includes('/team/control')).at(-1);
 
   runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
@@ -3369,8 +3486,8 @@ test('the team card sends pause, stop and resume for the overview team and shows
   failure = { ok: false, status: 409, text: async () => JSON.stringify({ ok: false, error: { message: '团队正在完成结算。' } }) };
   nodes().find(node => node[1]?.['data-team-action'] === 'stop')[1].onClick();
   await flushAsync();
-  const errorLine = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-control-error'));
-  assert.ok(errorLine, 'a refusal is visible in the status line');
+  const errorLine = nodes().find(node => classesOfNode(node).includes('ah-team-control-error'));
+  assert.ok(errorLine, 'a refusal is visible in the header');
   assert.equal(textOfNode(errorLine, runtime.run), '团队正在完成结算。');
   assert.deepEqual(controls(), [['pause', '暂停'], ['stop', '停止']], 'buttons stay available after a refusal');
 
@@ -3397,40 +3514,35 @@ test('failed and interrupted team snapshots offer resume while completed keeps n
     runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
     await flushAsync();
     nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-    const controlRow = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-controls'));
+    const headActions = nodes().find(node => classesOfNode(node).includes('ah-team-head-actions'));
     const controls = nodes()
       .filter(node => node[0] === 'button' && node[1]?.['data-team-action'] != null)
-      .map(node => [node[1]['data-team-action'], textOfNode(node, runtime.run)]);
+      .map(node => [node[1]['data-team-action'], node[1]['aria-label']]);
+    assert.ok(headActions, `${status} keeps the header action group`);
     if (status === 'completed') {
       assert.deepEqual(controls, [], 'a completed team has no control');
-      assert.equal(controlRow, undefined, 'a completed team renders no control row');
     } else {
       assert.deepEqual(controls, [['resume', '继续']], `${status} offers resume only`);
       assert.ok(controls.every(([action]) => action !== 'pause' && action !== 'stop'),
         `${status} offers no pause or stop`);
-      assert.ok(controlRow, `${status} renders the control row`);
     }
     if (status === 'failed') {
-      const reason = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-control-reason'));
-      assert.ok(reason, 'the persisted failure reason sits in the control row');
-      assert.ok(walkTree(controlRow, runtime.run).nodes.includes(reason), 'the reason is a child of the control row');
+      const reason = nodes().find(node => classesOfNode(node).includes('ah-team-control-reason'));
+      assert.ok(reason, 'the persisted failure reason sits under the header');
       assert.equal(textOfNode(reason, runtime.run), `错误：${failure}`);
       assert.equal(reason[1].title, failure, 'the full server sentence stays in the tooltip');
-      assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot-error')), false,
+      assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-control-error')), false,
         'the reason is not printed twice');
     }
     runtime.unmount();
   }
-  // A long failure sentence wraps and clamps inside the row instead of stretching it.
+  // A long failure sentence wraps and clamps under the header instead of stretching it.
   const css = cssSource();
-  const reasonRule = css.match(/\.ah-team-snapshot-control-reason\{([^}]+)\}/)?.[1] ?? '';
+  const reasonRule = css.match(/\.ah-team-control-error,\.ah-team-control-reason\{([^}]+)\}/)?.[1] ?? '';
   assert.match(reasonRule, /max-width:100%/);
   assert.match(reasonRule, /overflow-wrap:anywhere/);
-  assert.match(reasonRule, /-webkit-line-clamp:2/);
-  assert.match(css, /\.ah-team-status-row:has\(\.ah-team-snapshot-control-reason\)\{flex-wrap:wrap\}/,
-    'the failed status row wraps the reason instead of squeezing the status');
-  assert.match(css, /\.ah-team-snapshot-controls:has\(\.ah-team-snapshot-control-reason\)\{flex:1 1 100%/,
-    'the control row and its reason take their own full-width line');
+  assert.match(css, /\.ah-team-control-reason\{display:-webkit-box;[^}]*-webkit-line-clamp:2/);
+  assert.doesNotMatch(css, /ah-team-snapshot-control/);
 });
 
 test('a failed or interrupted team resumes through the scoped team control and reloads', async () => {
@@ -3466,7 +3578,7 @@ test('a failed or interrupted team resumes through the scoped team control and r
     const resume = () => nodes().find(node => node[1]?.['data-team-action'] === 'resume');
     const controls = () => nodes()
       .filter(node => node[0] === 'button' && node[1]?.['data-team-action'] != null)
-      .map(node => [node[1]['data-team-action'], textOfNode(node, runtime.run)]);
+      .map(node => [node[1]['data-team-action'], node[1]['aria-label']]);
 
     runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
     await flushAsync();
@@ -3476,7 +3588,7 @@ test('a failed or interrupted team resumes through the scoped team control and r
     resume()[1].onClick();
     status = 'running';
     assert.equal(resume()[1].disabled, true, 'the in-flight resume disables the control');
-    assert.equal(textOfNode(resume(), runtime.run), '继续…');
+    assert.equal(resume()[1]['aria-label'], '继续…');
     await flushAsync();
     assert.deepEqual(bodies, [{ method: 'POST', body: { action: 'resume', teamSessionId: 'session-a' } }]);
     assert.equal(overviewReads, readsBefore + 1, 'the accepted resume reloads the overview');
@@ -3486,7 +3598,7 @@ test('a failed or interrupted team resumes through the scoped team control and r
   }
 });
 
-test('a failed team keeps busy and refusal feedback inside its control row', async () => {
+test('a failed team keeps busy and refusal feedback under its header', async () => {
   const scope = 'team:alpha/lead:session-a';
   const failure = '模型连接中断，团队无法继续。';
   const refusal = '继续失败：团队已结束。';
@@ -3512,7 +3624,7 @@ test('a failed team keeps busy and refusal feedback inside its control row', asy
   } });
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
   const resume = () => nodes().find(node => node[1]?.['data-team-action'] === 'resume');
-  const reason = () => nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-control-reason'));
+  const reason = () => nodes().find(node => classesOfNode(node).includes('ah-team-control-reason'));
 
   runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
   await flushAsync();
@@ -3521,21 +3633,21 @@ test('a failed team keeps busy and refusal feedback inside its control row', asy
 
   resume()[1].onClick();
   assert.equal(resume()[1].disabled, true, 'the resume waits on the server');
-  assert.equal(textOfNode(resume(), runtime.run), '继续…');
-  const refresh = nodes().find(node => node[0] === 'button' && textOfNode(node, runtime.run) === '刷新');
-  assert.notEqual(refresh[1].disabled, true, 'busy stays scoped to the team control row');
-  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-snapshot-control-error')), false,
+  assert.equal(resume()[1]['aria-label'], '继续…');
+  const boardButton = nodes().find(node => node[1]?.['data-team-panel'] === 'board');
+  assert.notEqual(boardButton[1].disabled, true, 'busy stays scoped to the team control buttons');
+  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-control-error')), false,
     'no refusal before the server answers');
 
   pending.resolve(JSON.stringify({ ok: false, error: { message: refusal } }));
   await flushAsync();
   assert.equal(resume()[1].disabled, false, 'the control returns after a refusal');
-  assert.equal(textOfNode(resume(), runtime.run), '继续');
-  const errorLine = nodes().find(node => classesOfNode(node).includes('ah-team-snapshot-control-error'));
-  assert.ok(errorLine, 'the refusal lives in the control row');
+  assert.equal(resume()[1]['aria-label'], '继续');
+  const errorLine = nodes().find(node => classesOfNode(node).includes('ah-team-control-error'));
+  assert.ok(errorLine, 'the refusal lives under the header');
   assert.equal(textOfNode(errorLine, runtime.run), refusal);
-  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-team-snapshot-control-error')).length, 1,
-    'one control row owns the refusal');
+  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-team-control-error')).length, 1,
+    'one header owns the refusal');
   assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-overview-error')), false,
     'the refusal does not overwrite the overview error');
   assert.equal(overviewReads, 1, 'a refused control does not reload the overview');
