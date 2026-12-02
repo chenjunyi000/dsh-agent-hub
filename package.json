@@ -1,6 +1,6 @@
 {
   "name": "dsh-command-deck",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "CLI agent control deck for DeepSeek Harness: harnesses, providers, agent teams, model routing and a team status card.",
   "author": "Agent Deck contributors",
   "type": "module",

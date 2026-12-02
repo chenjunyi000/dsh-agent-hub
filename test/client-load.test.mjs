@@ -11716,3 +11716,22 @@ test('local services lists without navigation and opens only the chosen loopback
   assert.equal(button('本地服务')['aria-expanded'], false);
   assert.throws(() => toolbar.definition.inject(sessionId).openBrowser(sessionId, 'https://example.invalid:4088/'), /无效/);
 });
+
+
+test('picking a team in the model picker also binds it to this session', () => {
+  // The picker's profile switch is store-wide; without the session binding the
+  // panel (and the team rules) would keep reading "single agent".
+  const start = source.indexOf('const activateTeam = async');
+  const end = source.indexOf("return h('div', { className: 'ah-root ah-seat' }");
+  assert.ok(start > 0 && end > start, 'activateTeam is in the seat');
+  const activate = source.slice(start, end);
+  assert.match(activate, /api\('\/session-team', \{ method: 'PUT', body: \{ sessionId, profileId: team\.id \} \}\)/);
+  assert.match(activate, /Picking a team in this picker is picking it for \*this\* conversation/);
+  // Activation still happens first: a refused model must not bind the session.
+  assert.ok(activate.indexOf('/profiles/activate') < activate.indexOf('/session-team'));
+});
+
+test('an unbound session names the global team it is not linked to', () => {
+  assert.match(source, /const unboundGlobalTeam = sessionId && !configuredProfile && data/);
+  assert.match(source, /全局团队「\$\{unboundGlobalTeam\.name \|\| unboundGlobalTeam\.id\}」有 \$\{unboundGlobalMembers\.length\} 位成员，但未绑定到本会话；在会话设置里选中它即可启用。/);
+});

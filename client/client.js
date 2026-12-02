@@ -17985,6 +17985,12 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           ? profilesOf(data).find((profile) => profile.id === data.sessionTeamProfileId) ?? null
           : activeProfileOf(data))
         : null;
+      // A session can be unbound while a team is active for everything else:
+      // the picker's profile switch is store-wide, so say what to do about it.
+      const unboundGlobalTeam = sessionId && !configuredProfile && data
+        ? (activeProfileOf(data) ?? null)
+        : null;
+      const unboundGlobalMembers = Array.isArray(unboundGlobalTeam?.workers) ? unboundGlobalTeam.workers : [];
       const currentTeam = sessionId
         ? configuredProfile
         : (data && teamEnabledOf(data) ? configuredProfile : null);
@@ -18393,7 +18399,11 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
                     h('strong', null, member.name || providerName || `成员 ${index + 1}`),
                     route && route !== member.name ? h('span', null, ` · ${route}`) : null);
                 })))
-                : currentTeam ? h('p', { className: 'ah-team-config-note' }, '当前配置没有工作成员') : null)))
+                : currentTeam ? h('p', { className: 'ah-team-config-note' }, '当前配置没有工作成员') : null,
+              unboundGlobalMembers.length
+                ? h('p', { className: 'ah-team-config-note' },
+                  `全局团队「${unboundGlobalTeam.name || unboundGlobalTeam.id}」有 ${unboundGlobalMembers.length} 位成员，但未绑定到本会话；在会话设置里选中它即可启用。`)
+                : null)))
           : null,
         h('div', { className: 'ah-team-tabs', role: 'group', 'aria-label': '团队工作视图', style: { '--ah-team-tab-index': activeTab === 'work' ? 0 : activeTab === 'members' ? 1 : activeTab === 'tasks' ? 2 : 3 } },
           h('span', { className: 'ah-team-tabs-thumb', 'aria-hidden': 'true' }),
@@ -18874,6 +18884,19 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
               }
             }
             setSaveError(error);
+            return false;
+          }
+        }
+
+        // Picking a team in this picker is picking it for *this* conversation:
+        // the profile activation is store-wide, so without the session binding
+        // the panel (and the team rules) would still read "single agent".
+        if (sessionId) {
+          try {
+            await api('/session-team', { method: 'PUT', body: { sessionId, profileId: team.id } });
+          } catch (failure) {
+            setSaveError(`${messageOf(failure)} 团队已激活，但未能绑定到当前会话。`);
+            await overview.reload();
             return false;
           }
         }
