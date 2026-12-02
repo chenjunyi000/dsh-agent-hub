@@ -43,50 +43,106 @@ function childId(root, key) {
   return `${id.slice(0, 8)}-${id.slice(8, 12)}-4${id.slice(13, 16)}-8${id.slice(17, 20)}-${id.slice(20, 32)}`;
 }
 
+const USAGE_BUCKETS = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
+
+function unprojectedUsage(total, events) {
+  if (!total) return undefined;
+  const usage = Object.fromEntries(USAGE_BUCKETS.map(key => [
+    key, Number.isSafeInteger(total[key]) && total[key] >= 0 ? total[key] : 0,
+  ]));
+  for (const event of events) {
+    if (event.type !== 'assistant/message' || !event.data.usage) continue;
+    for (const key of USAGE_BUCKETS) usage[key] -= event.data.usage[key] ?? 0;
+  }
+  for (const key of USAGE_BUCKETS) usage[key] = Math.max(0, usage[key]);
+  return USAGE_BUCKETS.some(key => usage[key] > 0) ? usage : undefined;
+}
+
+function conversationEnd(status, text) {
+  // Older worker transcripts retain the default lead cancellation as text.
+  if (status === 'cancelled' || (status === undefined && text === 'Cancelled by the lead.')) {
+    return { kind: 'aborted', reason: { kind: 'legacy' } };
+  }
+  if (status === 'failed') {
+    return { kind: 'error', error: { code: 'UNKNOWN', message: 'The delegated agent failed.' } };
+  }
+  if (status === 'completed' || status === 'parked') return { kind: 'completed' };
+  return { kind: 'interrupted' };
+}
+
 function writeConversation(session, row) {
   const events = session.snapshotEvents();
-  let turn = events.findLast(event => event.type === 'turn/start')?.data.turn ?? 0;
-  let open = events.findLast(event => event.type === 'turn/start' || event.type === 'turn/end')?.type === 'turn/start';
-  let answered = open && events.some(event => event.type === 'assistant/message' && event.data.turn === turn);
-  const seen = new Set(events.map(event => event.data?.message?.id ?? event.data?.id).filter(Boolean));
+  const eventCount = events.length;
+  const boundary = events.findLast(event => event.type === 'turn/start' || event.type === 'turn/end');
+  let turn = boundary?.data.turn ?? 0;
+  let open = boundary?.type === 'turn/start';
+  const stepBoundary = events.findLast(event => event.data?.turn === turn
+    && (event.type === 'step/start' || event.type === 'step/end'));
+  let step = stepBoundary?.data.step ?? 0;
+  let stepOpen = open && stepBoundary?.type === 'step/start';
+  const seen = new Set(events.map(event => event.data?.message?.id ?? event.data?.id));
+  const messages = row.messages.filter(message => message?.text && ['user', 'assistant'].includes(message.role))
+    .map(message => ({ ...message, id: `agent-hub-child-${hash(JSON.stringify([message.role, message.at, message.text]))}` }));
+  const lastMessage = messages.at(-1);
+  const lastAssistant = messages.findLast(message => message.role === 'assistant');
+  // DSH resumes by closing any open turn as interrupted, and its live status
+  // comes from the host Agent. Publish managed CLI turns only on settlement.
+  const active = row.status === 'running' && !row.managedWorker;
+  const finalStatus = ['completed', 'parked', 'failed', 'cancelled'].includes(row.status) ? row.status : undefined;
+  const reasonFor = message => conversationEnd(message === lastMessage ? finalStatus : undefined, message.text);
+  const usage = unprojectedUsage(row.usage, events);
+
   const start = () => {
     if (open) return;
     session.append('turn/start', { turn: ++turn });
-    session.append('step/start', { turn, step: 1 });
-    if (turn === 1) session.append('system/message', { turn, step: 1, message: {
-      id: 'agent-hub-child-system', role: 'system', source: { kind: 'system-prompt' }, content: [],
-    } }, { surfaceOp: 'append' });
+    step = 0;
     open = true;
   };
-  const end = (reason = { kind: 'completed' }) => {
+  const end = reason => {
     if (!open) return;
-    session.append('step/end', { turn, step: 1 });
+    if (stepOpen) {
+      session.append('step/end', { turn, step });
+      stepOpen = false;
+    }
     session.append('turn/end', { turn, reason });
     open = false;
-    answered = false;
   };
 
-  for (const message of row.messages) {
-    if (!message.text || !['user', 'assistant'].includes(message.role)) continue;
-    const id = `agent-hub-child-${hash(JSON.stringify([message.role, message.at, message.text]))}`;
+  // An older projection could leave the preceding answer in an open turn
+  // after a same-prompt restart. Close that turn before publishing new work.
+  const openAnswer = open && events.findLast(event => event.type === 'assistant/message' && event.data.turn === turn);
+  if (openAnswer) {
+    const message = messages.find(candidate => candidate.id === openAnswer.data.message.id);
+    end(message ? reasonFor(message) : conversationEnd());
+  }
+
+  for (const message of messages) {
+    const { id } = message;
     if (seen.has(id)) continue;
-    if (message.role === 'user' && answered) end();
-    start();
     const content = [{ type: 'text', text: message.text }];
     if (message.role === 'user') {
       session.append('user/message', { id, role: 'user', content, source: { kind: 'user' } }, { surfaceOp: 'append' });
     } else {
-      session.append('assistant/message', { turn, step: 1, stream: [], message: {
-        id, role: 'assistant', content, source: { kind: 'model', provider, model: row.model ?? 'default' },
-      } }, { surfaceOp: 'append' });
-      answered = true;
+      start();
+      if (!stepOpen) {
+        session.append('step/start', { turn, step: ++step });
+        stepOpen = true;
+      }
+      session.append('assistant/message', { turn, step, stream: [],
+        // The worker stores cumulative counters. Carry the unreported part
+        // once, on the latest new result, without splitting it across history.
+        ...(message === lastAssistant && usage ? { usage } : {}),
+        message: { id, role: 'assistant', content, source: { kind: 'model', provider, model: row.model ?? 'default' } },
+      }, { surfaceOp: 'append' });
+      end(reasonFor(message));
     }
     seen.add(id);
   }
-  if (row.status === 'running' || row.status === 'waiting') start();
-  else if (row.status === 'cancelled' || row.status === 'stopped') end({ kind: 'aborted' });
-  else if (row.status === 'failed') end({ kind: 'error', message: 'The delegated agent failed.' });
-  else end();
+  if (active) start();
+  // A worker cancel updates status before the runner records the closing
+  // message. Keep that observed turn available for the actual settlement.
+  else if (!row.managedWorker || row.status !== 'cancelled') end(conversationEnd(finalStatus));
+  return session.snapshotEvents().length !== eventCount;
 }
 
 function limitedSummary(...values) {
@@ -490,30 +546,44 @@ async function claudeSidechainRows(engine, rootId) {
 /** Publish external transcripts as read-only children of the DSH conversation. */
 export function createTeamSessions({ ctx, engine, onError }) {
   const pending = new Map();
-  async function getChild(sessions, agents, id, parent, row, label) {
+  const ownedHandles = new Map();
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  async function release(handle) {
+    try { await handle.dispose?.(); }
+    catch (error) { onError?.(error); }
+  }
+
+  async function getChild(sessions, agents, id, parent, row, label, isCurrent) {
     const live = sessions.get(id);
     if (live) return live;
     const parentAgent = agents.get?.(parent.id);
     const known = parent.snapshotEvents().some(event => event.type === 'subagent/catalog' && event.data.childId === id);
-    if (known) {
-      const { agent } = await agents.resume({ resumeSessionId: id, parentAgent });
-      return agent.session;
+    const handle = known
+      ? await agents.resume({ resumeSessionId: id, parentAgent, signal })
+      : await agents.create({ sessionId: id, parentAgent, signal, meta: {
+        ...(row.cwd || parent.header.cwd ? { cwd: row.cwd || parent.header.cwd } : {}),
+        parentSession: parent.id, origin: 'subagent', isSeeded: false,
+        delegationDepth: (parent.header.delegationDepth ?? 0) + 1,
+      }, setup(_ctx, child) {
+        signal.throwIfAborted();
+        child.session.append('subagent/descriptor', { version: 3, mode: 'one-shot', provider, label });
+      } });
+    if (!isCurrent() || sessions.get(parent.id) !== parent) {
+      await release(handle);
+      return null;
     }
-    const { agent } = await agents.create({ sessionId: id, parentAgent, meta: {
-      ...(row.cwd || parent.header.cwd ? { cwd: row.cwd || parent.header.cwd } : {}),
-      parentSession: parent.id, origin: 'subagent', isSeeded: false,
-      delegationDepth: (parent.header.delegationDepth ?? 0) + 1,
-    }, setup(_ctx, child) {
-      child.session.append('subagent/descriptor', { version: 3, mode: 'one-shot', provider, label });
-    } });
-    return agent.session;
+    if (typeof handle.dispose === 'function') ownedHandles.set(id, handle);
+    return handle.agent.session;
   }
 
-  async function sync(rootId, workers, roster, ownershipWorkers = workers) {
+  async function sync(rootId, read) {
     const sessions = ctx.get?.('sessions');
     const root = sessions?.get?.(rootId);
     const agents = ctx.get?.('agents');
-    if (!root || typeof agents?.create !== 'function') return {};
+    if (signal.aborted || root?.id !== rootId || typeof agents?.create !== 'function') return {};
+    const isCurrent = () => !signal.aborted && sessions.get(rootId) === root;
+    const [workers, roster, ownershipWorkers = workers] = read();
     const subagentService = ctx.get?.('subagents');
     const sessionQuery = ctx.get?.('sessionQuery');
     const currentWorkers = workers.filter(worker => worker?.leadSessionId === rootId && !worker.architectScope);
@@ -528,6 +598,7 @@ export function createTeamSessions({ ctx, engine, onError }) {
     const rows = new Map();
     const addresses = {};
     const changedParents = new Set();
+    const changedSessions = new Set();
     const workerByTask = new Map();
     for (const worker of Array.isArray(ownershipWorkers) ? ownershipWorkers : []) {
       if (typeof worker?.taskId !== 'string' || !worker.taskId) continue;
@@ -537,14 +608,17 @@ export function createTeamSessions({ ctx, engine, onError }) {
     }
     const rosterIds = new Set(currentRoster.map(row => row.id));
     for (const worker of currentWorkers) {
-      if (!rosterIds.has(worker.taskId)) rows.set(worker.id, { ...worker, messages: worker.transcript ?? [] });
+      if (!rosterIds.has(worker.taskId)) rows.set(worker.id, { ...worker, managedWorker: true,
+        status: worker.status === 'parked' ? 'parked' : workerStatus(worker.status), messages: worker.transcript ?? [] });
     }
     for (const child of currentRoster) {
       const owners = workerByTask.get(child.id) ?? [];
       const owner = owners.length === 1 ? owners[0] : null;
       const worker = owner && workerIds.has(owner.id) ? currentWorkers.find(row => row.id === owner.id) : null;
-      rows.set(child.id, { ...child, workerId: worker?.id, model: worker?.model ?? child.model,
-        status: child.stopped ? 'stopped' : worker?.status ?? child.status,
+      rows.set(child.id, { ...child, workerId: worker?.id, managedWorker: Boolean(worker),
+        usage: worker?.usage, model: worker?.model ?? child.model,
+        status: child.stopped ? 'cancelled' : worker?.status === 'parked' ? 'parked'
+          : worker ? workerStatus(worker.status) : subagentStatus(child),
         parent: child.parentId === `session:${rootId}` ? null : child.parentId,
         messages: worker?.transcript ?? [{ role: 'user', text: child.task, at: child.createdAt }],
       });
@@ -553,7 +627,8 @@ export function createTeamSessions({ ctx, engine, onError }) {
     const codexIds = new Set(codexRows.map(child => child.id));
     for (const child of codexRows) {
       const detail = engine.codexTaskState(rootId, child.id);
-      rows.set(`codex:${child.id}`, { ...child, name: child.name || `Codex #${child.number}`, model: 'codex',
+      rows.set(`codex:${child.id}`, { ...child, status: codexStatus(child.status),
+        name: child.name || `Codex #${child.number}`, model: 'codex',
         parent: codexIds.has(child.parent) ? `codex:${child.parent}` : null,
         messages: [{ role: 'user', text: detail?.prompt },
           ...(child.status === 'running' || child.status === 'waiting' ? [] : [{ role: 'assistant', text: detail?.response }])],
@@ -561,32 +636,49 @@ export function createTeamSessions({ ctx, engine, onError }) {
     }
 
     async function publish(key, visiting = new Set()) {
-      if (visiting.has(key)) return null;
+      if (!isCurrent() || visiting.has(key)) return null;
       if (addresses[key]) return addresses[key];
       const row = rows.get(key);
       if (!row) return null;
       visiting.add(key);
       const upstream = row.parent ? await publish(row.parent, visiting) : null;
+      if (!isCurrent()) return null;
       const parent = upstream ? sessions.get(upstream.childSessionId) : root;
+      if (!parent) return null;
       const id = childId(rootId, key);
       const label = row.name || key;
       try {
-        const child = await getChild(sessions, agents, id, parent, row, label);
+        const child = await getChild(sessions, agents, id, parent, row, label, isCurrent);
+        if (!isCurrent() || !child || sessions.get(parent.id) !== parent || sessions.get(id) !== child
+          || child.header.parentSession !== parent.id || child.header.origin !== 'subagent') return null;
         if (!parent.snapshotEvents().some(event => event.type === 'subagent/catalog' && event.data.childId === id)) {
           parent.append('subagent/catalog', { version: 0, childId: id, childCreatedAt: child.header.createdAt, mode: 'one-shot', label });
           changedParents.add(parent.id);
+          changedSessions.add(parent);
+          changedSessions.add(child);
         }
-        writeConversation(child, row);
+        if (!isCurrent() || sessions.get(id) !== child) return null;
+        if (writeConversation(child, row)) changedSessions.add(child);
         const address = { parentSessionId: parent.id, childSessionId: id, mode: 'one-shot' };
         if (row.workerId) addresses[row.workerId] = address;
         return addresses[key] = address;
       } catch (error) {
-        onError?.(error);
+        if (isCurrent()) onError?.(error);
         return null;
       }
     }
 
     for (const key of rows.keys()) await publish(key);
+    if (!isCurrent()) return {};
+    if (typeof sessions.flush === 'function') {
+      for (const session of [...changedSessions].reverse()) {
+        if (!isCurrent()) return {};
+        if (sessions.get(session.id) !== session) continue;
+        try { await sessions.flush(session); }
+        catch (error) { if (isCurrent()) onError?.(error); }
+      }
+    }
+    if (!isCurrent()) return {};
     // A broken host catalog or a missing query service must degrade to "empty
     // with a reason", never take the whole projection (or /overview) down.
     const hosts = await hostRows(rootId, sessions, addresses, subagentService, sessionQuery)
@@ -596,6 +688,7 @@ export function createTeamSessions({ ctx, engine, onError }) {
     // that CLI's own session directory, never in the DSH session tree, so they
     // are read from disk (metadata only) and merged as read-only rows.
     const claudeRows = await claudeSidechainRows(engine, rootId).catch(() => []);
+    if (!isCurrent()) return {};
     return {
       addresses,
       changedParents: [...changedParents],
@@ -607,12 +700,49 @@ export function createTeamSessions({ ctx, engine, onError }) {
     };
   }
 
-  return (rootId, workers, roster, ownershipWorkers = workers) => {
-    // The header and composer can poll the same parent simultaneously.
+  function request(rootId, workers, roster, ownershipWorkers = workers) {
+    if (signal.aborted) return Promise.resolve({});
+    // Read event-driven inputs at the start of their pass, once earlier writes
+    // for this root have finished. The positional overview call still works.
+    const read = typeof workers === 'function' ? workers : () => [workers, roster, ownershipWorkers];
     const active = pending.get(rootId);
-    if (active) return active;
-    const promise = sync(rootId, workers, roster, ownershipWorkers).finally(() => pending.delete(rootId));
-    pending.set(rootId, promise);
-    return promise;
+    if (active) {
+      active.read = read;
+      return active.promise;
+    }
+    const entry = { read };
+    entry.promise = Promise.resolve().then(async () => {
+      const changedParents = new Set();
+      let result = {};
+      try {
+        while (entry.read && !signal.aborted) {
+          const next = entry.read;
+          entry.read = null;
+          try {
+            result = await sync(rootId, next);
+            for (const id of result.changedParents ?? []) changedParents.add(id);
+          } catch (error) {
+            if (!entry.read || signal.aborted) throw error;
+            onError?.(error);
+          }
+        }
+        if (signal.aborted) return {};
+        return changedParents.size ? { ...result, changedParents: [...changedParents] } : result;
+      } finally {
+        pending.delete(rootId);
+      }
+    });
+    pending.set(rootId, entry);
+    return entry.promise;
+  }
+
+  request.dispose = async () => {
+    lifetime.abort();
+    for (const entry of pending.values()) entry.read = null;
+    pending.clear();
+    const handles = [...ownedHandles.values()].reverse();
+    ownedHandles.clear();
+    for (const handle of handles) await release(handle);
   };
+  return request;
 }

@@ -1217,8 +1217,7 @@ test('p6 parity: Project board is a full-page overlay with stages, cards, detail
   assert.ok(parts.includes('workersById.get(selected.workerId)'), 'detail shows the persistent worker');
   assert.ok(parts.includes('slice(-10)'), 'last ten transcript turns');
   assert.ok(parts.includes('liveOutput'), 'live worker output');
-  // One shared poll: the board never starts its own timer.
-  assert.ok(!board.includes('setInterval('), 'no second poll timer');
+  assert.ok(!board.includes('POLL_MS'), 'overview refresh is owned by the shared hook');
 
   // The status card footer opens the board and renders it outside the popover,
   // so re-rendering the popover cannot unmount the page.
@@ -1687,11 +1686,11 @@ test('p6 parity: board header opens Approvals, Worktrees, Workers, Messages and 
   assert.ok(board.includes('panel\n          ? h(BoardDrawer'), 'drawer is exclusive with the detail panel');
 
   // The drawer mounts the existing sections with the shared overview, not copies.
-  for (const name of ['ApprovalsSection', 'WorktreeSection', 'WorkersPanel', 'TeamMessagesSection', 'ArchitectPanel']) {
+  for (const name of ['ApprovalsSection', 'WorktreeSection', 'WorkersPanel', 'ArchitectPanel']) {
     assert.ok(board.includes('h(' + name + ', { overview: panelOverview })'), name + ' mounted in the drawer');
   }
+  assert.ok(board.includes('h(TeamMessagesSection, { overview: sessionId ? coordinationOverview : panelOverview })'));
   assert.ok(board.includes(": '架构师',"), 'drawer title list');
-  assert.ok(!board.includes('setInterval('), 'no second poll timer');
 
   // Drawer chrome: header title + close, card surface, 420px.
   assert.ok(drawerSource.includes("className: 'ah-board-drawer'"), 'drawer surface');
@@ -2016,7 +2015,7 @@ test('Codex goal summaries show native status, optional budget and elapsed time'
   }
 });
 
-function probeClient(react, { respond } = {}) {
+function probeClient(react, { respond, revision, onPoll } = {}) {
   const marker = "return { name: 'dsh-command-deck', inject, apply };";
   assert.ok(source.includes(marker), 'factory return marker');
   const probeSource = source
@@ -2029,10 +2028,12 @@ function probeClient(react, { respond } = {}) {
     .replace(
       marker,
       'window.__probe = { TeamAction, TeamMessagesSection, api, routeDiagnosticOf, teamRoutingRecoveryAvailable, boardTeamSettingsTarget, AccountPanel, SessionExportAction, SessionImportAction, VisualProgressAction, AntigravityReadiness, HarnessSettingsPanel, UsageActivity, usageCalendarDays, activityCostTrend, ThreadFindAction, MoodboardsAction, CodexAccountQuota, ProviderQuota, CodexGlobalPreferences, TokenSaverAction, TurnChangesAction, parseTurnChangePatch, groupTurnChangesByFile, ModelPicker, FrameworkTab, TeamModal, ProjectBoard, BoardCard, BoardDetail, taskWorkStatus, teamQueueCounts, pendingApprovalsByWorker, TeamWorkSummary, BoardDialog, BoardTerminalPane, WorkerChildQueue, ComposerControls, ComposerModelSeat, TaskLimitBanner, TaskLimitDock, SessionGoalPanel, CodexTaskActivity, NativeConsole, NativeConsoleMenu, CodexJobsPanel, codexJobsActions, goalSummary, AgentRow, ProvidersTab, RoutingTab, TeamsTab, buildModelCatalog, approvalOptionsFor, approvalNoteFor, capabilityRows, subagentStatusWord, providerLogo, agentAvatar, rowMark, logoIdOf, conversationCatalog, conversationLabel, conversationFace, seatStore, pickerPlacement, composerSettingsMaxHeight, hostServices, createComparisonSelection, comparisonMessages }; ' + marker,
-    );
+    )
+    .replace(marker, 'window.__probe.useOverview = useOverview; ' + marker);
   const modules = [];
   const storage = new Map();
   const calls = [];
+  const revisionCalls = [];
   const document = {
     head: { appendChild: () => {} },
     body: { appendChild: () => {} },
@@ -2062,23 +2063,26 @@ function probeClient(react, { respond } = {}) {
     URLSearchParams,
     navigator: { clipboard: { writeText: async () => {} } },
     fetch: (url, init) => {
-      calls.push({ url, init });
+      const isRevision = new URL(url, 'http://localhost').pathname.endsWith('/overview/revision');
+      (isRevision ? revisionCalls : calls).push({ url, init });
       // `respond(url, init)` lets a test answer one route (the subagent roster);
       // every other call keeps the empty success every test already expects.
-      const body = respond?.(String(url), init) ?? '{"ok":true}';
+      const body = isRevision
+        ? (revision?.(String(url), init) ?? { ok: false, status: 404, text: async () => 'Unknown route' })
+        : (respond?.(String(url), init) ?? '{"ok":true}');
       if (typeof body === 'object' && body !== null && Object.hasOwn(body, 'status')) return body;
       return { ok: true, status: 200, text: async () => body };
     },
     setInterval: () => 0,
     clearInterval: () => {},
-    setTimeout: () => 0,
+    setTimeout: (callback, delay) => { if (delay === 4000) onPoll?.(callback, delay); return 0; },
     clearTimeout: () => {},
     console,
   };
   vm.createContext(context);
   vm.runInContext(probeSource, context, { filename: 'client/client.js' });
   const api = modules[0].factory(() => react);
-  return { probe: context.window.__probe, calls, storage, window: context.window, document: context.document, api };
+  return { probe: context.window.__probe, calls, revisionCalls, storage, window: context.window, document: context.document, api };
 }
 
 /** Walk a fake-React tree, expanding function components through `run`. */
@@ -2089,7 +2093,10 @@ function walkTree(root, run) {
     if (node === null || node === undefined || node === false || node === true || node === '') return;
     if (Array.isArray(node)) {
       if (typeof node[0] === 'function') {
-        walk(run(node[0], node[1]));
+        const props = node.length <= 2 ? node[1] : {
+          ...node[1], children: node.length === 3 ? node[2] : node.slice(2),
+        };
+        walk(run(node[0], props));
         return;
       }
       if (typeof node[0] === 'string') {
@@ -2112,7 +2119,7 @@ const textOfNode = (node, run) => walkTree(node, run).texts.join(' ');
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
 /** Minimal hook runtime with per-component state so a click can re-render the tree. */
-function hookRuntime() {
+function hookRuntime({ reactiveEffects = false } = {}) {
   const slots = new Map();
   let current = null;
   let cursor = 0;
@@ -2159,7 +2166,22 @@ function hookRuntime() {
         if (rootComponent) render();
       }];
     },
-    useEffect(fn) {
+    useEffect(fn, deps) {
+      if (reactiveEffects) {
+        const effect = slotAt(current, cursor++, () => ({ deps: undefined, cleanup: null, mounted: false }));
+        if (deps && effect.deps?.length === deps.length && deps.every((dep, index) => Object.is(dep, effect.deps[index]))) return;
+        effect.deps = deps;
+        const runEffect = () => {
+          effect.cleanup?.();
+          effect.cleanup = fn();
+          if (!effect.mounted) {
+            effect.mounted = true;
+            unmountEffects.push(() => effect.cleanup?.());
+          }
+        };
+        (mountEffects ?? childEffects).push(runEffect);
+        return;
+      }
       if (mountEffects) mountEffects.push(fn);
       else childEffects.push(fn);
     },
@@ -2215,6 +2237,158 @@ async function flushAsync() {
   await new Promise((resolve) => setImmediate(resolve));
   for (let index = 0; index < 8; index += 1) await Promise.resolve();
 }
+
+function pendingJson() {
+  let release;
+  const text = new Promise(resolve => { release = value => resolve(JSON.stringify(value)); });
+  return { response: { ok: true, status: 200, text: () => text }, release };
+}
+
+test('TeamAction and Composer share one scoped revision watcher and snapshot', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  const waits = [];
+  const projections = [];
+  let working = 1;
+  const { probe, calls, revisionCalls } = probeClient(runtime.hooks, {
+    revision(url, { signal }) {
+      if (!new URL(url, 'http://localhost').searchParams.has('since')) return '{"ok":true,"revision":"before"}';
+      const pending = pendingJson();
+      waits.push({ ...pending, signal });
+      return pending.response;
+    },
+    respond: () => JSON.stringify({ ok: true,
+      workers: Array.from({ length: working }, (_, index) => ({ id: `worker-${index}`, status: 'running' })),
+      nativeTeam: { changedParents: ['session-a'] },
+    }),
+  });
+  probe.hostServices.refreshSessionProjections = id => projections.push(id);
+  const readBadges = () => walkTree(runtime.tree, runtime.run).nodes
+    .map(node => node[1]?.['data-team-count']).filter(count => count !== undefined);
+  runtime.mount(() => [
+    [probe.TeamAction, { sessionId: 'session-a' }],
+    [probe.ComposerControls, { sessionId: 'session-a' }],
+  ], {});
+  readBadges();
+  runtime.flushEffects();
+  await flushAsync();
+  const snapshots = () => calls.filter(({ url }) => url.includes('/overview?'));
+  assert.deepEqual(readBadges(), ['1', '1']);
+  assert.equal(snapshots().length, 1);
+  assert.deepEqual(projections, ['session-a']);
+  const queries = () => revisionCalls.map(({ url }) => Object.fromEntries(new URL(url, 'http://localhost').searchParams));
+  assert.deepEqual(queries(), [{ teamSessionId: 'session-a' }, { teamSessionId: 'session-a', since: 'before' }]);
+
+  waits[0].release({ ok: true, revision: 'before' });
+  await flushAsync();
+  assert.equal(snapshots().length, 1, 'an unchanged timeout does not fetch the overview');
+
+  working = 2;
+  waits[1].release({ ok: true, revision: 'after' });
+  await flushAsync();
+  assert.deepEqual(readBadges(), ['2', '2']);
+  assert.equal(snapshots().length, 2);
+  assert.equal(queries().at(-1).since, 'after');
+  assert.equal(waits[2].signal.aborted, false);
+  runtime.unmount();
+  assert.equal(waits[2].signal.aborted, true, 'last subscriber cancels the wait');
+});
+
+test('superseded overview reads never publish across reloads and session switches', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  const reads = [];
+  let sessionId = 'session-a';
+  const { probe } = probeClient(runtime.hooks, {
+    respond(url, { signal }) {
+      const pending = pendingJson();
+      reads.push({ ...pending, signal, sessionId: new URL(url, 'http://localhost').searchParams.get('teamSessionId') });
+      return pending.response;
+    },
+  });
+  runtime.mount(() => probe.useOverview({ sessionId }), {});
+  await flushAsync();
+  const reload = runtime.tree.reload();
+  assert.equal(reads.length, 1, 'invalidation queues behind the current snapshot read');
+  reads[0].release({ ok: true, label: 'stale A' });
+  await flushAsync();
+  assert.equal(runtime.tree.data, null);
+  assert.equal(reads.length, 2);
+  reads[1].release({ ok: true, label: 'current A' });
+  await reload;
+  assert.equal(runtime.tree.data.label, 'current A');
+
+  const previousSessionReload = runtime.tree.reload();
+  await flushAsync();
+  sessionId = 'session-b';
+  runtime.rerender();
+  assert.equal(runtime.tree.data, null, 'rendering the new session immediately drops A');
+  runtime.flushEffects();
+  await flushAsync();
+  assert.deepEqual(reads.map(read => read.sessionId), ['session-a', 'session-a', 'session-a', 'session-b']);
+  assert.equal(reads[2].signal.aborted, true);
+  reads[3].release({ ok: true, label: 'current B' });
+  await flushAsync();
+  reads[2].release({ ok: true, label: 'late A' });
+  await previousSessionReload;
+  assert.equal(runtime.tree.data.label, 'current B');
+  runtime.unmount();
+});
+
+test('a revision 404 falls back to one 4-second overview loop and stops on unmount', async () => {
+  const runtime = hookRuntime();
+  const timers = [];
+  let label = 'initial';
+  const { probe, calls, revisionCalls } = probeClient(runtime.hooks, {
+    respond: () => JSON.stringify({ ok: true, label }),
+    onPoll: (tick, delay) => timers.push({ tick, delay }),
+  });
+  runtime.mount(() => probe.useOverview({ sessionId: 'older-host' }), {});
+  await flushAsync();
+  assert.equal(runtime.tree.data.label, 'initial');
+  assert.equal(revisionCalls.length, 1);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(timers.map(timer => timer.delay), [4000]);
+  label = 'next';
+  await timers[0].tick();
+  assert.equal(runtime.tree.data.label, 'next');
+  assert.equal(calls.length, 2);
+  assert.equal(revisionCalls.length, 1);
+  assert.deepEqual(timers.map(timer => timer.delay), [4000, 4000]);
+  runtime.unmount();
+  await timers[1].tick();
+  assert.equal(calls.length, 2);
+});
+
+test('the session board keeps global tasks and shows its session coordination payload', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  const { probe, calls } = probeClient(runtime.hooks, {
+    respond(url) {
+      const session = new URL(url, 'http://localhost').searchParams.get('teamSessionId');
+      return JSON.stringify({ ok: true,
+        tasks: [{ id: session ? 'scoped' : 'global', title: session ? 'Scoped task' : 'Global task', stage: 'pending' }],
+        ...(session ? { teamScope: 'team:alpha' } : {}),
+        coordination: {
+          unread: session ? 2 : 8,
+          notes: [{ key: 'note', value: session ? 'Session note' : 'Global note' }],
+          messages: Array.from({ length: session ? 1 : 3 }, (_, index) => ({ id: `m${index}`, text: session ? 'Session message' : 'Global message' })),
+        },
+      });
+    },
+  });
+  runtime.mount(probe.ProjectBoard, { sessionId: 'session-a' });
+  await flushAsync();
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const messageButton = view().nodes.find(node => node[0] === 'button' && node[2] === '消息');
+  assert.equal(textOfNode(messageButton, runtime.run), '消息 1');
+  messageButton[1].onClick();
+  const text = view().texts.join(' ');
+  assert.match(text, /Global task/);
+  assert.match(text, /Session note/);
+  assert.match(text, /Session message/);
+  assert.match(text, /2 条未读/);
+  assert.doesNotMatch(text, /Scoped task|Global note|Global message/);
+  assert.equal(calls.filter(({ url }) => url.includes('/coordination/')).length, 0);
+  runtime.unmount();
+});
 
 test('the team card requests its own session and opens the native child address', async () => {
   const runtime = hookRuntime();
@@ -2698,6 +2872,7 @@ test('the explanation cards wrap inside 390px instead of widening the panel', ()
 
 test('member rows surface only their own pending approvals, preferring meta.workerId over the task link', async () => {
   const runtime = hookRuntime();
+  const sessionId = 'session-inline-approvals';
   const overview = {
     ok: true,
     agents: [{ id: 'codex', name: 'Codex' }],
@@ -2706,7 +2881,7 @@ test('member rows surface only their own pending approvals, preferring meta.work
       { id: 'worker-inline-b', name: 'Inline B', agent: 'codex', model: 'gpt-5', status: 'idle' },
       { id: 'worker-inline-c', name: 'Inline C', agent: 'codex', model: 'gpt-5', status: 'idle' },
       { id: 'worker-inline-none', name: 'Inline none', agent: 'codex', model: 'gpt-5', status: 'idle' },
-    ],
+    ].map((worker) => ({ ...worker, leadSessionId: sessionId })),
     tasks: [
       { id: 'task-inline-a', workerId: 'worker-inline-a', stage: 'in_progress' },
       { id: 'task-inline-b', workerId: 'worker-inline-b', stage: 'in_progress' },
@@ -2745,7 +2920,7 @@ test('member rows surface only their own pending approvals, preferring meta.work
   const back = () => nodes().find((node) => classesOfNode(node).includes('ah-team-detail-back'))[1].onClick();
   const action = (id, name) => detailNodes(id).find((node) => node[1]?.['data-team-member-approval-action'] === name);
 
-  runtime.mount(probe.TeamAction, { sessionId: 'session-inline-approvals' });
+  runtime.mount(probe.TeamAction, { sessionId });
   await flushAsync();
   const reads = calls.length;
   nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
@@ -2777,13 +2952,14 @@ test('member rows surface only their own pending approvals, preferring meta.work
 
 test('inline member approval decisions post per worker, disable while busy, reload on success and keep failures on their row', async () => {
   const runtime = hookRuntime();
+  const sessionId = 'session-inline-decisions';
   const overview = {
     ok: true,
     agents: [{ id: 'codex', name: 'Codex' }],
     workers: [
       { id: 'worker-inline-a', name: 'Approval A', agent: 'codex', model: 'gpt-5', status: 'running' },
       { id: 'worker-inline-b', name: 'Approval B', agent: 'codex', model: 'gpt-5', status: 'idle' },
-    ],
+    ].map((worker) => ({ ...worker, leadSessionId: sessionId })),
     tasks: [
       { id: 'task-inline-a', workerId: 'worker-inline-a', stage: 'in_progress' },
       { id: 'task-inline-b', workerId: 'worker-inline-b', stage: 'in_progress' },
@@ -2823,7 +2999,7 @@ test('inline member approval decisions post per worker, disable while busy, relo
   const decideCalls = () => calls.filter((call) => String(call.url).includes('/approvals/decide'));
   const decideBodies = () => plain(decideCalls().map((call) => JSON.parse(call.init.body)));
 
-  runtime.mount(probe.TeamAction, { sessionId: 'session-inline-decisions' });
+  runtime.mount(probe.TeamAction, { sessionId });
   await flushAsync();
   assert.equal(overviewReads, 1);
   nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
@@ -2867,6 +3043,213 @@ test('inline member approval decisions post per worker, disable while busy, relo
   assert.equal(errors('worker-inline-b').length, 0, 'a retried decision clears the row error');
   back();
   assert.match(text(), /2 个任务/);
+  runtime.unmount();
+});
+
+test('an open worker detail follows live output and tool transitions from the shared overview', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  const sessionId = 'session-live-detail';
+  const worker = { id: 'live-worker', name: 'Live worker', leadSessionId: sessionId, sessionId: 'cli-a',
+    status: 'running', liveOutput: 'Checking the fixture', checkpoint: { summary: 'Files read', next: 'Run the tests' },
+    liveTools: [{ id: 'tool-1', name: 'Read fixture', status: 'running' }],
+  };
+  const waits = [];
+  const { probe, calls } = probeClient(runtime.hooks, {
+    revision(url) {
+      if (!new URL(url, 'http://localhost').searchParams.has('since')) return '{"ok":true,"revision":"1"}';
+      const pending = pendingJson();
+      waits.push(pending);
+      return pending.response;
+    },
+    respond: () => JSON.stringify({ workers: [worker], approvals: [
+      { id: 'live-approval', status: 'pending', meta: { workerId: worker.id } },
+    ] }),
+  });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const findClass = (name) => nodes().find((node) => classesOfNode(node).includes(name));
+  const tools = () => nodes().filter((node) => node[1]?.['data-team-live-tool'])
+    .map((node) => [node[1]['data-team-live-tool'], node[1]['data-tool-status'], textOfNode(node, runtime.run)]);
+  const detail = () => nodes().find((node) => node[1]?.['data-team-detail'] === worker.id);
+  runtime.mount(probe.TeamAction, { sessionId });
+  await flushAsync();
+  findClass('ah-trigger')[1].onClick();
+  findClass('ah-team-row')[1].onClick();
+  assert.equal(textOfNode(findClass('ah-workers-live'), runtime.run), 'Checking the fixture');
+  assert.deepEqual(tools(), [['tool-1', 'running', 'Read fixture 运行中']]);
+  assert.match(textOfNode(detail(), runtime.run), /Run the tests/);
+  assert.equal(nodes().filter((node) => node[1]?.['data-team-member-approval-action']).length, 2);
+
+  worker.liveOutput = 'Fixture read. Tests failed.';
+  worker.liveTools = [{ id: 'tool-1', name: 'Read fixture', status: 'done' },
+    { id: 'tool-2', name: 'Run tests', status: 'failed' }];
+  worker.status = 'idle';
+  waits[0].release({ revision: '2' });
+  await flushAsync();
+  assert.ok(detail(), 'the same detail remains open after the revision changes');
+  assert.equal(textOfNode(findClass('ah-workers-live'), runtime.run), 'Fixture read. Tests failed.');
+  assert.deepEqual(tools(), [['tool-1', 'done', 'Read fixture 完成'], ['tool-2', 'failed', 'Run tests 失败']]);
+  assert.equal(calls.length, 2, 'the open detail reads from the existing watcher');
+  runtime.unmount();
+});
+
+test('the scoped team list and open detail follow only the managed worker waiting for input', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  const sessionId = 'session-input-detail';
+  const worker = { id: 'asking-worker', name: 'Asking worker', leadSessionId: sessionId, status: 'running' };
+  const sibling = { id: 'sibling-worker', leadSessionId: sessionId, status: 'running' };
+  const foreign = { id: 'foreign-worker', leadSessionId: 'other-session', status: 'running', waitingForInput: true };
+  const mirror = { id: 'host-mirror', source: 'host', status: 'running', waitingForInput: true };
+  const waits = [];
+  const { probe, calls } = probeClient(runtime.hooks, {
+    revision(url) {
+      if (!new URL(url, 'http://localhost').searchParams.has('since')) return '{"revision":"1"}';
+      const pending = pendingJson();
+      waits.push(pending);
+      return pending.response;
+    },
+    respond: () => JSON.stringify({ workers: [worker, sibling, foreign], sessionWorkers: [
+      mirror, { ...sibling, source: 'worker', waitingForInput: true },
+    ] }),
+  });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const row = (id) => nodes().find((node) => node[1]?.['data-team-member-id'] === id);
+  const detail = () => nodes().find((node) => node[1]?.['data-team-detail'] === worker.id);
+  const waitingRows = () => nodes().filter((node) => node[1]?.['data-team-row-status'] === 'waiting-for-input')
+    .map((node) => node[1]['data-team-member-id']);
+  runtime.mount(probe.TeamAction, { sessionId });
+  await flushAsync();
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  for (const member of [worker, sibling, foreign, mirror]) assert.ok(row(member.id));
+  assert.deepEqual(waitingRows(), []);
+
+  worker.waitingForInput = true;
+  waits[0].release({ revision: '2' });
+  await flushAsync();
+  assert.deepEqual(waitingRows(), [worker.id]);
+  assert.match(textOfNode(row(worker.id), runtime.run), /等待输入/);
+  row(worker.id)[1].onClick();
+  assert.match(textOfNode(detail(), runtime.run), /等待输入.*原 DSH 会话的提问卡/);
+  assert.equal(walkTree(detail(), runtime.run).nodes.some((node) => node[0] === 'input' || node[0] === 'textarea'), false);
+
+  delete worker.waitingForInput;
+  waits[1].release({ revision: '3' });
+  await flushAsync();
+  assert.match(textOfNode(detail(), runtime.run), /运行中/);
+  assert.doesNotMatch(textOfNode(detail(), runtime.run), /提问卡/);
+
+  worker.waitingForInput = true;
+  waits[2].release({ revision: '4' });
+  await flushAsync();
+  assert.match(textOfNode(detail(), runtime.run), /等待输入/);
+  worker.status = 'cancelled';
+  waits[3].release({ revision: '5' });
+  await flushAsync();
+  assert.match(textOfNode(detail(), runtime.run), /已取消/);
+  assert.doesNotMatch(textOfNode(detail(), runtime.run), /等待输入|提问卡/);
+  nodes().find((node) => node[1]?.['aria-label'] === '返回列表')[1].onClick();
+  assert.deepEqual(waitingRows(), []);
+  assert.equal(calls.length, 5, 'only the existing overview watcher reads worker state');
+  runtime.unmount();
+});
+
+test('worker detail writes stay bound to the selected managed worker and its current capability', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  const sessionId = 'session-detail-actions';
+  const a = { id: 'worker-a', name: 'Worker A', leadSessionId: sessionId, sessionId: 'cli-a', status: 'idle' };
+  const b = { id: 'worker-b', name: 'Worker B', leadSessionId: sessionId, sessionId: 'cli-b', status: 'running' };
+  const first = pendingJson();
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
+    if (url.includes('/overview')) return JSON.stringify({ workers: [a, b] });
+    const body = JSON.parse(init.body);
+    if (body.id === a.id) return first.response;
+    b.status = url.endsWith('/cancel') ? 'cancelled' : 'running';
+    return JSON.stringify({ ok: true, worker: b });
+  } });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const button = (label) => nodes().find((node) => node[0] === 'button' && textOfNode(node, runtime.run) === label);
+  const input = () => nodes().find((node) => node[0] === 'input');
+  const open = (id) => nodes().find((node) => node[1]?.['data-worker-id'] === id)[1].onClick();
+  const back = () => nodes().find((node) => node[1]?.['aria-label'] === '返回列表')[1].onClick();
+  const writes = () => calls.filter((call) => call.init.method === 'POST')
+    .map((call) => [call.url.split('/').at(-1), JSON.parse(call.init.body)]);
+  runtime.mount(probe.TeamAction, { sessionId });
+  await flushAsync();
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  open(a.id);
+  assert.equal(button('取消工作智能体'), undefined);
+  input()[1].onChange({ target: { value: '  Check A only  ' } });
+  const sendA = button('发送')[1].onClick;
+  sendA();
+  sendA();
+  assert.equal(button('发送')[1].disabled, true);
+  back();
+  open(b.id);
+  assert.equal(input(), undefined, 'the running worker can be cancelled');
+  sendA();
+  button('取消工作智能体')[1].onClick();
+  await flushAsync();
+  assert.equal(input()[1].value, '', 'the new worker has its own draft');
+  input()[1].onChange({ target: { value: 'Continue B' } });
+  first.release({ ok: false, error: 'A was refused' });
+  await flushAsync();
+  assert.equal(input()[1].value, 'Continue B');
+  assert.doesNotMatch(textOfNode(runtime.tree, runtime.run), /A was refused/);
+  button('发送')[1].onClick();
+  await flushAsync();
+  assert.ok(nodes().find((node) => node[1]?.['data-team-detail'] === b.id));
+  assert.ok(button('取消工作智能体'), 'the shared snapshot refreshes the detail after the follow-up');
+  assert.deepEqual(writes(), [
+    ['followup', { id: a.id, prompt: 'Check A only', wait: false }],
+    ['cancel', { id: b.id }],
+    ['followup', { id: b.id, prompt: 'Continue B', wait: false }],
+  ]);
+  runtime.unmount();
+});
+
+test('switching sessions rejects stale detail writes and a host mirror offers no mutation', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  let sessionId = 'writer';
+  const worker = { id: 'shared-id', name: 'Managed worker', leadSessionId: 'writer', sessionId: 'cli-a', status: 'idle' };
+  const mirror = { ...worker, name: 'Host mirror', source: 'host' };
+  const approvals = [{ id: 'shared-approval', status: 'pending', meta: { workerId: worker.id } }];
+  const { probe, calls } = probeClient(runtime.hooks, { respond(url) {
+    const current = new URL(url, 'http://localhost').searchParams.get('teamSessionId');
+    if (current === 'writer') return JSON.stringify({ workers: [worker], approvals });
+    return JSON.stringify({ sessionWorkers: [mirror], approvals });
+  } });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const open = () => nodes().find((node) => node[1]?.['data-worker-id'] === worker.id)[1].onClick();
+  const approval = () => nodes().find((node) => node[1]?.['data-team-member-approval-action'] === 'allow');
+  const button = (label) => nodes().find((node) => node[0] === 'button' && textOfNode(node, runtime.run) === label);
+  runtime.mount(() => probe.TeamAction({ sessionId }), {});
+  await flushAsync();
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  open();
+  nodes().find((node) => node[0] === 'input')[1].onChange({ target: { value: 'Only the managed worker' } });
+  const staleSend = button('发送')[1].onClick;
+  const staleApprove = approval()[1].onClick;
+  sessionId = 'reader';
+  runtime.rerender();
+  runtime.flushEffects();
+  await flushAsync();
+  assert.equal(nodes().some((node) => node[1]?.['data-team-detail']), false);
+  open();
+  staleSend();
+  staleApprove();
+  assert.match(textOfNode(runtime.tree, runtime.run), /Host mirror.*待审批 1/);
+  assert.doesNotMatch(textOfNode(runtime.tree, runtime.run), /实时输出|工具状态/);
+  assert.equal(button('发送'), undefined);
+  assert.equal(button('取消工作智能体'), undefined);
+  assert.equal(approval(), undefined);
+  sessionId = 'writer';
+  runtime.rerender();
+  runtime.flushEffects();
+  await flushAsync();
+  open();
+  staleSend();
+  staleApprove();
+  assert.equal(nodes().find((node) => node[0] === 'input')[1].value, '');
+  assert.equal(calls.some((call) => call.init.method === 'POST'), false);
   runtime.unmount();
 });
 
@@ -3491,6 +3874,67 @@ test('the team header states every persisted snapshot and drops it without a tea
   runtime.unmount();
 });
 
+test('the waiting team header follows five live workers through settlement', async () => {
+  const runtime = hookRuntime();
+  const workers = Array.from({ length: 5 }, (_, index) => ({
+    id: `worker-${index}`, name: `Worker ${index}`, status: 'running',
+  }));
+  const overview = {
+    ok: true, workers,
+    team: { scope: 'team:alpha/lead:session-a', status: 'waiting', dispatchRevision: 5, reviewedRevision: 0 },
+  };
+  let poll;
+  const { probe } = probeClient(runtime.hooks, {
+    respond: () => JSON.stringify(overview),
+    onPoll: (callback) => { poll = callback; },
+  });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const find = (name) => nodes().find((node) => classesOfNode(node).includes(name));
+  const assertHeader = (label, tone) => {
+    const state = find('ah-team-head-state');
+    assert.equal(textOfNode(find('ah-team-head-text'), runtime.run), label);
+    assert.equal(state[1]['data-team-state'], tone);
+    assert.ok(state[1].title.startsWith(`团队状态：${label} · `));
+  };
+  const refresh = async () => {
+    poll();
+    await flushAsync();
+  };
+
+  runtime.mount(probe.TeamAction, { sessionId: 'session-a' });
+  await flushAsync();
+  find('ah-trigger')[1].onClick();
+  assert.equal(nodes().filter((node) => node[1]?.['data-team-row-status'] === 'running').length, 5);
+  assertHeader('工作智能体正在运行…', 'is-running');
+
+  overview.team.status = 'paused';
+  await refresh();
+  assertHeader('已暂停', 'is-warn');
+  overview.team.status = 'failed';
+  await refresh();
+  assertHeader('失败', 'is-danger');
+  overview.team.status = 'waiting';
+
+  overview.workers = workers.map((worker) => ({ ...worker, status: 'queued' }));
+  await refresh();
+  assertHeader('排队中', 'is-warn');
+
+  overview.workers[0].status = 'parked';
+  await refresh();
+  assertHeader('等待子任务', 'is-warn');
+
+  overview.workers = workers.map((worker) => ({ ...worker, status: 'completed' }));
+  overview.team.dispatchRevision = 10;
+  await refresh();
+  assert.equal(nodes().filter((node) => node[1]?.['data-team-row-status'] === 'completed').length, 5);
+  assertHeader('等待审查', 'is-warn');
+
+  overview.team.reviewedRevision = overview.team.dispatchRevision;
+  await refresh();
+  assertHeader('等待中', 'is-warn');
+  runtime.unmount();
+});
+
 test('the team card sends pause, stop and resume for the overview team and shows a refusal', async () => {
   const scope = 'team:alpha/lead:session-a';
   const runtime = hookRuntime();
@@ -3719,7 +4163,7 @@ test('a failed team keeps busy and refusal feedback under its header', async () 
   runtime.unmount();
 });
 
-test('team messages request notes in the overview team scope and omit it without one', async () => {
+test('team messages start with snapshot notes and write to the team or global blackboard', async () => {
   const scope = 'team:alpha/lead:session-a';
   const respond = (url, init) => {
     const target = String(url);
@@ -3741,15 +4185,14 @@ test('team messages request notes in the overview team scope and omit it without
   const { probe, calls } = probeClient(runtime.hooks, { respond });
   const reloads = [];
   runtime.mount(probe.TeamMessagesSection, { overview: {
-    data: { teamScope: scope, coordination: { notes: [{ key: 'stale', value: 'stale note', updatedAt: 1 }], messages: [], unread: 0 } },
+    sessionId: 'session-a',
+    data: { teamScope: scope, coordination: { notes: [{ key: 'remote', value: 'snapshot note', updatedAt: 1 }], messages: [], unread: 0 } },
     reload: async () => { reloads.push(1); }, loading: false,
   } });
   await flushAsync();
   const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
-  assert.ok(calls.some(call => String(call.url).endsWith(`/coordination/notes?scope=${encodeURIComponent(scope)}`)),
-    'the scoped notes read carries the team scope');
-  assert.match(textOfNode(runtime.tree, runtime.run), /remote note/);
-  assert.doesNotMatch(textOfNode(runtime.tree, runtime.run), /stale note/, 'the scoped read wins over the stale overview copy');
+  assert.equal(calls.length, 0, 'the compact page uses the shared overview');
+  assert.match(textOfNode(runtime.tree, runtime.run), /snapshot note/);
 
   nodes().find(node => node[0] === 'input' && node[1]['aria-label'] === '笔记键')[1].onChange({ target: { value: 'goal' } });
   nodes().find(node => node[0] === 'input' && node[1]['aria-label'] === '笔记内容')[1].onChange({ target: { value: 'land P5' } });
@@ -3788,6 +4231,21 @@ test('team messages request notes in the overview team scope and omit it without
   assert.deepEqual(JSON.parse(plainPost.init.body), { key: 'goal', value: 'global' });
   assert.equal(plainReloads.length, 1);
   plainRuntime.unmount();
+
+  const unboundRuntime = hookRuntime();
+  const unbound = probeClient(unboundRuntime.hooks, { respond });
+  unboundRuntime.mount(unbound.probe.TeamMessagesSection, { overview: {
+    sessionId: 'unbound-session', data: { coordination: { notes: [], messages: [], unread: 0 } },
+  } });
+  const unboundNodes = () => walkTree(unboundRuntime.tree, unboundRuntime.run).nodes;
+  for (const label of ['笔记键', '笔记内容']) {
+    unboundNodes().find(node => node[0] === 'input' && node[1]['aria-label'] === label)[1].onChange({ target: { value: 'private' } });
+  }
+  const unboundSave = unboundNodes().find(node => node[0] === 'button' && node[2] === '保存笔记');
+  assert.equal(unboundSave[1].disabled, true);
+  unboundSave[1].onClick();
+  assert.equal(unbound.calls.length, 0, 'an unbound session cannot write to global notes');
+  unboundRuntime.unmount();
 });
 
 test('team messages and notes load more inside the current team scope', async () => {
@@ -3808,7 +4266,6 @@ test('team messages and notes load more inside the current team scope', async ()
   const messagesGate = new Promise((resolve) => {
     releaseMessages = () => resolve(JSON.stringify({ ok: true, messages: allMessages }));
   });
-  let notesLoads = 0;
   let releaseNotes;
   const notesGate = new Promise((resolve) => {
     releaseNotes = () => resolve(JSON.stringify({ ok: true, scope, notes: allNotes }));
@@ -3817,10 +4274,6 @@ test('team messages and notes load more inside the current team scope', async ()
     const target = String(url);
     if (target.includes('/coordination/messages')) return { ok: true, status: 200, text: () => messagesGate };
     if (target.includes('/coordination/notes')) {
-      notesLoads += 1;
-      // The mount read answers at once; the load-more read is held so the test
-      // can see the button disabled while its request is pending.
-      if (notesLoads === 1) return JSON.stringify({ ok: true, scope, notes: allNotes });
       return { ok: true, status: 200, text: () => notesGate };
     }
     return JSON.stringify({ ok: true });
@@ -3828,6 +4281,7 @@ test('team messages and notes load more inside the current team scope', async ()
   const runtime = hookRuntime();
   const { probe, calls } = probeClient(runtime.hooks, { respond });
   runtime.mount(probe.TeamMessagesSection, { overview: {
+    sessionId: 'session-a',
     data: { teamScope: scope, coordination: { notes: overviewNotes, messages: overviewMessages, unread: 0 } },
     reload: async () => {}, loading: false,
   } });
@@ -3866,8 +4320,8 @@ test('team messages and notes load more inside the current team scope', async ()
   await flushAsync();
   const messageCalls = calls.slice(beforeMessages);
   assert.equal(messageCalls.length, 1);
-  assert.ok(String(messageCalls[0].url).endsWith(`/coordination/messages?limit=200&scope=${encodeURIComponent(scope)}`),
-    'the message read asks for one 200-entry page of the current team scope');
+  assert.ok(String(messageCalls[0].url).endsWith(`/coordination/messages?limit=200&scope=${encodeURIComponent('session:session-a')}`),
+    'the message read asks for one 200-entry page of the host session');
   assert.equal(rows('ah-msg-line').length, 25, 'every returned message is shown');
   assert.equal(nodes().filter(node => textOfNode(node, runtime.run) === '已全部加载').length, 2,
     'both lists say they are complete');
@@ -3926,6 +4380,64 @@ test('team messages load more without a team scope sends no scope parameter', as
   assert.equal(String(calls[1].url).includes('scope='), false, 'no team means no scope parameter');
   assert.equal(rows('ah-msg-line').length, 22);
   assert.equal(nodes().filter(node => textOfNode(node, runtime.run) === '已全部加载').length, 2);
+  runtime.unmount();
+});
+
+test('expanded scoped lists keep their full page while a newer overview refreshes them', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  const pending = [];
+  const sessionId = 'session-a';
+  const teamScope = 'team:alpha/lead:session-a';
+  const noteRows = (stamp, count) => Array.from({ length: count }, (_, index) => ({ key: `k${index}`, value: `${stamp} note ${index}` }));
+  const messageRows = (stamp, count) => Array.from({ length: count }, (_, index) => ({ id: `id${index}`, text: `${stamp} message ${index}` }));
+  const snapshot = stamp => ({ teamScope, coordination: {
+    notes: noteRows(stamp, 20), messages: messageRows(stamp, 20),
+  } });
+  let data = snapshot('initial');
+  const { probe } = probeClient(runtime.hooks, {
+    respond(url, { signal }) {
+      const response = pendingJson();
+      const target = new URL(url, 'http://localhost');
+      pending.push({ ...response, signal, kind: target.pathname.split('/').at(-1), scope: target.searchParams.get('scope') });
+      return response.response;
+    },
+  });
+  runtime.mount(() => probe.TeamMessagesSection({ overview: { sessionId, data } }), {});
+  const view = () => walkTree(runtime.tree, runtime.run);
+  const open = label => view().nodes.find(node => node[0] === 'button' && node[2] === label)[1].onClick();
+  open('加载更多便笺');
+  open('加载更多消息');
+  assert.deepEqual(pending.map(page => page.scope), [teamScope, `session:${sessionId}`]);
+  pending[0].release({ ok: true, notes: noteRows('expanded', 26) });
+  pending[1].release({ ok: true, messages: messageRows('expanded', 26) });
+  await flushAsync();
+
+  const assertFull = stamp => {
+    const full = view();
+    assert.equal(full.nodes.filter(node => classesOfNode(node).includes('ah-note-row')).length, 26);
+    assert.equal(full.nodes.filter(node => classesOfNode(node).includes('ah-msg-line')).length, 26);
+    assert.ok(full.texts.includes(`${stamp} note 25`));
+    assert.ok(full.texts.includes(`${stamp} message 25`));
+  };
+  assertFull('expanded');
+  data = snapshot('intermediate');
+  runtime.rerender();
+  runtime.flushEffects();
+  assertFull('expanded');
+  assert.equal(pending.length, 4);
+
+  data = snapshot('current');
+  runtime.rerender();
+  runtime.flushEffects();
+  assert.equal(pending.length, 6);
+  assert.ok(pending.slice(2, 4).every(page => page.signal.aborted));
+  pending[4].release({ ok: true, notes: noteRows('current', 26) });
+  pending[5].release({ ok: true, messages: messageRows('current', 26) });
+  await flushAsync();
+  pending[2].release({ ok: true, notes: noteRows('stale', 27) });
+  pending[3].release({ ok: true, messages: messageRows('stale', 27) });
+  await flushAsync();
+  assertFull('current');
   runtime.unmount();
 });
 
@@ -4035,16 +4547,23 @@ test('session team selection binds and unbinds the current DSH session without w
     workers: [{ id: 'member-session', name: 'Long-running review specialist', provider: 'claude', model: 'sonnet-5' }],
     maxParallel: 0,
   };
+  let serverProfileId = null;
   const { probe, calls } = probeClient(runtime.hooks, { respond(url, init) {
     if (url.endsWith('/session-team')) {
       const body = JSON.parse(init.body);
+      serverProfileId = body.profileId;
       return JSON.stringify({ ok: true, sessionTeamProfileId: body.profileId });
     }
     return JSON.stringify({ ok: true });
   } });
   let saved = 0;
-  const data = { ...pickerFixture(), profiles: [team], activeProfileId: team.id, teamEnabled: true, sessionTeamProfileId: null };
-  runtime.mount(probe.TeamModal, { overview: data, sessionId: 'session-choice', onClose: () => {}, onSaved: () => { saved++; } });
+  const otherTeam = { ...team, id: 'other-team', name: 'Other team' };
+  let data = { ...pickerFixture(), profiles: [team, otherTeam], activeProfileId: team.id, teamEnabled: true, sessionTeamProfileId: null };
+  const refresh = () => {
+    data = { ...data, sessionTeamProfileId: serverProfileId };
+    runtime.rerender();
+  };
+  runtime.mount(() => probe.TeamModal({ overview: data, sessionId: 'session-choice', onSaved: () => { saved++; refresh(); } }), {});
   const view = () => walkTree(runtime.tree, runtime.run);
   const teamSelect = () => view().nodes.find(node => node[0] === 'select' && node[1]?.['aria-label'] === '\u5f53\u524d\u4f1a\u8bdd\u56e2\u961f');
   assert.equal(teamSelect()[1].value, '');
@@ -4059,6 +4578,10 @@ test('session team selection binds and unbinds the current DSH session without w
   })), [{ method: 'PUT', body: { sessionId: 'session-choice', profileId: team.id } }]);
   assert.equal(saved, 1);
   assert.equal(calls.filter(call => String(call.url).endsWith('/profiles')).length, 0, 'selection leaves global settings alone');
+
+  serverProfileId = otherTeam.id;
+  refresh();
+  assert.equal(teamSelect()[1].value, otherTeam.id, 'the shared snapshot takes precedence over a previous successful write');
 
   teamSelect()[1].onChange({ target: { value: '' } });
   await flushAsync();
@@ -6330,6 +6853,69 @@ const subagentRoster = {
   digest: { total: 4, running: 1, ready: 1, blocked: 1, done: 1, failed: 0 },
 };
 
+test('an open team settings roster follows the shared overview and discards late parent reads', async () => {
+  const runtime = hookRuntime({ reactiveEffects: true });
+  const sessionId = 'settings-roster';
+  const parentA = `session:${sessionId}`;
+  const parentB = 'worker-1';
+  const data = { ...subagentFixture(), workers: [{ id: parentB, name: 'Worker One' }] };
+  const requests = [];
+  const waits = [];
+  const { probe, calls } = probeClient(runtime.hooks, {
+    revision(url) {
+      if (!new URL(url, 'http://localhost').searchParams.has('since')) return '{"revision":"1"}';
+      const pending = pendingJson();
+      waits.push(pending);
+      return pending.response;
+    },
+    respond(url, init) {
+      const parent = new URL(url, 'http://localhost').searchParams.get('parent_id');
+      if (!parent) return JSON.stringify(data);
+      const pending = pendingJson();
+      requests.push({ parent, signal: init.signal, ...pending });
+      return pending.response;
+    },
+  });
+  const roster = (parent, name) => ({ subagents: [{ ...subagentRoster.subagents[0], parentId: parent, name }] });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  const parentSelect = () => nodes().find((node) => node[1]?.['aria-label'] === '子智能体归属');
+  const draftWorker = () => nodes().find((node) => classesOfNode(node).includes('ah-worker-name'));
+  const text = () => textOfNode(runtime.tree, runtime.run);
+  const flush = async () => { runtime.flushEffects(); await flushAsync(); };
+  runtime.mount(() => {
+    const overview = probe.useOverview({ sessionId });
+    return probe.TeamModal({ overview: overview.data, sessionId, onSaved: overview.reload });
+  }, {});
+  await flushAsync();
+  await flush();
+  assert.deepEqual(requests.map(({ parent }) => parent), [parentA]);
+  draftWorker()[1].onChange({ target: { value: 'Unsaved worker name' } });
+  parentSelect()[1].onChange({ target: { value: parentB } });
+  await flush();
+  assert.deepEqual(requests.map(({ parent }) => parent), [parentA, parentB]);
+  assert.equal(requests[0].signal.aborted, true);
+  requests[1].release(roster(parentB, 'Initial B roster'));
+  await flushAsync();
+  requests[0].release(roster(parentA, 'Late A roster'));
+  await flushAsync();
+  assert.match(text(), /Initial B roster/);
+  assert.doesNotMatch(text(), /Late A roster/);
+
+  waits[0].release({ revision: '2' });
+  await flushAsync();
+  await flush();
+  assert.deepEqual(requests.map(({ parent }) => parent), [parentA, parentB, parentB]);
+  requests[2].release(roster(parentB, 'Updated B roster'));
+  await flushAsync();
+  assert.match(text(), /Updated B roster/);
+  assert.doesNotMatch(text(), /Initial B roster|Late A roster/);
+  assert.equal(parentSelect()[1].value, parentB);
+  assert.equal(draftWorker()[1].value, 'Unsaved worker name');
+  assert.deepEqual(calls.filter(({ url }) => url.includes('/overview?')).map(({ url }) => url),
+    Array(2).fill(`/plugin/dsh-agent-deck/overview?teamSessionId=${sessionId}`));
+  runtime.unmount();
+});
+
 test('p11 子智能体: the popover renders the roster, digest and its actions', async () => {
   const runtime = hookRuntime();
   const { probe, calls } = probeClient(runtime.hooks, {
@@ -7596,8 +8182,8 @@ test('p15 model seat: the trigger shows what answers the composer, and the panel
   const { runtime } = seat;
 
   // One read of the CLI catalog when the seat mounts, and no poll.
-  assert.deepEqual(seat.calls.map((call) => String(call.url)), ['/plugin/dsh-agent-deck/overview']);
   await flushAsync();
+  assert.deepEqual(seat.calls.map((call) => String(call.url)), ['/plugin/dsh-agent-deck/overview']);
   assert.equal(seat.calls.length, 1, 'no polling');
   let view = seat.snapshotOf();
   const first = seat.trigger(view);

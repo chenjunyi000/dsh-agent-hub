@@ -42,7 +42,8 @@
  */
 import { TEAM_STATUS, WORKER_STATUS } from './orchestrator/model.js'
 import { consumePendingTurn, nextAction, wakeLead } from './orchestrator/scheduler.js'
-import { TEAM_SECTION, mapWorkerForFinish, normalizeTeams, selectTeamWorkers } from './team-state.js'
+import { TEAM_SECTION, mapWorkerForFinish, normalizeTeams, selectTeamWorkers, teamScopeOwner } from './team-state.js'
+import { taskProjectPathKey } from './tasks.js'
 
 /** How often a started pump looks for waiting teams. */
 export const TEAM_PUMP_INTERVAL_MS = 5_000
@@ -52,6 +53,8 @@ export const TEAM_PUMP_COOLDOWN_MS = 30_000
 export const PENDING_TURN_TTL_MS = 60_000
 
 const MAX_ERROR = 2_000
+// Matches the full snapshot key produced by architectTeamScope for a SHA-256 scope.
+const NATIVE_TEAM_SCOPE = /^(?:team:[^/\0\r\n]+\/)?architect:architect:[a-f0-9]{64}$/
 // The scheduler's mapped statuses that still hold a process or a start slot.
 // A `null` nextAction with one of these is reported as `workers-live`.
 const SCHEDULER_LIVE = new Set([
@@ -95,14 +98,43 @@ function durationOf(value, fallback, minimum = 0) {
   return Math.trunc(number)
 }
 
+/** Resolve the native continuation from the persisted team, never from goal text alone. */
+export function previousArchitectRunForTeam(store, architect, team) {
+  const { architectScope, teamProfileId } = teamScopeOwner(team.scope)
+  if (!architectScope) return null
+  const sessionId = team.sessionId || null
+  const objective = team.objective?.trim() || null
+  const matchesProfile = (row) => !teamProfileId || !row.profileId || row.profileId === teamProfileId
+  try {
+    const runs = store.listArchitectRuns?.(20) ?? []
+    const owned = runs.filter((row) => row?.sessionId && (sessionId
+      ? row.sessionId === sessionId
+      : architect.hasPendingReview?.(team.scope, row.sessionId) === true))
+    const eligible = owned.filter(matchesProfile)
+    // Run history can outlive a checkout. If one native id is present under
+    // several directories, a history row must not choose its workspace.
+    if (new Set(eligible.map((row) => taskProjectPathKey(row.cwd)).filter(Boolean)).size > 1
+      || new Set(eligible.map((row) => row.sessionId)).size > 1) return null
+    const run = eligible.find((row) => objective === null || row.goal === objective)
+    if (run) return teamProfileId && !run.profileId ? { ...run, profileId: teamProfileId } : run
+    if (owned.length > 0 || !sessionId || !objective) return null
+    // History is bounded. The architect can still recover a unique workspace
+    // slot from the snapshot's native id and profile, without inheriting the
+    // parameters of another run or starting in the process working directory.
+    return { sessionId, goal: objective, ...(teamProfileId ? { profileId: teamProfileId } : {}) }
+  } catch {
+    return null
+  }
+}
+
 /**
  * Launch one architect turn from a saved run: the shared implementation behind
  * `/architect/resume` and the pump.
  *
  * `run` is the persisted record selected as `previousRun`; `goal` defaults to
- * its goal. `scope` is optional for callers that know the dispatch scope (the
- * pump); when present, a scope already running is refused instead of started
- * twice. `teamState` is accepted so the pump and the route share one call shape;
+ * its goal. An existing dispatch scope guards against duplicate starts, and a
+ * canonical architect snapshot scope also binds native recovery to that scope.
+ * `teamState` is accepted so the pump and the route share one call shape;
  * the architect itself publishes the team's `running` status.
  */
 export async function resumeArchitectRun({
@@ -134,6 +166,7 @@ export async function resumeArchitectRun({
     model: previousRun?.model,
     cwd: previousRun?.cwd,
     force: true,
+    ...(typeof scope === 'string' && NATIVE_TEAM_SCOPE.test(scope) ? { expectedTeamScope: scope } : {}),
   }, previousRun)
   if (store && typeof store.recordArchitectRun === 'function') {
     store.recordArchitectRun({ ...(isRecord(answer) ? answer : {}), goal: targetGoal })
@@ -431,26 +464,6 @@ export function createTeamPump({
     }
   }
 
-  /** The saved architect run this team belongs to, for native-session resume. */
-  function previousRunFor(team) {
-    let runs = []
-    try {
-      runs = typeof store.listArchitectRuns === 'function' ? store.listArchitectRuns(20) : []
-    } catch {
-      return null
-    }
-    if (!Array.isArray(runs) || runs.length === 0) return null
-    const sessionId = typeof team.sessionId === 'string' && team.sessionId.length > 0 ? team.sessionId : null
-    const objective = typeof team.objective === 'string' && team.objective.length > 0 ? team.objective : null
-    if (sessionId !== null) {
-      const bySession = runs.find((row) => row?.sessionId === sessionId
-        && (objective === null || row?.goal === objective))
-      if (bySession) return bySession
-    }
-    if (objective !== null) return runs.find((row) => row?.goal === objective) ?? null
-    return null
-  }
-
   /**
    * Commit a successful wake. `dispatchRevision` is the watermark observed
    * before the turn: if the architect dispatched more work while reviewing, the
@@ -599,11 +612,12 @@ export function createTeamPump({
     const promptKind = promptKindOf(action)
     // `architect.start` refuses an empty goal. A saved run may still carry the
     // objective a legacy snapshot did not keep.
-    const previousRun = previousRunFor(team)
+    const previousRun = previousArchitectRunForTeam(store, architect, team)
     const goal = typeof team.objective === 'string' && team.objective.trim().length > 0
       ? team.objective
       : previousRun?.goal
     if (typeof goal !== 'string' || goal.trim().length === 0) return { scope, skipped: 'no-objective' }
+    if (!previousRun) return { scope, skipped: 'no-architect-run' }
 
     lastAttemptAt.set(scope, at)
     wakeErrors.delete(scope)

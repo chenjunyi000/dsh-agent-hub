@@ -19,8 +19,9 @@
 const LEAD_TOOLS = `Use the "agent-hub" MCP server. Its tools are the only way you should inspect or dispatch work:
 - agent_hub_agents: see installed CLIs, models, providers, accounts and workers.
 - agent_hub_route_models: preview Panda Router for a task (cheapest, balanced or quality).
-- agent_hub_worker_start / agent_hub_worker_followup: persistent workers that keep their native session.
-- agent_hub_run / agent_hub_run_parallel: one-shot workers.
+- agent_hub_worker_dispatch: the default for independent team assignments or long work. Submit one batch for supported persistent CLIs, set read_only: true for research, and retain the workerIds returned immediately.
+- agent_hub_worker_start / agent_hub_worker_followup: start or resume one persistent worker that keeps its native session.
+- agent_hub_run / agent_hub_run_parallel: synchronous one-shot work. Use for short assignments or CLIs that lack persistent support. The caller may time out before a long worker's timeout_seconds.
 - agent_hub_worker_read / list / cancel: inspect and control workers.
 - agent_hub_team_state: read the current team snapshot and its members before finishing.
 - agent_hub_tasks, agent_hub_worktrees, agent_hub_approvals, agent_hub_models, agent_hub_team_notes, agent_hub_team_messages and agent_hub_checkpoint_worker: the shared task board, git worktrees, approval queue, discovered models and team coordination.`;

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -9,10 +10,10 @@ import { createTeamSessions, projectSessionWorkers } from '../src/team-sessions.
 const dsh = process.env.DSH_AGENT_HUB_DSH_ROOT ?? path.join(homedir(), 'AppData', 'Roaming', 'npm',
   'node_modules', '@deepseek-ai', 'dsh', 'node_modules', '@deepseek-ai');
 const sessionModule = path.join(dsh, 'dsh-session', 'lib', 'index.js');
+const timingModule = path.join(dsh, 'dsh-subagent', 'lib', 'types', 'projection.js');
+const usageModule = path.join(dsh, 'dsh-token-meter', 'lib', 'types', 'usage-projection.js');
 
-test('workers and Codex threads publish native child addresses and append their conversation once', {
-  skip: !existsSync(sessionModule) && 'DSH Session is required to validate the native event log',
-}, async () => {
+async function nativeSessionFixture(engine = {}) {
   const { Session } = await import(pathToFileURL(sessionModule).href);
   const sessions = new Map();
   const saved = new Map();
@@ -37,15 +38,101 @@ test('workers and Codex threads publish native child addresses and append their 
       return { agent: { session } };
     },
   };
+  const ctx = { get: key => ({ sessions, agents, subagents: true })[key] };
+  const sync = createTeamSessions({ ctx, engine, onError: error => { throw error; } });
+  return { root, other, saved, sessions, agents, sync };
+}
+
+const nativeSessionTest = {
+  skip: !existsSync(sessionModule) && 'DSH Session is required to validate the native event log',
+};
+
+test('an in-flight projection replays the latest request and lets another root finish independently', nativeSessionTest, async () => {
+  const { root, other, sessions, agents, sync } = await nativeSessionFixture();
+  const started = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const create = agents.create;
+  agents.create = async options => {
+    if (options.meta.parentSession === root.id) {
+      started.resolve();
+      await unblock.promise;
+    }
+    return create(options);
+  };
+  const worker = { id: 'shared-worker-id', leadSessionId: root.id, status: 'running',
+    transcript: [{ role: 'user', text: 'Run', at: 1 }] };
+  const first = sync(root.id, [worker], []);
+  await started.promise;
+  let reads = 0;
+  const superseded = sync(root.id, () => { assert.fail('a superseded snapshot was read'); });
+  let latest = { ...worker, status: 'failed' };
+  const last = sync(root.id, () => { reads += 1; return [[latest], []]; });
+  try {
+    const independent = await sync(other.id, [{ ...worker, leadSessionId: other.id }], []);
+    assert.ok(independent.addresses[worker.id]);
+    assert.equal(reads, 0);
+    latest = { ...worker, status: 'idle', usage: { inputTokens: 12, outputTokens: 4 },
+      transcript: [...worker.transcript, { role: 'assistant', text: 'Finished while blocked', at: 2 }] };
+  } finally {
+    unblock.resolve();
+  }
+  const [firstResult, , result] = await Promise.all([first, superseded, last]);
+  assert.equal(reads, 1);
+  assert.equal(firstResult.sessionWorkers[0].summary, 'Finished while blocked');
+  assert.deepEqual(result.changedParents, [root.id]);
+  const child = sessions.get(result.addresses[worker.id].childSessionId);
+  const answers = child.snapshotEvents().filter(event => event.type === 'assistant/message');
+  assert.equal(answers.length, 1);
+  assert.equal(answers[0].data.usage.inputTokens, 12);
+  assert.equal(child.snapshotEvents().at(-1).data.reason.kind, 'completed');
+});
+
+test('disposing the projector releases owned children and discards queued and late writes', nativeSessionTest, async () => {
+  const { root, sessions, agents, sync } = await nativeSessionFixture();
+  const started = Promise.withResolvers();
+  const unblock = Promise.withResolvers();
+  const released = [];
+  const create = agents.create;
+  let creates = 0;
+  agents.create = async options => {
+    const handle = await create(options);
+    if (++creates === 2) {
+      started.resolve(options.signal);
+      await unblock.promise;
+    }
+    const { id } = handle.agent.session;
+    return { ...handle, dispose() { released.push(id); sessions.delete(id); } };
+  };
+  const worker = { id: 'first', leadSessionId: root.id, status: 'idle',
+    transcript: [{ role: 'assistant', text: 'First answer', at: 1 }] };
+  const { addresses } = await sync(root.id, [worker], []);
+  const active = sync(root.id, [worker, { ...worker, id: 'late' }], []);
+  const signal = await started.promise;
+  const queued = sync(root.id, () => { assert.fail('disposed input was read'); });
+  try {
+    await sync.dispose();
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(released, [addresses.first.childSessionId]);
+  } finally {
+    unblock.resolve();
+  }
+  assert.deepEqual(await active, {});
+  assert.deepEqual(await queued, {});
+  assert.deepEqual(await sync(root.id, [worker], []), {});
+  assert.equal(released.length, 2);
+  assert.deepEqual([...sessions.keys()], ['main', 'other']);
+  assert.equal(root.snapshotEvents().filter(event => event.type === 'subagent/catalog').length, 1);
+});
+
+test('workers and Codex threads publish native child addresses and append their conversation once', nativeSessionTest, async () => {
   const child = { id: 'codex-child', name: 'Codex delegate', status: 'running', number: 1, parent: 'codex-root' };
   const engine = { codexTaskState(id, detailId) {
     if (id !== root.id) return {};
     if (detailId) return { prompt: 'Check the build', response: 'Build checked' };
     return { childThreads: [child] };
   } };
-  const ctx = { get: key => ({ sessions, agents, subagents: true })[key] };
-  const sync = createTeamSessions({ ctx, engine, onError: error => { throw error; } });
-  const worker = { id: 'worker-1', name: 'Worker', status: 'running', leadSessionId: root.id,
+  const { root, other, saved, sessions, sync } = await nativeSessionFixture(engine);
+  const worker = { id: 'worker-1', name: 'Worker', status: 'running', runId: 'wrun-1', leadSessionId: root.id,
     transcript: [{ role: 'user', text: 'Run the tests', at: 1 }] };
   const roster = [{ id: 'sub-1', parentId: worker.id, name: 'Queued child', task: 'Check a file', status: 'idle', createdAt: 2 }];
   const [{ addresses }] = await Promise.all([sync(root.id, [worker], roster), sync(root.id, [worker], roster)]);
@@ -75,11 +162,119 @@ test('workers and Codex threads publish native child addresses and append their 
   assert.deepEqual(codex.deriveMessages().filter(row => row.role !== 'system').map(row => row.content[0].text),
     ['Check the build', 'Build checked']);
   const workerSession = sessions.get(addresses[worker.id].childSessionId);
-  assert.equal(workerSession.snapshotEvents().at(-1).data.reason.kind, 'error');
+  assert.deepEqual(workerSession.snapshotEvents().at(-1).data.reason,
+    { kind: 'error', error: { code: 'UNKNOWN', message: 'The delegated agent failed.' } });
   saved.set(codex.id, codex);
   sessions.delete(codex.id);
   assert.deepEqual((await sync(root.id, [worker], roster)).addresses['codex:codex-child'], codexAddress);
   assert.deepEqual(sessions.get(codex.id).deriveMessages(), codex.deriveMessages());
+});
+
+test('managed worker projection keeps a same-prompt restart distinct and accounts for settled usage once', {
+  skip: ![sessionModule, timingModule, usageModule].every(existsSync) && 'DSH Session and projections are required',
+}, async t => {
+  const { root, saved, sessions, sync } = await nativeSessionFixture();
+  // The host stamps events as they are appended. Control poll time while
+  // exercising the actual installed Session and projection implementations.
+  let pollTime = 1000;
+  t.mock.method(Date, 'now', () => pollTime);
+  const worker = { id: 'worker-1', leadSessionId: root.id, status: 'queued', runId: null,
+    transcript: [{ role: 'user', text: 'Original assignment', at: 10 }] };
+  const roster = [{ id: 'roster-worker', parentId: `session:${root.id}`, status: 'idle' },
+    { id: 'blocked-child', parentId: `session:${root.id}`, status: 'blocked', task: 'Check later' }];
+  worker.taskId = roster[0].id;
+  const publish = () => sync(root.id, [worker], roster);
+  const { addresses } = await publish();
+  const address = addresses[worker.id];
+  let session = sessions.get(address.childSessionId);
+  const events = () => session.snapshotEvents();
+  const boundaries = () => events().filter(event => event.type === 'turn/start' || event.type === 'turn/end')
+    .map(event => [event.type, event.data.turn, event.data.reason?.kind, event.time]);
+  assert.deepEqual(boundaries(), []);
+  assert.equal(sessions.get(addresses['blocked-child'].childSessionId).snapshotEvents()
+    .some(event => event.type === 'turn/start'), false);
+
+  pollTime = 2000;
+  worker.status = 'running'; // Follow-up admission alone has no live process.
+  await publish();
+  assert.deepEqual(boundaries(), []);
+  worker.runId = 'wrun-1';
+  await publish();
+  assert.deepEqual(boundaries(), []);
+  worker.status = 'cancelled';
+  worker.runId = null;
+  await publish(); // Cancellation leads the runner's transcript settlement.
+  assert.deepEqual(boundaries(), []);
+
+  pollTime = 3300;
+  worker.transcript.push({ role: 'assistant', text: 'Cancelled by the lead.', at: 3200 });
+  worker.usage = { inputTokens: 20, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 1 };
+  // The worker is already running again at the next poll, with no new prompt.
+  worker.status = 'running';
+  worker.runId = 'wrun-2';
+  await publish();
+  assert.deepEqual(boundaries(), [
+    ['turn/start', 1, undefined, 3300], ['turn/end', 1, 'aborted', 3300],
+  ]);
+  saved.set(session.id, session);
+  sessions.delete(session.id);
+  assert.deepEqual((await publish()).addresses[worker.id], address);
+  session = sessions.get(address.childSessionId);
+
+  pollTime = 5300;
+  worker.status = 'parked'; // The run finished while its own children are pending.
+  worker.runId = null;
+  worker.transcript.push({ role: 'assistant', text: 'Work results', at: 5200 });
+  worker.usage = { inputTokens: 100, outputTokens: 15, cacheReadTokens: 9, cacheWriteTokens: 4 };
+  await publish();
+  await publish();
+  assert.deepEqual(boundaries(), [
+    ['turn/start', 1, undefined, 3300], ['turn/end', 1, 'aborted', 3300],
+    ['turn/start', 2, undefined, 5300], ['turn/end', 2, 'completed', 5300],
+  ]);
+  assert.deepEqual(session.deriveMessages().map(message => message.content[0].text),
+    ['Original assignment', 'Cancelled by the lead.', 'Work results']);
+  const assistants = events().filter(event => event.type === 'assistant/message');
+  assert.deepEqual(assistants.map(event => [event.data.turn, event.data.usage]), [
+    [1, { inputTokens: 20, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 1 }],
+    [2, { inputTokens: 80, outputTokens: 11, cacheReadTokens: 7, cacheWriteTokens: 3 }],
+  ]);
+  const { subagentTimingProjectionDefinition } = await import(pathToFileURL(timingModule).href);
+  const { tokenUsageProjectionDefinition } = await import(pathToFileURL(usageModule).href);
+  const fold = definition => definition.wire.view(events().reduce(definition.apply, definition.init()));
+  assert.deepEqual(fold(subagentTimingProjectionDefinition), { lastTurnCompleted: true, settledMs: 0 });
+  assert.deepEqual(fold(tokenUsageProjectionDefinition),
+    { uncachedInputTokens: 100, outputTokens: 15, cacheReadTokens: 9, cacheWriteTokens: 4 });
+});
+
+test('managed worker projection closes a legacy open cancellation without duplicating transcript or catalog links', nativeSessionTest, async () => {
+  const { root, sessions, sync } = await nativeSessionFixture();
+  const worker = { id: 'worker-1', leadSessionId: root.id, status: 'queued',
+    transcript: [{ role: 'user', text: 'Original assignment', at: 1 }] };
+  const publish = () => sync(root.id, [worker], []);
+  const initial = await publish();
+  const address = initial.addresses[worker.id];
+  const session = sessions.get(address.childSessionId);
+  const cancelled = { role: 'assistant', text: 'Cancelled by the lead.', at: 2 };
+  const digest = createHash('sha256').update(JSON.stringify([cancelled.role, cancelled.at, cancelled.text])).digest('hex');
+  session.append('turn/start', { turn: 1 });
+  session.append('step/start', { turn: 1, step: 1 });
+  session.append('assistant/message', { turn: 1, step: 1, stream: [], message: {
+    id: `agent-hub-child-${digest}`, role: 'assistant',
+    content: [{ type: 'text', text: cancelled.text }], source: { kind: 'model', provider: 'agent-hub', model: 'default' },
+  } }, { surfaceOp: 'append' });
+  worker.status = 'running';
+  worker.runId = 'wrun-2';
+  worker.transcript.push(cancelled);
+  assert.deepEqual((await publish()).addresses[worker.id], address);
+  await publish();
+  const events = session.snapshotEvents();
+  assert.deepEqual(events.filter(event => event.type === 'turn/end').map(event => event.data), [
+    { turn: 1, reason: { kind: 'aborted', reason: { kind: 'legacy' } } },
+  ]);
+  assert.equal(events.filter(event => event.type === 'turn/start').length, 1);
+  assert.equal(events.filter(event => event.type === 'assistant/message').length, 1);
+  assert.equal(root.snapshotEvents().filter(event => event.type === 'subagent/catalog').length, 1);
 });
 
 test('native host children use explicit parent links and expose only a bounded completion summary', async () => {

@@ -952,6 +952,9 @@ export function createEngine({
   const pausingCodexTurns = new WeakSet();
   const suspended = new Map();
   const privateQuestions = createPrivateQuestions();
+  const questionCards = new Map();
+  const questionAgentLifetimes = new WeakMap();
+  let workerQuestionScope = new AbortController();
   let sequence = 0;
 
   /* ------------------------------------------------------------- bindings */
@@ -1019,6 +1022,7 @@ export function createEngine({
       try { exists = store.get()?.profiles?.some(profile => profile?.id === profileId) === true; } catch { /* reported below */ }
       if (!exists) throw Object.assign(new Error('The selected team profile no longer exists.'), { code: 'AGENT_HUB_NOT_FOUND' });
     }
+    if (sessionTeamProfileId(sessionId) === profileId) return profileId;
 
     const previous = new Map(sessionTeamBindings);
     sessionTeamBindings.delete(sessionId);
@@ -1029,6 +1033,7 @@ export function createEngine({
       for (const [id, saved] of previous) sessionTeamBindings.set(id, saved);
       throw Object.assign(new Error('Could not save this session team binding.'), { code: 'AGENT_HUB_SESSION_TEAM' });
     }
+    store.invalidateRuntimeRevision?.();
     return sessionTeamProfileId(sessionId);
   }
 
@@ -2527,6 +2532,22 @@ export function createEngine({
     };
   }
 
+  function askHostQuestionCard(sessionId, { agent, card, items, signal, isCurrent }) {
+    // Some host answerers show one card per lead. Keep each request's promise
+    // and signal separate, and wait for the previous card to release its slot.
+    const ask = () => {
+      if (signal?.aborted || hostAgent(sessionId) !== agent || isCurrent?.() === false) return null;
+      return card.ask({ agent, questions: items, ...(signal ? { signal } : {}) });
+    };
+    const answer = (questionCards.get(sessionId) ?? Promise.resolve()).then(ask);
+    const tail = answer.then(() => {}, () => {});
+    questionCards.set(sessionId, tail);
+    void tail.then(() => {
+      if (questionCards.get(sessionId) === tail) questionCards.delete(sessionId);
+    });
+    return answer;
+  }
+
   /**
    * DSH's own question card, for a harness whose CLI asks the user something
    * (a Codex `request_user_input`, a Muse question). The question form goes in
@@ -2547,10 +2568,56 @@ export function createEngine({
         const agent = scope?.get?.('agents')?.get?.(sessionId);
         const card = scope?.get?.('userQuestions');
         if (!items || !agent || typeof card?.ask !== 'function') return cancelled();
-        return formAnswers(questions, await card.ask({ agent, questions: items, ...(signal ? { signal } : {}) }));
+        const answer = await askHostQuestionCard(sessionId, { agent, card, items, signal });
+        return signal?.aborted || hostAgent(sessionId) !== agent ? cancelled() : formAnswers(questions, answer);
       } catch {
         // Dismissed, unanswered, or the turn is gone: the cancel.
         return cancelled();
+      }
+    };
+  }
+
+  function questionAgentLifetime(agent) {
+    let lifetime = questionAgentLifetimes.get(agent);
+    if (!lifetime) {
+      lifetime = new AbortController();
+      questionAgentLifetimes.set(agent, lifetime);
+    }
+    return lifetime;
+  }
+
+  function workerQuestions(sessionId, { signal, isCurrent, onWaiting }) {
+    const agent = hostAgent(sessionId);
+    if (!isRecord(agent)) return null;
+    const ownerSignal = AbortSignal.any([signal, workerQuestionScope.signal, questionAgentLifetime(agent).signal]);
+    const ownsCard = () => hostAgent(sessionId) === agent && isCurrent()
+      && scope?.get?.('remoteAccess')?.allows?.({ kind: 'session', id: sessionId }) !== false;
+    return async (questions, attemptSignal) => {
+      const cancelled = () => ({ answers: {} });
+      let abortRace;
+      try {
+        if (ownerSignal.aborted || attemptSignal?.aborted || !ownsCard()) return cancelled();
+        // Masked answers and explicit selection bounds require the engine's
+        // private form, whose lifecycle is owned by the lead's own turn.
+        if (needsLocalQuestionForm(questions)) return cancelled();
+        const items = cardQuestions(questions);
+        const card = scope?.get?.('userQuestions');
+        if (!items || typeof card?.ask !== 'function') return cancelled();
+        const requestSignal = attemptSignal ? AbortSignal.any([ownerSignal, attemptSignal]) : ownerSignal;
+        abortRace = cancelledPromise(requestSignal);
+        onWaiting(true);
+        const answer = await Promise.race([
+          askHostQuestionCard(sessionId, { agent, card, items, signal: requestSignal, isCurrent: ownsCard }),
+          abortRace.next.then(() => null),
+        ]);
+        return requestSignal.aborted || !ownsCard() ? cancelled() : formAnswers(questions, answer);
+      } catch {
+        return cancelled();
+      } finally {
+        if (abortRace) {
+          abortRace.dispose();
+          onWaiting(false);
+        }
       }
     };
   }
@@ -3808,6 +3875,7 @@ export function createEngine({
 
   function dispose() {
     clearCodexCompact();
+    workerQuestionScope.abort();
     privateQuestions.clear();
     for (const sessionId of suspended.keys()) closeSuspended(sessionId);
     for (const { driver } of activeCodex.values()) driver.cancel?.();
@@ -4121,14 +4189,20 @@ export function createEngine({
         return hostAgent(sessionId) && typeof scope?.get?.('approval')?.request === 'function' ? hostApproval(sessionId, signal) : null;
       } catch { return null; }
     },
+    workerQuestions,
     dispose,
     attach(scopeValue) {
       if (scope === (scopeValue ?? null)) return;
       clearCodexCompact();
+      workerQuestionScope.abort();
+      workerQuestionScope = new AbortController();
       scope = scopeValue ?? null;
       if (typeof scope?.on === 'function') {
         compactListeners.push(scope.on('agent/created', ({ agent }) => syncCodexCompact(agent)));
-        compactListeners.push(scope.on('agent/disposed', ({ agent }) => removeCodexCompact(agent)));
+        compactListeners.push(scope.on('agent/disposed', ({ agent }) => {
+          if (isRecord(agent)) questionAgentLifetime(agent).abort();
+          removeCodexCompact(agent);
+        }));
       }
       for (const agent of scope?.get?.('agents')?.list?.() ?? []) syncCodexCompact(agent);
       if (registration) disarmAttachedExternalGoals();

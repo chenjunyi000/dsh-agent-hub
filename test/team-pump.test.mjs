@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import {
   createTeamPump,
   PENDING_TURN_TTL_MS,
@@ -212,6 +213,85 @@ test('settled workers wake the waiting architect once through the shared resume 
   const second = await harness.pump.tick();
   assert.deepEqual(second.started, []);
   assert.equal(harness.calls.length, 1);
+});
+
+test('automatic review keeps the missing-history team bound to its own native session', async () => {
+  const scope = 'team:demo/architect:architect:' + 'a'.repeat(64);
+  const otherScope = 'team:demo/architect:architect:' + 'b'.repeat(64);
+  const foreign = {
+    id: 'other-run', goal: 'ship it', sessionId: 'other-session', profileId: 'demo',
+    agent: 'codex', model: 'gpt', cwd: process.cwd(),
+  };
+  const harness = makeHarness({
+    teams: [[scope, defaultTeam(scope)], [otherScope, defaultTeam(otherScope, { sessionId: foreign.sessionId })]],
+    runs: [foreign],
+  });
+
+  const outcome = await harness.pump.tick();
+  assert.deepEqual(new Set(outcome.started), new Set([scope, otherScope]));
+  const own = harness.calls.find(({ previous }) => previous?.sessionId === 'arch-session');
+  assert.deepEqual(own?.previous, { goal: 'ship it', sessionId: 'arch-session', profileId: 'demo' });
+  assert.equal(own.launch.cwd, undefined);
+  assert.equal(own.launch.expectedTeamScope, scope);
+  const other = harness.calls.find(({ previous }) => previous?.sessionId === foreign.sessionId);
+  assert.equal(other?.previous, foreign);
+  assert.equal(other.launch.expectedTeamScope, otherScope);
+});
+
+test('a native scope conflict leaves the automatic review due for retry', async () => {
+  const scope = 'architect:architect:' + 'a'.repeat(64);
+  const harness = makeHarness({ scope });
+  const conflict = Object.assign(new Error('The architect workspace does not match the expected team scope.'), {
+    code: 'AGENT_HUB_CONFLICT',
+  });
+  harness.setStart(async () => { throw conflict; });
+
+  const outcome = await harness.pump.tick();
+  assert.deepEqual(outcome.started, []);
+  assert.deepEqual(outcome.skipped.find((row) => row.scope === scope), { scope, skipped: 'failed', error: conflict.message });
+  assert.equal(harness.calls[0].launch.expectedTeamScope, scope);
+  assert.equal(harness.pump.lastWakeError(scope), conflict.message);
+  assert.equal(harness.teamNow().pendingTurn, null);
+  assert.equal(harness.teamNow().reviewedRevision, 0);
+  assert.deepEqual(harness.runs, []);
+});
+
+test('automatic review rejects saved runs that conflict with the team profile', async () => {
+  const harness = makeHarness({
+    runs: [{ id: 'wrong-profile', sessionId: 'arch-session', goal: 'ship it', profileId: 'other' }],
+    reviews: [SCOPE],
+  });
+  const outcome = await harness.pump.tick();
+  assert.equal(outcome.skipped.find(({ scope }) => scope === SCOPE)?.skipped, 'no-architect-run');
+  assert.deepEqual(harness.calls, []);
+  assert.equal(harness.teamNow().reviewedRevision, 0);
+  assert.equal(harness.teamNow().pendingTurn, null);
+});
+
+test('sessionless snapshots only recover a saved run tied to their scoped review', async () => {
+  const own = { id: 'own-run', goal: 'ship it', sessionId: 'own-session', profileId: 'demo' };
+  const foreign = { ...own, id: 'other-run', sessionId: 'other-session' };
+  const harness = makeHarness({ team: { sessionId: null }, runs: [foreign, own] });
+  const first = await harness.pump.tick();
+  assert.equal(first.skipped.find(({ scope }) => scope === SCOPE)?.skipped, 'no-architect-run');
+  assert.deepEqual(harness.calls, []);
+
+  harness.architect.hasPendingReview = (scope, sessionId) => scope === SCOPE && sessionId === own.sessionId;
+  const second = await harness.pump.tick();
+  assert.deepEqual(second.started, [SCOPE]);
+  assert.equal(harness.calls[0].previous, own);
+});
+
+test('automatic review refuses an ambiguous native id recorded in two workspaces', async () => {
+  const run = { goal: 'ship it', sessionId: 'arch-session', profileId: 'demo' };
+  const harness = makeHarness({ runs: [
+    { ...run, id: 'project-a-run', cwd: path.join(process.cwd(), 'project-a') },
+    { ...run, id: 'project-b-run', cwd: path.join(process.cwd(), 'project-b') },
+  ] });
+
+  const outcome = await harness.pump.tick();
+  assert.equal(outcome.skipped.find(({ scope }) => scope === SCOPE)?.skipped, 'no-architect-run');
+  assert.deepEqual(harness.calls, []);
 });
 
 test('live workers block the wake and launches stay with the dispatch path', async () => {
@@ -754,6 +834,11 @@ test('resumeArchitectRun is the previousRun + force launch path shared with the 
   assert.equal(launches[0].previous, run);
   assert.equal(recorded.length, 1);
   assert.equal(recorded[0].goal, 'resume me');
+
+  for (const scope of [SCOPE, 'team:demo/lead:conversation', 'global']) {
+    await resumeArchitectRun({ architect, scope, run });
+    assert.equal(Object.hasOwn(launches.at(-1).options, 'expectedTeamScope'), false);
+  }
 
   architect.isRunning = () => true;
   await assert.rejects(

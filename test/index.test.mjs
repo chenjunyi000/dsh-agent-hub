@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1570,7 +1571,7 @@ function makeArchitect({
     now: () => Date.now(),
     sleep: async (ms) => { sleeps.push(ms); },
   });
-  return { architect, store, mcp, calls, cancels, dir, sleeps };
+  return { architect, store, mcp, detector, calls, cancels, dir, sleeps };
 }
 
 test('an external architect uses its configured path with a cold detector', async () => {
@@ -2068,6 +2069,134 @@ test('resuming a saved architect keeps the original setup, model slot, native se
   assert.equal((await architect.start(launch, legacy)).profileId, 'original');
   assert.equal(calls.at(-1).resumeSessionId, 'original-native');
   await assert.rejects(architect.start(launch, { ...saved, sessionId: 'superseded-native' }), /no longer available/);
+});
+
+test('architect sessions and connection tasks are isolated by canonical workspace and current worktree', async (t) => {
+  const { architect, calls, detector, dir, store } = makeArchitect({
+    respond: (_call, turn) => ({ ok: true, sessionId: `native-${turn}`, output: 'done' }),
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = fs.mkdirSync(path.join(dir, 'first'), { recursive: true });
+  const second = fs.mkdirSync(path.join(dir, 'second'), { recursive: true });
+  const alias = path.join(dir, 'alias');
+  fs.symlinkSync(first, alias, 'junction');
+  const goal = 'same objective';
+  const a = await architect.start({ goal, cwd: first });
+  const b = await architect.start({ goal, cwd: second });
+  const saved = store.recordArchitectRun({ ...a, goal });
+  assert.notEqual(a.teamScope, b.teamScope);
+  assert.notEqual(calls[0].connectionTaskId, calls[1].connectionTaskId);
+  await assert.rejects(architect.start({ goal, cwd: second }, saved), /does not match the saved architect workspace/);
+  const snapshots = store.getSection('teams');
+  const bookFile = path.join(dir, 'architect-sessions.json');
+  const before = fs.readFileSync(bookFile, 'utf8');
+  const config = path.join(dir, 'mcp-claude.json');
+  fs.unlinkSync(config);
+  const getDetection = t.mock.method(detector, 'get', () => null);
+  const probe = t.mock.method(detector, 'snapshot');
+  await assert.rejects(architect.start({ goal, expectedTeamScope: b.teamScope }, saved), {
+    code: 'AGENT_HUB_CONFLICT',
+    message: /expected team scope/,
+  });
+  assert.equal(probe.mock.callCount(), 0);
+  getDetection.mock.restore();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(architect.activeScopes(), []);
+  assert.deepEqual(store.getSection('teams'), snapshots);
+  assert.equal(fs.readFileSync(bookFile, 'utf8'), before);
+  assert.equal(fs.existsSync(config), false);
+
+  const resumed = await architect.start({ goal, expectedTeamScope: a.teamScope }, saved);
+  await architect.start({ goal, cwd: alias });
+  assert.deepEqual(calls.map(call => call.resumeSessionId), [null, null, 'native-1', 'native-3']);
+  assert.equal(resumed.cwd, fs.realpathSync.native(first));
+  assert.equal(resumed.teamScope, a.teamScope);
+
+  store.setSection('worktrees', [{ id: 'tree-a', path: first, repo: dir, status: 'active', createdAt: 2000 }]);
+  const tree = await architect.start({ goal, cwd: first });
+  store.setSection('worktrees', [{ id: 'tree-b', path: first, repo: dir, status: 'active', createdAt: 3000 }]);
+  await assert.rejects(architect.start({ goal, cwd: first }, tree), /no longer available/);
+  const replacement = await architect.start({ goal, cwd: first });
+  assert.deepEqual(calls.slice(-2).map(call => call.resumeSessionId), [null, null]);
+  assert.notEqual(tree.teamScope, replacement.teamScope);
+  const book = JSON.parse(fs.readFileSync(bookFile, 'utf8'));
+  assert.equal(Object.keys(book.sessions).length, 4);
+});
+
+test('an unscoped architect slot needs workspace evidence and conflicting legacy runs prevent adoption', async (t) => {
+  const { architect, calls, dir, store } = makeArchitect({
+    respond: (_call, turn) => ({ ok: true, sessionId: `fresh-${turn}`, output: 'done' }),
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = fs.mkdirSync(path.join(dir, 'first'), { recursive: true });
+  const second = fs.mkdirSync(path.join(dir, 'second'), { recursive: true });
+  const third = fs.mkdirSync(path.join(dir, 'third'), { recursive: true });
+  const file = path.join(dir, 'architect-sessions.json');
+  const old = { agent: 'claude', profileId: 'default', sessionId: 'old-shared-id' };
+  fs.writeFileSync(file, JSON.stringify({ 'default|claude|default': old }));
+  await assert.rejects(architect.start({ goal: 'Resume', cwd: first }, old), /no longer available/);
+  const fresh = await architect.start({ goal: 'Start', cwd: first });
+  assert.equal(calls[0].resumeSessionId, null);
+  const oldRun = store.recordArchitectRun({ ...fresh, ...old, cwd: second, goal: 'Resume' });
+  await architect.start({ goal: 'Start', cwd: third });
+  assert.equal(calls[1].resumeSessionId, null);
+  assert.equal((await architect.start({ goal: 'Resume' }, oldRun)).resumed, true);
+  assert.equal(calls[2].resumeSessionId, old.sessionId);
+  assert.equal(calls[2].cwd, fs.realpathSync.native(second));
+
+  const book = JSON.parse(fs.readFileSync(file, 'utf8'));
+  book.sessions['default|claude|default'].sessionId = 'ambiguous-id';
+  fs.writeFileSync(file, JSON.stringify(book));
+  const ambiguous = { ...oldRun, id: 'ambiguous-first', sessionId: 'ambiguous-id', cwd: first };
+  store.recordArchitectRun(ambiguous);
+  store.recordArchitectRun({ ...ambiguous, id: 'ambiguous-second', cwd: second });
+  await assert.rejects(architect.start({ goal: 'Resume', cwd: first }, ambiguous), /no longer available/);
+  assert.equal(calls.length, 3);
+
+  const stale = store.recordArchitectRun({ ...oldRun, id: 'stale-run', sessionId: 'stale-id', cwd: dir });
+  book.sessions['default|claude|default'] = { ...old, sessionId: stale.sessionId, updatedAt: stale.endedAt + 1 };
+  fs.writeFileSync(file, JSON.stringify(book));
+  await assert.rejects(architect.start({ goal: 'Resume', cwd: dir }, stale), /no longer available/);
+  await architect.start({ goal: 'Start', cwd: dir });
+  assert.equal(calls.at(-1).resumeSessionId, null);
+});
+
+test('a proven legacy architect review resumes only in its workspace and keeps the original team scope', async (t) => {
+  const { architect, calls, dir } = makeArchitect({
+    respond: (call) => ({ ok: true, sessionId: call.resumeSessionId ? null : 'other-native', output: 'done' }),
+  });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = fs.realpathSync.native(fs.mkdirSync(path.join(dir, 'first'), { recursive: true }));
+  const second = fs.mkdirSync(path.join(dir, 'second'), { recursive: true });
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const goal = 'Review the project';
+  const goalHash = hash(goal);
+  const baseKey = 'default|codex|default';
+  const key = hash(JSON.stringify([baseKey, first, goalHash]));
+  const architectScope = `architect:${hash(JSON.stringify([key, 'default', null, null]))}`;
+  const run = { profileId: 'default', agent: 'codex', sessionId: 'legacy-native' };
+  const file = path.join(dir, 'architect-sessions.json');
+  fs.writeFileSync(file, JSON.stringify({ sessions: { [baseKey]: run }, reviews: {
+    [key]: { id: 'legacy-review', sessionId: run.sessionId, cwd: first, goalHash, architectScope,
+      workers: [{ id: 'saved-worker', turn: 1, assignment: 'Check the first workspace' }] },
+  } }));
+  const other = await architect.start({ goal, agent: 'codex', cwd: second });
+  assert.equal(calls[0].resumeSessionId, null);
+  assert.doesNotMatch(calls[0].prompt, /saved-worker/);
+  const expectedTeamScope = `architect:${architectScope}`;
+  await assert.rejects(architect.start({ goal, expectedTeamScope: other.teamScope }, run), { code: 'AGENT_HUB_CONFLICT' });
+  assert.equal(calls.length, 1);
+  assert.equal(architect.hasPendingReview(expectedTeamScope, run.sessionId), true);
+  const result = await architect.start({ goal, expectedTeamScope }, run);
+  assert.equal(calls[1].resumeSessionId, run.sessionId);
+  assert.equal(calls[1].cwd, first);
+  assert.match(calls[1].prompt, /Review the settled workers.*\n\n.*saved-worker/s);
+  assert.equal(result.teamScope, expectedTeamScope);
+  assert.notEqual(result.teamScope, other.teamScope);
+  assert.equal(architect.hasPendingReview(result.teamScope, run.sessionId), false);
+  const same = await architect.start({ goal, agent: 'codex', cwd: first });
+  assert.equal(same.teamScope, result.teamScope);
+  assert.equal(calls[2].resumeSessionId, run.sessionId);
 });
 
 test('p13 architect: no-progress turns stall out and the breaker pauses the chain', async () => {
@@ -3128,6 +3257,87 @@ test('a settled worker advances the owning team snapshot through the index callb
   assert.equal(team.dispatchRevision, 3, 'one dispatch plus one worker settlement');
   assert.ok(team.lastResultAt >= 1, 'the settlement time is recorded');
   assert.equal(team.reviewedRevision, 1, 'the pump still owns the review');
+});
+
+test('startup recovery and cancellation persist native worker results without a web server', { timeout: 10000 }, async t => {
+  const fixture = makeFixture();
+  const cwd = path.dirname(fixture.store.file);
+  t.after(async () => { await fixture.events.get('dispose')?.(); fs.rmSync(cwd, { recursive: true, force: true }); });
+  const inject = fixture.ctx.inject;
+  fixture.ctx.inject = (names, callback) => {
+    if (!names.includes('webServer')) inject(names, callback);
+  };
+  const newSession = (id, header) => {
+    const events = [];
+    return { id, header: { id, createdAt: 1, cwd, ...header }, snapshotEvents: () => events.slice(),
+      append(type, data) { events.push({ type, data }); } };
+  };
+  const root = newSession('recovered-lead');
+  const other = newSession('other-lead');
+  const sessions = new Map([[root.id, root], [other.id, other]]);
+  const logFile = id => path.join(cwd, `${id}.native.json`);
+  sessions.flush = async session => fs.writeFileSync(logFile(session.id), JSON.stringify(session.snapshotEvents()));
+  const agents = {
+    async create({ sessionId, meta, setup }) {
+      const session = newSession(sessionId, meta);
+      const agent = Object.freeze({ session, status: 'idle' });
+      setup(null, agent);
+      sessions.set(session.id, session);
+      return { agent, dispose() { sessions.delete(session.id); } };
+    },
+  };
+  fixture.ctx.get = key => ({ sessions, agents })[key];
+  const base = { agent: 'claude', model: 'default', cwd, approval: 'full' };
+  fixture.store.upsertWorker({ ...base, id: 'recovered', leadSessionId: root.id, status: 'queued',
+    queuedStart: { timeoutMs: 30000 }, transcript: [{ role: 'user', text: 'Resume work', at: 1 }] });
+  fixture.store.upsertWorker({ ...base, id: 'foreign', leadSessionId: other.id, status: 'idle',
+    transcript: [{ role: 'assistant', text: 'Foreign report', at: 1 }] });
+  fixture.store.upsertWorker({ ...base, id: 'architect', leadSessionId: root.id, architectScope: 'external', status: 'idle',
+    transcript: [{ role: 'assistant', text: 'Architect report', at: 1 }] });
+  fixture.detector.get = () => ({ installed: true, path: 'C:/bin/claude.exe' });
+  const running = Promise.withResolvers();
+  const stopRunner = Promise.withResolvers();
+  fixture.runner.run = async ({ prompt }) => {
+    if (prompt.includes('Resume work')) return { ok: true, output: 'Recovered result', sessionId: 'cli-recovered',
+      usage: { inputTokens: 13, outputTokens: 5 } };
+    running.resolve();
+    await stopRunner.promise;
+    return { ok: false, cancelled: true, output: 'Stopped result', sessionId: 'cli-stopped',
+      usage: { inputTokens: 7, outputTokens: 2 } };
+  };
+  apply(fixture.ctx, {}, { store: fixture.store, detector: fixture.detector, runner: fixture.runner,
+    harnessDrivers: { drivers: {}, harnesses: [] }, warm: false, teamPump: false });
+
+  const linked = () => root.snapshotEvents().filter(event => event.type === 'subagent/catalog').map(event => event.data.childId);
+  const persistedAnswer = (id, answer) => id && fs.existsSync(logFile(id)) &&
+    JSON.parse(fs.readFileSync(logFile(id), 'utf8')).find(event => event.type === 'assistant/message'
+      && event.data.message.content[0].text === answer);
+  await waitFor(() => persistedAnswer(linked()[0], 'Recovered result'), { timeoutMs: 4000, label: 'recovered native result' });
+  assert.equal(persistedAnswer(linked()[0], 'Recovered result').data.usage.inputTokens, 13);
+  assert.equal(linked().length, 1);
+  assert.deepEqual(other.snapshotEvents(), []);
+  assert.equal(fixture.routes.length, 0);
+
+  const lead = { session: root };
+  const tool = async (name, args) => JSON.parse(await fixture.tools.find(item => item.name === name).execute(args, { agent: lead }));
+  const started = await tool('agent_hub_worker_start', { agent: 'claude', cwd, prompt: 'Wait to be cancelled', wait: false });
+  assert.ok(started.worker, started.error);
+  try {
+    await running.promise;
+    const stopped = await tool('agent_hub_worker_cancel', { id: started.worker.id });
+    assert.equal(stopped.ok, true, stopped.error);
+    await waitFor(() => linked().length === 2 && fs.existsSync(logFile(linked()[1])),
+      { timeoutMs: 4000, label: 'cancelled worker link' });
+    assert.equal(sessions.get(linked()[1]).snapshotEvents().some(event => event.type === 'turn/start'), false);
+  } finally {
+    stopRunner.resolve();
+  }
+  await waitFor(() => persistedAnswer(linked()[1], 'Stopped result'), { timeoutMs: 4000, label: 'late cancellation result' });
+  assert.equal(persistedAnswer(linked()[1], 'Stopped result').data.usage.inputTokens, 7);
+  assert.equal(sessions.get(linked()[1]).snapshotEvents().at(-1).data.reason.kind, 'aborted');
+  assert.deepEqual(JSON.parse(fs.readFileSync(logFile(root.id), 'utf8')).map(event => event.data.childId), linked());
+  await fixture.events.get('dispose')();
+  assert.deepEqual([...sessions.keys()], [root.id, other.id]);
 });
 
 test('a team message advances the owning snapshot coordination watermark', async (t) => {

@@ -76,9 +76,11 @@ function messageOf(error) {
  * wrapped runner. The wrapped runner's `cancel`, `activeRuns` and `dispose`
  * are extended, not replaced.
  * `trustedPiRpc` lists the built-in Pi/OMP entries retained after overrides.
+ * `trustedWorkerQuestions` lists shipped drivers with a native question ABI
+ * enabled for worker runs.
  */
 export function withDrivers(runner, {
-  drivers = null, launchFor = null, pooled = null, trustedPiRpc = [], now = () => Date.now(),
+  drivers = null, launchFor = null, pooled = null, trustedPiRpc = [], trustedWorkerQuestions = [], now = () => Date.now(),
 } = {}) {
   if (!runner || typeof runner.run !== 'function') throw new Error('withDrivers requires a runner');
   const table = drivers && typeof drivers === 'object' ? drivers : {};
@@ -93,6 +95,13 @@ export function withDrivers(runner, {
     return (mode === 'plan' || mode === 'full') && typeof launchFor !== 'function'
       && trusted.has(id) && table[id] === trusted.get(id);
   }
+  const questionDrivers = new Map(trustedWorkerQuestions
+    .filter((id) => typeof table[id] === 'function')
+    .map((id) => [id, table[id]]));
+  function supportsWorkerQuestions(entry) {
+    const id = lookupAgent(entry)?.id;
+    return questionDrivers.has(id) && table[id] === questionDrivers.get(id);
+  }
   /** id -> cancel() of a driver-backed run in flight. */
   const active = new Map();
 
@@ -104,7 +113,13 @@ export function withDrivers(runner, {
     let usage = null;
     let failure = '';
     const extraArgs = Array.isArray(input.extraArgs) ? input.extraArgs.map((value) => String(value)) : [];
-    const driver = start({
+    const questionTurn = start === questionDrivers.get(harness) && typeof input.askQuestions === 'function'
+      ? new AbortController() : null;
+    const attemptSignal = questionTurn && (input.signal
+      ? AbortSignal.any([questionTurn.signal, input.signal]) : questionTurn.signal);
+    let nativeQuestionTurn = questionTurn ? new AbortController() : null;
+    let nativeTurnId = null;
+    const driverOptions = {
       runner,
       harness,
       entry: input.entry,
@@ -127,6 +142,19 @@ export function withDrivers(runner, {
         ...(input.hookEvents === true ? { hookEvents: true } : {}),
       } : {}),
       ...(typeof input.approve === 'function' ? { approve: input.approve } : {}),
+      ...(attemptSignal ? {
+        askQuestions(questions) {
+          const signal = AbortSignal.any([attemptSignal, nativeQuestionTurn.signal]);
+          return signal.aborted ? { answers: {} } : input.askQuestions(questions, signal);
+        },
+        onTurnStarted({ turnId }) {
+          if (nativeTurnId !== null && turnId !== nativeTurnId) {
+            nativeQuestionTurn.abort();
+            nativeQuestionTurn = new AbortController();
+          }
+          nativeTurnId = turnId;
+        },
+      } : {}),
       sandbox: input.sandbox ?? sandboxOfApproval(input.approval),
       signal: input.signal ?? null,
       timeoutMs: input.timeoutMs,
@@ -140,7 +168,14 @@ export function withDrivers(runner, {
           ? ['--include-partial-messages'] : []),
         ...extraArgs,
       ],
-    });
+    };
+    let driver;
+    try {
+      driver = start(driverOptions);
+    } catch (error) {
+      questionTurn?.abort();
+      throw error;
+    }
     // Most drivers can be abandoned after cancel. A driver that owns an
     // exclusive native session must settle only after it releases that session.
     const waitsForExit = driver.waitsForExitOnCancel === true;
@@ -149,7 +184,7 @@ export function withDrivers(runner, {
       if (!waitsForExit) stop = () => resolve({ done: true, value: { cancelled: true } });
     });
     const deliveries = new Map();
-    active.set(id, { driver, stop, deliveries });
+    active.set(id, { driver, stop, deliveries, questionTurn });
     let outcome = null;
     const cancelledRace = cancelledPromise(waitsForExit ? null : input.signal ?? null);
     const notify = (event) => {
@@ -193,6 +228,7 @@ export function withDrivers(runner, {
         }
       }
     } finally {
+      questionTurn?.abort();
       cancelledRace.dispose();
       active.delete(id);
       for (const receipt of deliveries.values()) {
@@ -230,6 +266,7 @@ export function withDrivers(runner, {
 
   return {
     supportsSubagentApproval,
+    supportsWorkerQuestions,
     async run(input = {}) {
       const entry = lookupAgent(input.entry);
       const harness = typeof entry?.id === 'string' ? entry.id : typeof entry?.adapter === 'string' ? entry.adapter : null;
@@ -248,7 +285,12 @@ export function withDrivers(runner, {
       // A driver starts the CLI through the runner itself (a Claude turn on its
       // stream input, a stdout turn). That run is the turn already: handed back
       // to the driver, it would start the turn a second time inside the first.
-      if (input?.fromDriver === true) return runner.run(input);
+      function runPlain(options) {
+        if (!Object.hasOwn(options, 'askQuestions')) return runner.run(options);
+        const { askQuestions: _hostQuestions, ...plainOptions } = options;
+        return runner.run(plainOptions);
+      }
+      if (input?.fromDriver === true) return runPlain(input);
       const start = needsPiBridge ? trusted.get(harness)
         : harness === 'claude' && input.liveInput === true && runner.supportsStreamInput === true
           ? startClaudeTurn : harness ? table[harness] : null;
@@ -259,7 +301,7 @@ export function withDrivers(runner, {
       const next = (options) => {
         // Connection launch options can add argv after the initial route check.
         checkPiBridge(options);
-        return typeof start === 'function' ? runThroughDriver(options, harness, start) : runner.run(options);
+        return typeof start === 'function' ? runThroughDriver(options, harness, start) : runPlain(options);
       };
       if (pooled?.manages(harness, input.connectionTaskId)) return pooled.run(input, harness, next);
       return next(input);
@@ -273,6 +315,7 @@ export function withDrivers(runner, {
       if (pooled?.cancel(id)) return true;
       const entry = active.get(id);
       if (entry) {
+        entry.questionTurn?.abort();
         // Stop the driver; only non-owning drivers can be abandoned here.
         try { entry.driver.cancel?.(); } catch { /* it may already be gone */ }
         entry.stop();
@@ -300,6 +343,7 @@ export function withDrivers(runner, {
     dispose() {
       pooled?.dispose();
       for (const entry of active.values()) {
+        entry.questionTurn?.abort();
         try { entry.driver.cancel?.(); } catch { /* best effort */ }
         entry.stop();
       }

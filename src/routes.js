@@ -7,7 +7,7 @@
  * socket.
  */
 import { architectDraftDestination } from './architect.js';
-import { resumeArchitectRun } from './team-pump.js';
+import { previousArchitectRunForTeam, resumeArchitectRun } from './team-pump.js';
 import { APPROVAL_MODES } from './approvals.js';
 import { PULL_MERGE_METHODS } from './board-github.js';
 import { CATALOG, getAgent, publicAgent } from './catalog.js';
@@ -634,34 +634,34 @@ export function createRouteHandler({
     return [...byId.values()];
   }
 
-  /** The saved architect run a resume should continue, if the store has one. */
-  function previousArchitectRun(team) {
-    let runs = [];
-    try {
-      runs = typeof store.listArchitectRuns === 'function' ? store.listArchitectRuns(20) : [];
-    } catch {
-      return null;
-    }
-    if (!Array.isArray(runs) || runs.length === 0) return null;
-    const sessionId = typeof team.sessionId === 'string' && team.sessionId.length > 0 ? team.sessionId : null;
-    const objective = typeof team.objective === 'string' && team.objective.trim().length > 0 ? team.objective : null;
-    if (sessionId !== null) {
-      const bySession = runs.find((row) => row?.sessionId === sessionId
-        && (objective === null || row?.goal === objective));
-      if (bySession) return bySession;
-    }
-    if (objective !== null) return runs.find((row) => row?.goal === objective) ?? null;
-    return null;
-  }
-
-  async function overview(query = new URLSearchParams()) {
-    const teamSessionId = query.get('teamSessionId');
+  function checkOverviewSession(teamSessionId) {
     if (teamSessionId !== null && (!teamSessionId || teamSessionId.length > 200 || teamSessionId.includes('\0'))) {
       return fail(400, 'INVALID_BODY', '请选择有效的会话。');
     }
     if (teamSessionId && teamSessionAllowed?.(teamSessionId) === false) {
       return fail(404, 'NOT_FOUND', '找不到此会话。');
     }
+    return null;
+  }
+
+  async function overviewRevision(query, signal) {
+    const teamSessionId = query.get('teamSessionId');
+    const denied = checkOverviewSession(teamSessionId);
+    if (denied) return denied;
+    const since = query.get('since');
+    let revision = store.getRevision();
+    if (since === revision) {
+      revision = await store.waitForRevision(since, { signal });
+      const deniedAfterWait = checkOverviewSession(teamSessionId);
+      if (deniedAfterWait) return deniedAfterWait;
+    }
+    return result(200, { ok: true, revision });
+  }
+
+  async function overview(query = new URLSearchParams()) {
+    const teamSessionId = query.get('teamSessionId');
+    const denied = checkOverviewSession(teamSessionId);
+    if (denied) return denied;
     const snapshot = await detector.snapshot();
     // Reconcile wait:false task turns before reporting. The worker settles on
     // its own; without this, a finished turn would stay "in_progress" until a
@@ -713,7 +713,11 @@ export function createRouteHandler({
     const allApprovals = attempt(() => approvals?.list?.(), []);
     const visibleTaskIds = new Set(visibleTasks.map(task => task.id));
     const visibleApprovals = scope
-      ? allApprovals.filter(approval => visibleTaskIds.has(approval?.meta?.taskId))
+      ? allApprovals.filter(approval => {
+          const { taskId, workerId } = approval?.meta ?? {};
+          if (workerId === undefined) return visibleTaskIds.has(taskId);
+          return workerIds.has(workerId) && (taskId === undefined || visibleTaskIds.has(taskId));
+        })
       : allApprovals;
     const pendingApprovals = scope
       ? visibleApprovals.filter(approval => approval?.status === 'pending').length
@@ -1466,6 +1470,10 @@ export function createRouteHandler({
         if (!snapshot) return fail(404, 'NOT_FOUND', 'This Claude Code connection no longer exists.');
         if (snapshot.changed) return fail(409, 'CONFLICT', 'The connection changed. Reload the connection and try again.');
         return result(200, { ok: true, ...snapshot });
+      }
+      if (pathname === '/overview/revision') {
+        if (method !== 'GET') return methodNotAllowed(method);
+        return await overviewRevision(query, request.signal);
       }
       if (method === 'GET' || method === 'HEAD') {
         if (pathname === '/' || pathname === '/overview') return await overview(query);
@@ -2773,7 +2781,7 @@ export function createRouteHandler({
           for (const worker of teamControlWorkers(team)) {
             if (!['running', 'queued', 'parked'].includes(worker.status)) continue;
             try {
-              workers?.cancel?.(worker.id);
+              workers?.cancel?.(worker.id, { abandon: false });
             } catch {
               // One unresponsive worker must not stop the rest of the team.
             }
@@ -2805,17 +2813,12 @@ export function createRouteHandler({
             // The snapshot is already running; the pump/manager retries later.
           }
         }
-        // Resume continues the saved architect turn when one can be found. The
-        // route returns its acknowledgement immediately; the architect's own
-        // snapshot writes report the turn as it runs. The next pump tick remains
-        // the fallback when there is no saved run to launch.
+        // The team control is acknowledged immediately. The architect publishes
+        // the turn only when the current snapshot identifies a native continuation.
         if (architect && typeof architect.start === 'function' && architect.isRunning?.(scope) !== true) {
-          const run = previousArchitectRun(team);
-          const goal = typeof team.objective === 'string' && team.objective.trim().length > 0
-            ? team.objective
-            : (typeof run?.goal === 'string' ? run.goal : '');
-          if (goal.trim().length > 0) {
-            void resumeArchitectRun({ store, architect, teamState, scope, run, goal }).catch(() => {});
+          const run = previousArchitectRunForTeam(store, architect, updated);
+          if (run?.goal?.trim()) {
+            void resumeArchitectRun({ store, architect, teamState, scope, run }).catch(() => {});
           }
         }
         return result(200, { ok: true, team: publicTeamSnapshot(updated) });
@@ -3070,7 +3073,7 @@ export async function serveHttp(req, res, handler) {
   }
 
   let answer;
-  const scanLifetime = ['/project-content-search', '/skill-inventory', '/skill-inventory/commands', '/skill-inventory/compare', '/skill-inventory/deployment', '/local-services', '/codex/preferences'].includes(localSurface)
+  const scanLifetime = ['/project-content-search', '/skill-inventory', '/skill-inventory/commands', '/skill-inventory/compare', '/skill-inventory/deployment', '/local-services', '/codex/preferences', '/overview/revision'].includes(localSurface)
     || (localSurface === '/btw' && (method === 'POST' || method === 'PATCH' || url.searchParams.has('replySeq')))
     ? new AbortController()
     : null;

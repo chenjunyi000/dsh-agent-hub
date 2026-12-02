@@ -4717,6 +4717,112 @@ test('A question of a harness goes to DSH\'s question card for the session\'s ag
   assert.equal(started.at(-1).askQuestions, null);
 });
 
+test('worker question cards queue on the original lead, with individual answers and revocation', async (t) => {
+  let lead = { id: 'lead' };
+  const otherLead = { id: 'other' };
+  let authorized = true;
+  let disposeAgent;
+  const cards = [];
+  const arrivals = Array.from({ length: 4 }, () => Promise.withResolvers());
+  const services = {
+    agents: { get: (id) => id === 'lead' ? lead : id === 'other' ? otherLead : undefined },
+    remoteAccess: { allows: ({ id }) => id !== 'lead' || authorized },
+    userQuestions: { ask(card) {
+      const answer = Promise.withResolvers();
+      arrivals[cards.length].resolve({ ...card, answer });
+      cards.push(card);
+      return answer.promise;
+    } },
+  };
+  const { engine, dir } = makeEngine({ installed: ['codex'] });
+  t.after(() => { engine.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  engine.attach({
+    get: (name) => services[name],
+    on(event, handler) {
+      if (event === 'agent/disposed') disposeAgent = handler;
+      return () => {};
+    },
+  });
+  const bind = (id) => {
+    const controller = new AbortController();
+    const waits = [];
+    const ask = engine.workerQuestions(id, {
+      signal: controller.signal, isCurrent: () => true, onWaiting: (open) => waits.push(open),
+    });
+    return { ask, controller, waits };
+  };
+  const question = (label) => [{ id: 'same-native-id', question: 'Which?', options: [{ label }] }];
+  const response = (label) => ({ answers: [{ id: 'same-native-id', selected: [label] }] });
+  const result = (label) => ({ answers: { 'same-native-id': [label] } });
+  const cancel = { answers: {} };
+  const a = bind('lead');
+  const b = bind('lead');
+  const queued = bind('lead');
+  const c = bind('other');
+  const first = a.ask(question('A'));
+  const second = b.ask(question('B'));
+  const skipped = queued.ask(question('queued'));
+  const independent = c.ask(question('C'));
+  const firstCard = await arrivals[0].promise;
+  const otherCard = await arrivals[1].promise;
+  assert.equal(firstCard.agent, lead);
+  assert.equal(otherCard.agent, otherLead);
+  assert.equal(cards.length, 2);
+  queued.controller.abort();
+  assert.deepEqual(await skipped, cancel);
+  otherCard.answer.resolve(response('C'));
+  assert.deepEqual(await independent, result('C'));
+
+  a.controller.abort();
+  assert.equal(firstCard.signal.aborted, true);
+  assert.deepEqual(await first, cancel);
+  assert.equal(cards.length, 2, 'the host has not yet released the first card');
+  firstCard.answer.resolve(response('A'));
+  const secondCard = await arrivals[2].promise;
+  assert.deepEqual(secondCard.questions[0].options, [{ label: 'B' }]);
+  secondCard.answer.resolve(response('B'));
+  assert.deepEqual(await second, result('B'));
+  for (const worker of [a, b, queued, c]) assert.deepEqual(worker.waits, [true, false]);
+
+  const oldLead = bind('lead');
+  const replacing = oldLead.ask(question('old'));
+  const lastCard = await arrivals[3].promise;
+  disposeAgent({ agent: lead });
+  lead = { id: 'lead' };
+  assert.equal(lastCard.signal.aborted, true);
+  lastCard.answer.resolve(response('old'));
+  assert.deepEqual(await replacing, cancel);
+  assert.deepEqual(await oldLead.ask(question('stale')), cancel);
+  authorized = false;
+  assert.deepEqual(await bind('lead').ask(question('unauthorized')), cancel);
+  assert.equal(cards.length, 4);
+});
+
+test('worker forms that the DSH question card cannot safely show cancel without entering the wait state', async (t) => {
+  const agent = {};
+  const waits = [];
+  const services = { agents: { get: () => agent } };
+  const { engine, dir } = makeEngine({ installed: ['codex'] });
+  t.after(() => { engine.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  engine.attach({ get: (name) => services[name] });
+  const ask = engine.workerQuestions('lead', {
+    signal: new AbortController().signal, isCurrent: () => true, onWaiting: (open) => waits.push(open),
+  });
+  const q = { id: 'q', question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] };
+  assert.deepEqual(await ask([q]), { answers: {} });
+  let shown = 0;
+  services.userQuestions = { ask: () => { shown += 1; } };
+  for (const questions of [[], [{ ...q, id: '__proto__' }], [{ ...q, isSecret: true }], [{ ...q, multiSelect: true, minSelections: 2 }]]) {
+    assert.deepEqual(await ask(questions), { answers: {} });
+  }
+  assert.deepEqual(waits, []);
+  assert.equal(shown, 0);
+  assert.equal(engine.privateQuestions.next('lead'), null);
+  services.userQuestions = { ask: () => { throw Object.assign(new Error('no answerer'), { code: 'NO_PROVIDER' }); } };
+  assert.deepEqual(await ask([q]), { answers: {} });
+  assert.deepEqual(waits, [true, false]);
+});
+
 test('New images are delivered to supported harnesses and fail before startup otherwise', async (t) => {
   const imageDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-engine-images-'));
   t.after(() => fs.rmSync(imageDirectory, { recursive: true, force: true }));

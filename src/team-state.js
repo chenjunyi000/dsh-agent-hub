@@ -899,7 +899,7 @@ export function createTeamState({ store, now = Date.now } = {}) {
   function requeueWorkersForScope(key, at) {
     const requeued = []
     for (const worker of workersForScope(key)) {
-      if (!REQUEUE_WORKER_STATUS.has(worker.status)) continue
+      if (worker.abandoned || !REQUEUE_WORKER_STATUS.has(worker.status)) continue
       if (typeof worker.id !== 'string' || worker.id.length === 0) continue
       const retry = worker.status === 'failed' || worker.status === 'interrupted'
       const timeoutMs = timeoutWithinBounds(worker.queuedStart?.timeoutMs)

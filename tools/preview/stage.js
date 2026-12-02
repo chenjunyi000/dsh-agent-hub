@@ -379,8 +379,22 @@ function installPreviewApiFixture({ directory, sessionId }) {
     maxParallel: 3, workspace: null, leadGuidance: '\u5148\u7a33\u5b9a\u9875\u9762\u72b6\u6001\uff0c\u518d\u8986\u76d6\u7a84\u5c4f\u4e0e\u952e\u76d8\u8def\u5f84\u3002',
   };
   const richWorkers = [
-    { id: 'worker-preview-active', name: '\u9996\u9875\u52a0\u8f7d\u9aa8\u67b6', agent: 'codex', model: 'gpt-6.2-sol', status: 'running', error: null },
-    { id: 'worker-preview-failed', name: '\u9884\u89c8\u56fe\u6807\u8865\u9f50', agent: 'claude', model: 'default', status: 'failed', error: '\u672c\u5730\u9884\u89c8\u6ca1\u6709\u627e\u5230\u6d4b\u8bd5\u56fe\u6807\u3002' },
+    {
+      id: 'worker-preview-active', name: '首页加载骨架', agent: 'codex', model: 'gpt-6.2-sol',
+      leadSessionId: sessionId, sessionId: 'preview-worker-active-cli', status: 'running', error: null,
+      liveOutput: '已定位加载骨架组件。\n正在运行首页加载回归测试。',
+      liveTools: [
+        { id: 'tool-6ad7ca92-8040-430d-9a07-add468e796ff', name: '读取组件文件', status: 'done' },
+        { id: 'tool-733dc9dc-d900-49e6-8ea5-32f403c67968', name: '运行回归测试', status: 'running' },
+      ],
+      checkpoint: { summary: '已添加首屏占位。', next: '核对图片加载完成后的布局。' },
+    },
+    {
+      id: 'worker-preview-failed', name: '预览图标补齐', agent: 'claude', model: 'default',
+      leadSessionId: sessionId, sessionId: 'preview-worker-failed-cli', status: 'failed',
+      error: '本地预览没有找到测试图标。',
+      liveTools: [{ id: 'tool-5eda3545-d7c6-4bcd-b100-cfe056281844', name: '检查图标资源', status: 'failed' }],
+    },
   ];
   const richSessionWorkers = [
     { id: 'preview-return-01', name: '\u767b\u5f55\u8868\u5355\u6821\u9a8c', source: 'codex', status: 'running', summary: '\u7a7a\u503c\u63d0\u793a\u5df2\u8865\uff0c\u6b63\u5728\u56de\u5f52\u952e\u76d8\u63d0\u4ea4\u3002' },
@@ -442,7 +456,8 @@ function installPreviewApiFixture({ directory, sessionId }) {
     ...(new URLSearchParams(location.search).get('returns') === '1' ? {
       workers: [{
         id: 'worker-shared', name: 'Persistent plugin worker', agent: 'codex',
-        model: 'gpt-6.2-sol', status: 'running',
+        model: 'gpt-6.2-sol', status: 'running', leadSessionId: sessionId,
+        sessionId: 'preview-worker-shared-cli',
       }],
       sessionWorkers: [
         {
@@ -475,8 +490,8 @@ function installPreviewApiFixture({ directory, sessionId }) {
         },
         {
           id: 'approval-demo-2', status: 'pending', kind: '工作区写入审批', title: '允许会话工作成员写入文件',
-          summary: '直接关联 preview-return-01 的审批', detail: 'meta.workerId 优先于 taskId 解析成员。',
-          meta: { workerId: 'preview-return-01' }, createdAt: fixtureNow - 60_000,
+          summary: '直接关联预览图标成员的审批', detail: 'meta.workerId 优先于 taskId 解析成员。',
+          meta: { workerId: 'worker-preview-failed' }, createdAt: fixtureNow - 60_000,
           decidedAt: null, expiresAt: Date.now() + 1_800_000, decidedBy: null, usedAt: null,
         },
       ],
@@ -494,6 +509,13 @@ function installPreviewApiFixture({ directory, sessionId }) {
     headers: { 'content-type': 'application/json; charset=utf-8' },
   });
   const blocked = (method, route) => json({ ok: false, error: `isolated preview blocks ${method} /${route}` }, 403);
+  let revision = 1;
+  const revisionWaiters = new Set();
+  const revisionResponse = () => json({ ok: true, revision: String(revision) });
+  const changed = () => {
+    revision += 1;
+    for (const wake of revisionWaiters) wake();
+  };
 
   window.fetch = async (input, init = {}) => {
     const requestUrl = input instanceof Request ? input.url : input;
@@ -507,8 +529,27 @@ function installPreviewApiFixture({ directory, sessionId }) {
     if (typeof init.body === 'string') {
       try { body = JSON.parse(init.body); } catch { return blocked(method, route); }
     }
-    const requestedSession = url.searchParams.get('sessionId') ?? body.sessionId;
+    const teamSession = url.searchParams.get('teamSessionId') ?? body.teamSessionId;
+    const requestedSession = teamSession ?? url.searchParams.get('sessionId') ?? body.sessionId;
     if (requestedSession && requestedSession !== sessionId) return blocked(method, route);
+
+    if (route === 'overview/revision' && method === 'GET') {
+      if (url.searchParams.get('since') !== String(revision)) return revisionResponse();
+      const signal = init.signal ?? (input instanceof Request ? input.signal : undefined);
+      return new Promise((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          revisionWaiters.delete(wake);
+          signal?.removeEventListener('abort', abort);
+        };
+        const wake = () => { cleanup(); resolve(revisionResponse()); };
+        const abort = () => { cleanup(); reject(signal.reason); };
+        const timer = setTimeout(wake, 25000);
+        revisionWaiters.add(wake);
+        if (signal?.aborted) abort();
+        else signal?.addEventListener('abort', abort, { once: true });
+      });
+    }
 
     // The header badge counts `pendingApprovals`, the member rows read
     // `approvals`; the isolated fixture has to keep both in step, including
@@ -517,11 +558,25 @@ function installPreviewApiFixture({ directory, sessionId }) {
       const approvals = Array.isArray(overview.approvals) ? overview.approvals : [];
       return json({
         ...overview,
+        ...(teamSession ? { coordination: { ...overview.coordination, notes: notesFor(teamScope).slice(0, 20) } }
+          : { team: null, teamScope: null, coordination: { messages: [], unread: 0, notes: notesFor(null).slice(0, 20) } }),
         pendingApprovals: approvals.filter((approval) => approval?.status === 'pending').length,
       });
     }
-    if (route === 'coordination/notes' && method === 'GET') {
-      return json({ ok: true, notes: notesFor(url.searchParams.get('scope')) });
+    if (route === 'coordination/messages' && method === 'GET') {
+      const messages = url.searchParams.get('scope') === `session:${sessionId}` ? overview.coordination.messages : [];
+      return json({ ok: true, messages: messages.slice(0, Number(url.searchParams.get('limit')) || 20) });
+    }
+    if (route === 'coordination/notes') {
+      const scope = url.searchParams.get('scope') ?? body.scope ?? 'global';
+      if (method === 'GET') return json({ ok: true, notes: notesFor(scope) });
+      if ((method === 'POST' || method === 'DELETE') && [teamScope, 'global'].includes(scope) && body.key) {
+        const index = noteFixtures.findIndex(note => note.scope === scope && note.key === body.key);
+        if (index >= 0) noteFixtures.splice(index, 1);
+        if (method === 'POST') noteFixtures.push({ scope, key: body.key, value: body.value, updatedAt: Date.now() });
+        changed();
+        return json({ ok: true, notes: notesFor(scope) });
+      }
     }
     if (route === 'approvals/decide' && method === 'POST') {
       if (body.decision !== 'approved' && body.decision !== 'denied') {
@@ -531,7 +586,30 @@ function installPreviewApiFixture({ directory, sessionId }) {
       const index = approvals.findIndex((approval) => approval?.id === body.id);
       if (index === -1) return json({ ok: false, error: 'approval not found' }, 404);
       approvals.splice(index, 1);
+      changed();
       return json({ ok: true });
+    }
+    if (method === 'POST' && (route === 'workers/cancel' || route === 'workers/followup')) {
+      const worker = overview.workers.find((entry) => entry.id === body.id);
+      if (!worker) return json({ ok: false, error: 'worker not found' }, 404);
+      const active = ['queued', 'running', 'parked'].includes(worker.status);
+      if (route === 'workers/cancel') {
+        if (!active) return blocked(method, route);
+        Object.assign(worker, {
+          status: 'cancelled', liveOutput: '',
+          liveTools: (worker.liveTools ?? []).map((tool) => tool.status === 'running' ? { ...tool, status: 'failed' } : tool),
+        });
+      } else {
+        if (active || !worker.sessionId || typeof body.prompt !== 'string' || !body.prompt.trim() || body.wait !== false) {
+          return blocked(method, route);
+        }
+        Object.assign(worker, {
+          status: 'running', error: null, checkpoint: null, liveTools: [],
+          liveOutput: `已收到后续指令：${body.prompt.trim()}`,
+        });
+      }
+      changed();
+      return json({ ok: true, worker });
     }
     if (route === 'team/control' && method === 'POST') {
       if (body.action !== 'pause' && body.action !== 'stop' && body.action !== 'resume') return blocked(method, route);
@@ -543,6 +621,7 @@ function installPreviewApiFixture({ directory, sessionId }) {
         updatedAt: Date.now(),
       };
       overview.team = team;
+      changed();
       return json({ ok: true, team });
     }
     if (route === 'architect/drafts' && method === 'GET') return json({ ok: true, drafts: [] });

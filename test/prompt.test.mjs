@@ -47,9 +47,10 @@ test('the prompt contains rules, roster and lead guidance', () => {
   assert.match(section.text, /Reviewer: codex \/ gpt-5.4 \(disabled\)/);
   assert.match(section.text, /Only coordinate; never edit files/);
   assert.match(section.text, /agent_hub_run_parallel/);
+  assert.match(section.text, /use one agent_hub_worker_dispatch batch/);
   assert.match(section.text, /Maximum parallel workers: unlimited\./, 'the default setup has no limit');
   // The reference's batching rule (`architect.rs:739`), on the agent_hub tools.
-  assert.match(section.text, /a batch returns all results/);
+  assert.match(section.text, /Keep the returned IDs/);
   assert.match(section.text, /name failed, stopped or unverified items explicitly/);
   assert.ok(!/\[truncated\]/.test(section.text), 'the rules, the setup and the guidance all fit');
   assert.ok(section.text.length <= 4000);
@@ -142,7 +143,7 @@ test('a disabled team still gets the short tool hint, not the full rules', () =>
   assert.match(section.text, /agent_hub_worker_dispatch/);
   assert.match(section.text, /team panel only records work started through/);
   assert.match(section.text, /nested CLI subprocesses you start via a shell are not recorded and do not appear in the panel/);
-  assert.match(section.text, /use those tools instead of a subprocess stand-in/);
+  assert.match(section.text, /Use those tools instead of a subprocess stand-in/);
   assert.doesNotMatch(section.text, /You are the architect for this session/);
   assert.doesNotMatch(section.text, /DSH-native teammates/);
   assert.ok(section.text.length <= 600, `the short hint is ${section.text.length} characters`);

@@ -582,6 +582,9 @@ body[data-ds-dark-theme] .ah-team-orchestrator{--ah-team-run-ink:var(--ah-team)}
 .ah-team-detail-rich p:last-child{margin-bottom:0}
 .ah-team-detail-text pre{max-width:100%;margin:0 0 8px;padding:8px 10px;overflow:auto;border:1px solid var(--ah-ds-border);border-radius:8px;background:var(--ah-ds-inner);color:var(--ah-text);font:11px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;tab-size:2}
 .ah-team-detail-text pre code{font:inherit;white-space:pre}
+.ah-team-detail-tools{display:grid;gap:4px;margin:0;padding:0;list-style:none}
+.ah-team-detail-tools li{display:flex;justify-content:space-between;gap:8px}
+.ah-team-detail-tools .ah-team-row-status{flex:none}
 .ah-team-detail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:auto;padding-top:8px;border-top:1px solid var(--ah-ds-border)}
 .ah-team-orchestrator .ah-team-detail-action{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--ah-ds-muted);font-family:inherit;font-size:11px;font-weight:400;line-height:1;cursor:pointer}
 .ah-team-orchestrator .ah-team-detail-action:hover:not(:disabled){background:var(--ah-ds-row-hover);color:var(--ah-text)}
@@ -2240,7 +2243,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       return /^No eligible team worker for routing \(.+\)\. Check the roster and routing settings, or choose an enabled member explicitly\.$/.test(message);
     }
 
-    function boardTeamSettingsTarget(task, data, sessionId) {
+    function boardTeamSettingsTarget(task, data, sessionId, sessionProfileId = data?.sessionTeamProfileId) {
       const profiles = Array.isArray(data?.profiles) ? data.profiles : [];
       const profileExists = (id) => typeof id === 'string' && profiles.some((profile) => profile?.id === id);
       const hasTaskTeamBinding = task && Object.hasOwn(task, 'teamProfileId');
@@ -2250,14 +2253,13 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         if (!taskProfileId) return null;
         if (!profileExists(taskProfileId)) return null;
         const currentSessionMatches = typeof sessionId === 'string' && sessionId.length > 0
-          && data?.sessionTeamProfileId === taskProfileId;
+          && sessionProfileId === taskProfileId;
         return {
           profileId: taskProfileId,
           sessionId: currentSessionMatches ? sessionId : null,
           label: '打开任务绑定团队配置',
         };
       }
-      const sessionProfileId = data?.sessionTeamProfileId;
       if (typeof sessionId === 'string' && sessionId.length > 0 && task?.sessionId === sessionId
         && profileExists(sessionProfileId)) {
         return { profileId: sessionProfileId, sessionId, label: '打开当前会话团队配置' };
@@ -2277,7 +2279,9 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       try {
         payload = text ? JSON.parse(text) : {};
       } catch {
-        throw new Error(text.slice(0, 300) || `HTTP ${response.status}`);
+        const failure = new Error(text.slice(0, 300) || `HTTP ${response.status}`);
+        failure.status = response.status;
+        throw failure;
       }
       if (!response.ok || payload?.ok === false) {
         const failure = new Error(payload?.error?.message || payload?.error || `HTTP ${response.status}`);
@@ -2294,38 +2298,137 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
 
     const unknownRoute = (failure, pathname) => failure?.status === 404 && failure.message === 'unknown route ' + pathname;
 
+    const emptyOverview = { loading: true, error: '', data: null };
+    const overviewEntries = new Map();
+
+    function createOverviewEntry(sessionId) {
+      const query = sessionId ? `?teamSessionId=${encodeURIComponent(sessionId)}` : '';
+      const controller = new AbortController();
+      const listeners = new Map();
+      let snapshot = emptyOverview;
+      let flight = null;
+      let requested = 0;
+      let live = null;
+      let timer = null;
+      let legacyHost = false;
+
+      const publish = (next) => {
+        snapshot = next;
+        for (const listener of listeners.keys()) listener();
+      };
+
+      // An invalidation during a read queues one more read and discards the
+      // superseded result. Every caller awaits the current snapshot flight.
+      const read = (invalidate = false) => {
+        if (controller.signal.aborted) return;
+        if (!flight || invalidate) requested += 1;
+        if (flight) return flight;
+        flight = Promise.resolve().then(async () => {
+          try {
+            while (!controller.signal.aborted) {
+              const version = requested;
+              try {
+                const data = await api(`/overview${query}`, { signal: controller.signal, cache: 'no-store' });
+                if (controller.signal.aborted) return;
+                for (const id of data.nativeTeam?.changedParents ?? []) hostServices.refreshSessionProjections?.(id);
+                if (version !== requested) continue;
+                publish({ loading: false, error: '', data });
+              } catch (failure) {
+                if (controller.signal.aborted) return;
+                if (version !== requested) continue;
+                publish({ ...snapshot, loading: false, error: messageOf(failure) });
+              }
+              if (version === requested) return;
+            }
+          } finally {
+            flight = null;
+          }
+        });
+        return flight;
+      };
+
+      const startLive = () => {
+        const watcher = new AbortController();
+        live = watcher;
+        const { signal } = watcher;
+        let revision;
+        const schedule = (next) => {
+          if (!signal.aborted) timer = setTimeout(next, POLL_MS);
+        };
+        const fallback = async () => {
+          if (signal.aborted) return;
+          await read();
+          schedule(fallback);
+        };
+        const watch = async () => {
+          if (signal.aborted) return;
+          if (legacyHost) {
+            if (snapshot === emptyOverview) await read();
+            schedule(fallback);
+            return;
+          }
+          try {
+            const since = revision === undefined ? '' : `${query ? '&' : '?'}since=${encodeURIComponent(revision)}`;
+            const answer = await api(`/overview/revision${query}${since}`, { signal, cache: 'no-store' });
+            if (signal.aborted) return;
+            if (typeof answer.revision !== 'string') throw new Error('Invalid overview revision');
+            const changed = answer.revision !== revision;
+            revision = answer.revision;
+            // Capture the baseline before reading the first snapshot so a
+            // change during that read is still reported by the next wait.
+            if (changed || snapshot.error) await read(changed);
+            if (!signal.aborted) void watch();
+          } catch (failure) {
+            if (signal.aborted) return;
+            if (failure.status === 404) legacyHost = true;
+            if (snapshot === emptyOverview) await read();
+            schedule(legacyHost ? fallback : watch);
+          }
+        };
+        void watch();
+      };
+
+      return {
+        get snapshot() { return snapshot; },
+        reload: () => read(true),
+        subscribe(listener, poll) {
+          listeners.set(listener, poll);
+          if (poll && !live) startLive();
+          if (!live && snapshot === emptyOverview) void read();
+          return () => {
+            listeners.delete(listener);
+            if (live && !Array.from(listeners.values()).includes(true)) {
+              live.abort();
+              live = null;
+              clearTimeout(timer);
+              if (listeners.size && snapshot === emptyOverview) void read();
+            }
+            if (listeners.size) return;
+            controller.abort();
+            overviewEntries.delete(sessionId);
+          };
+        },
+      };
+    }
+
     function useOverview({ poll = true, sessionId = null, enabled = true } = {}) {
-      const [state, setState] = useState({ loading: true, error: '', data: null });
-      const request = useRef(null);
-      const load = useCallback(async (silent) => {
-        if (!enabled || (silent && request.current)) return;
-        request.current?.abort();
-        const controller = new AbortController();
-        request.current = controller;
-        if (!silent) setState((previous) => ({ ...previous, sessionId, loading: true, data: previous.sessionId === sessionId ? previous.data : null }));
-        try {
-          const query = sessionId ? `?teamSessionId=${encodeURIComponent(sessionId)}` : '';
-          const data = await api(`/overview${query}`, { signal: controller.signal });
-          if (controller.signal.aborted) return;
-          for (const id of data.nativeTeam?.changedParents ?? []) hostServices.refreshSessionProjections?.(id);
-          setState({ sessionId, loading: false, error: '', data });
-        } catch (error) {
-          if (controller.signal.aborted) return;
-          // Keep `sessionId` on the failure: without it `current` below treats
-          // the state as another session's and hides the error behind a load.
-          setState((previous) => ({ sessionId, loading: false, error: messageOf(error), data: previous.data }));
-        } finally {
-          if (request.current === controller) request.current = null;
-        }
-      }, [enabled, sessionId]);
+      const [, setVersion] = useState(0);
+      const reload = useCallback(() => enabled ? overviewEntries.get(sessionId)?.reload() : undefined, [enabled, sessionId]);
       useEffect(() => {
         if (!enabled) return undefined;
-        void load(false);
-        const timer = poll ? setInterval(() => { void load(true); }, POLL_MS) : null;
-        return () => { request.current?.abort(); request.current = null; clearInterval(timer); };
-      }, [enabled, load, poll]);
-      const current = state.sessionId === sessionId ? state : { loading: true, error: '', data: null };
-      return { ...current, reload: useCallback(() => load(false), [load]) };
+        let entry = overviewEntries.get(sessionId);
+        if (!entry) {
+          entry = createOverviewEntry(sessionId);
+          overviewEntries.set(sessionId, entry);
+        }
+        const notify = () => setVersion(value => value + 1);
+        const unsubscribe = entry.subscribe(notify, poll);
+        // Catch a snapshot published before this effect subscribed.
+        if (entry.snapshot !== emptyOverview) notify();
+        return unsubscribe;
+      }, [enabled, sessionId, poll]);
+      const current = (enabled && overviewEntries.get(sessionId)?.snapshot) || emptyOverview;
+      return { ...current, sessionId, reload };
     }
 
     function icon(path, extra) {
@@ -8838,14 +8941,14 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         const prompt = String(drafts[worker.id] ?? '').trim();
         if (!prompt) return;
         return act(`followup:${worker.id}`, async () => {
-          await api('/workers/followup', { method: 'POST', body: { id: worker.id, prompt, wait: false } });
+          await postWorkerFollowup(worker.id, prompt);
           setDrafts((previous) => ({ ...previous, [worker.id]: '' }));
           await reload();
         });
       };
 
       const cancel = (worker) => act(`cancel:${worker.id}`, async () => {
-        await api('/workers/cancel', { method: 'POST', body: { id: worker.id } });
+        await postWorkerCancel(worker.id);
         await reload();
       });
 
@@ -8895,27 +8998,14 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
               h('b', null, turn.role === 'user' ? '你' : (worker.name || '工作智能体')),
               h('p', null, clip(turn.text, 1200))))),
             worker.liveOutput ? h('pre', { className: 'ah-workers-live' }, clip(worker.liveOutput, 800)) : null,
-            h('div', { className: 'ah-workers-followup' },
-              h('input', {
-                className: 'ah-input',
-                value: drafts[worker.id] ?? '',
-                placeholder: '继续和这个工作智能体对话…',
-                'aria-label': `继续对话 ${worker.name || '工作智能体'}`,
-                onChange: (event) => setDrafts((previous) => ({ ...previous, [worker.id]: event.target.value })),
-              }),
-              h('button', {
-                type: 'button',
-                className: 'ah-btn ah-btn-primary',
-                disabled: worker.status === 'queued' || busy === `followup:${worker.id}` || !String(drafts[worker.id] ?? '').trim(),
-                onClick: () => void followUp(worker),
-              }, '发送')),
+            h(WorkerFollowup, {
+              worker, draft: drafts[worker.id] ?? '',
+              disabled: worker.status === 'queued' || busy === `followup:${worker.id}`,
+              onDraft: (value) => setDrafts((previous) => ({ ...previous, [worker.id]: value })),
+              onSend: () => void followUp(worker),
+            }),
             h('div', { className: 'ah-workers-actions' },
-              h('button', {
-                type: 'button',
-                className: 'ah-btn ah-btn-ghost',
-                disabled: busy === `cancel:${worker.id}`,
-                onClick: () => void cancel(worker),
-              }, '取消工作智能体'),
+              h(WorkerCancelButton, { disabled: busy === `cancel:${worker.id}`, onCancel: () => void cancel(worker) }),
               h('span', { title: worker.failover || undefined }, worker.error ? clip(worker.error, 160)
                 : worker.failover ? clip(worker.failover, 160) : `审批 · ${worker.approval ?? 'ask'} · 更新于 ${relativeTime(worker.updatedAt)}`)))
           : null);
@@ -8930,6 +9020,34 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           ? h('div', { className: 'ah-empty' }, '还没有工作智能体')
           : h('div', { className: 'ah-workers-list' }, workers.map(row)),
         h('p', { className: 'ah-note' }, '常驻工作智能体会保留原生 CLI 会话；追问会接着同一次对话。'));
+    }
+
+    function postWorkerFollowup(id, prompt) {
+      return api('/workers/followup', { method: 'POST', body: { id, prompt, wait: false } });
+    }
+
+    function postWorkerCancel(id) {
+      return api('/workers/cancel', { method: 'POST', body: { id } });
+    }
+
+    function WorkerFollowup({ worker, draft, onDraft, onSend, disabled }) {
+      return h('div', { className: 'ah-workers-followup' },
+        h('input', {
+          className: 'ah-input', value: draft,
+          placeholder: '继续和这个工作智能体对话…',
+          'aria-label': `继续对话 ${worker.name || '工作智能体'}`,
+          onChange: (event) => onDraft(event.target.value),
+        }),
+        h('button', {
+          type: 'button', className: 'ah-btn ah-btn-primary',
+          disabled: disabled || !draft.trim(), onClick: onSend,
+        }, '发送'));
+    }
+
+    function WorkerCancelButton({ disabled, onCancel }) {
+      return h('button', {
+        type: 'button', className: 'ah-btn ah-btn-ghost', disabled, onClick: onCancel,
+      }, '取消工作智能体');
     }
 
     const BOARD_PROJECT_KEY = 'ah:board-project';
@@ -10653,9 +10771,11 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
     }
 
     /** Full-page project board: four stages, a selected-task panel and the add dialog. */
-    function ProjectBoard({ overview, onClose, sessionId = null, teamScope = null }) {
+    function ProjectBoard({ overview, onClose, sessionId = null, teamOverview = null }) {
       const projectOverview = useOverview({ enabled: !overview });
+      const sessionOverview = useOverview({ sessionId, enabled: Boolean(sessionId) && !teamOverview });
       overview ??= projectOverview;
+      const coordinationOverview = sessionId ? (teamOverview ?? sessionOverview) : overview;
       const data = overview?.data ?? overview ?? null;
       const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
       const agents = Array.isArray(data?.agents) ? data.agents : [];
@@ -10707,7 +10827,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         : activeWorktrees;
       const rawPending = data?.pendingApprovals;
       const pendingApprovals = Number.isFinite(rawPending) ? rawPending : Number(rawPending ?? 0) || 0;
-      const coordination = data?.coordination ?? {};
+      const coordination = coordinationOverview?.data?.coordination ?? (sessionId ? {} : data?.coordination) ?? {};
       const messages = Array.isArray(coordination.messages) ? coordination.messages : [];
       const [selectedId, setSelectedId] = useState(null);
       const [panel, setPanel] = useState('');
@@ -10775,20 +10895,20 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const [confirmDelete, setConfirmDelete] = useState(null);
 
       // Reload goes through the shared overview hook: no second poll timer.
+      const reloadProject = overview?.reload;
+      const reloadTeam = sessionId ? coordinationOverview?.reload : null;
       const reload = useCallback(async () => {
-        if (typeof overview?.reload === 'function') await overview.reload();
-      }, [overview]);
+        await Promise.all([reloadProject?.(), reloadTeam?.()]);
+      }, [reloadProject, reloadTeam]);
 
-      // The drawer panels keep the existing section components; they read the
-      // same overview data and reload through the shared hook. The team scope
-      // rides along so the notes panel reads the same blackboard as the
-      // session's team without making the whole board session-only.
+      // The board's task drawers use project data. Its mailbox uses the same
+      // scoped payload as the team popover, including unread and both lists.
       const panelOverview = useMemo(() => ({
         ...(overview && typeof overview === 'object' ? overview : {}),
-        data: teamScope && data ? { ...data, teamScope } : data,
+        data,
         loading: Boolean(overview?.loading),
-        reload: async () => { await reload(); },
-      }), [overview, data, reload, teamScope]);
+        reload,
+      }), [overview, data, reload]);
 
       const openPanel = useCallback((next) => {
         setSelectedId(null);
@@ -11147,7 +11267,6 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         && visibleTasks.some(task => (task.githubIssue || task.githubPullRequest) && projectKey(taskProject(task)) === linkProject.key)
         ? linkProject.path : '';
       const reloadOverview = overview?.reload;
-      const refreshGithubOnPoll = useRef(null);
       useEffect(() => {
         if (!refreshProjectPath) return undefined;
         const controller = new AbortController();
@@ -11165,14 +11284,12 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           } catch { /* Offline and partial failure leave the last known links visible. */ }
           finally { pending = false; }
         };
-        refreshGithubOnPoll.current = refresh;
         void refresh();
         const onFocus = () => void refresh(true);
+        const timer = setInterval(refresh, 5 * 60 * 1000);
         window.addEventListener('focus', onFocus);
-        return () => { controller.abort(); refreshGithubOnPoll.current = null; window.removeEventListener('focus', onFocus); };
+        return () => { controller.abort(); clearInterval(timer); window.removeEventListener('focus', onFocus); };
       }, [refreshProjectPath, reloadOverview]);
-      // Use the existing overview polling heartbeat for five-minute checks.
-      useEffect(() => { void refreshGithubOnPoll.current?.(); }, [data?.host?.now]);
       const openEdit = (task) => {
         setError('');
         setEdit({ id: task.id, title: task.title ?? '', description: task.description ?? '',
@@ -11288,7 +11405,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           panel === 'approvals' ? h(ApprovalsSection, { overview: panelOverview })
             : panel === 'worktrees' ? h(WorktreeSection, { overview: panelOverview })
               : panel === 'workers' ? h(WorkersPanel, { overview: panelOverview })
-                : panel === 'messages' ? h(TeamMessagesSection, { overview: panelOverview })
+                : panel === 'messages' ? h(TeamMessagesSection, { overview: sessionId ? coordinationOverview : panelOverview })
                   : h(ArchitectPanel, { overview: panelOverview }))
           : selected ? h(BoardDetail, {
             key: selected.id,
@@ -11322,7 +11439,8 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             onSteer: steer,
             routeFailure: routeFailure?.taskId === selected.id ? routeFailure : null,
             routeDiagnostic: routeFailure?.taskId === selected.id ? routeFailure.diagnostic : null,
-            teamSettingsTarget: boardTeamSettingsTarget(selected, data, sessionId),
+            teamSettingsTarget: boardTeamSettingsTarget(selected, data, sessionId,
+              coordinationOverview?.data?.sessionTeamProfileId ?? null),
             teamSettingsRef: teamSettingsTrigger,
             onOpenTeamSettings: openTeamSettings,
             onClose: () => setSelectedId(null),
@@ -11392,13 +11510,13 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           onClose: githubDraft ? closeGithubDraft : () => setDialogOpen(false),
         })
         : null,
-      teamSettingsOpen && teamSettingsTarget ? h(TeamModal, {
+      teamSettingsOpen && teamSettingsTarget && (!teamSettingsTarget.sessionId || teamSettingsTarget.sessionId === sessionId) ? h(TeamModal, {
         key: `board-team:${teamSettingsTarget.profileId}:${teamSettingsTarget.sessionId ?? 'global'}`,
-        overview: data,
+        overview: teamSettingsTarget.sessionId ? coordinationOverview?.data : data,
         profileId: teamSettingsTarget.profileId,
         sessionId: teamSettingsTarget.sessionId,
         onClose: closeTeamSettings,
-        onSaved: () => { void reload(); },
+        onSaved: reload,
       }) : null);
     }
 
@@ -11621,151 +11739,130 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         h('p', { className: 'ah-note' }, '移除会删除 checkout 并保留分支。有未提交改动时需再点一次；强制移除会先走审批。'));
     }
 
+    function useCoordinationPage({ kind, scope, data, query }) {
+      const [page, setPage] = useState(null);
+      const request = useRef(null);
+      const latest = useRef(null);
+      latest.current = { scope, data };
+      const current = page?.scope === scope ? page : null;
+
+      const load = async () => {
+        request.current?.controller.abort();
+        const controller = new AbortController();
+        request.current = { scope, controller };
+        setPage({ scope, data, items: current?.items ?? null, loading: true, error: '' });
+        const isCurrent = () => !controller.signal.aborted
+          && latest.current.scope === scope && latest.current.data === data;
+        try {
+          const answer = await api(`/coordination/${kind}${query}`, { signal: controller.signal, cache: 'no-store' });
+          if (!isCurrent()) return;
+          if (!Array.isArray(answer?.[kind])) throw new Error(kind === 'notes' ? '便笺列表读取失败。' : '消息列表读取失败。');
+          setPage({ scope, data, items: answer[kind], loading: false, error: '' });
+        } catch (failure) {
+          if (!isCurrent()) return;
+          setPage({ scope, data, items: current?.items ?? null, loading: false, error: messageOf(failure) });
+        } finally {
+          if (request.current?.controller === controller) request.current = null;
+        }
+      };
+
+      useEffect(() => {
+        // A new overview invalidates a full page, including the first load
+        // while it is still in flight. Keep the existing page until it updates.
+        if (current && current.data !== data && (current.items || current.loading)) void load();
+      }, [scope, data]);
+
+      useEffect(() => () => {
+        if (request.current?.scope === scope) request.current.controller.abort();
+      }, [scope]);
+
+      const replace = (items) => {
+        if (request.current?.scope === scope) request.current.controller.abort();
+        setPage(previous => previous?.scope === scope && (previous.items || previous.loading)
+          ? { scope, data, items, loading: false, error: '' }
+          : previous);
+      };
+
+      return { page: current, load, replace };
+    }
+
     function TeamMessagesSection({ overview }) {
       const data = overview.data;
       const coordination = data?.coordination ?? {};
       const rawUnread = coordination.unread;
       const unread = Number.isFinite(rawUnread) ? rawUnread : Number(rawUnread?.unread ?? 0);
-      // Notes belong to the team's dispatch scope when the overview carries
-      // one; without it the panel keeps the legacy global blackboard and sends
-      // no `scope` parameter at all.
-      const teamScope = typeof data?.teamScope === 'string' && data.teamScope.trim().length > 0
-        ? data.teamScope.trim() : '';
-      const [loadedNotes, setLoadedNotes] = useState(null);
-      const [loadedMessages, setLoadedMessages] = useState(null);
-      const [notesLoadedAll, setNotesLoadedAll] = useState(false);
-      const [messagesLoadedAll, setMessagesLoadedAll] = useState(false);
-      const [loadError, setLoadError] = useState('');
-      const [draft, setDraft] = useState({ key: '', value: '' });
-      const [busy, setBusy] = useState('');
-      const [error, setError] = useState('');
+      const sessionId = overview.sessionId ?? null;
+      const noteScope = typeof data?.teamScope === 'string' ? data.teamScope.trim() : '';
+      // The persisted team owns its notes. The host session owns its mailbox.
+      const messageScope = sessionId ? `session:${sessionId}` : noteScope;
+      const canWriteNotes = Boolean(noteScope || !sessionId);
+      const scopeRef = useRef(null);
+      if (scopeRef.current?.sessionId !== sessionId || scopeRef.current?.noteScope !== noteScope) {
+        scopeRef.current = { sessionId, noteScope, data };
+      }
+      const messageScopeRef = useRef(null);
+      if (messageScopeRef.current?.value !== messageScope) messageScopeRef.current = { value: messageScope };
+      const scope = scopeRef.current;
+      scope.data = data;
+      const notesList = useCoordinationPage({
+        kind: 'notes', scope, data, query: noteScope ? `?scope=${encodeURIComponent(noteScope)}` : '',
+      });
+      const messagesList = useCoordinationPage({
+        kind: 'messages', scope: messageScopeRef.current, data,
+        query: `?limit=200${messageScope ? `&scope=${encodeURIComponent(messageScope)}` : ''}`,
+      });
+      const [savedNotes, setSavedNotes] = useState(null);
+      const [draft, setDraft] = useState(null);
+      const [action, setAction] = useState(null);
       const [messagesOpen, setMessagesOpen] = useState(true);
-      // A load-more response is only applied to the team that asked for it: the
-      // panel can outlive a team switch, and another scope's mailbox must not
-      // land in this one. The refs also reset the full list on that switch.
-      const teamScopeRef = useRef(teamScope);
-      teamScopeRef.current = teamScope;
-      const loadedScopeRef = useRef(teamScope);
-      // A loaded list keeps the scope it came from, so a stale copy is never
-      // rendered after the panel moves to another team.
-      const notes = loadedNotes && loadedNotes.scope === teamScope && Array.isArray(loadedNotes.items)
-        ? loadedNotes.items
-        : (Array.isArray(coordination.notes) ? coordination.notes : []);
-      const messages = loadedMessages && loadedMessages.scope === teamScope && Array.isArray(loadedMessages.items)
-        ? loadedMessages.items
-        : (Array.isArray(coordination.messages) ? coordination.messages : []);
-      const notesAll = notesLoadedAll && loadedNotes?.scope === teamScope;
-      const messagesAll = messagesLoadedAll && loadedMessages?.scope === teamScope;
-      // The initial page stays at 20 entries, exactly as the overview ships
-      // them; a successful load-more shows every entry it returned.
-      const visibleNotes = notesAll ? notes : notes.slice(0, 20);
-      const visibleMessages = messagesAll ? messages : messages.slice(0, 20);
+      const noteDraft = draft?.scope === scope ? draft : { scope, key: '', value: '' };
+      const busy = action?.scope === scope ? action.busy : '';
+      const error = (action?.scope === scope && action.error) || notesList.page?.error || messagesList.page?.error;
+      const notes = notesList.page?.items
+        ?? (savedNotes?.scope === scope && savedNotes.data === data ? savedNotes.items : coordination.notes) ?? [];
+      const messages = messagesList.page?.items ?? coordination.messages ?? [];
+      const visibleNotes = notesList.page?.items ? notes : notes.slice(0, 20);
+      const visibleMessages = messagesList.page?.items ? messages : messages.slice(0, 20);
 
-      useEffect(() => {
-        if (loadedScopeRef.current === teamScope) return;
-        loadedScopeRef.current = teamScope;
-        setLoadedMessages(null);
-        setLoadedNotes(null);
-        setNotesLoadedAll(false);
-        setMessagesLoadedAll(false);
-        setLoadError('');
-      }, [teamScope]);
-
-      useEffect(() => {
-        if (!teamScope) {
-          setLoadedNotes(null);
-          setLoadError('');
-          return undefined;
-        }
-        let cancelled = false;
-        api(`/coordination/notes?scope=${encodeURIComponent(teamScope)}`).then(
-          (answer) => {
-            if (cancelled) return;
-            if (Array.isArray(answer?.notes)) setLoadedNotes({ scope: teamScope, items: answer.notes });
-            setLoadError('');
-          },
-          (failure) => {
-            if (!cancelled) setLoadError(messageOf(failure));
-          },
-        );
-        return () => { cancelled = true; };
-      }, [teamScope]);
-
-      // The shared overview poll already carries the same scoped notes; keep
-      // the local copy current when a poll brings a newer list (another
-      // worker's write), without a second timer or a read per render. Once the
-      // full scoped list is loaded, the poll's 20-entry page must not shrink it.
-      useEffect(() => {
-        if (Array.isArray(coordination.notes) && !(notesLoadedAll && loadedNotes?.scope === teamScope)) {
-          setLoadedNotes({ scope: teamScope, items: coordination.notes });
-        }
-      }, [coordination.notes, notesLoadedAll, teamScope]);
-
-      const act = useCallback(async (key, runner) => {
-        setBusy(key);
-        setError('');
+      const writeNote = async (method, body, busy) => {
+        setAction({ scope, busy, error: '' });
         try {
-          await runner();
+          const answer = await api('/coordination/notes', { method, body: {
+            ...body, ...(noteScope ? { scope: noteScope } : {}),
+          } });
+          if (scopeRef.current === scope) {
+            if (scope.data === data && Array.isArray(answer?.notes)) {
+              setSavedNotes({ scope, data, items: answer.notes });
+              notesList.replace(answer.notes);
+            }
+            if (method === 'POST') setDraft(null);
+          }
+          await overview.reload?.();
+          if (scopeRef.current === scope) setAction(null);
         } catch (failure) {
-          setError(messageOf(failure));
-        } finally {
-          setBusy('');
+          if (scopeRef.current === scope) setAction({ scope, busy: '', error: messageOf(failure) });
         }
-      }, []);
+      };
 
-      const saveNote = () => act('note', async () => {
-        const key = draft.key.trim();
-        const value = draft.value.trim();
-        if (!key || !value) return;
-        const body = { key, value };
-        if (teamScope) body.scope = teamScope;
-        const answer = await api('/coordination/notes', { method: 'POST', body });
-        if (Array.isArray(answer?.notes)) setLoadedNotes({ scope: teamScope, items: answer.notes });
-        setDraft({ key: '', value: '' });
-        await overview.reload();
-      });
-
-      const deleteNote = (note) => act(`note:${note.key}`, async () => {
-        const body = { key: note.key };
-        if (teamScope) body.scope = teamScope;
-        const answer = await api('/coordination/notes', { method: 'DELETE', body });
-        if (Array.isArray(answer?.notes)) setLoadedNotes({ scope: teamScope, items: answer.notes });
-        await overview.reload();
-      });
-
-      // Load the rest of this team's page (the route caps messages at 200) or
-      // every note of its scope. A failure leaves the current lists intact;
-      // `act` reports the server's sentence in the card's error line.
-      const loadMore = (kind) => act(`more:${kind}`, async () => {
-        const requestedScope = teamScope;
-        if (kind === 'notes') {
-          const scoped = requestedScope ? `?scope=${encodeURIComponent(requestedScope)}` : '';
-          const answer = await api(`/coordination/notes${scoped}`);
-          if (teamScopeRef.current !== requestedScope) return;
-          if (!Array.isArray(answer?.notes)) throw new Error('便笺列表读取失败。');
-          setLoadedNotes({ scope: requestedScope, items: answer.notes });
-          setNotesLoadedAll(true);
-          setLoadError('');
-          return;
-        }
-        const scoped = requestedScope ? `&scope=${encodeURIComponent(requestedScope)}` : '';
-        const answer = await api(`/coordination/messages?limit=200${scoped}`);
-        if (teamScopeRef.current !== requestedScope) return;
-        if (!Array.isArray(answer?.messages)) throw new Error('消息列表读取失败。');
-        setLoadedMessages({ scope: requestedScope, items: answer.messages });
-        setMessagesLoadedAll(true);
-      });
+      const saveNote = () => {
+        const key = noteDraft.key.trim();
+        const value = noteDraft.value.trim();
+        if (canWriteNotes && key && value) void writeNote('POST', { key, value }, 'note');
+      };
+      const deleteNote = (note) => {
+        if (canWriteNotes) void writeNote('DELETE', { key: note.key }, `note:${note.key}`);
+      };
 
       const loadMoreControl = (kind) => {
-        const loadedAll = kind === 'notes' ? notesAll : messagesAll;
+        const list = kind === 'notes' ? notesList : messagesList;
         const total = kind === 'notes' ? notes.length : messages.length;
-        if (loadedAll) return h('div', { className: `ah-loaded-all ah-loaded-all-${kind}` }, '已全部加载');
-        if (total < 20) return null;
+        if (list.page?.items) return h('div', { className: `ah-loaded-all ah-loaded-all-${kind}` }, '已全部加载');
+        if (total < 20 && !list.page?.loading) return null;
         return h('button', {
           type: 'button',
           className: 'ah-btn ah-btn-ghost ah-load-more',
-          disabled: busy === `more:${kind}`,
-          onClick: () => void loadMore(kind),
+          disabled: Boolean(list.page?.loading),
+          onClick: () => void list.load(),
         }, kind === 'notes' ? '加载更多便笺' : '加载更多消息');
       };
 
@@ -11773,37 +11870,38 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         h('div', { className: 'ah-card-head' },
           h('h3', null, '团队消息'),
           h('span', null, `${notes.length} 条笔记 · ${unread > 0 ? `${unread} 条未读` : '没有未读'}`)),
-        errorBox(error || loadError),
+        errorBox(error),
         h('div', { className: 'ah-note-input' },
           h('input', {
             className: 'ah-input',
-            value: draft.key,
+            value: noteDraft.key,
             placeholder: '笔记键，例如 p5-status',
             maxLength: 80,
             'aria-label': '笔记键',
-            onChange: (event) => setDraft((previous) => ({ ...previous, key: event.target.value })),
+            onChange: (event) => setDraft({ ...noteDraft, key: event.target.value }),
           }),
           h('input', {
             className: 'ah-input',
-            value: draft.value,
+            value: noteDraft.value,
             placeholder: '共享事实',
             'aria-label': '笔记内容',
-            onChange: (event) => setDraft((previous) => ({ ...previous, value: event.target.value })),
+            onChange: (event) => setDraft({ ...noteDraft, value: event.target.value }),
           }),
           h('button', {
             type: 'button',
             className: 'ah-btn',
-            disabled: busy === 'note' || !draft.key.trim() || !draft.value.trim(),
+            disabled: !canWriteNotes || busy === 'note' || !noteDraft.key.trim() || !noteDraft.value.trim(),
             onClick: () => void saveNote(),
           }, '保存笔记')),
         h('div', { className: 'ah-notes' }, notes.length === 0
-          ? h('div', { className: 'ah-empty' }, overview.loading ? '正在读取团队笔记…' : '还没有共享笔记。加一条，架构师和工作智能体就能读到。')
+          ? h('div', { className: 'ah-empty' }, overview.loading ? '正在读取团队笔记…'
+            : canWriteNotes ? '还没有共享笔记。加一条，架构师和工作智能体就能读到。' : '当前会话没有可用的团队笔记。')
           : visibleNotes.map((note) => h('div', { className: 'ah-note-row', key: note.key },
             h('div', { className: 'ah-note-main' },
               h('strong', null, clip(note.key, 60)),
               h('small', null, clip(note.value, 240)),
               note.updatedAt ? h('small', null, relativeTime(note.updatedAt)) : null),
-            h('button', { type: 'button', className: 'ah-icon-btn', disabled: busy === `note:${note.key}`, onClick: () => void deleteNote(note), 'aria-label': `删除笔记 ${note.key}` }, icons.close))),
+            h('button', { type: 'button', className: 'ah-icon-btn', disabled: !canWriteNotes || busy === `note:${note.key}`, onClick: () => void deleteNote(note), 'aria-label': `删除笔记 ${note.key}` }, icons.close))),
           loadMoreControl('notes')),
         h('button', { type: 'button', className: 'ah-fold', 'aria-expanded': messagesOpen, onClick: () => setMessagesOpen((value) => !value) },
           h('span', { className: `ah-chevron${messagesOpen ? ' is-open' : ''}` }, icons.chevron),
@@ -12775,11 +12873,19 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const [subDraft, setSubDraft] = useState({ name: '', agent: '', providerId: null, model: 'default', effort: null, dependsOn: [] });
       const [subForm, setSubForm] = useState(false);
       const [subBusy, setSubBusy] = useState('');
+      const [subRefresh, setSubRefresh] = useState(0);
+      const subParentOptions = [{ id: sessionId ? `session:${sessionId}` : draft?.id ?? source?.id, name: `架构师 · ${draft?.name ?? source?.name ?? draft?.id ?? source?.id}` }]
+        .concat((sessionId ? overview?.workers ?? [] : draft?.workers ?? source?.workers ?? [])
+          .map((worker, index) => ({ id: worker.id ?? `worker-${index}`, name: `工作智能体 · ${worker.name || worker.id}` })));
+      const currentSubParent = subParentOptions.some((item) => item.id === subParent)
+        ? subParent
+        : (subParentOptions[0].id ?? '');
+      const subTarget = useRef(null);
+      subTarget.current = { parent: currentSubParent, overview };
       const sessionIdRef = useRef(sessionId);
       sessionIdRef.current = sessionId;
       const sessionTeamRequest = useRef(0);
       const [sessionTeamWrite, setSessionTeamWrite] = useState(null);
-      const [sessionTeamSelection, setSessionTeamSelection] = useState(null);
       const modalRef = useRef(null);
       const saveAsRef = useRef(null);
       const renameRef = useRef(null);
@@ -12792,35 +12898,33 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         renameRef.current?.select?.();
       }, [rename !== null]);
 
-      /**
-       * Read one parent's roster. The host answers `{ ok, subagents, digest }`;
-       * the digest also rides on `overview.subagents` for the polled surface, so a
-       * failed read still renders counts instead of nothing.
-       */
-      const loadSubagents = useCallback(async (parent) => {
-        if (!parent) return [];
-        setSubAgents((previous) => ({ ...previous, parent, loading: true, error: '' }));
-        try {
-          const payload = await api(`/subagents?parent_id=${encodeURIComponent(parent)}`);
-          const rows = Array.isArray(payload?.subagents)
-            ? payload.subagents
-            : (Array.isArray(payload?.rows) ? payload.rows : []);
-          setSubAgents({ parent, rows, digest: payload?.digest ?? null, loading: false, error: '' });
-          return rows;
-        } catch (failure) {
-          setSubAgents({ parent, rows: [], digest: null, loading: false, error: messageOf(failure) });
-          return [];
-        }
-      }, []);
-
-      // Capture the opening profile once. Polling refreshes `overview` every
-      // few seconds; replacing the draft on each poll would erase edits.
+      // Capture the opening profile once so live overview updates preserve edits.
       useEffect(() => { if (!draft && source) setDraft(source); }, [draft, source]);
       useEffect(() => {
-        const parent = subParent ?? (sessionId ? `session:${sessionId}` : draft?.id ?? source?.id ?? null);
-        if (!parent || subAgents.parent === parent) return;
-        void loadSubagents(parent);
-      }, [sessionId, draft?.id, source?.id, subParent, subAgents.parent, loadSubagents]);
+        const parent = currentSubParent;
+        if (!parent || !overview) return undefined;
+        const controller = new AbortController();
+        const { signal } = controller;
+        const isCurrent = () => !signal.aborted && subTarget.current.parent === parent && subTarget.current.overview === overview;
+        setSubAgents((previous) => ({
+          parent, rows: previous.parent === parent ? previous.rows : [],
+          digest: previous.parent === parent ? previous.digest : null, loading: true, error: '',
+        }));
+        // Each shared overview snapshot invalidates the selected parent's roster.
+        void (async () => {
+          try {
+            const payload = await api(`/subagents?parent_id=${encodeURIComponent(parent)}`, { signal, cache: 'no-store' });
+            if (!isCurrent()) return;
+            const rows = Array.isArray(payload?.subagents)
+              ? payload.subagents
+              : (Array.isArray(payload?.rows) ? payload.rows : []);
+            setSubAgents({ parent, rows, digest: payload?.digest ?? null, loading: false, error: '' });
+          } catch (failure) {
+            if (isCurrent()) setSubAgents({ parent, rows: [], digest: null, loading: false, error: messageOf(failure) });
+          }
+        })();
+        return () => controller.abort();
+      }, [currentSubParent, overview, subRefresh]);
       useEffect(() => {
         const onKey = (event) => {
           // While the model picker is open it owns Escape; keep the editor mounted.
@@ -12857,9 +12961,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         .sort((left, right) => Number(Boolean(right.installed)) - Number(Boolean(left.installed)));
       const workerPickerData = { ...(overview ?? {}), agents: workerAgents };
       const profiles = Array.isArray(overview?.profiles) ? overview.profiles : [];
-      const sessionTeamProfileId = sessionTeamSelection?.sessionId === sessionId
-        ? sessionTeamSelection.profileId
-        : (overview?.sessionTeamProfileId ?? null);
+      const sessionTeamProfileId = overview?.sessionTeamProfileId ?? null;
       const sessionTeamSaving = sessionTeamWrite?.sessionId === sessionId && sessionTeamWrite.saving === true;
       const sessionTeamError = sessionTeamWrite?.sessionId === sessionId ? sessionTeamWrite.error : '';
       const saveSessionTeam = async (profileId) => {
@@ -12868,16 +12970,12 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         const requestId = ++sessionTeamRequest.current;
         setSessionTeamWrite({ sessionId: requestSessionId, requestId, saving: true, error: '' });
         try {
-          const answer = await api('/session-team', {
+          await api('/session-team', {
             method: 'PUT',
             body: { sessionId: requestSessionId, profileId },
           });
           if (sessionIdRef.current !== requestSessionId || requestId !== sessionTeamRequest.current) return;
-          const savedProfileId = Object.prototype.hasOwnProperty.call(answer ?? {}, 'sessionTeamProfileId')
-            ? answer.sessionTeamProfileId
-            : profileId;
-          setSessionTeamSelection({ sessionId: requestSessionId, profileId: savedProfileId ?? null });
-          onSaved?.();
+          await onSaved?.();
         } catch (failure) {
           if (sessionIdRef.current === requestSessionId && requestId === sessionTeamRequest.current) {
             setSessionTeamWrite({ sessionId: requestSessionId, requestId, saving: false, error: messageOf(failure) });
@@ -12958,24 +13056,19 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
 
       /* ------------------------------------------------------------ 子智能体 */
 
-      // One parent at a time: the profile itself (its architect) or one of the
-      // workers this profile dispatches. Both ids are what the host records.
-      const subParentOptions = [{ id: sessionId ? `session:${sessionId}` : draft.id, name: `架构师 · ${draft.name ?? draft.id}` }]
-        .concat((sessionId ? overview?.workers ?? [] : workersDraft)
-          .map((worker, index) => ({ id: worker.id ?? `worker-${index}`, name: `工作智能体 · ${worker.name || worker.id}` })));
-      const currentSubParent = subParentOptions.some((item) => item.id === subParent)
-        ? subParent
-        : (subParentOptions[0]?.id ?? '');
       // Only rows read for this parent are shown; the polled overview digest still
       // gives the counts when the read has not answered yet.
       const subRows = subAgents.parent === currentSubParent ? subAgents.rows : [];
       const subDigest = (subAgents.parent === currentSubParent ? subAgents.digest : null) ?? overview?.subagents ?? null;
       const subDraftHarness = agents.find((item) => item.id === subDraft.agent) ?? null;
 
-      /** Roster writes: every one reloads the list, then the shared overview. */
+      /** Refresh the roster through the shared snapshot, with a local fallback. */
       const afterSubagentWrite = async () => {
-        await loadSubagents(currentSubParent);
-        await overview?.reload?.();
+        const previousOverview = subTarget.current.overview;
+        await (overview?.reload ?? onSaved)?.();
+        if (subTarget.current.parent === currentSubParent && subTarget.current.overview === previousOverview) {
+          setSubRefresh((version) => version + 1);
+        }
       };
 
       /** POST /subagents/next — start the deterministic next ready sub-worker. */
@@ -13781,7 +13874,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           }),
           onSelect: applyPicker,
           onClose: () => setPicker(null),
-          onRefresh: () => overview.reload(),
+          onRefresh: overview?.reload ?? onSaved,
         }) : null);
     }
 
@@ -13889,7 +13982,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
     /** The persisted team snapshot's state word (`overview.team`). */
     const TEAM_SNAPSHOT_STATUS = Object.freeze({
       running: { text: '进行中', className: 'is-running' },
-      waiting: { text: '等待', className: 'is-warn' },
+      waiting: { text: '等待中', className: 'is-warn' },
       paused: { text: '已暂停', className: 'is-warn' },
       completed: { text: '已完成', className: 'is-ok' },
       failed: { text: '失败', className: 'is-danger' },
@@ -17866,7 +17959,9 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const overview = useOverview({ sessionId });
       const [open, setOpen] = useState(false);
       // The overlay has one list and one detail (or messages) view that replaces it.
-      const [detailId, setDetailId] = useState(null);
+      const [detailSelection, setDetailSelection] = useState(null);
+      const [detailDraft, setDetailDraft] = useState(null);
+      const [workerAction, setWorkerAction] = useState(() => ({ busyIds: new Set(), result: null }));
       const [messagesOpen, setMessagesOpen] = useState(false);
       const [teamOpen, setTeamOpen] = useState(false);
       const [boardOpen, setBoardOpen] = useState(false);
@@ -17885,11 +17980,14 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const popRef = useRef(null);
       const listRef = useRef(null);
       const listScrollRef = useRef(0);
+      const detailTargetRef = useRef(null);
+      const workerWrites = useRef(new Set());
       const data = overview.data;
       // The persisted team card of this session (`overview.team`) and the note
       // scope it implies (`overview.teamScope`): one compact line, never the
       // objective or a worker transcript.
       const team = data?.team && typeof data.team === 'object' && !Array.isArray(data.team) ? data.team : null;
+      const teamScope = data?.teamScope ?? team?.scope ?? null;
       const teamSnapshotStatus = team ? (TEAM_SNAPSHOT_STATUS[team.status] ?? { text: '未知', className: 'is-warn' }) : null;
       const teamRound = Number.isFinite(Number(team?.round)) ? Math.max(0, Math.trunc(Number(team.round))) : 0;
       const teamDispatchRevision = Number.isFinite(Number(team?.dispatchRevision))
@@ -17955,6 +18053,26 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const agentRows = memberRows;
       const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
       const approvalsByWorker = pendingApprovalsByWorker(data?.approvals, tasks);
+      const workerIdentity = (row) => JSON.stringify([sessionId, teamScope, row.id, row.isSessionWorker,
+        row.worker.source, row.worker.leadSessionId, row.worker.architectScope, row.worker.createdAt]);
+      const selectedRow = memberById.get(detailSelection?.id);
+      const detailRow = selectedRow && detailSelection.identity === workerIdentity(selectedRow) ? selectedRow : null;
+      const hasSelectedRow = Boolean(detailRow);
+      const managedWorker = open && detailRow && !detailRow.isSessionWorker && !overview.error
+        && (!sessionId || (detailRow.worker.leadSessionId === sessionId && !detailRow.worker.architectScope))
+        ? detailRow.worker : null;
+      const canCancel = ['queued', 'running', 'parked'].includes(managedWorker?.status);
+      const canFollowup = Boolean(managedWorker?.sessionId)
+        && ['idle', 'failed', 'interrupted', 'cancelled'].includes(managedWorker.status);
+      const pendingApprovals = detailRow ? approvalsByWorker.get(detailRow.id) ?? [] : [];
+      const approvalKey = detailSelection?.identity;
+      const draft = detailDraft?.selection === detailSelection ? detailDraft.value : '';
+      detailTargetRef.current = managedWorker ? { selection: detailSelection, worker: managedWorker,
+        canCancel, canFollowup, draft, approvalBusy: memberApprovalBusy[approvalKey], pendingApprovals } : null;
+      useEffect(() => {
+        if (detailSelection && !hasSelectedRow) setDetailSelection(null);
+      }, [detailSelection, hasSelectedRow]);
+      useEffect(() => () => { detailTargetRef.current = null; }, []);
       const coordination = data?.coordination ?? {};
       const messages = Array.isArray(coordination.messages) ? coordination.messages : [];
       const configuredProfile = data
@@ -18005,17 +18123,49 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           setTeamControlBusy('');
         }
       };
-      const decideMemberApprovals = async (workerId, decision, pending) => {
-        if (!Array.isArray(pending) || pending.length === 0 || memberApprovalBusy[workerId]) return;
-        setMemberApprovalBusy((previous) => ({ ...previous, [workerId]: decision }));
+      const runWorkerAction = async (selection, action) => {
+        const target = detailTargetRef.current;
+        if (target?.selection !== selection || workerWrites.current.has(target.worker.id)) return;
+        const { worker, draft } = target;
+        const prompt = draft.trim();
+        if (action === 'cancel' ? !target.canCancel : !target.canFollowup || !prompt) return;
+        workerWrites.current.add(worker.id);
+        setWorkerAction({ busyIds: new Set(workerWrites.current), result: { selection, error: '' } });
+        let error = '';
+        try {
+          if (action === 'cancel') await postWorkerCancel(worker.id);
+          else {
+            await postWorkerFollowup(worker.id, prompt);
+            setDetailDraft((previous) => previous?.selection === selection && previous.value === draft ? null : previous);
+          }
+          await overview.reload();
+        } catch (failure) {
+          error = messageOf(failure);
+        } finally {
+          workerWrites.current.delete(worker.id);
+          const busyIds = new Set(workerWrites.current);
+          setWorkerAction((previous) => ({ busyIds,
+            result: previous.result?.selection === selection ? { selection, error } : previous.result }));
+        }
+      };
+      const decideMemberApprovals = async (selection, decision, pending) => {
+        const target = detailTargetRef.current;
+        if (target?.selection !== selection || target.approvalBusy) return;
+        const ids = new Set(pending.map((approval) => approval.id));
+        if (!target.pendingApprovals.some((approval) => ids.has(approval.id))) return;
+        const key = selection.identity;
+        setMemberApprovalBusy((previous) => ({ ...previous, [key]: decision }));
         setMemberApprovalErrors((previous) => {
-          if (!Object.hasOwn(previous, workerId)) return previous;
+          if (!Object.hasOwn(previous, key)) return previous;
           const next = { ...previous };
-          delete next[workerId];
+          delete next[key];
           return next;
         });
         try {
           for (const approval of pending) {
+            const current = detailTargetRef.current;
+            if (current?.selection !== selection) break;
+            if (!current.pendingApprovals.some((entry) => entry.id === approval.id)) continue;
             // The backend's canonical decisions are `approved` / `denied`; the
             // row's 允许 / 拒绝 intent is translated here, as ApprovalsSection does.
             await api('/approvals/decide', { method: 'POST', body: {
@@ -18026,23 +18176,23 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           }
           await overview.reload();
         } catch (failure) {
-          setMemberApprovalErrors((previous) => ({ ...previous, [workerId]: messageOf(failure) }));
+          setMemberApprovalErrors((previous) => ({ ...previous, [key]: messageOf(failure) }));
         } finally {
           setMemberApprovalBusy((previous) => {
             const next = { ...previous };
-            delete next[workerId];
+            delete next[key];
             return next;
           });
         }
       };
       const closePanel = () => {
         setOpen(false);
-        setDetailId(null);
+        setDetailSelection(null);
         setMessagesOpen(false);
       };
       const openWorker = (worker, isSessionWorker = false) => {
         setOpen(false);
-        setDetailId(null);
+        setDetailSelection(null);
         setMessagesOpen(false);
         const address = isSessionWorker
           ? hostSessionWorkerAddress(worker) ?? data?.nativeTeam?.addresses?.[worker.id]
@@ -18054,18 +18204,18 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         listScrollRef.current = Number(listRef.current?.scrollTop) || 0;
         setMessagesOpen(false);
         setCopyStatus('');
-        setDetailId(row.id);
+        setDetailSelection({ id: row.id, identity: workerIdentity(row) });
       };
       const openMessages = () => {
         setTeamOpen(false);
         setOpen(true);
         listScrollRef.current = Number(listRef.current?.scrollTop) || 0;
-        setDetailId(null);
+        setDetailSelection(null);
         setCopyStatus('');
         setMessagesOpen(true);
       };
       const backToView = () => {
-        setDetailId(null);
+        setDetailSelection(null);
         setMessagesOpen(false);
         setCopyStatus('');
       };
@@ -18073,6 +18223,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         queued: { text: '排队中', className: 'is-warn', glyph: 'pending' },
         running: { text: '运行中', className: 'is-running', glyph: 'running' },
         waiting: { text: '等待中', className: 'is-warn', glyph: 'pending' },
+        'waiting-for-input': { text: '等待输入', className: 'is-warn', glyph: 'pending' },
         parked: { text: '等待子任务', className: 'is-warn', glyph: 'pending' },
         completed: { text: '完成', className: 'is-done', glyph: 'completed' },
         failed: { text: '失败', className: 'is-danger', glyph: 'failed' },
@@ -18080,7 +18231,12 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         cancelled: { text: '已取消', className: 'is-idle', glyph: 'idle' },
         idle: { text: '空闲', className: 'is-idle', glyph: 'idle' },
       };
-      const statusOfRow = (worker) => AGENT_ROW_STATUS[worker?.status]
+      const rowStatusKey = ({ worker, isSessionWorker }) => sessionId && !isSessionWorker
+        && worker.leadSessionId === sessionId && !worker.architectScope
+        && worker.status === 'running' && worker.waitingForInput === true
+        ? 'waiting-for-input'
+        : worker.status ?? 'unknown';
+      const statusOfRow = (key) => AGENT_ROW_STATUS[key]
         ?? { text: '状态未知', className: 'is-idle', glyph: 'idle' };
       // The five reference glyphs on the 40px mark: a 36px ring plus an
       // 18–20px inner symbol. The 18px badge sits at the bottom-right, so the
@@ -18161,9 +18317,8 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         return null;
       };
       const renderApprovalStrip = (row) => {
-        const pendingApprovals = approvalsByWorker.get(row.id) ?? [];
-        const approvalBusy = memberApprovalBusy[row.id] ?? '';
-        const approvalError = memberApprovalErrors[row.id] ?? '';
+        const approvalBusy = managedWorker ? memberApprovalBusy[approvalKey] : '';
+        const approvalError = managedWorker ? memberApprovalErrors[approvalKey] : '';
         if (!pendingApprovals.length && !approvalError) return null;
         return h('div', {
           className: 'ah-team-member-approvals',
@@ -18180,7 +18335,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             'data-team-member-approval-count': String(pendingApprovals.length),
           }, `待审批 ${pendingApprovals.length}`)
           : null,
-        pendingApprovals.length
+        managedWorker && pendingApprovals.length
           ? h('button', {
             key: 'allow',
             type: 'button',
@@ -18188,10 +18343,10 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             disabled: Boolean(approvalBusy),
             'data-team-member-approval-action': 'allow',
             'aria-label': `允许 ${row.worker.name || row.id} 的 ${pendingApprovals.length} 项待审批`,
-            onClick: () => void decideMemberApprovals(row.id, 'allow', pendingApprovals),
+            onClick: () => void decideMemberApprovals(detailSelection, 'allow', pendingApprovals),
           }, '允许')
           : null,
-        pendingApprovals.length
+        managedWorker && pendingApprovals.length
           ? h('button', {
             key: 'deny',
             type: 'button',
@@ -18199,7 +18354,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             disabled: Boolean(approvalBusy),
             'data-team-member-approval-action': 'deny',
             'aria-label': `拒绝 ${row.worker.name || row.id} 的 ${pendingApprovals.length} 项待审批`,
-            onClick: () => void decideMemberApprovals(row.id, 'deny', pendingApprovals),
+            onClick: () => void decideMemberApprovals(detailSelection, 'deny', pendingApprovals),
           }, '拒绝')
           : null,
         approvalError
@@ -18213,7 +18368,8 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       };
       const renderRow = (row) => {
         const worker = row.worker;
-        const status = statusOfRow(worker);
+        const statusKey = rowStatusKey(row);
+        const status = statusOfRow(statusKey);
         const agentName = providerOfRow(row);
         const title = worker.name || (row.isSessionWorker ? '工作回传' : '工作智能体');
         const route = [agentName, worker.model].filter(Boolean).join(' · ');
@@ -18224,7 +18380,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           'data-worker-id': row.id,
           'data-team-member-id': row.id,
           'data-team-row': 'true',
-          'data-team-row-status': worker.status ?? 'unknown',
+          'data-team-row-status': statusKey,
           title: `${title} · ${[status.text, route].filter(Boolean).join(' · ')}`,
           onClick: () => openDetail(row),
         },
@@ -18257,7 +18413,8 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         : null);
       const renderDetail = (row) => {
         const worker = row.worker;
-        const status = statusOfRow(worker);
+        const statusKey = rowStatusKey(row);
+        const status = statusOfRow(statusKey);
         const projectionSummary = typeof row.sessionWorker?.summary === 'string'
           ? row.sessionWorker.summary.trim() : '';
         const summary = projectionSummary
@@ -18279,6 +18436,15 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         const queueText = memberQueueText(worker.queueReason);
         const route = [providerOfRow(row), worker.model].filter(Boolean).join(' · ');
         const action = rowActionOf(row);
+        const liveOutput = typeof worker.liveOutput === 'string' ? worker.liveOutput.trim() : '';
+        const toolStates = {
+          running: ['运行中', 'is-running'], done: ['完成', 'is-done'], failed: ['失败', 'is-danger'],
+        };
+        const liveTools = (Array.isArray(worker.liveTools) ? worker.liveTools : [])
+          .filter((tool) => typeof tool?.id === 'string' && tool.id
+            && typeof tool.name === 'string' && tool.name.trim() && Object.hasOwn(toolStates, tool.status));
+        const actionBusy = workerAction.busyIds.has(row.id);
+        const actionError = workerAction.result?.selection === detailSelection ? workerAction.result.error : '';
         const filesNode = files.length ? h('ul', {
           className: 'ah-team-member-files', 'aria-label': '文件范围',
         }, files.slice(0, 3).map((file, index) => h('li', {
@@ -18312,13 +18478,23 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
               h('strong', { className: 'ah-team-detail-name' }, detailName),
               h('span', { className: `ah-team-detail-state ah-team-row-status ${status.className}` }, status.text)),
             h('p', { className: 'ah-team-detail-meta' },
-              `#${row.id}${route ? ` · ${route}` : ''}`)),
+              `#${row.id}${route ? ` · ${route}` : ''}`),
+            statusKey === 'waiting-for-input'
+              ? h('p', { className: 'ah-team-detail-meta' }, '请在原 DSH 会话的提问卡中回答。')
+              : null),
           detailSection('工作摘要', detailText(summary || '还没有可显示的工作摘要。')),
           detailSection('检查点', checkpointSummary || checkpointNext
             ? h(React.Fragment, null,
               checkpointSummary && checkpointSummary !== summary ? detailText(checkpointSummary) : null,
               checkpointNext ? detailText(`下一步：${checkpointNext}`) : null)
             : null),
+          detailSection('实时输出', liveOutput ? h('pre', { className: 'ah-workers-live' }, liveOutput) : null),
+          detailSection('工具状态', liveTools.length ? h('ul', { className: 'ah-team-detail-text ah-team-detail-tools' },
+            liveTools.map((tool) => {
+              const [label, className] = toolStates[tool.status];
+              return h('li', { key: tool.id, 'data-team-live-tool': tool.id, 'data-tool-status': tool.status },
+                h('span', null, tool.name), h('span', { className: `ah-team-row-status ${className}` }, label));
+            })) : null),
           detailSection('错误', workerError ? detailText(workerError, true) : null),
           detailSection('失败原因', failover ? detailText(failover, true) : null),
           detailSection('受阻', blocker ? detailText(blocker, true) : null),
@@ -18331,7 +18507,18 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
               queueKind ? h('code', { className: 'ah-team-member-queue-kind' }, queueKind) : null)
             : null),
           renderApprovalStrip(row),
+          managedWorker && actionError ? errorBox(actionError) : null,
+          canFollowup ? h(WorkerFollowup, {
+            worker, draft, disabled: actionBusy,
+            onDraft: (value) => {
+              if (detailTargetRef.current?.selection === detailSelection) setDetailDraft({ selection: detailSelection, value });
+            },
+            onSend: () => void runWorkerAction(detailSelection, 'followup'),
+          }) : null,
           h('div', { className: 'ah-team-detail-actions' },
+            canCancel ? h(WorkerCancelButton, {
+              disabled: actionBusy, onCancel: () => void runWorkerAction(detailSelection, 'cancel'),
+            }) : null,
             h('button', {
               type: 'button',
               className: 'ah-team-detail-action',
@@ -18387,29 +18574,32 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           overview.loading ? '正在读取…' : '暂无工作智能体')];
       };
       const headStatus = (() => {
-        if (team) {
-          const textByStatus = {
-            running: '架构师正在工作…',
-            waiting: '等待审查',
-            paused: '已暂停',
-            completed: '已完成',
-            failed: '失败',
-            interrupted: '已中断',
-          };
-          return { text: textByStatus[team.status] ?? teamSnapshotStatus.text, className: teamSnapshotStatus.className };
+        if (team?.status === 'running') {
+          return { ...teamSnapshotStatus, text: '架构师正在工作…' };
         }
-        if (agentRows.some((row) => ['failed', 'interrupted', 'cancelled'].includes(row.worker?.status))) {
+        if (team && team.status !== 'waiting') return teamSnapshotStatus;
+        if (!team && agentRows.some((row) => ['failed', 'interrupted', 'cancelled'].includes(row.worker?.status))) {
           return { text: '有工作智能体失败', className: 'is-danger' };
         }
-        if (counts.reviewTasks > 0) return { text: '等待审查', className: 'is-warn' };
-        if (agentRows.some((row) => isActiveWorker(row.worker))) {
+        // The rows are ordered running, waiting/parked, then queued.
+        const activeStatus = agentRows.find((row) => isActiveWorker(row.worker))?.worker.status;
+        if (activeStatus === 'running') {
           return { text: '工作智能体正在运行…', className: 'is-running' };
         }
+        if (activeStatus === 'waiting' || activeStatus === 'parked') return AGENT_ROW_STATUS.parked;
+        if (activeStatus === 'queued') return AGENT_ROW_STATUS.queued;
+
+        // The scheduler reviews settled results when the dispatch watermark advances.
+        const reviewDue = team
+          ? teamDispatchRevision > Number(team.reviewedRevision ?? 0)
+          : counts.reviewTasks > 0;
+        if (reviewDue) return { text: '等待审查', className: 'is-warn' };
+        if (team) return teamSnapshotStatus;
         if (agentRows.length > 0) return { text: '空闲', className: 'is-idle' };
         return { text: overview.loading ? '正在读取…' : '暂无工作智能体', className: 'is-idle' };
       })();
       const headTitle = team
-        ? `团队状态：${teamSnapshotStatus.text} · 第 ${teamRound} 轮 · 派发 ${teamDispatchRevision}${teamSummary ? ` · ${oneLineClip(teamSummary, 120)}` : ''}`
+        ? `团队状态：${headStatus.text} · 第 ${teamRound} 轮 · 派发 ${teamDispatchRevision}${teamSummary ? ` · ${oneLineClip(teamSummary, 120)}` : ''}`
         : headStatus.text;
       const renderHead = () => h('div', { className: 'ah-pop-head' },
         h('div', { className: 'ah-pop-title' },
@@ -18479,7 +18669,6 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           role: 'alert',
         }, teamControlError) : null,
       ].filter(Boolean);
-      const detailRow = detailId ? agentRows.find((row) => row.id === detailId) ?? null : null;
       const unboundNote = unboundGlobalMembers.length
         ? h('p', { className: 'ah-team-note' },
           `全局团队「${unboundGlobalTeam.name || unboundGlobalTeam.id}」有 ${unboundGlobalMembers.length} 位成员，但未绑定到本会话；在会话设置里选中它即可启用。`)
@@ -18503,10 +18692,10 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
                 agentRows.length ? agentRows.map(renderRow) : emptyNodes())));
 
       useEffect(() => {
-        if (!open || detailId || messagesOpen) return;
+        if (!open || detailRow || messagesOpen) return;
         const node = listRef.current;
         if (node) node.scrollTop = Number(listScrollRef.current) || 0;
-      }, [open, detailId, messagesOpen]);
+      }, [open, detailRow?.id, messagesOpen]);
 
       useEffect(() => {
         if (!open) return undefined;
@@ -18552,13 +18741,13 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           overview: data,
           sessionId,
           onClose: () => setTeamOpen(false),
-          onSaved: () => { void overview.reload(); },
+          onSaved: overview.reload,
           onBoard: () => { setTeamOpen(false); setBoardOpen(true); },
           onMessages: openMessages,
         }) : null,
         boardOpen ? h(ProjectBoard, {
           sessionId,
-          teamScope: data?.teamScope ?? null,
+          teamOverview: overview,
           onClose: () => setBoardOpen(false),
         }) : null,
         selectedWorker ? h('div', { className: 'ah-modal-backdrop ah-root', onClick: (event) => {
@@ -19356,10 +19545,10 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           overview: data,
           sessionId,
           onClose: () => setTeamOpen(false),
-          onSaved: () => { void overview.reload(); },
+          onSaved: overview.reload,
           onBoard: () => { setTeamOpen(false); setBoardOpen(true); },
         }) : null,
-        boardOpen ? h(ProjectBoard, { sessionId, teamScope: data?.teamScope ?? null, onClose: () => setBoardOpen(false) }) : null,
+        boardOpen ? h(ProjectBoard, { sessionId, teamOverview: overview, onClose: () => setBoardOpen(false) }) : null,
         sessionId ? h(PrivateQuestionPrompt, { key: sessionId, sessionId }) : null,
         picker ? h(ModelPicker, {
           data,

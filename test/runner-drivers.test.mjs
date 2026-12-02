@@ -50,6 +50,80 @@ test('image input reaches the driver and cannot fall back to an argv runner', as
   await assert.rejects(runner.run({ entry: getAgent('not-a-harness'), images }), /cannot send images/);
 });
 
+test('worker questions only reach a trusted driver, with a fresh cancellation signal per attempt', async () => {
+  const started = [];
+  const plain = [];
+  const seen = [];
+  const drivers = {
+    codex: fakeDriver(started, () => [{ type: 'text', text: 'Codex' }], {
+      async wait(options) {
+        if (seen.some(({ ask }) => ask === options.askQuestions)) return;
+        assert.deepEqual(await options.askQuestions([{ id: 'q' }]), { answers: { q: ['A'] } });
+        seen.at(-1).ask = options.askQuestions;
+      },
+    }),
+    muse: fakeDriver(started, () => [{ type: 'text', text: 'Muse' }]),
+  };
+  const runner = withDrivers({ async run(input) { plain.push(input); return { output: 'plain' }; } }, {
+    drivers, trustedWorkerQuestions: ['codex'],
+    pooled: {
+      manages: (harness) => harness === 'codex',
+      async run(input, _harness, next) {
+        await next(input);
+        return next(input);
+      },
+    },
+  });
+  const askQuestions = (questions, signal) => {
+    assert.equal(signal.aborted, false);
+    seen.push({ questions, signal });
+    return { answers: { q: ['A'] } };
+  };
+  const input = { id: 'same-worker-run', entry: 'codex', askQuestions };
+  assert.equal(runner.supportsWorkerQuestions('codex'), true);
+  assert.equal(runner.supportsWorkerQuestions('muse'), false);
+  assert.equal((await runner.run(input)).output, 'Codex');
+  assert.notEqual(seen[0].signal, seen[1].signal);
+  assert.equal(seen.length, 2);
+  for (const { ask, signal } of seen) {
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(await ask([{ id: 'q' }]), { answers: {} });
+  }
+  await runner.run({ ...input, entry: 'muse' });
+  assert.equal(started.at(-1).askQuestions, undefined);
+  await runner.run({ ...input, fromDriver: true });
+  await runner.run({ ...input, entry: 'claude' });
+  assert.equal(plain.length, 2);
+  assert.ok(plain.every((options) => !Object.hasOwn(options, 'askQuestions')));
+  drivers.codex = fakeDriver(started, () => [{ type: 'text', text: 'override' }]);
+  assert.equal(runner.supportsWorkerQuestions('codex'), false);
+  await runner.run(input);
+  assert.equal(started.at(-1).askQuestions, undefined);
+});
+
+test('starting a replacement native Codex turn invalidates only the previous question signal', async () => {
+  const started = [];
+  const end = Promise.withResolvers();
+  const signals = [];
+  const runner = withDrivers({ run() { assert.fail('missing Codex driver'); } }, {
+    trustedWorkerQuestions: ['codex'],
+    drivers: { codex: fakeDriver(started, () => [{ type: 'text', text: 'done' }], { wait: () => end.promise }) },
+  });
+  const run = runner.run({ id: 'codex-run', entry: 'codex', askQuestions(_questions, signal) { signals.push(signal); } });
+  const { askQuestions, onTurnStarted } = started[0];
+  onTurnStarted({ turnId: 'turn-1' });
+  askQuestions([{ id: 'q' }]);
+  onTurnStarted({ turnId: 'turn-1' });
+  assert.equal(signals[0].aborted, false);
+  onTurnStarted({ turnId: 'turn-2' });
+  assert.equal(signals[0].aborted, true);
+  askQuestions([{ id: 'q' }]);
+  assert.equal(signals[1].aborted, false);
+  end.resolve();
+  assert.equal((await run).ok, true);
+  assert.equal(signals[1].aborted, true);
+});
+
 test('A harness with a driver runs through it and reports a RunResult', async () => {
   const started = [];
   const plain = { runs: [], async run(options) { this.runs.push(options); return { id: options.id, ok: true, output: 'plain' }; }, cancel() { return false; }, dispose() {} };

@@ -28,7 +28,7 @@ import { activeProfileOf, assertTeamRosterEnabled, namedTeamOf, ownModelOf, reso
 import { TASK_APPROVALS, TASK_EFFORTS, TASK_STAGES } from './tasks.js';
 import { coordinationOwner } from './coordination.js';
 import { TEAM_STATUS } from './orchestrator/model.js';
-import { alreadyCompletedError, createTeamState, selectTeamWorkers, teamScopeOwner } from './team-state.js';
+import { alreadyCompletedError, createTeamState, selectTeamWorkers, teamScopeOwner, workerScopeOf } from './team-state.js';
 import {
   DEFAULT_TIMEOUT_MS,
   MAX_PARALLEL,
@@ -623,6 +623,7 @@ const DISPATCH_KEY_MAX = 80;
 const DISPATCH_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
 /** The first try plus at most two retries per assignment (`routing::MAX_ATTEMPTS`). */
 const DISPATCH_MAX_ATTEMPTS = 3;
+const workerDispatchQueues = new WeakMap();
 const DISPATCH_MAX_RECORDS = 200;
 const DISPATCH_NAME_MAX = 80;
 const DISPATCH_RESULT_CHARS = 4_000;
@@ -1730,15 +1731,21 @@ export function registerTools(ctx, {
     return released;
   }
 
+  const beginReview = (exec) => typeof workers?.whenSettled === 'function'
+    ? exec?.beginWorkerReview?.() ?? workerReviews?.begin(exec?.reviewAgent ?? exec?.agent) : null;
+
+  function awaitReview(settled, worker, options) {
+    if (settled && worker?.id) {
+      settled.started?.(worker);
+      void Promise.resolve(workers.whenSettled(worker.id, options)).then(settled, () => settled(null));
+    } else settled?.(null);
+  }
+
   async function runWorkerTool(run, args, exec) {
-    const settled = args.wait === false && typeof workers?.whenSettled === 'function'
-      ? exec?.beginWorkerReview?.() ?? workerReviews?.begin(exec?.reviewAgent ?? exec?.agent) : null;
+    const settled = args.wait === false ? beginReview(exec) : null;
     try {
       const worker = await run();
-      if (settled && worker?.id) {
-        settled.started?.(worker);
-        void Promise.resolve(workers.whenSettled(worker.id)).then(settled, () => settled(null));
-      } else settled?.(null);
+      awaitReview(settled, worker);
       // A created or resumed worker is dispatch progress for the team that owns
       // it; finish_team remains the only tool that can complete the team.
       if (worker?.id) markDispatched(dispatchScopeOf(exec, exec?.teamProfileId), 1);
@@ -1883,9 +1890,9 @@ export function registerTools(ctx, {
     return dispatchMemory;
   };
   /** Keep the earlier records, add this batch's outcomes, drop the oldest. */
-  const recordDispatches = (ledger, units) => {
+  const recordDispatches = (units) => {
     const merged = new Map();
-    for (const record of ledger) {
+    for (const record of readDispatches()) {
       if (!record || typeof record.key !== 'string') continue;
       const scope = dispatchRecordScope(record);
       merged.set(dispatchLedgerKey(scope, record.key), { ...record, scope });
@@ -1937,6 +1944,11 @@ export function registerTools(ctx, {
           : null,
       });
       if (unit.replaces) {
+        if (unit.persistentQueued) {
+          const target = [...merged].find(([, record]) => record.scope === scope && record.id === unit.replaces);
+          if (target) merged.set(target[0], { ...target[1], replacedBy: unit.key });
+          continue;
+        }
         // Mark the exact record the retry replaced; fall back to the first key
         // match for a legacy record without a stored scope.
         let targetKey = unit.replacesScope
@@ -2052,7 +2064,7 @@ export function registerTools(ctx, {
 
   register({
     name: 'agent_hub_run_parallel',
-    description: 'Dispatch independent external CLI assignments as one parallel batch (bounded waves, then it returns every result). Items with dependsOn start only after their dependency settled; writable items need disjoint file scopes while readOnly ones may overlap. A repeated key returns the earlier worker instead of running again, and replaces re-runs one that failed (at most 2 retries). One failed worker does not reject the batch.\n使用时机：任务含 ≥ 2 个互不依赖的子任务时默认用它；重叠写作用域要串行，用 dependsOn 排队或拆成两批。\n反例：不要先用它做单文件小改（用 agent_hub_run），也不要拿它并行写同一作用域。',
+    description: 'Dispatch independent external CLI assignments as one parallel batch (bounded waves, then it returns every result). Items with dependsOn start only after their dependency settled; writable items need disjoint file scopes while readOnly ones may overlap. A repeated key returns the earlier worker instead of running again, and replaces re-runs one that failed (at most 2 retries). One failed worker does not reject the batch.\n使用时机：同步等待 ≥ 2 个互不依赖的一次性结果；重叠写作用域用 dependsOn 串行。\n反例：单文件小改用 agent_hub_run；支持持久会话的长批次用 agent_hub_worker_dispatch。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -2213,7 +2225,7 @@ export function registerTools(ctx, {
             id: entry.unit.result?.id ?? entry.unit.recordId ?? null,
             status: entry.unit.kind === 'reuse' ? entry.unit.status : 'duplicate',
           }));
-        recordDispatches(ledger, units);
+        recordDispatches(units);
         // Every assignment that actually ran is a new unit of work, including
         // one whose turn failed: the lead still has to settle or replace it.
         markDispatched(ledgerScope, units.filter((unit) => unit.kind === 'run'
@@ -2343,7 +2355,7 @@ export function registerTools(ctx, {
 
   register({
     name: 'agent_hub_worker_dispatch',
-    description: 'Create a batch of durable persistent CLI workers without blocking: each assignment is validated and stored queued, this returns their worker ids immediately, and the resident scheduler launches them when dependencies, team slots and file scopes allow. A repeated key with the same content returns the earlier worker ids; different content is refused. replaces abandons one existing worker and records why. Lead/architect only; a worker call is refused.\n使用时机：要批量、非阻塞地派发持久 worker 时用它；dependsOn 排依赖、key 保幂等，它立刻返回 workerIds，并由调度泵在槽位和文件作用域允许时启动。\n反例：不要用它等待本轮结果或做一次性问答（用 agent_hub_run / agent_hub_run_parallel），也不要并行写同一作用域——重叠的会排队。',
+    description: 'Create a batch of durable persistent CLI workers without blocking: each assignment is validated and stored queued, this returns their worker ids immediately, and the resident scheduler launches them when dependencies, team slots and file scopes allow. A repeated key with the same content returns the earlier worker ids; different content is refused. replaces abandons one existing worker and records why. Lead/architect only; a worker call is refused.\n使用时机：支持持久会话的团队批量任务或长任务默认用它，只读设 read_only。立即返回 workerIds；调度泵根据 dependsOn、槽位和作用域启动。\n反例：短时同步结果用 agent_hub_run 或 agent_hub_run_parallel。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -2368,8 +2380,8 @@ export function registerTools(ctx, {
               profileId: { type: 'string', description: 'Team setup for this worker; must match the current team when the caller is bound to one.' },
               files: { type: 'array', items: { type: 'string' }, description: 'Advisory write scope. Queued workers with overlapping scopes start one at a time.' },
               read_only: { type: 'boolean', description: 'Run the worker in read-only plan mode.' },
-              dependsOn: { type: 'array', items: { type: 'string' }, description: 'Earlier keys in this batch or ids of existing workers; the worker starts once all of them are completed or idle. A failed/cancelled dependency fails this worker.' },
-              replaces: { type: 'string', description: 'Id of an existing worker to abandon (the old row keeps an error and advances its result revision).' },
+              dependsOn: { type: 'array', items: { type: 'string' }, description: 'Earlier keys in this batch or worker ids in the same scope. A failed/cancelled dependency fails this worker.' },
+              replaces: { type: 'string', description: 'Id of a failed worker or one whose result failed review, in the same scope. At most two replacements in the chain.' },
               replaceReason: { type: 'string', description: 'Why the replaced worker is abandoned.' },
               cwd: { type: 'string', description: 'Working directory; defaults to the current session cwd.' },
               timeout_seconds: { type: 'number', description: 'Per-turn timeout, 1..1800 seconds; default 600.' },
@@ -2381,37 +2393,48 @@ export function registerTools(ctx, {
     output: textOutput,
     async execute(args = {}, exec) {
       const created = [];
+      // Queue admission spans asynchronous worker preparation. Serialize it
+      // per store so repeated keys see the first batch's committed ledger.
+      const previous = workerDispatchQueues.get(store);
+      const turn = Promise.withResolvers();
+      workerDispatchQueues.set(store, turn.promise);
       try {
+        await previous;
         // The worker bridge does not list this tool; the check still covers a
         // worker that reaches the host registry directly.
         if (exec?.worker) {
           throw new Error('Only the architect/lead can dispatch persistent workers; a worker cannot dispatch more workers.');
         }
-        if (!workers || typeof workers.createQueued !== 'function' || typeof workers.pumpQueued !== 'function') {
+        const hasBatchQueue = typeof workers?.createQueuedBatch === 'function';
+        if (typeof workers?.pumpQueued !== 'function' || (!hasBatchQueue && typeof workers.createQueued !== 'function')) {
           throw new Error('persistent worker dispatch is unavailable');
         }
         if (!Array.isArray(args.assignments) || args.assignments.length === 0) {
           throw new Error('assignments must be a non-empty array');
         }
         if (args.assignments.length > 24) throw new Error('at most 24 assignments per batch');
-        const trustedTeam = typeof exec?.teamProfileId === 'string' && exec.teamProfileId.trim().length > 0
-          ? exec.teamProfileId.trim() : null;
+        const lead = exec?.reviewAgent ?? exec?.agent;
+        const leadSessionId = lead?.session?.id || lead?.id;
+        const defaultTeam = exec?.teamProfileId === undefined ? namedTeamOf(store.get())?.id : exec.teamProfileId;
+        const resolvesTeam = typeof workers.queuedTeamProfileId === 'function';
+        const teamFor = (profileId) => resolvesTeam ? workers.queuedTeamProfileId({ profileId, leadSessionId, exec })
+          : profileId ?? defaultTeam;
+        const trustedTeam = exec?.teamProfileId !== undefined || (resolvesTeam && leadSessionId) ? teamFor() : undefined;
         const assignments = args.assignments.map((task, index) => normalizeQueuedAssignment(task, index, { store }));
-        if (trustedTeam !== null) {
+        if (trustedTeam !== undefined) {
           const foreign = assignments.find((assignment) => assignment.profileId && assignment.profileId !== trustedTeam);
           if (foreign) {
             throw new Error(`profileId ${JSON.stringify(foreign.profileId)} does not match the current team setup.`);
           }
         }
-        const ledgerScope = dispatchScopeOf(exec, exec?.teamProfileId);
-        assertTeamOpenForDispatch(ledgerScope);
-        const ledger = readDispatches();
         const records = new Map();
-        for (const record of ledger) {
+        for (const record of readDispatches()) {
           if (!record || typeof record.key !== 'string') continue;
-          if (dispatchRecordScope(record) !== ledgerScope || records.has(record.key)) continue;
-          records.set(record.key, record);
+          records.set(dispatchLedgerKey(dispatchRecordScope(record), record.key), record);
         }
+        const batchScopes = new Set();
+        const replacementIds = new Set();
+        const legacyScope = dispatchScopeOf(exec, exec?.teamProfileId);
         // Validate the whole batch before creating one row, so a bad later
         // assignment never leaves a half-created dispatch behind.
         const plans = [];
@@ -2426,7 +2449,15 @@ export function registerTools(ctx, {
             plans.push({ index, key: assignment.key, unit: earlier, duplicate: true });
             continue;
           }
-          const known = records.get(assignment.key);
+          const teamProfileId = trustedTeam === undefined ? teamFor(assignment.profileId) : trustedTeam;
+          const ledgerScope = dispatchScopeOf(exec, teamProfileId);
+          if (!batchScopes.has(ledgerScope)) {
+            assertTeamOpenForDispatch(ledgerScope);
+            batchScopes.add(ledgerScope);
+          }
+          const legacy = records.get(dispatchLedgerKey(legacyScope, assignment.key));
+          const known = records.get(dispatchLedgerKey(ledgerScope, assignment.key))
+            ?? (legacy?.result?.queued === true && workerScopeOf(store.getWorker(legacy.id)) === ledgerScope ? legacy : null);
           if (known) {
             if (typeof known.requestHash === 'string' && known.requestHash !== assignment.requestHash) {
               throw new Error('idempotency key was already used with different arguments.');
@@ -2441,52 +2472,60 @@ export function registerTools(ctx, {
               id,
               requestHash: typeof known.requestHash === 'string' ? known.requestHash : assignment.requestHash,
               backfillHash: typeof known.requestHash !== 'string',
-              ledgerScope: dispatchRecordScope(known),
+              ledgerScope,
             };
             byKey.set(assignment.key, unit);
             plans.push({ index, key: assignment.key, unit });
             continue;
           }
+          const dependsOn = [];
+          const dependsOnKeys = [];
           for (const dep of assignment.dependsOn) {
-            if (byKey.has(dep)) continue;
-            if (store.getWorker(dep)) continue;
-            throw new Error(`unknown dependsOn ${JSON.stringify(dep)}; name an earlier key in this batch or an existing worker id`);
+            const earlierUnit = byKey.get(dep);
+            const dependency = earlierUnit?.kind === 'new' ? null : store.getWorker(earlierUnit?.id ?? dep);
+            if (earlierUnit?.kind !== 'new' && !dependency) {
+              throw new Error(`unknown dependsOn ${JSON.stringify(dep)}; name an earlier key in this batch or an existing worker id`);
+            }
+            const dependencyScope = dependency ? (workerScopeOf(dependency) ?? 'global') : earlierUnit.ledgerScope;
+            if (dependencyScope !== ledgerScope) {
+              throw new Error(`dependsOn ${JSON.stringify(dep)} must belong to the same dispatch scope`);
+            }
+            if (dependency) dependsOn.push(dependency.id);
+            else dependsOnKeys.push(earlierUnit.key);
           }
           let replaced = null;
+          let attempts = 1;
           if (assignment.replaces) {
             replaced = store.getWorker(assignment.replaces);
             if (!replaced) {
               throw new Error(`replaces must name an existing worker; ${JSON.stringify(assignment.replaces)} is unknown`);
             }
+            if ((workerScopeOf(replaced) ?? 'global') !== ledgerScope) {
+              throw new Error(`replaces ${JSON.stringify(replaced.id)} must belong to the same dispatch scope`);
+            }
+            if (replaced.abandoned || replacementIds.has(replaced.id) || !['idle', 'failed'].includes(replaced.status)
+              || workers.hasRunningTurn?.(replaced)) {
+              throw new Error(`replaces ${JSON.stringify(replaced.id)} must be a settled, non-abandoned worker`);
+            }
+            attempts = (Number(replaced.attempt) || 1) + 1;
+            if (attempts > DISPATCH_MAX_ATTEMPTS) {
+              throw new Error('This assignment has no replacements left (the first try and 2 retries).');
+            }
+            replacementIds.add(replaced.id);
           }
-          const unit = { kind: 'new', ...assignment, replaced };
+          const previousRecord = replaced && [...records.values()].find((record) => record.id === replaced.id
+            && dispatchRecordScope(record) === ledgerScope);
+          const root = previousRecord?.root ?? replaced?.id ?? assignment.key;
+          const unit = { kind: 'new', ...assignment, dependsOn, dependsOnKeys, replaced, attempts, root, ledgerScope, teamProfileId,
+            readOnly: assignment.readOnly || replaced?.approval === 'plan' || replaced?.readOnly === true };
           byKey.set(assignment.key, unit);
           plans.push({ index, key: assignment.key, unit });
         }
-        const idByKey = new Map();
-        const workerIds = new Array(assignments.length);
-        const duplicates = [];
-        const units = [];
-        for (const entry of plans) {
-          const unit = entry.unit;
-          if (entry.duplicate) {
-            const id = idByKey.get(unit.key) ?? unit.id ?? unit.worker?.id ?? null;
-            if (!id) throw new Error(`dispatch key ${JSON.stringify(unit.key)} has no worker id to reuse`);
-            workerIds[entry.index] = id;
-            duplicates.push({ index: entry.index, key: unit.key, id });
-            continue;
-          }
-          if (unit.kind === 'reuse') {
-            idByKey.set(unit.key, unit.id);
-            workerIds[entry.index] = unit.id;
-            duplicates.push({ index: entry.index, key: unit.key, id: unit.id });
-            units.push(unit);
-            continue;
-          }
-          const dependsOn = unit.dependsOn.map((dep) => idByKey.get(dep) ?? dep);
-          // The index wrapper may await the worker MCP config before writing
-          // the row, so the dispatch accepts both a sync and an async manager.
-          const worker = await workers.createQueued({
+        const units = [...byKey.values()];
+        const newUnits = units.filter((unit) => unit.kind === 'new');
+        if (!hasBatchQueue && newUnits.length > 1) throw new Error('atomic persistent worker dispatch is unavailable');
+        if (newUnits.length > 0) {
+          const specs = newUnits.map((unit) => ({
             key: unit.key,
             name: unit.name,
             prompt: unit.prompt,
@@ -2494,23 +2533,41 @@ export function registerTools(ctx, {
             model: unit.model,
             effort: unit.effort,
             providerId: unit.providerId,
-            profileId: unit.profileId,
+            profileId: unit.teamProfileId,
             cwd: unit.cwd,
             timeoutSeconds: unit.timeout_seconds,
             files: unit.files,
             readOnly: unit.readOnly,
-            dependsOn,
-            attempt: unit.replaced ? (Number(unit.replaced.attempt) || 1) + 1 : undefined,
+            dependsOn: unit.dependsOn,
+            dependsOnKeys: unit.dependsOnKeys,
+            attempt: unit.replaced ? unit.attempts : undefined,
+            leadSessionId,
             exec,
-          });
-          idByKey.set(unit.key, worker.id);
-          workerIds[entry.index] = worker.id;
-          unit.worker = worker;
-          unit.dependsOn = dependsOn;
-          unit.ledgerScope = ledgerScope;
-          created.push(worker);
-          units.push(unit);
+          }));
+          // Legacy injected managers can admit a single worker. Multiple
+          // workers must be prepared and made visible to the pump together.
+          const rows = hasBatchQueue ? await workers.createQueuedBatch(specs) : [await workers.createQueued(specs[0])];
+          if (Array.isArray(rows)) created.push(...rows.filter((row) => typeof row?.id === 'string' && row.id.length > 0));
+          if (!Array.isArray(rows) || rows.length !== specs.length || created.length !== specs.length
+            || new Set(created.map(({ id }) => id)).size !== specs.length) {
+            throw new Error('The worker queue returned invalid batch rows.');
+          }
+          for (let index = 0; index < newUnits.length; index += 1) {
+            const unit = newUnits[index];
+            const worker = created[index];
+            if ((workerScopeOf(worker) ?? 'global') !== unit.ledgerScope) {
+              throw new Error('The worker was created in a different dispatch scope.');
+            }
+            unit.id = worker.id;
+            unit.worker = worker;
+          }
+          for (const unit of newUnits) {
+            unit.dependsOn = [...new Set([...unit.dependsOn, ...unit.dependsOnKeys.map((key) => byKey.get(key).id)])];
+          }
         }
+        const workerIds = plans.map(({ unit }) => unit.id);
+        const duplicates = plans.flatMap(({ index, key, unit, duplicate }) => (duplicate || unit.kind === 'reuse'
+          ? [{ index, key, id: unit.id }] : []));
         // Abandon replacements only after every new row exists: a bad later
         // assignment must not stop the old worker for nothing.
         for (const unit of units) {
@@ -2538,29 +2595,34 @@ export function registerTools(ctx, {
           unit.persistentQueued = true;
           unit.result = { id: unit.worker.id, ok: true, queued: true };
           unit.neverStarted = false;
-          unit.attempts = Number(unit.worker.attempt) || 1;
-          unit.root = unit.key;
-          unit.replaces = null;
+          unit.attempts = Number(unit.worker.attempt) || unit.attempts;
+          unit.replaces = unit.replaced?.id ?? null;
           unit.approval = unit.readOnly ? 'plan' : 'ask';
-          unit.teamProfileId = unit.profileId ?? exec?.teamProfileId;
           unit.order = 0;
           unit.autoKey = false;
         }
-        recordDispatches(ledger, units);
-        markDispatched(ledgerScope, units.filter((unit) => unit.kind === 'run').length);
+        recordDispatches(units);
+        for (const scope of batchScopes) {
+          markDispatched(scope, units.filter((unit) => unit.kind === 'run' && unit.ledgerScope === scope).length);
+        }
+        for (const worker of created) {
+          try { awaitReview(beginReview(exec), worker, { includeQueued: true }); }
+          catch { /* A review registration failure does not undo dispatch. */ }
+        }
         // Best effort: a persisted queued row is the source of truth, so a
         // failing drain only means the next resident tick launches it.
         let pump = null;
-        try {
-          const drained = workers.pumpQueued({ scope: ledgerScope });
-          if (drained && typeof drained === 'object') {
-            pump = {
-              started: Array.isArray(drained.started) ? drained.started : [],
-              queued: Array.isArray(drained.queued) ? drained.queued.length : 0,
-            };
+        for (const scope of batchScopes) {
+          try {
+            const drained = workers.pumpQueued({ scope });
+            if (drained && typeof drained === 'object') {
+              pump ??= { started: [], queued: 0 };
+              if (Array.isArray(drained.started)) pump.started.push(...drained.started);
+              if (Array.isArray(drained.queued)) pump.queued += drained.queued.length;
+            }
+          } catch {
+            // The dispatch already succeeded; the queue survives the failure.
           }
-        } catch {
-          // The dispatch already succeeded; the queue survives the failure.
         }
         return JSON.stringify({
           ok: true,
@@ -2570,8 +2632,8 @@ export function registerTools(ctx, {
           ...(pump ? { pump } : {}),
         });
       } catch (error) {
-        // A batch refused halfway leaves no queued rows behind: the caller got
-        // an error, so these workers must never run as unattributed work.
+        // Atomic admission frees the caller from rolling back preparation. If
+        // publishing the ledger fails after admission, cancel the returned rows.
         for (const worker of created) {
           try { workers.cancel?.(worker.id); } catch { /* overwritten below */ }
           try {
@@ -2587,6 +2649,9 @@ export function registerTools(ctx, {
           }
         }
         return JSON.stringify({ ok: false, error: messageOf(error) });
+      } finally {
+        turn.resolve();
+        if (workerDispatchQueues.get(store) === turn.promise) workerDispatchQueues.delete(store);
       }
     },
   });

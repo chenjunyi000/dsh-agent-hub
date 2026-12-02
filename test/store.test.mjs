@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createStore, defaultProfile, defaultState, normalizeProfile, normalizeState } from '../src/store.js';
+import {
+  createStore, defaultProfile, defaultState, normalizeProfile, normalizeState, WORKER_LIVE_TOOL_LIMIT,
+} from '../src/store.js';
 import { MAX_TIMEOUT_MS } from '../src/constants.js';
 import { MAX_TEAMS, MIN_WORKER_TIMEOUT_MS, TEAM_SECTION } from '../src/team-state.js';
 import { DEFAULT_PROVIDERS } from '../src/providers.js';
@@ -38,6 +42,105 @@ test('a missing state file starts from defaults', () => {
   assert.equal(store.activeProfile().id, 'default');
 });
 
+test('worker tool progress is bounded and sanitized, and recovery closes unfinished tools', (t) => {
+  const file = tempFile();
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const store = createStore({ file });
+  assert.deepEqual(store.upsertWorker({ id: 'legacy' }).liveTools, []);
+  const oldTools = Array.from({ length: WORKER_LIVE_TOOL_LIMIT }, () => ({
+    id: 'tool-' + randomUUID(), name: 'Read', status: 'done',
+  }));
+  const finished = { id: 'tool-' + randomUUID(), name: 'Bash', status: 'done' };
+  const unfinished = { id: 'tool-' + randomUUID(), name: 'Tool', status: 'running' };
+  const row = store.upsertWorker({
+    id: 'worker', status: 'running', runId: 'active-run', resultRevision: 7,
+    childReviewPending: ['child'],
+    liveTools: [
+      ...oldTools,
+      { ...finished, output: 'secret-output' },
+      { ...unfinished, name: 'secret-name', input: 'secret-argument', bearer: 'secret-bearer' },
+      { ...unfinished, id: 'raw-secret-id' },
+      { ...unfinished, status: 'waiting-for-approval' },
+    ],
+  });
+  assert.deepEqual(row.liveTools, [...oldTools.slice(4), finished, unfinished]);
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /secret/);
+
+  const recovered = createStore({ file }).getWorker('worker');
+  assert.equal(recovered.status, 'parked');
+  assert.equal(recovered.resultRevision, 7);
+  assert.deepEqual(recovered.childReviewPending, ['child']);
+  assert.deepEqual(recovered.liveTools, [...row.liveTools.slice(0, -1), { ...unfinished, status: 'failed' }]);
+});
+
+test('persistent writes wake revision waiters only for changed commits, and reopening gives a new revision', async (t) => {
+  const file = tempFile();
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const store = createStore({ file, now: () => 100 });
+  const initial = store.getRevision();
+  const controller = new AbortController();
+  const waiting = store.waitForRevision(initial, { signal: controller.signal });
+  const alsoWaiting = store.waitForRevision(initial);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 1);
+
+  store.setSection('tasks', []);
+  store.get();
+  assert.equal(store.getRevision(), initial);
+  store.upsertWorker({ id: 'changed', name: 'Worker', agent: 'claude', status: 'idle' });
+  const changed = store.getRevision();
+  assert.notEqual(changed, initial);
+  assert.deepEqual(await Promise.all([waiting, alsoWaiting]), [changed, changed]);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  assert.equal(await store.waitForRevision(initial), changed);
+
+  const reopened = createStore({ file, now: () => 100 });
+  assert.equal(reopened.getWorker('changed').status, 'idle');
+  assert.notEqual(reopened.getRevision(), changed);
+});
+
+test('runtime invalidation wakes revision waiters without accessing the state file', async (t) => {
+  const file = tempFile();
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const store = createStore({ file, now: () => 100 });
+  const state = store.get();
+  const initial = store.getRevision();
+  const controller = new AbortController();
+  const waiting = store.waitForRevision(initial, { signal: controller.signal });
+
+  store.invalidateRuntimeRevision();
+  const changed = store.getRevision();
+  assert.notEqual(changed, initial);
+  assert.equal(await waiting, changed);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(store.get(), state);
+  store.setSection('tasks', []);
+  assert.equal(store.getRevision(), changed);
+
+  store.dispose();
+  store.invalidateRuntimeRevision();
+  assert.equal(store.getRevision(), changed);
+});
+
+test('aborting a revision wait detaches its listener and disposing releases remaining waiters', async (t) => {
+  const file = tempFile();
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const store = createStore({ file });
+  const revision = store.getRevision();
+  const controller = new AbortController();
+  const wait = store.waitForRevision(revision, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(wait, { name: 'AbortError' });
+  await assert.rejects(store.waitForRevision(revision, { signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+
+  const shutdown = new AbortController();
+  const pending = store.waitForRevision(revision, { signal: shutdown.signal });
+  store.dispose();
+  assert.equal(await pending, revision);
+  assert.equal(getEventListeners(shutdown.signal, 'abort').length, 0);
+});
+
 test('a failed section write keeps the previous connection assignment and context in memory and on disk', (t) => {
   const file = tempFile();
   t.after(() => {
@@ -48,6 +151,7 @@ test('a failed section write keeps the previous connection assignment and contex
   const previous = { tasks: { task: 'old' }, contextEpochs: { task: 'old-epoch' } };
   const next = { tasks: { task: 'new' }, contextEpochs: { task: 'new-epoch' } };
   store.setSection('connections', previous);
+  const revision = store.getRevision();
 
   const write = t.mock.method(fs, 'writeFileSync', () => {
     throw Object.assign(new Error('Disk full'), { code: 'ENOSPC' });
@@ -58,12 +162,70 @@ test('a failed section write keeps the previous connection assignment and contex
     write.mock.restore();
   }
 
+  assert.equal(store.getRevision(), revision);
   assert.deepEqual(store.getSection('connections'), previous);
   assert.deepEqual(createStore({ file }).getSection('connections'), previous);
   store.setDefaults({ agent: 'codex' });
   assert.deepEqual(createStore({ file }).getSection('connections'), previous);
   assert.deepEqual(store.setSection('connections', next), next);
   assert.deepEqual(createStore({ file }).getSection('connections'), next);
+});
+
+test('insertQueuedWorkers publishes one revision and preserves dependencies at capacity', async (t) => {
+  const file = tempFile();
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const store = createStore({ file });
+  store.upsertWorker({ id: 'dependency' });
+  store.upsertWorker({ id: 'evict-first' });
+  store.upsertWorker({ id: 'evict-second' });
+  for (let i = 0; i < 57; i += 1) store.upsertWorker({ id: `running-${i}`, status: 'running' });
+  const revision = store.getRevision();
+  const wait = store.waitForRevision(revision);
+
+  let writes = 0;
+  const renameSync = fs.renameSync;
+  const rename = t.mock.method(fs, 'renameSync', (source, target) => {
+    writes += 1;
+    assert.equal(store.getRevision(), revision);
+    assert.equal(store.getWorker('A'), null);
+    assert.equal(store.getWorker('B'), null);
+    renameSync(source, target);
+  });
+  let created;
+  try {
+    created = store.insertQueuedWorkers([
+      { id: 'A', status: 'queued', dependsOn: ['dependency'] },
+      { id: 'B', status: 'queued', dependsOn: ['A'] },
+    ]);
+  } finally {
+    rename.mock.restore();
+  }
+  assert.equal(writes, 1);
+  assert.deepEqual(created.map(({ id }) => id), ['A', 'B']);
+  assert.notEqual(await wait, revision);
+  assert.equal(store.listWorkers(60).length, 60);
+  assert.equal(store.getWorker('evict-first'), null);
+  assert.equal(store.getWorker('evict-second'), null);
+  assert.notEqual(store.getWorker('dependency'), null);
+  assert.deepEqual(createStore({ file }).getWorker('B').dependsOn, ['A']);
+});
+
+test('insertQueuedWorkers rejects an oversized batch without evicting any rows', (t) => {
+  const file = tempFile();
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const store = createStore({ file });
+  store.upsertWorker({ id: 'settled' });
+  for (let i = 0; i < 59; i += 1) store.upsertWorker({ id: `queued-${i}`, status: 'queued' });
+  const revision = store.getRevision();
+  assert.throws(() => store.insertQueuedWorkers([
+    { id: 'A', status: 'queued' },
+    { id: 'B', status: 'queued' },
+  ]), /Too many active or queued workers/);
+  assert.equal(store.getRevision(), revision);
+  assert.equal(store.getWorker('A'), null);
+  assert.equal(store.getWorker('B'), null);
+  assert.notEqual(store.getWorker('settled'), null);
+  assert.deepEqual(createStore({ file }).listWorkers(60), store.listWorkers(60));
 });
 
 test('setDefaults validates and persists', () => {

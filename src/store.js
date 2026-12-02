@@ -33,6 +33,7 @@ import {
 import { MAX_TEAMS, MIN_WORKER_TIMEOUT_MS, TEAM_SECTION, normalizeTeams } from './team-state.js';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
+const REVISION_WAIT_MS = 25_000;
 
 export function dshHome(env = process.env) {
   const home = env.DSH_HOME?.trim();
@@ -512,6 +513,41 @@ function normalizeQueueReason(input) {
   return Object.keys(reason).length > 0 ? reason : null;
 }
 
+export const WORKER_LIVE_TOOL_LIMIT = 12;
+const WORKER_LIVE_TOOL_NAMES = new Map([
+  ['bash', 'Bash'], ['shell', 'Bash'], ['commandexecution', 'Bash'],
+  ['read', 'Read'], ['read_file', 'Read'], ['readfile', 'Read'],
+  ['write', 'Write'], ['write_file', 'Write'], ['writefile', 'Write'],
+  ['edit', 'Edit'], ['edit_file', 'Edit'], ['editfile', 'Edit'], ['multiedit', 'Edit'],
+  ['apply_patch', 'Edit'], ['filechange', 'Edit'],
+  ['glob', 'Glob'], ['grep', 'Grep'], ['websearch', 'WebSearch'], ['webfetch', 'WebFetch'],
+  ['todowrite', 'TodoWrite'], ['agent', 'Agent'], ['task', 'Task'], ['mcp', 'MCP'],
+]);
+
+// Driver names can be arbitrary (for example, an ACP title or an MCP name).
+// Only fixed labels and locally generated IDs are allowed in the public row.
+export function workerLiveToolName(value) {
+  if (typeof value !== 'string') return 'Tool';
+  if (value.startsWith('mcp__')) return 'MCP';
+  return value.length <= 32 ? WORKER_LIVE_TOOL_NAMES.get(value.toLowerCase()) ?? 'Tool' : 'Tool';
+}
+
+function normalizeWorkerLiveTools(input, running) {
+  if (!Array.isArray(input)) return [];
+  return input.slice(-WORKER_LIVE_TOOL_LIMIT).flatMap((tool) => {
+    if (typeof tool?.id !== 'string'
+      || !/^tool-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(tool.id)
+      || !['running', 'done', 'failed'].includes(tool.status)) return [];
+    return [{
+      id: tool.id,
+      name: workerLiveToolName(tool.name),
+      // A tool without an end frame stopped with its run. Keep confirmed
+      // results, and mark unfinished tools failed when the run is gone.
+      status: !running && tool.status === 'running' ? 'failed' : tool.status,
+    }];
+  });
+}
+
 function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
   if (!input || typeof input !== 'object' || typeof input.id !== 'string') return null;
   const status = ['queued', 'running', 'parked', 'idle', 'failed', 'cancelled', 'interrupted'].includes(input.status)
@@ -571,6 +607,8 @@ function normalizeWorkerRecord(input, now = Date.now(), recover = false) {
       ? [[key, input[key].filter((id) => typeof id === 'string').slice(-8)]] : [])),
     transcript: normalizeTranscript(input.transcript),
     liveOutput: typeof input.liveOutput === 'string' ? input.liveOutput.slice(0, 12_000) : '',
+    liveTools: normalizeWorkerLiveTools(input.liveTools,
+      !recover && status === 'running' && typeof input.runId === 'string' && input.runId.length > 0),
     lastOutput: typeof input.lastOutput === 'string' ? input.lastOutput.slice(0, 20_000) : '',
     error: typeof input.error === 'string' ? input.error.slice(0, 2_000) : null,
     runId: typeof input.runId === 'string' ? input.runId.slice(0, 80) : null,
@@ -649,16 +687,15 @@ function normalizeArchitectRuns(input, now = Date.now()) {
   }).filter(Boolean);
 }
 
-function atomicWrite(file, data) {
+function atomicWrite(file, json) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
+    fs.writeFileSync(tmp, json, 'utf8');
     fs.renameSync(tmp, file);
   } catch (error) {
-    try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
-    fs.renameSync(tmp, file);
-    if (error?.code !== 'EEXIST' && error?.code !== 'EPERM') throw error;
+    try { fs.rmSync(tmp, { force: true }); } catch { /* preserve the write failure */ }
+    throw error;
   }
 }
 
@@ -691,10 +728,52 @@ function assertTeamNamesUnique(profiles) {
 export function createStore({ file = defaultStateFile(), now = () => Date.now() } = {}) {
   let state;
   let disposed = false;
+  let revision = randomUUID();
+  let committedJson;
+  const revisionWaiters = new Set();
+
+  /** Publish an in-memory view change without reading or writing the snapshot. */
+  function invalidateRuntimeRevision() {
+    if (disposed) return;
+    revision = randomUUID();
+    for (const finish of revisionWaiters) finish();
+  }
 
   function persist(snapshot = state) {
     if (disposed) throw new Error('store is disposed');
-    atomicWrite(file, snapshot);
+    const json = JSON.stringify(snapshot, null, 2);
+    atomicWrite(file, json);
+    if (json !== committedJson) {
+      committedJson = json;
+      invalidateRuntimeRevision();
+    }
+  }
+
+  function getRevision() {
+    return revision;
+  }
+
+  async function waitForRevision(since, { signal } = {}) {
+    signal?.throwIfAborted();
+    if (disposed || since !== revision) return revision;
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        revisionWaiters.delete(finish);
+        signal?.removeEventListener('abort', abort);
+      };
+      const finish = () => {
+        cleanup();
+        resolve(revision);
+      };
+      const abort = () => {
+        cleanup();
+        reject(signal.reason);
+      };
+      const timer = setTimeout(finish, REVISION_WAIT_MS);
+      revisionWaiters.add(finish);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
   }
 
   function read() {
@@ -718,6 +797,7 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
   } catch {
     state = defaultState(now());
   }
+  committedJson = JSON.stringify(state, null, 2);
 
   function get() {
     return clone(state);
@@ -907,21 +987,49 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
     return clone(state.workers.find((worker) => worker.id === id) ?? null);
   }
 
+  function appendWorker(rows, worker, protectedIds) {
+    if (rows.length >= 60) {
+      const settled = rows.findIndex((item) => !['queued', 'running', 'parked'].includes(item.status)
+        && !protectedIds?.has(item.id));
+      if (settled < 0) throw fail('Too many active or queued workers.');
+      rows.splice(settled, 1);
+    }
+    rows.push(worker);
+  }
+
   function upsertWorker(input) {
     const worker = normalizeWorkerRecord(input, now());
     if (!worker) throw fail('invalid worker');
-    const index = state.workers.findIndex((item) => item.id === worker.id);
-    if (index >= 0) state.workers[index] = worker;
-    else {
-      if (state.workers.length >= 60) {
-        const settled = state.workers.findIndex((item) => !['queued', 'running', 'parked'].includes(item.status));
-        if (settled < 0) throw fail('Too many active or queued workers.');
-        state.workers.splice(settled, 1);
-      }
-      state.workers.push(worker);
-    }
-    persist();
+    const rows = [...state.workers];
+    const index = rows.findIndex((item) => item.id === worker.id);
+    if (index >= 0) rows[index] = worker;
+    else appendWorker(rows, worker);
+    const next = { ...state, workers: rows };
+    persist(next);
+    state = next;
     return clone(worker);
+  }
+
+  function insertQueuedWorkers(inputs) {
+    if (inputs.length === 0) return [];
+    const added = [];
+    const rows = [...state.workers];
+    const ids = new Set(rows.map(({ id }) => id));
+    const protectedIds = new Set();
+    for (const input of inputs) {
+      const worker = normalizeWorkerRecord(input, now());
+      if (!worker || worker.status !== 'queued') throw fail('invalid queued worker');
+      if (ids.has(worker.id)) throw fail(`worker ${JSON.stringify(worker.id)} already exists`);
+      ids.add(worker.id);
+      added.push(worker);
+      for (const id of worker.dependsOn ?? []) protectedIds.add(id);
+    }
+    for (const worker of added) appendWorker(rows, worker, protectedIds);
+    const next = { ...state, workers: rows };
+    const result = clone(added);
+    persist(next);
+    state = next;
+    return result;
   }
 
   function updateWorker(id, patch) {
@@ -1175,11 +1283,15 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
 
   function dispose() {
     disposed = true;
+    for (const finish of revisionWaiters) finish();
   }
 
   return {
     file,
     get,
+    getRevision,
+    waitForRevision,
+    invalidateRuntimeRevision,
     activeProfile,
     setDefaults,
     getProviders,
@@ -1203,6 +1315,7 @@ export function createStore({ file = defaultStateFile(), now = () => Date.now() 
     markAccountLimited,
     getWorker,
     upsertWorker,
+    insertQueuedWorkers,
     updateWorker,
     listWorkers,
     listWorkersForLead,

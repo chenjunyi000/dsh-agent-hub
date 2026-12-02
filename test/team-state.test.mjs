@@ -523,6 +523,7 @@ test('resumeTeam requeues the scope workers and clears their settled state', () 
     files: ['src/a.js'], dependsOn: ['worker-base'],
   });
   seed('worker-cancelled', 'cancelled', { attempt: 4, error: 'stopped by user' });
+  const abandoned = seed('worker-abandoned', 'cancelled', { abandoned: true, error: 'replaced' });
   seed('worker-interrupted', 'interrupted', { error: 'connection changed' });
   seed('worker-idle', 'idle');
   f.store.upsertWorker({
@@ -565,6 +566,7 @@ test('resumeTeam requeues the scope workers and clears their settled state', () 
   assert.equal(cancelled.status, 'queued');
   assert.equal(cancelled.attempt, 4, 'an explicit cancel does not consume an attempt');
   assert.equal(cancelled.error, null);
+  assert.deepEqual(f.store.getWorker('worker-abandoned'), abandoned, 'resume preserves abandoned rows');
   assert.equal(f.store.getWorker('worker-interrupted').attempt, 2, 'an interrupted run is retried once');
   assert.equal(f.store.getWorker('worker-interrupted').status, 'queued');
   assert.equal(f.store.getWorker('worker-idle').status, 'idle', 'settled work is not requeued');
@@ -590,8 +592,7 @@ test('resume keeps the last real turn timeout after cancel (60 s and 180 s)', ()
     model: 'default',
     cwd: 'C:\\work',
     status: 'cancelled',
-    abandoned: true,
-    error: 'stopped by the lead',
+    error: 'team stopped',
     attempt,
     leadSessionId: 'session-1',
     teamProfileId: 'default',

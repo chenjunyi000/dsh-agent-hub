@@ -18,7 +18,7 @@ export function workerDispatchOf(worker) {
 
 export async function recoverWorkerDispatch(store, workers, { id, turn, name, assignment }) {
   let worker;
-  try { worker = await (workers?.whenSettled?.(id) ?? store.getWorker?.(id)); } catch { /* report the unavailable result */ }
+  try { worker = await (workers?.whenSettled?.(id, { includeQueued: true }) ?? store.getWorker?.(id)); } catch { /* report the unavailable result */ }
   if (worker && dispatchedTurns(worker) === turn && !['queued', 'running', 'parked', 'interrupted'].includes(worker.status)) return worker;
   if (worker?.status === 'failed' && dispatchedTurns(worker) + 1 === turn) return { ...worker, lastOutput: '' };
   return {
@@ -76,7 +76,7 @@ export function createWorkerReviews({ store, workers, onError = () => {} }) {
 
   function saveBatch(saved) {
     if (!saved.sessionId || !saved.dispatches.length) return;
-    const retained = savedBatches().filter((row) => row?.sessionId !== saved.sessionId);
+    const retained = savedBatches().filter((row) => row?.id !== saved.id);
     persistSaved([...retained, saved].slice(-BATCH_LIMIT));
   }
 
@@ -86,83 +86,120 @@ export function createWorkerReviews({ store, workers, onError = () => {} }) {
     if (retained.length !== saved.length) persistSaved(retained);
   }
 
-  function wake(agent) {
-    const batch = batches.get(agent);
-    if (!batch) return;
-    if (currentTeam() !== batch.saved.team || agent.session !== batch.session) {
-      batches.delete(agent);
-      removeSaved(batch.saved.id);
+  function handedOff(session, saved) {
+    if (typeof session.snapshotEvents !== 'function') return false;
+    const seq = Number.isSafeInteger(saved.seq) && saved.seq >= 0 ? saved.seq : 0;
+    return session.snapshotEvents(Math.min(seq, session.seq ?? seq)).some(({ type, data }) => (
+      (type === 'agent/inbox/spliced' && data?.inserted?.some(({ id }) => id === saved.id))
+      || (type === 'user/message' && data?.id === saved.id)
+    ));
+  }
+
+  function finish(id) {
+    batches.delete(id);
+    removeSaved(id);
+  }
+
+  function wake(batch) {
+    const { agent, session, saved } = batch;
+    if (batches.get(saved.id) !== batch || agent.session !== session || session.id !== saved.sessionId) return;
+    if (!saved.sessionId && currentTeam() !== saved.team) {
+      finish(saved.id);
       return;
     }
-    if (batch.pending || agent.status !== 'idle' || !sameModel(agent, batch.saved)
+    if (batch.pending || batch.delivering || batch.detached || agent.status !== 'idle' || !sameModel(agent, saved)
       || agent.inbox?.nextStep?.length !== 0 || agent.inbox?.nextTurn?.length !== 0) return;
-    batches.delete(agent);
-    const text = batch.reports.prompt();
-    if (!text) return;
-    try {
-      agent.followup({ id: batch.saved.id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
-    } catch (error) {
+    const failed = (error) => {
+      batch.delivering = false;
+      if (batches.get(saved.id) === batch) {
+        if (batch.detached) batches.delete(saved.id);
+        if (batch.reopen && batch.reopen.session?.id === saved.sessionId) created({ agent: batch.reopen });
+      }
       onError(error);
+    };
+    const accepted = (answer) => {
+      if (answer === false || answer?.ok === false) {
+        failed(new Error(answer?.error ?? 'The host rejected the worker review followup.'));
+      } else {
+        finish(saved.id);
+      }
+    };
+    try {
+      const text = batch.reports.prompt();
+      if (!text || handedOff(session, saved)) {
+        finish(saved.id);
+        return;
+      }
+      batch.delivering = true;
+      const answer = agent.followup({ id: saved.id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
+      if (typeof answer?.then === 'function') void Promise.resolve(answer).then(accepted, failed);
+      else accepted(answer);
+    } catch (error) {
+      failed(error);
     }
   }
 
   function created({ agent } = {}) {
     const session = agent?.session;
-    if (!session?.id || session.header?.origin === 'subagent' || typeof session.snapshotEvents !== 'function') return;
-    const team = currentTeam();
-    const saved = savedBatches().find((row) => row?.sessionId === session.id && row.team === team);
-    if (!saved || !Array.isArray(saved.model) || !Array.isArray(saved.dispatches) || saved.dispatches.length === 0
-      || !sameModel(agent, saved)) return;
-    const from = Math.min(Number.isSafeInteger(saved.seq) && saved.seq >= 0 ? saved.seq : 0, session.seq);
-    let handedOff;
-    try {
-      handedOff = session.snapshotEvents(from).some(({ type, data }) => (
-        (type === 'agent/inbox/spliced' && data?.inserted?.some(({ id }) => id === saved.id))
-        || (type === 'user/message' && data?.id === saved.id)
-      ));
-    } catch (error) {
-      onError(error);
-      return;
+    if (!session?.id || session.header?.origin === 'subagent' || typeof session.snapshotEvents !== 'function'
+      || typeof agent.followup !== 'function') return;
+    for (const saved of savedBatches()) {
+      if (saved?.sessionId !== session.id || !Array.isArray(saved.model) || !Array.isArray(saved.dispatches)
+        || saved.dispatches.length === 0 || !sameModel(agent, saved)) continue;
+      const existing = batches.get(saved.id);
+      if (existing?.agent === agent && existing.session === session) continue;
+      if (existing?.delivering) {
+        existing.reopen = agent;
+        continue;
+      }
+      try {
+        if (handedOff(session, saved)) {
+          finish(saved.id);
+          continue;
+        }
+      } catch (error) {
+        onError(error);
+        continue;
+      }
+      const batch = { agent, session, saved, pending: 1, reports: workerReviewReports() };
+      batches.set(saved.id, batch);
+      void Promise.all(saved.dispatches.map((dispatch) => recoverWorkerDispatch(store, workers, dispatch))).then((settled) => {
+        if (batches.get(saved.id) !== batch) return;
+        batch.pending -= 1;
+        for (const worker of settled) batch.reports.add(worker);
+        wake(batch);
+      }).catch(onError);
     }
-    if (handedOff) {
-      removeSaved(saved.id);
-      return;
-    }
-    const batch = { session, saved, pending: 1, reports: workerReviewReports() };
-    batches.set(agent, batch);
-    void Promise.all(saved.dispatches.map((dispatch) => recoverWorkerDispatch(store, workers, dispatch))).then((settled) => {
-      if (batches.get(agent) !== batch) return;
-      batch.pending -= 1;
-      for (const worker of settled) batch.reports.add(worker);
-      wake(agent);
-    }).catch(onError);
   }
 
   return {
     begin(agent) {
-      const team = currentTeam();
-      if (!team || !agent?.session || agent.session.header?.origin === 'subagent' || typeof agent.followup !== 'function') return null;
-      let batch = batches.get(agent);
-      if (!batch || batch.saved.team !== team || batch.session !== agent.session) {
-        const session = agent.session;
+      const session = agent?.session;
+      if (!session || session.header?.origin === 'subagent' || typeof agent.followup !== 'function') return null;
+      // Only legacy hosts without a durable session ID depend on the global team selection.
+      const team = session.id ? undefined : currentTeam();
+      if (!session.id && !team) return null;
+      let batch = [...batches.values()].find((item) => item.agent === agent && item.session === session
+        && !item.delivering && !item.detached && (session.id || item.saved.team === team) && sameModel(agent, item.saved));
+      if (!batch) {
         const saved = {
           id: `agent-hub-review-${randomUUID()}`, sessionId: session.id, seq: session.seq,
           team, model: actorModel(agent), dispatches: [],
         };
-        batch = { session, saved, pending: 0, reports: workerReviewReports() };
-        batches.set(agent, batch);
+        batch = { agent, session, saved, pending: 0, reports: workerReviewReports() };
+        batches.set(saved.id, batch);
       }
       batch.pending += 1;
       let finished = false;
       const settle = (worker) => {
-        if (finished || batches.get(agent) !== batch) return;
+        if (finished || batches.get(batch.saved.id) !== batch) return;
         finished = true;
         batch.pending -= 1;
         batch.reports.add(worker);
-        wake(agent);
+        wake(batch);
       };
       settle.started = (worker) => {
-        if (batches.get(agent) !== batch) return;
+        if (finished || batches.get(batch.saved.id) !== batch) return;
         batch.saved.dispatches.push(workerDispatchOf(worker));
         saveBatch(batch.saved);
       };
@@ -170,24 +207,28 @@ export function createWorkerReviews({ store, workers, onError = () => {} }) {
     },
     created,
     status({ agent, status } = {}) {
-      if (status === 'idle') wake(agent);
+      if (status !== 'idle') return;
+      for (const batch of [...batches.values()]) if (batch.agent === agent) wake(batch);
     },
     event(session, event) {
       if (event?.type !== 'turn/end' || !['cancelled', 'aborted', 'interrupted'].includes(event.data?.reason?.kind)) return;
-      for (const [agent, batch] of batches) {
+      for (const batch of batches.values()) {
         if (batch.session !== session) continue;
-        batches.delete(agent);
-        removeSaved(batch.saved.id);
+        finish(batch.saved.id);
       }
     },
     teamChanged() {
       const team = currentTeam();
-      for (const [agent, batch] of batches) if (batch.saved.team !== team) batches.delete(agent);
-      const previous = savedBatches();
-      const retained = previous.filter((row) => row?.team === team);
-      if (retained.length !== previous.length) persistSaved(retained);
+      for (const [id, batch] of batches) if (!batch.saved.sessionId && batch.saved.team !== team) batches.delete(id);
     },
-    remove({ agent } = {}) { batches.delete(agent); },
+    remove({ agent } = {}) {
+      for (const [id, batch] of batches) {
+        if (batch.reopen === agent) batch.reopen = undefined;
+        if (batch.agent !== agent) continue;
+        if (batch.delivering) batch.detached = true;
+        else batches.delete(id);
+      }
+    },
     dispose() { batches.clear(); },
   };
 }

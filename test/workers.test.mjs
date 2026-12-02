@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createStore, defaultProfile } from '../src/store.js';
+import { createStore, defaultProfile, WORKER_LIVE_TOOL_LIMIT } from '../src/store.js';
+import { startStdoutTurn } from '../src/engine-driver.js';
+import { createEngine } from '../src/engine.js';
+import { withDrivers } from '../src/runner-drivers.js';
 import {
   acceptsExtraArgs,
   acceptsMcpConfig,
@@ -27,7 +30,7 @@ import { createArchitect } from '../src/architect.js';
 import { createSubagents } from '../src/subagents.js';
 import { createSubagentScheduler } from '../src/subagent-scheduler.js';
 import { createScopeRegistry } from '../src/scope-registry.js';
-import { createTeamState } from '../src/team-state.js';
+import { createTeamState, workerScopeOf } from '../src/team-state.js';
 import { DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS } from '../src/constants.js';
 import { fakeClock, tick, waitFor } from './helpers.mjs';
 
@@ -393,6 +396,136 @@ test('createQueued stores a durable queued row and pumpQueued starts a dependenc
   assert.deepEqual(calls.map((call) => call.prompt.split('\n\n').at(-1)), ['First stage', 'Second stage']);
 });
 
+test('createQueuedBatch prepares all rows before visibility and pumps earlier keys in order', async (t) => {
+  const { dir, store, workers, calls } = fixture();
+  t.after(() => { workers.dispose(); store.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const leadSessionId = 'batch-lead';
+  const spec = { agent: 'claude', leadSessionId, readOnly: true };
+  const existing = store.upsertWorker({ id: 'settled', leadSessionId, status: 'idle' });
+  const revision = store.getRevision();
+  const [first, second] = await workers.createQueuedBatch([
+    { ...spec, key: 'first', prompt: 'First', dependsOn: [existing.id] },
+    {
+      ...spec, key: 'second', dependsOnKeys: ['first'],
+      get prompt() {
+        assert.deepEqual(workers.pumpQueued().started, []);
+        assert.deepEqual(store.listWorkers().map(({ id }) => id), [existing.id]);
+        assert.equal(store.getRevision(), revision);
+        return 'Second';
+      },
+    },
+  ]);
+  assert.deepEqual([first.key, second.key], ['first', 'second']);
+  assert.deepEqual(first.dependsOn, [existing.id]);
+  assert.deepEqual(second.dependsOn, [first.id]);
+  assert.equal(workerScopeOf(second), 'lead:batch-lead');
+  assert.equal(calls.length, 0);
+  const reopened = createStore({ file: store.file });
+  assert.deepEqual(reopened.getWorker(second.id).dependsOn, [first.id]);
+  assert.equal(reopened.getWorker(first.id).key, undefined);
+  assert.deepEqual(workers.pumpQueued().started, [first.id]);
+  await workers.whenSettled(first.id);
+  assert.deepEqual(workers.pumpQueued().started, [second.id]);
+  await workers.whenSettled(second.id);
+});
+
+test('createQueuedBatch publishes nothing on late validation, invalid dependencies or an MCP write failure', (t) => {
+  const { dir, store, workers, calls } = fixture();
+  t.after(() => { workers.dispose(); store.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const outside = store.upsertWorker({ id: 'outside', status: 'idle', leadSessionId: 'other' });
+  const revision = store.getRevision();
+  const first = {
+    key: 'first', agent: 'claude', prompt: 'First',
+    mcp: { config: { mcpServers: { fixture: { command: 'node' } } } },
+  };
+  const second = { ...first, key: 'second', prompt: 'Second' };
+  assert.throws(() => workers.createQueuedBatch([first, {
+    ...second,
+    get prompt() {
+      assert.deepEqual(workers.pumpQueued().started, []);
+      return '';
+    },
+  }]), /prompt/);
+  assert.throws(() => workers.createQueuedBatch([{ ...first, dependsOnKeys: ['second'] }, second]), /earlier key/);
+  assert.throws(() => workers.createQueuedBatch([first, { ...second, dependsOn: ['missing'] }]), /unknown dependsOn/);
+  assert.throws(() => workers.createQueuedBatch([first, { ...second, dependsOn: [outside.id] }]), /same dispatch scope/);
+  assert.throws(() => workers.createQueuedBatch([first, {
+    ...second, leadSessionId: 'other', dependsOnKeys: ['first'],
+  }]), /same dispatch scope/);
+
+  const openSync = fs.openSync;
+  let mcpOpens = 0;
+  const open = t.mock.method(fs, 'openSync', (file, flags, mode) => {
+    if (flags === 'wx' && ++mcpOpens === 2) {
+      assert.deepEqual(workers.pumpQueued().started, []);
+      throw new Error('MCP write failed');
+    }
+    return openSync(file, flags, mode);
+  });
+  try {
+    assert.throws(() => workers.createQueuedBatch([first, second]), /MCP write failed/);
+  } finally {
+    open.mock.restore();
+  }
+
+  const rename = t.mock.method(fs, 'renameSync', () => {
+    assert.deepEqual(workers.pumpQueued().started, []);
+    throw new Error('Commit failed');
+  });
+  try {
+    assert.throws(() => workers.createQueuedBatch([first, second]), /Commit failed/);
+  } finally {
+    rename.mock.restore();
+  }
+  assert.deepEqual(workers.pumpQueued().started, []);
+  assert.deepEqual(store.listWorkers(), [outside]);
+  assert.deepEqual(createStore({ file: store.file }).listWorkers(), [outside]);
+  assert.deepEqual(fs.readdirSync(dir), ['state.json']);
+  assert.equal(store.getRevision(), revision);
+  assert.equal(calls.length, 0);
+});
+
+test('queuedTeamProfileId reads the same team binding and scope that queued workers persist', async (t) => {
+  const sessions = new Map([['bound', 'bound-team'], ['standalone', null]]);
+  const { dir, store, workers } = fixture({
+    engine: { sessionTeamProfileId: (lead) => sessions.get(lead) },
+  });
+  t.after(() => { workers.dispose(); store.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const revision = store.getRevision();
+  assert.equal(workers.queuedTeamProfileId({}), undefined);
+  assert.equal(store.getRevision(), revision);
+  store.saveProfiles([
+    rosterProfile('active-team', 'claude', 'active-model'),
+    rosterProfile('bound-team', 'claude', 'bound-model'),
+  ], 'active-team');
+  const cases = [
+    [{}, 'active-team', 'team:active-team'],
+    [{ exec: { reviewAgent: { session: { id: 'bound' } } } }, 'bound-team', 'team:bound-team/lead:bound'],
+    [{ leadSessionId: 'standalone' }, null, 'lead:standalone'],
+    [{ leadSessionId: 'bound', profileId: null }, null, 'lead:bound'],
+    [{ exec: { teamProfileId: null } }, null, null],
+    [{ leadSessionId: 'standalone', profileId: ' bound-team ' }, 'bound-team', 'team:bound-team/lead:standalone'],
+  ];
+  const beforeBatch = store.getRevision();
+  for (const [options, profileId] of cases) assert.equal(workers.queuedTeamProfileId(options), profileId);
+  assert.throws(() => workers.queuedTeamProfileId({ profileId: 'missing' }), /unavailable/);
+  assert.equal(store.getRevision(), beforeBatch);
+  assert.deepEqual(store.listWorkers(), []);
+
+  const specs = cases.map(([options, profileId], index) => ({
+    ...options, key: `binding-${index}`, agent: 'claude', prompt: 'Check',
+    ...(profileId ? { model: profileId === 'active-team' ? 'active-model' : 'bound-model' } : {}),
+  }));
+  const batch = await workers.createQueuedBatch(specs);
+  for (const [index, [, profileId, scope]] of cases.entries()) {
+    assert.equal(batch[index].teamProfileId, profileId);
+    assert.equal(workerScopeOf(batch[index]), scope);
+    const single = workers.createQueued(specs[index]);
+    assert.equal(single.teamProfileId, profileId);
+    assert.equal(workerScopeOf(single), scope);
+  }
+});
+
 test('a failed dependency fails the queued worker without starting it', async (t) => {
   const { store, workers, calls } = fixture();
   t.after(() => workers.dispose());
@@ -492,7 +625,7 @@ test('a restarted worker stays interrupted until a native followup completes', a
 
 test('background workers from scoped MCP wake only their idle lead once after the batch settles', async (t) => {
   const pending = [];
-  const runner = { run: () => new Promise((resolve) => pending.push(resolve)), cancel() {} };
+  const runner = { run: (input) => new Promise((resolve) => pending.push({ input, resolve })), cancel() {} };
   const { store, workers } = fixture({ runner });
   const reviews = createWorkerReviews({ store });
   const tools = registerTools({ tools: { register() {} } }, { store, detector: {}, runner, workers, workerReviews: reviews });
@@ -507,8 +640,17 @@ test('background workers from scoped MCP wake only their idle lead once after th
   const start = (callId, prompt) => bridge.call({ callId, tool: 'agent_hub_worker_start', arguments: { agent: 'codex', prompt, wait: false } });
   const [first, second] = await Promise.all([start('first', 'Check A'), start('second', 'Check B')]);
   assert.equal(pending.length, 2);
+  // Remote call IDs can repeat in different workers in the same batch.
+  await pending[0].input.onToolActivity({ type: 'tool-start', callId: 'shared', name: 'Read' });
+  await pending[1].input.onToolActivity({ type: 'tool-start', callId: 'shared', name: 'Edit' });
+  await pending[0].input.onToolActivity({ type: 'tool-end', callId: 'shared' });
+  const read = (worker) => bridge.call({ callId: 'read-' + worker.id, tool: 'agent_hub_worker_read', arguments: { id: worker.id } });
+  const [firstRead, secondRead] = await Promise.all([read(first.worker), read(second.worker)]);
+  assert.deepEqual(firstRead.worker.liveTools.map(({ name, status }) => [name, status]), [['Read', 'done']]);
+  assert.deepEqual(secondRead.worker.liveTools.map(({ name, status }) => [name, status]), [['Edit', 'running']]);
+  assert.notEqual(firstRead.worker.liveTools[0].id, secondRead.worker.liveTools[0].id);
   const complete = async (index, worker, result) => {
-    pending[index](result);
+    pending[index].resolve(result);
     await workers.whenSettled(worker.id);
     await new Promise((resolve) => setImmediate(resolve));
   };
@@ -517,6 +659,7 @@ test('background workers from scoped MCP wake only their idle lead once after th
   agent.inbox.nextTurn.push({ id: 'user-turn' });
   reviews.status({ agent, status: 'idle' });
   await complete(1, second.worker, { ok: false, error: 'B could not run' });
+  assert.equal((await read(second.worker)).worker.liveTools[0].status, 'failed');
   assert.deepEqual(reviewTurns, []);
   agent.inbox.nextTurn.pop();
   reviews.status({ agent: other, status: 'idle' });
@@ -594,7 +737,9 @@ test('a reopened standalone architect reviews only the saved dispatches in the o
       ? { ok: false, error: 'Review process stopped', sessionId: nativeSession }
       : { ok: true, output: 'Lead response', sessionId: reportedSession };
   });
-  await reopened.start({ ...args, cwd: path.join(dir, 'another-project') });
+  const anotherProject = path.join(dir, 'another-project');
+  fs.mkdirSync(anotherProject);
+  await reopened.start({ ...args, cwd: anotherProject });
   await reopened.start({ ...args, goal: 'Different objective' });
   assert.ok(calls.every(({ prompt }) => !prompt.startsWith('Review the settled workers')));
 
@@ -1098,6 +1243,85 @@ test('an outstanding worker does not write late output or a result after the sto
   assert.equal(await settled, null);
 });
 
+test('worker progress comes from parsed protocol stdout and expires with the run', async (t) => {
+  const calls = [];
+  const cancelled = [];
+  const base = {
+    run(input) { return new Promise((resolve) => calls.push({ input, resolve })); },
+    cancel(id) {
+      cancelled.push(id);
+      const call = calls.find(({ input }) => input.id === id);
+      call.resolve(workerResult(call.input, { ok: false, cancelled: true }));
+      return true;
+    },
+  };
+  const runner = withDrivers(base, { drivers: { claude: startStdoutTurn } });
+  const observers = [];
+  const run = runner.run;
+  runner.run = (input) => {
+    observers.push(input.onToolActivity);
+    return run(input);
+  };
+  const { dir, store, workers } = fixture({ runner });
+  t.after(() => { workers.dispose(); store.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const worker = await workers.start({ agent: 'claude', prompt: 'Inspect', cwd: dir, wait: false });
+  assert.equal(worker.status, 'running');
+  assert.deepEqual(worker.liveTools, []);
+  const first = calls[0];
+  const emit = (call, data) => call.input.onEvent({
+    type: 'stdout', id: call.input.id, text: JSON.stringify(data) + '\n',
+  });
+  const callId = 'secret-native-call-id';
+  const startTool = (id, name) => ({ type: 'assistant', message: { content: [
+    { type: 'tool_use', id, name, input: { token: 'secret-tool-argument' } },
+  ] } });
+  const endTool = (id, is_error) => ({ type: 'user', message: { content: [
+    { type: 'tool_result', tool_use_id: id, content: 'secret-tool-output', is_error },
+  ] } });
+  const beforeTool = store.getRevision();
+  const revisionChanged = store.waitForRevision(beforeTool);
+  emit(first, startTool(callId, 'mcp__secret-server__secret-name'));
+  assert.notEqual(await revisionChanged, beforeTool);
+  const [opened] = workers.read(worker.id).liveTools;
+  assert.deepEqual(opened, { id: opened.id, name: 'MCP', status: 'running' });
+  assert.notEqual(opened.id, callId);
+  assert.equal(workers.read(worker.id).resultRevision, worker.resultRevision);
+
+  emit(first, { type: 'assistant', message: { content: [{ type: 'text', text: 'item/started commandExecution fake' }] } });
+  emit(first, endTool(callId, true));
+  await waitFor(() => workers.read(worker.id).liveTools[0]?.status === 'failed');
+  assert.deepEqual(workers.read(worker.id).liveTools, [{ ...opened, status: 'failed' }]);
+  first.resolve(workerResult(first.input));
+  const settled = await workers.whenSettled(worker.id);
+  assert.equal(settled.status, 'idle');
+  assert.deepEqual(settled.liveTools, [{ ...opened, status: 'failed' }]);
+
+  const resumed = workers.followup({ id: worker.id, prompt: 'Continue' });
+  await waitFor(() => calls.length === 2);
+  assert.deepEqual(workers.read(worker.id).liveTools, []);
+  const second = calls[1];
+  emit(second, startTool('second-call', 'Read'));
+  await waitFor(() => workers.read(worker.id).liveTools.length === 1);
+  const beforeLate = store.getRevision();
+  await observers[0]({ type: 'tool-start', callId: 'old-run', name: 'Write' });
+  await observers[1]({ type: 'tool-start', runId: first.input.id, callId: 'wrong-run', name: 'Write' });
+  assert.equal(store.getRevision(), beforeLate);
+  assert.deepEqual(workers.read(worker.id).liveTools.map(({ name, status }) => [name, status]), [['Read', 'running']]);
+  for (let index = 0; index < WORKER_LIVE_TOOL_LIMIT; index += 1) {
+    await observers[1]({ type: 'tool-start', callId: `new-${index}`, name: 'Write' });
+  }
+  const beforeEvictedEnd = store.getRevision();
+  await observers[1]({ type: 'tool-end', callId: 'second-call' });
+  assert.equal(store.getRevision(), beforeEvictedEnd);
+  assert.equal(workers.read(worker.id).liveTools.length, WORKER_LIVE_TOOL_LIMIT);
+  assert.ok(workers.read(worker.id).liveTools.every(({ name, status }) => name === 'Write' && status === 'running'));
+  const stopped = workers.cancel(worker.id);
+  assert.deepEqual(cancelled, [second.input.id]);
+  assert.ok(stopped.liveTools.every(({ status }) => status === 'failed'));
+  await observers[1]({ type: 'tool-end', callId: 'new-0' });
+  assert.deepEqual((await resumed).liveTools, stopped.liveTools);
+});
+
 /* ------------------------------------- worker reliability (empty reply/watchdog) */
 
 test('an empty first reply is nudged once on the same session and the rerun succeeds', async (t) => {
@@ -1348,6 +1572,130 @@ test('an open approval is not silence, and the watchdog resumes after it answers
   assert.deepEqual(cancelled, []);
 });
 
+test('a Codex worker waits on the lead card and revokes input across timeout, settlement and followup', async (t) => {
+  const clock = fakeClock();
+  const runs = [];
+  const cards = [];
+  const cancelled = [];
+  const agent = { id: 'lead-1' };
+  const base = { run() { assert.fail('the Codex worker must use the driver'); } };
+  const runner = withDrivers(base, {
+    trustedWorkerQuestions: ['codex'],
+    drivers: { codex(options) {
+      const activity = Promise.withResolvers();
+      let sent = false;
+      runs.push({ options, activity });
+      return {
+        events: { async next() {
+          await activity.promise;
+          if (!sent) {
+            sent = true;
+            return { done: false, value: { type: 'text', text: 'worker report' } };
+          }
+          return { done: true, value: { result: { ok: true, sessionId: 'native-codex' } } };
+        } },
+        cancel() { cancelled.push(options.id); },
+      };
+    } },
+  });
+  let engine;
+  const { dir, store, workers, detector } = fixture({
+    runner, clock: clock.now, silenceMs: 50, silenceCheckMs: 5,
+    askWorkerQuestions: (sessionId, turn) => engine.workerQuestions(sessionId, turn),
+  });
+  engine = createEngine({ store, detector, runner, models: {}, sessionFile: '' });
+  t.after(() => { workers.dispose(); engine.dispose(); store.dispose(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const services = {
+    agents: { get: (id) => id === agent.id ? agent : undefined },
+    userQuestions: { ask(request) {
+      const reply = Promise.withResolvers();
+      cards.push({ request, reply });
+      return reply.promise;
+    } },
+  };
+  engine.attach({ get: (name) => services[name] });
+  const form = [{ id: 'q', question: 'Private workspace context', options: [{ label: 'A' }] }];
+  const answer = { answers: [{ id: 'q', selected: ['A'] }] };
+  const start = (prompt) => workers.start({ agent: 'codex', prompt, cwd: process.cwd(), leadSessionId: agent.id, wait: false });
+  const scopedWorker = (id) => workers.listForSession(agent.id).find((worker) => worker.id === id);
+  const waitForUpdate = () => {
+    const revision = store.getRevision();
+    const pending = store.waitForRevision(revision, { signal: AbortSignal.timeout(2_000) });
+    return async () => assert.notEqual(await pending, revision);
+  };
+
+  const waiting = await start('Ask, then go silent');
+  assert.equal(runs[0].options.approve, undefined);
+  const diskBeforeQuestion = fs.readFileSync(store.file, 'utf8');
+  const opened = waitForUpdate();
+  const response = runs[0].options.askQuestions(form);
+  await opened();
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].request.agent, agent);
+  assert.equal(workers.read(waiting.id).waitingForInput, true);
+  assert.equal(scopedWorker(waiting.id).waitingForInput, true);
+  assert.equal(store.getWorker(waiting.id).waitingForInput, undefined);
+  assert.equal(JSON.stringify(scopedWorker(waiting.id)).includes(form[0].question), false);
+  assert.deepEqual(workers.listForSession('other-lead'), []);
+  assert.equal(fs.readFileSync(store.file, 'utf8'), diskBeforeQuestion);
+  clock.advance(1_000);
+  await tick(30);
+  assert.deepEqual(cancelled, []);
+  const answered = waitForUpdate();
+  cards[0].reply.resolve(answer);
+  await answered();
+  assert.deepEqual(await response, { answers: { q: ['A'] } });
+  assert.equal(scopedWorker(waiting.id).waitingForInput, undefined);
+  assert.equal(fs.readFileSync(store.file, 'utf8'), diskBeforeQuestion);
+  clock.advance(51);
+  await waitFor(() => cancelled.length === 1);
+  assert.equal((await workers.whenSettled(waiting.id)).timedOut, true);
+
+  const ending = await start('Finish while a question is open');
+  const olderAsk = runs[1].options.askQuestions;
+  const olderAnswer = olderAsk(form);
+  await waitFor(() => cards.length === 2);
+  const settled = waitForUpdate();
+  runs[1].activity.resolve();
+  await settled();
+  assert.equal((await workers.whenSettled(ending.id)).status, 'idle');
+  assert.equal(scopedWorker(ending.id).waitingForInput, undefined);
+  assert.equal(cards[1].request.signal.aborted, true);
+  assert.deepEqual(await olderAnswer, { answers: {} });
+  assert.deepEqual(await olderAsk(form), { answers: {} });
+
+  await workers.followup({ id: ending.id, prompt: 'Ask in the new turn', wait: false });
+  const newerAnswer = runs[2].options.askQuestions(form);
+  cards[1].reply.resolve(answer);
+  await waitFor(() => cards.length === 3);
+  assert.equal(scopedWorker(ending.id).waitingForInput, true);
+  const stopped = waitForUpdate();
+  workers.cancel(ending.id);
+  await stopped();
+  assert.equal(cards[2].request.signal.aborted, true);
+  assert.equal(scopedWorker(ending.id).waitingForInput, undefined);
+  cards[2].reply.resolve(answer);
+  assert.deepEqual(await newerAnswer, { answers: {} });
+  assert.equal((await workers.whenSettled(ending.id)).status, 'cancelled');
+
+  const disposing = await start('Dispose while a question is open');
+  const disposedAnswer = runs[3].options.askQuestions(form);
+  await waitFor(() => cards.length === 4);
+  assert.equal(scopedWorker(disposing.id).waitingForInput, true);
+  const diskBeforeDisposal = fs.readFileSync(store.file, 'utf8');
+  const disposed = waitForUpdate();
+  workers.dispose();
+  const disposalRevision = store.getRevision();
+  await disposed();
+  assert.equal(cards[3].request.signal.aborted, true);
+  assert.equal(scopedWorker(disposing.id).waitingForInput, undefined);
+  cards[3].reply.resolve(answer);
+  assert.deepEqual(await disposedAnswer, { answers: {} });
+  workers.dispose();
+  assert.equal(store.getRevision(), disposalRevision);
+  assert.equal(fs.readFileSync(store.file, 'utf8'), diskBeforeDisposal);
+});
+
 test('a normal worker turn and followup are unaffected by the reliability guards', async (t) => {
   const calls = [];
   const runner = {
@@ -1494,6 +1842,85 @@ test('resumeQueued relaunches specific requeued rows through the normal turn pat
   assert.equal(store.getWorker('worker-other').status, 'queued', 'only the named rows are relaunched');
 });
 
+test('cold start holds inactive teams and explicit resume admits dependencies and slots in order', async (t) => {
+  const first = Promise.withResolvers();
+  const taskOf = ({ prompt }) => prompt.split('\n\n').at(-1);
+  const { store, workers, calls } = fixture({
+    runner: {
+      run(input) {
+        calls.push(input);
+        if (taskOf(input) === 'A') return first.promise.then(() => workerResult(input));
+        return workerResult(input);
+      },
+      cancel() { return true; },
+    },
+  });
+  t.after(() => { first.resolve(); workers.dispose(); store.dispose(); });
+  store.saveProfiles([{ ...defaultProfile(1000), maxParallel: 1 }], 'default');
+  const teams = createTeamState({ store });
+  const scope = 'lead:chain';
+  teams.ensureTeam(scope, { sessionId: 'chain' });
+
+  const seed = (id, leadSessionId, fields = {}) => store.upsertWorker({
+    id, name: id, agent: 'claude', model: 'default', cwd: process.cwd(),
+    status: 'queued', readOnly: true, approval: 'plan',
+    ...(leadSessionId && { leadSessionId }),
+    queuedStart: { timeoutMs: 5_000 },
+    transcript: [{ role: 'user', text: id, at: 1 }],
+    ...fields,
+  });
+  seed('B', 'chain', { dependsOn: ['A'] });
+  seed('A', 'chain');
+  seed('C', 'chain');
+  for (const status of ['paused', 'failed', 'completed']) {
+    const inactiveScope = `lead:${status}`;
+    teams.ensureTeam(inactiveScope, { sessionId: status });
+    teams.updateTeam(inactiveScope, { status });
+    seed(status, status);
+  }
+  seed('ordinary', null);
+  teams.recoverTeams();
+  assert.equal(teams.getTeam(scope).status, 'interrupted');
+  workers.resumePending();
+  await workers.whenSettled('ordinary');
+  assert.deepEqual(calls.map(taskOf), ['ordinary']);
+  assert.deepEqual(workers.pumpQueued().started, []);
+
+  teams.resumeTeam(scope);
+  assert.deepEqual(workers.resumeQueued(['B', 'A', 'C']), ['A']);
+  await waitFor(() => calls.length === 2, { timeoutMs: 1_000, label: 'first resumed worker' });
+  assert.equal(store.getWorker('B').queueReason.kind, 'dependency');
+  assert.equal(store.getWorker('C').queueReason.kind, 'slot');
+  first.resolve();
+  await workers.whenSettled('A');
+  assert.deepEqual(workers.pumpQueued({ scope }).started, ['B']);
+  await workers.whenSettled('B');
+  assert.deepEqual(workers.pumpQueued({ scope }).started, ['C']);
+  await workers.whenSettled('C');
+  assert.deepEqual(calls.map(taskOf), ['ordinary', 'A', 'B', 'C']);
+});
+
+test('pump resolves dependencies outside its list window and fails genuinely missing IDs', async (t) => {
+  const { store, workers, calls } = fixture();
+  t.after(() => { workers.dispose(); store.dispose(); });
+  store.upsertWorker({ id: 'outside', status: 'idle' });
+  for (const [id, dependency] of [['ready', 'outside'], ['missing', 'evicted']]) {
+    store.upsertWorker({
+      id, agent: 'claude', cwd: process.cwd(), status: 'queued', dependsOn: [dependency],
+      queuedStart: { timeoutMs: 5_000 }, transcript: [{ role: 'user', text: id, at: 1 }],
+    });
+  }
+  const list = store.listWorkers;
+  store.listWorkers = (limit) => list(limit).filter((row) => row.id !== 'outside');
+  const report = workers.pumpQueued();
+  assert.deepEqual(report.started, ['ready']);
+  assert.deepEqual(report.failed, [{ id: 'missing', error: 'dependency "evicted" is missing' }]);
+  assert.equal(store.getWorker('missing').status, 'failed');
+  assert.deepEqual(workers.pumpQueued().failed, []);
+  await workers.whenSettled('ready');
+  assert.deepEqual(calls.map(({ prompt }) => prompt), ['ready']);
+});
+
 test('resumeQueued waits out a stopping turn instead of losing the requeue', async (t) => {
   const calls = [];
   let gate = null;
@@ -1516,7 +1943,7 @@ test('resumeQueued waits out a stopping turn instead of losing the requeue', asy
 
   const worker = await workers.start({ agent: 'claude', prompt: 'First attempt', cwd: process.cwd(), wait: false });
   await waitFor(() => calls.length === 1, { timeoutMs: 1_000, label: 'first run' });
-  workers.cancel(worker.id);
+  workers.cancel(worker.id, { abandon: false });
   // The team resume requeues the row while the aborted turn is still stopping.
   store.updateWorker(worker.id, { status: 'queued', queuedStart: { timeoutMs: 5_000 } });
   assert.deepEqual(workers.resumeQueued([worker.id]), [worker.id], 'the intent is accepted while the turn stops');
@@ -1550,7 +1977,7 @@ test('cancel then a team resume keeps the timeout team-control reads', async (t)
     });
     assert.equal(worker.lastTimeoutMs, seconds * 1000, 'the queued row stores its real bound');
 
-    const cancelled = workers.cancel(worker.id, 'stop before launch');
+    const cancelled = workers.cancel(worker.id, { reason: 'stop before launch', abandon: false });
     assert.equal(cancelled.status, 'cancelled');
     assert.equal(cancelled.queuedStart, undefined, 'cancel still clears queuedStart');
     assert.equal(cancelled.lastTimeoutMs, seconds * 1000, 'the bound outlives the settlement');
@@ -1589,7 +2016,7 @@ test('a real turn records its bounded timeout and a settlement keeps it', async 
   // A row with no timeout history still falls back to the default on requeue.
   store.upsertWorker({
     id: 'worker-legacy-timeout', name: 'Legacy', agent: 'claude', model: 'default', cwd: process.cwd(),
-    status: 'cancelled', abandoned: true, leadSessionId: 'lead-legacy', teamProfileId: 'default',
+    status: 'cancelled', leadSessionId: 'lead-legacy', teamProfileId: 'default',
     transcript: [{ role: 'user', text: 'Legacy task', at: 1 }],
   });
   const teamState = createTeamState({ store });

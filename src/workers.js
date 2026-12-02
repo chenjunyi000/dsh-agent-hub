@@ -43,14 +43,17 @@ import { getAgent } from './catalog.js';
 import { adapterSupports, normalizeConfiguredEffort, supportsResume } from './adapters.js';
 import { APPROVAL_MODES, approvalModeSupported } from './approvals.js';
 import { providerEnv, resolveProviderId } from './providers.js';
-import { namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam, teamOf } from './store.js';
+import {
+  namedTeamOf, ownModelOf, resolveTeamScope, staffNamedTeam, teamOf, workerLiveToolName, WORKER_LIVE_TOOL_LIMIT,
+} from './store.js';
 import { DEFAULT_TIMEOUT_MS, MAX_PROMPT_CHARS, MAX_TIMEOUT_MS } from './constants.js';
 import { contextRecoveryPrompt } from './context-recovery.js';
 import { attachClaudeTurnMcp } from './hub-mcp.js';
 import { removeAgentTemp } from './acp-harnesses.js';
 import { filesOf, scopeInstruction, scopesOverlap, workerCheckoutKey } from './file-scopes.js';
 import { scopeRegistryFor } from './scope-registry.js';
-import { selectTeamWorkers, teamScopeOwner, MIN_WORKER_TIMEOUT_MS } from './team-state.js';
+import { createTeamState, selectTeamWorkers, teamScopeOwner, workerScopeOf, MIN_WORKER_TIMEOUT_MS } from './team-state.js';
+import { TEAM_STATUS } from './orchestrator/model.js';
 import { PI_RPC_HARNESSES } from './harness-drivers.js';
 
 /* ------------------------------------------------ worker reliability */
@@ -252,13 +255,14 @@ function queuedKeyOf(value) {
 }
 
 /** Worker ids a queued row waits for; at most the scheduler's 20-entry cap. */
-function dependsOnOf(value) {
+function dependsOnOf(value, field = 'dependsOn') {
   if (value === undefined || value === null) return undefined;
-  if (!Array.isArray(value)) throw fail('dependsOn must be an array of worker ids');
-  if (value.length > 20) throw fail('dependsOn supports at most 20 worker ids');
-  return value.map((id) => {
+  const label = field === 'dependsOn' ? 'worker ids' : 'earlier batch keys';
+  if (!Array.isArray(value)) throw fail(`${field} must be an array of ${label}`);
+  if (value.length > 20) throw fail(`${field} supports at most 20 ${label}`);
+  return Array.from(value, (id) => {
     if (typeof id !== 'string' || id.trim().length === 0) {
-      throw fail('dependsOn must contain worker ids');
+      throw fail(`${field} must contain ${label}`);
     }
     return id.trim();
   });
@@ -542,6 +546,7 @@ export function createWorkers({
   engine,
   mailboxBrief,
   approveWorker,
+  askWorkerQuestions,
   executableOverride,
   onWorkerResult,
   now = () => Date.now(),
@@ -555,6 +560,17 @@ export function createWorkers({
   scopeRegistry: providedScopeRegistry = null,
 } = {}) {
   if (!store || !detector || !runner) throw new Error('createWorkers requires store, detector and runner');
+  const teamState = createTeamState({ store });
+
+  function teamAllowsLaunch(worker) {
+    const scope = workerScopeOf(worker);
+    if (!scope) return true;
+    const team = teamState.getTeam(scope)
+      ?? (worker.teamProfileId === undefined && !worker.architectScope && worker.leadSessionId
+        ? teamState.listTeams().find((row) => teamScopeOwner(row.scope).leadSessionId === worker.leadSessionId)
+        : null);
+    return !team || team.status === TEAM_STATUS.running || team.status === TEAM_STATUS.waiting;
+  }
   // Cross-team file leases are shared through the store, so a persistent
   // worker and a one-shot dispatch in this process see the same checkout.
   const scopeRegistry = providedScopeRegistry ?? scopeRegistryFor(store);
@@ -613,6 +629,8 @@ export function createWorkers({
   const timedOutById = new Set();
   /** A worker that used tools stays a "ran tools, no report" case on later silent turns. */
   const toolActivityById = new Set();
+  /** Run IDs awaiting structured input. The detail snapshot exposes only a boolean. */
+  const waitingInputByRun = new Set();
   /** Live watchdog intervals, so `dispose()` also clears a runner that never settles. */
   const watchdogTimers = new Set();
   /**
@@ -625,6 +643,13 @@ export function createWorkers({
   /** The in-process mirror of the `dispatches` follow-up records. */
   let followupLedgerMemory = [];
   let disposed = false;
+
+  function setWaitingForInput(runId, waiting) {
+    if (waiting === waitingInputByRun.has(runId)) return;
+    if (waiting) waitingInputByRun.add(runId);
+    else waitingInputByRun.delete(runId);
+    store.invalidateRuntimeRevision?.();
+  }
 
   function cloneJson(value) {
     try {
@@ -700,7 +725,15 @@ export function createWorkers({
   }
 
   /** Tell the host a worker produced a result; snapshot writes are advisory. */
+  const reviewWaiters = new Map();
+  const reviewPending = (worker) => ['queued', 'running', 'parked'].includes(worker?.status);
+
   function reportWorkerResult(worker, reason) {
+    if (worker && !reviewPending(worker)) {
+      const waiter = reviewWaiters.get(worker.id);
+      reviewWaiters.delete(worker.id);
+      waiter?.resolve(withMcp(worker));
+    }
     if (typeof onWorkerResult !== 'function' || !worker) return;
     try {
       const row = (typeof worker.id === 'string' && store.getWorker(worker.id)) || worker;
@@ -757,6 +790,9 @@ export function createWorkers({
     }
     const blocker = record.status === 'queued' ? queueGate(record) : null;
     if (blocker) record = { ...record, queueReason: blocker };
+    if (record.status === 'running' && waitingInputByRun.has(record.runId)) {
+      record = { ...record, waitingForInput: true };
+    }
     if (record.mcp) return record;
     const known = mcpById.get(record.id);
     return known ? { ...record, mcp: cloneJson(known) } : record;
@@ -935,10 +971,10 @@ export function createWorkers({
 
   /**
    * Turn a `{ config }` record into a 0600 file beside `state.json` so the
-   * worker record and argv only ever hold a path. Falls back to the sanitized
-   * inline definition (never throws) when the file cannot be written.
+   * worker record and argv only ever hold a path. Single writes can fall back
+   * to the sanitized inline definition; a batch tracks files for rollback.
    */
-  function prepareMcp(id, record) {
+  function prepareMcp(id, record, stagedFiles) {
     if (!record) return null;
     if (record.configPath) return record;
     const allowed = stringList(record.config?.allowedTools, MAX_MCP_TOOLS, 300);
@@ -949,10 +985,18 @@ export function createWorkers({
     const file = path.join(base, `mcp-${id}.json`);
     try {
       fs.mkdirSync(base, { recursive: true });
-      fs.writeFileSync(file, JSON.stringify(record.config, null, 2), { mode: 0o600 });
+      const json = JSON.stringify(record.config, null, 2);
+      if (stagedFiles) {
+        const fd = fs.openSync(file, 'wx', 0o600);
+        stagedFiles.push(file);
+        try { fs.writeFileSync(fd, json); } finally { fs.closeSync(fd); }
+      } else {
+        fs.writeFileSync(file, json, { mode: 0o600 });
+      }
       try { fs.chmodSync(file, 0o600); } catch { /* Windows */ }
       return allowed.length > 0 ? { configPath: file, allowedTools: allowed } : { configPath: file };
-    } catch {
+    } catch (error) {
+      if (stagedFiles) throw error;
       return record;
     }
   }
@@ -1103,6 +1147,7 @@ export function createWorkers({
       failoverPending: false,
       error: null,
       liveOutput: '',
+      liveTools: [],
       // A new turn starts with a fresh nudge/watchdog state; both fields are
       // advisory for stores that keep them (real stores drop them).
       nudged: false,
@@ -1121,21 +1166,57 @@ export function createWorkers({
     let lastFlush = 0;
     /** Set by the watchdog tick; read after the runner settles. */
     let silenceFired = false;
-    /** Open host approval/question cards are never silence (PandaCode's watchdog). */
+    /** Open permission approval cards are never silence (PandaCode's watchdog). */
     let approvalPending = 0;
+    let questionsPending = 0;
     /** Any tool frame, even from a turn whose final text was empty. */
     let sawToolActivity = false;
     let lastRunnerEventAt = clockNow();
-    const flush = (force = false) => {
-      if (disposed) return;
+    // Native IDs stay local to this run. In particular, don't persist IDs or
+    // names from stdout, where a harness can put arbitrary strings in both.
+    const recentTools = new Map();
+    const isCurrentRun = () => {
+      if (disposed || signal?.aborted || !activeRuns.has(runId)) return false;
+      const row = store.getWorker(worker.id);
+      return row?.status === 'running' && row.runId === runId;
+    };
+    const isQuestionOwnerCurrent = () => isCurrentRun()
+      && store.getWorker(worker.id)?.leadSessionId === worker.leadSessionId
+      && (connections?.contextEpoch(worker.id) ?? null) === connectionEpoch;
+    const questionTurn = worker.leadSessionId && typeof askWorkerQuestions === 'function'
+      && runner.supportsWorkerQuestions?.(entry) === true ? new AbortController() : null;
+    const flush = () => {
       const at = now();
-      if (!force && at - lastFlush < 800) return;
+      if (at - lastFlush < 800 || !isCurrentRun()) return;
       lastFlush = at;
       store.updateWorker(worker.id, { liveOutput: live.slice(-12_000), updatedAt: at });
     };
-    const onEvent = (event) => {
+    const recordToolActivity = (event) => {
+      if ((event.runId != null && event.runId !== runId) || !isCurrentRun()) return;
       lastRunnerEventAt = clockNow();
-      if (event?.type === 'tool-start' || event?.type === 'tool-end') sawToolActivity = true;
+      sawToolActivity = true;
+      toolActivityById.add(worker.id);
+      const { callId } = event;
+      if (typeof callId !== 'string' || !callId || callId.length > 512) return;
+      const previous = recentTools.get(callId);
+      if (event.type === 'tool-start') {
+        if (previous) return;
+        recentTools.set(callId, { id: `tool-${randomUUID()}`, name: workerLiveToolName(event.name), status: 'running' });
+        if (recentTools.size > WORKER_LIVE_TOOL_LIMIT) recentTools.delete(recentTools.keys().next().value);
+      } else {
+        if (previous?.status !== 'running') return;
+        recentTools.delete(callId);
+        recentTools.set(callId, { ...previous, status: event.isError === true ? 'failed' : 'done' });
+      }
+      store.updateWorker(worker.id, { liveTools: [...recentTools.values()], updatedAt: now() });
+    };
+    const onEvent = (event) => {
+      if (event?.type === 'tool-start' || event?.type === 'tool-end') {
+        recordToolActivity(event);
+        return;
+      }
+      if (disposed || signal?.aborted || !activeRuns.has(runId) || (event?.id != null && event.id !== runId)) return;
+      lastRunnerEventAt = clockNow();
       if (event?.type === 'stdout' || event?.type === 'stderr') {
         const text = String(event.text ?? '');
         live = (live + text).slice(-24_000);
@@ -1146,10 +1227,9 @@ export function createWorkers({
     // Passed on every turn (even without file capture) so driver tool frames
     // both feed tracking and prove the worker ran tools before a silent end.
     const onToolActivity = (event) => {
-      lastRunnerEventAt = clockNow();
+      if (event?.runId != null && event.runId !== runId) return;
       if (event?.type === 'tool-start' || event?.type === 'tool-end') {
-        sawToolActivity = true;
-        toolActivityById.add(worker.id);
+        try { recordToolActivity(event); } catch { /* Progress must not prevent file capture. */ }
       }
       return tracking?.observe(event);
     };
@@ -1190,6 +1270,15 @@ export function createWorkers({
       const history = worker.transcript.slice(0, historyIndex < 0 ? -1 : historyIndex);
       const claude = entry.adapter === 'claude' || entry.aliasOf === 'claude';
       const approve = claude && worker.leadSessionId ? approveWorker?.(worker.leadSessionId, signal) : null;
+      const askQuestions = questionTurn && askWorkerQuestions(worker.leadSessionId, {
+        signal: signal ? AbortSignal.any([questionTurn.signal, signal]) : questionTurn.signal,
+        isCurrent: isQuestionOwnerCurrent,
+        onWaiting(open) {
+          questionsPending += open ? 1 : -1;
+          setWaitingForInput(runId, questionsPending > 0 && !questionTurn.signal.aborted && isQuestionOwnerCurrent());
+          lastRunnerEventAt = clockNow();
+        },
+      });
       // An open DSH approval card is user wait, not model silence. The host
       // callback is the only approval signal a worker turn exposes; wrapping it
       // pauses the watchdog while the card is open and restarts the clock when
@@ -1210,7 +1299,8 @@ export function createWorkers({
         lastRunnerEventAt = clockNow();
         watchdog = setInterval(() => {
           if (silenceFired || disposed) return;
-          if (approvalPending > 0) {
+          if (questionsPending > 0 && !isQuestionOwnerCurrent()) questionTurn.abort();
+          if (approvalPending > 0 || questionsPending > 0) {
             lastRunnerEventAt = clockNow();
             return;
           }
@@ -1244,6 +1334,7 @@ export function createWorkers({
         // silently escalate access.
         approval: mode,
         ...(PI_RPC_HARNESSES.includes(entry.id) && mode !== 'ask' ? { requireSubagentApproval: true } : {}),
+        ...(typeof askQuestions === 'function' ? { askQuestions } : {}),
         ...(claude ? { liveInput: true, permissionPrompt: Boolean(watchedApprove), ...(watchedApprove ? { approve: watchedApprove } : {}),
           hookEvents: detection?.path === command && detection.hookEvents === true, allowEmptyOutput: true } : {}),
         ...(mcpServer ? { mcpServer } : {}),
@@ -1271,6 +1362,8 @@ export function createWorkers({
       };
     } finally {
       activeRuns.delete(runId);
+      setWaitingForInput(runId, false);
+      questionTurn?.abort();
       if (watchdog) {
         clearInterval(watchdog);
         watchdogTimers.delete(watchdog);
@@ -1557,7 +1650,8 @@ export function createWorkers({
         // starts it once.
         try {
           const current = store.getWorker(worker.id);
-          if (current && ['cancelled', 'failed', 'interrupted'].includes(current.status)) {
+          if (current && !current.abandoned && teamAllowsLaunch(current)
+            && ['cancelled', 'failed', 'interrupted'].includes(current.status)) {
             // The team resume's queued row may have been overwritten by this
             // turn's late settlement. Keep the timeout the row had, then the
             // stopped turn's own bound, before falling back to the default.
@@ -1597,6 +1691,25 @@ export function createWorkers({
     return promise;
   }
 
+  function teamScopeForSpec({ profileId, leadSessionId, exec } = {}) {
+    const lead = leadSessionId ?? exec?.reviewAgent?.session?.id ?? exec?.agent?.session?.id;
+    let teamProfileId = profileId !== undefined ? profileId : exec?.teamProfileId;
+    if (typeof teamProfileId === 'string') teamProfileId = teamProfileId.trim();
+    if (teamProfileId === '') throw fail('profile_id must not be empty');
+    if (teamProfileId === undefined && lead && typeof engine?.sessionTeamProfileId === 'function') {
+      try { teamProfileId = engine.sessionTeamProfileId(lead); } catch {
+        throw fail('Could not verify the team setup linked to this DSH session.');
+      }
+    }
+    const snapshot = store.get();
+    if (teamProfileId === undefined) teamProfileId = namedTeamOf(snapshot)?.id;
+    return { lead, ...resolveTeamScope(snapshot, teamProfileId) };
+  }
+
+  function queuedTeamProfileId(spec) {
+    return teamScopeForSpec(spec).teamProfileId;
+  }
+
   /**
    * Resolve one persistent worker row without starting it. `start` and
    * `createQueued` share this validation and team/roster selection path; only
@@ -1634,17 +1747,7 @@ export function createWorkers({
       && (!Number.isFinite(requestedAttempt) || requestedAttempt < 1)) {
       throw fail('attempt must be a positive integer');
     }
-    const lead = leadSessionId ?? exec?.reviewAgent?.session?.id ?? exec?.agent?.session?.id;
-    let teamProfileId = profileId !== undefined ? profileId : exec?.teamProfileId;
-    if (typeof teamProfileId === 'string') teamProfileId = teamProfileId.trim();
-    if (teamProfileId === '') throw fail('profile_id must not be empty');
-    if (teamProfileId === undefined && lead && typeof engine?.sessionTeamProfileId === 'function') {
-      try { teamProfileId = engine.sessionTeamProfileId(lead); } catch {
-        throw fail('Could not verify the team setup linked to this DSH session.');
-      }
-    }
-    if (teamProfileId === undefined) teamProfileId = namedTeamOf(store.get())?.id;
-    const state = resolveTeamScope(store.get(), teamProfileId).state;
+    const { lead, teamProfileId, state } = teamScopeForSpec({ profileId, leadSessionId, exec });
     // A named agent team staffs only its listed models (`architect.rs:1590-1591`
     // `staff` -> `staff_from_roster`, 1628-1642): the roster entry supplies the
     // model, the provider row and the effort, unless the call names an effort.
@@ -1687,7 +1790,6 @@ export function createWorkers({
       throw fail(`The ${entry.name} RPC permission bridge cannot enforce approval mode "${mode}" with extra CLI arguments.`);
     }
     const timeoutMs = timeoutOf(timeoutSeconds ?? timeout);
-    const preparedMcp = prepareMcp(id, normalizeMcp(mcp));
     const architectMailbox = architectScope ?? exec?.architectScope;
     const workRoot = cwdOf(cwd, exec);
     // Roster children are scheduled by `src/subagents.js`; direct persistent
@@ -1695,7 +1797,7 @@ export function createWorkers({
     const queue = forceQueued || (!isChild && Boolean(queueGate({
       id, cwd: workRoot, files: fileScope, approval: mode, readOnly, teamProfileId,
     })));
-    const worker = store.upsertWorker({
+    const record = {
       id,
       name: typeof name === 'string' && name.trim().length > 0 ? name.trim() : (pick ? pick.name : `${entry.name} worker`),
       agent: entry.id,
@@ -1714,8 +1816,8 @@ export function createWorkers({
       ...(queue ? { queuedStart: { timeoutMs, needsOriginalArgs: Boolean(passthrough.length && acceptsExtraArgs(entry)) },
         connectionEpoch: connections?.contextEpoch(id) ?? null } : {}),
       approval: mode,
-      ...(lead ? { leadSessionId: lead } : {}),
-      ...(architectMailbox ? { architectScope: architectMailbox } : {}),
+      ...(typeof lead === 'string' && lead ? { leadSessionId: lead.slice(0, 300) } : {}),
+      ...(typeof architectMailbox === 'string' && architectMailbox ? { architectScope: architectMailbox.slice(0, 100) } : {}),
       ...(teamProfileId === undefined ? {} : { teamProfileId }),
       ...(fileScope ? { files: fileScope } : {}),
       ...(mode === 'plan' && (readOnly || fileScope) ? { readOnly: true } : {}),
@@ -1725,7 +1827,7 @@ export function createWorkers({
       taskId: assignmentId,
       // A path, or the sanitized server definition — never `env`. Stores that
       // keep the field persist it; `rememberMcp` bridges the ones that do not.
-      mcp: preparedMcp,
+      mcp: normalizeMcp(mcp),
       transcript: [{ role: 'user', text: value, at: now() }],
       turns: 0,
       nudged: false,
@@ -1733,28 +1835,31 @@ export function createWorkers({
       timedOut: false,
       createdAt: now(),
       updatedAt: now(),
-    });
-    const mcpRecord = rememberMcp(id, worker.mcp ?? preparedMcp);
+    };
     return {
-      worker,
+      record,
       value,
       timeoutMs,
       passthrough,
       mode,
       assignmentId,
       requireSubagentApproval,
-      mcpRecord,
-      queue,
     };
+  }
+
+  function persistPreparedWorker(record) {
+    const mcp = prepareMcp(record.id, record.mcp);
+    const worker = store.upsertWorker({ ...record, mcp });
+    const mcpRecord = rememberMcp(worker.id, worker.mcp ?? mcp);
+    return { worker, mcpRecord };
   }
 
   async function start(spec = {}) {
     if (disposed) throw fail('workers are disposed');
-    const prepared = prepareWorkerRecord(spec);
     const {
-      worker, value, timeoutMs, passthrough, mode, assignmentId,
-      requireSubagentApproval, mcpRecord,
-    } = prepared;
+      record, value, timeoutMs, passthrough, mode, assignmentId, requireSubagentApproval,
+    } = prepareWorkerRecord(spec);
+    const { worker, mcpRecord } = persistPreparedWorker(record);
     const promise = queueTurn(
       { ...worker, approval: mode, taskId: assignmentId, mcp: mcpRecord ?? worker.mcp ?? null },
       value,
@@ -1780,14 +1885,68 @@ export function createWorkers({
     if (disposed) throw fail('workers are disposed');
     const key = queuedKeyOf(spec.key);
     const dependsOn = dependsOnOf(spec.dependsOn);
-    const prepared = prepareWorkerRecord({
+    const { record } = prepareWorkerRecord({
       ...spec,
       dependsOn,
       forceQueued: true,
     });
     // The key is in-memory only: the dispatch ledger, not the worker row, is
     // the idempotency source. Returning it keeps the dispatch answer complete.
-    return withMcp({ ...prepared.worker, key });
+    const { worker } = persistPreparedWorker(record);
+    return withMcp({ ...worker, key });
+  }
+
+  function createQueuedBatch(specs) {
+    if (disposed) throw fail('workers are disposed');
+    if (!Array.isArray(specs)) throw fail('queued worker specs must be an array');
+    if (specs.length === 0) return [];
+    const byKey = new Map();
+    for (const spec of specs) {
+      if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw fail('invalid queued worker spec');
+      const key = queuedKeyOf(spec.key);
+      if (byKey.has(key)) throw fail(`duplicate batch key ${JSON.stringify(key)}`);
+
+      const ids = dependsOnOf(spec.dependsOn);
+      const keys = dependsOnOf(spec.dependsOnKeys, 'dependsOnKeys');
+      const dependencies = (ids ?? []).map((id) => {
+        const row = store.getWorker(id);
+        if (!row) throw fail(`unknown dependsOn worker id ${JSON.stringify(id)}`);
+        return row;
+      });
+      for (const earlierKey of keys ?? []) {
+        const earlier = byKey.get(earlierKey);
+        if (!earlier) throw fail(`dependsOnKeys must name an earlier key in this batch: ${JSON.stringify(earlierKey)}`);
+        dependencies.push(earlier);
+      }
+      const dependsOn = ids || keys ? dependsOnOf(dependencies.map(({ id }) => id)) : undefined;
+      const { record } = prepareWorkerRecord({ ...spec, dependsOn, forceQueued: true });
+      const scope = workerScopeOf(record);
+      if (dependencies.some((row) => workerScopeOf(row) !== scope)) {
+        throw fail('dependencies must belong to the same dispatch scope');
+      }
+      byKey.set(key, record);
+    }
+
+    const stagedFiles = [];
+    let prepared;
+    let workers;
+    try {
+      prepared = Array.from(byKey.values(), (record) => ({
+        ...record,
+        mcp: prepareMcp(record.id, record.mcp, stagedFiles),
+      }));
+      workers = store.insertQueuedWorkers(prepared);
+    } catch (error) {
+      for (const file of stagedFiles) {
+        try { fs.rmSync(file, { force: true }); } catch { /* preserve the batch failure */ }
+      }
+      throw error;
+    }
+    return Array.from(byKey.keys(), (key, index) => {
+      const worker = workers[index];
+      rememberMcp(worker.id, worker.mcp ?? prepared[index].mcp);
+      return withMcp({ ...worker, key });
+    });
   }
 
   /** The queued rows of one dispatch scope, including team-only rows. */
@@ -1816,7 +1975,7 @@ export function createWorkers({
    * blocking reason in the returned report (the store may drop the advisory
    * field, in which case `withMcp` recomputes it on read).
    */
-  function pumpQueued({ scope = null, now: at = undefined } = {}) {
+  function pumpQueued({ scope = null, now: at = undefined, ids = null, recovering = false } = {}) {
     const report = {
       started: [],
       queued: [],
@@ -1827,45 +1986,60 @@ export function createWorkers({
     let rows = [];
     try { rows = store.listWorkers(60); } catch { rows = []; }
     rows = Array.isArray(rows) ? rows.reverse() : [];
-    const byId = new Map(rows.filter((row) => row && typeof row.id === 'string').map((row) => [row.id, row]));
     const scoped = scope === null || scope === undefined ? rows : queuedScopeRows(rows, scope);
+    if (children && ids === null) {
+      for (const worker of scoped) {
+        if (active.has(worker.id) || worker.abandoned || !teamAllowsLaunch(worker)) continue;
+        if (worker.status === 'parked') {
+          void queueTurn(worker, null, { timeoutMs: DEFAULT_TIMEOUT_MS });
+        } else if (worker.status === 'running' && worker.failoverPending) {
+          const prompt = worker.transcript.findLast(({ role }) => role === 'user')?.text;
+          if (prompt) void queueTurn(worker, prompt, { timeoutMs: DEFAULT_TIMEOUT_MS, reviewed: worker.childReviewPending ?? null });
+          else settleWorker(worker.id, { status: 'failed', failoverPending: false, error: 'The worker request is unavailable for retry.' }, 'failed');
+        }
+      }
+    }
     const pending = scoped
       .filter((worker) => worker?.status === 'queued' && typeof worker.id === 'string' && worker.id.length > 0)
+      .filter((worker) => ids === null || ids.has(worker.id))
       .filter((worker) => !active.has(worker.id) && !stoppingTurns.has(worker.id) && !nudgingTurns.has(worker.id))
       // Newest-first listing is reversed above; a stable sort keeps that
       // creation order when timestamps are equal (a fake clock in tests).
       .sort((left, right) => (Number(left.createdAt) || 0) - (Number(right.createdAt) || 0));
     for (const snapshot of pending) {
       const worker = store.getWorker(snapshot.id);
-      if (!worker || worker.status !== 'queued' || active.has(worker.id)) continue;
+      if (!worker || worker.status !== 'queued' || worker.abandoned || active.has(worker.id)
+        || !teamAllowsLaunch(worker)) continue;
       const dependsOn = Array.isArray(worker.dependsOn) ? worker.dependsOn : [];
-      const broken = dependsOn.find((id) => {
-        const dependency = byId.get(id);
-        return Boolean(dependency)
-          && (dependency.status === 'failed' || dependency.status === 'cancelled' || dependency.abandoned === true);
-      });
-      if (broken !== undefined) {
-        const error = `dependency "${broken}" failed/cancelled`;
-        const next = settleWorker(worker.id, {
+      const dependencies = dependsOn.map((id) => ({ id, row: store.getWorker(id) }));
+      const broken = dependencies.find(({ row }) => !row || row.abandoned
+        || row.status === 'failed' || row.status === 'cancelled');
+      if (broken) {
+        const error = broken.row
+          ? `dependency "${broken.id}" failed/cancelled`
+          : `dependency "${broken.id}" is missing`;
+        settleWorker(worker.id, {
           status: 'failed',
           queuedStart: null,
           queueReason: null,
           error,
           ...(Number.isFinite(at) ? { updatedAt: at } : {}),
         }, 'failed');
-        if (next) byId.set(worker.id, next);
         report.failed.push({ id: worker.id, error });
         continue;
       }
-      const waiting = dependsOn.filter((id) => {
-        const dependency = byId.get(id);
-        return !dependency || !['idle', 'completed'].includes(dependency.status);
-      });
-      if (waiting.length > 0) {
-        const reason = { kind: 'dependency', name: waiting[0] };
+      const waiting = dependencies.find(({ row }) => !['idle', 'completed'].includes(row.status));
+      if (waiting) {
+        const reason = { kind: 'dependency', name: waiting.id };
         store.updateWorker(worker.id, { queueReason: reason });
         report.queued.push({ id: worker.id, reason });
         report.reasons.dependency += 1;
+        continue;
+      }
+      // Startup retains the legacy waiters for ordinary worker starts. They
+      // can be released by a runner or lease event even without a team pump.
+      if (recovering) {
+        if (launchQueuedWorker(worker, { recovering })) report.started.push(worker.id);
         continue;
       }
       const blocker = queueGate(worker);
@@ -1895,8 +2069,6 @@ export function createWorkers({
       slotReservations.add(worker.id);
       if (!launchQueuedWorker(worker)) {
         slotReservations.delete(worker.id);
-        const current = store.getWorker(worker.id);
-        if (current) byId.set(worker.id, current);
         continue;
       }
       report.started.push(worker.id);
@@ -1991,6 +2163,7 @@ export function createWorkers({
     const followupTimeoutMs = timeoutWithinBounds(timeoutMs);
     const next = store.updateWorker(id, {
       status: 'running',
+      liveTools: [],
       // Every resume is a new attempt; the previous turn's settlement state is
       // cleared while the native session is kept.
       attempt: (Number(worker.attempt) || 1) + 1,
@@ -2070,6 +2243,7 @@ export function createWorkers({
     // The visible status changes immediately. A live turn still owns its
     // files and slot until the runner settles in queueTurn.
     if (worker.runId && cancellations.has(id)) stoppingTurns.add(id);
+    if (worker.runId) setWaitingForInput(worker.runId, false);
     cancellations.get(id)?.abort();
     if (worker.runId) runner.cancel(worker.runId);
     const patch = {
@@ -2079,7 +2253,7 @@ export function createWorkers({
       queueReason: null,
       failoverPending: false,
       failover: null,
-      abandoned: true,
+      abandoned: worker.abandoned === true || reasonOrOptions?.abandon !== false,
       error: reason,
       nudged: false,
       resumePrompt: null,
@@ -2131,6 +2305,7 @@ export function createWorkers({
     const handled = [];
     for (const worker of Array.isArray(rows) ? rows : []) {
       if (!worker || worker.status !== 'running') continue;
+      if (children && worker.failoverPending) continue; // Persisted continuation, not a lost process.
       if (typeof worker.id !== 'string' || worker.id.length === 0) continue;
       if (active.has(worker.id)) continue;
       if (typeof worker.runId === 'string' && worker.runId.length > 0 && activeRuns.has(worker.runId)) continue;
@@ -2175,10 +2350,8 @@ export function createWorkers({
   }
 
   /**
-   * Relaunch specific persisted `queued` rows through the normal turn path
-   * (the explicit-ids sibling of `resumePending`). A team resume uses it so the
-   * workers it just requeued really start again instead of waiting for an
-   * unrelated process event; without ids it considers every queued row.
+   * Admit the requeued rows through the same gates as the resident pump.
+   * A turn still stopping holds its place until its runner settles.
    */
   function resumeQueued(ids = null) {
     if (disposed) return [];
@@ -2187,24 +2360,18 @@ export function createWorkers({
       : null;
     let rows = [];
     try { rows = store.listWorkers(60); } catch { rows = []; }
-    const started = [];
-    for (const worker of Array.isArray(rows) ? rows : []) {
-      if (!worker || worker.status !== 'queued') continue;
-      if (typeof worker.id !== 'string' || worker.id.length === 0) continue;
-      if (wanted !== null && !wanted.has(worker.id)) continue;
-      if (active.has(worker.id)) {
+    const deferred = [];
+    if (wanted !== null) {
+      for (const worker of rows) {
+        if (worker?.status !== 'queued' || worker.abandoned || !wanted.has(worker.id)
+          || !active.has(worker.id) || !teamAllowsLaunch(worker)) continue;
         // The row was requeued while its aborted turn is still winding down; the
         // clear path consumes this intent and starts the row once.
-        if (wanted !== null) {
-          resumeIntents.add(worker.id);
-          started.push(worker.id);
-        }
-        continue;
+        resumeIntents.add(worker.id);
+        deferred.push(worker.id);
       }
-      resumeIntents.delete(worker.id);
-      if (launchQueuedWorker(worker)) started.push(worker.id);
     }
-    return started;
+    return [...pumpQueued({ ids: wanted }).started, ...deferred];
   }
 
   /**
@@ -2213,11 +2380,21 @@ export function createWorkers({
    * waits for the normal gate. Returns false when the row has no resumable
    * request and was settled `interrupted` instead.
    */
-  function launchQueuedWorker(worker) {
+  function launchQueuedWorker(worker, { recovering = false } = {}) {
+    const lastEntry = Array.isArray(worker.transcript) ? worker.transcript.at(-1) : null;
+    if (lastEntry?.role === 'system' && lastEntry.text === EMPTY_REPLY_PROMPT) {
+      nudgedById.add(worker.id);
+      nudgingTurns.add(worker.id);
+      void queueTurn(worker, EMPTY_REPLY_PROMPT, {
+        timeoutMs: DEFAULT_TIMEOUT_MS, mcp: worker.mcp, nudgeRetry: true,
+      });
+      return true;
+    }
     const prompt = Array.isArray(worker.transcript)
       ? worker.transcript.findLast(({ role, internal }) => role === 'user' && !internal)?.text
       : null;
-    if (typeof prompt !== 'string' || prompt.length === 0) {
+    if (typeof prompt !== 'string' || prompt.length === 0
+      || (recovering && (!worker.queuedStart || worker.queuedStart.needsOriginalArgs))) {
       settleWorker(worker.id, {
         status: 'interrupted',
         queuedStart: null,
@@ -2247,6 +2424,12 @@ export function createWorkers({
 
   function dispose() {
     disposed = true;
+    if (waitingInputByRun.size > 0) {
+      waitingInputByRun.clear();
+      store.invalidateRuntimeRevision?.();
+    }
+    for (const waiter of reviewWaiters.values()) waiter.resolve(null);
+    reviewWaiters.clear();
     for (const cancel of cancellations.values()) cancel.abort();
     for (const worker of store.listWorkers(60)) {
       if (worker.runId) {
@@ -2277,6 +2460,8 @@ export function createWorkers({
   return {
     start,
     createQueued,
+    createQueuedBatch,
+    queuedTeamProfileId,
     pumpQueued,
     followup,
     cancel,
@@ -2311,49 +2496,19 @@ export function createWorkers({
     resumeQueued,
     notifyQueuedStarts: drainQueuedStarts,
     resumePending() {
-      if (disposed) return;
-      for (const worker of store.listWorkers(200).reverse()) {
-        if (active.has(worker.id)) continue;
-        if (worker.status === 'queued') {
-          // A persisted empty-reply handoff is resumable: its prompt and the
-          // native session are already in the transcript/record.
-          const lastEntry = Array.isArray(worker.transcript) ? worker.transcript.at(-1) : null;
-          if (lastEntry?.role === 'system' && lastEntry.text === EMPTY_REPLY_PROMPT) {
-            nudgedById.add(worker.id);
-            nudgingTurns.add(worker.id);
-            void queueTurn(worker, EMPTY_REPLY_PROMPT, {
-              timeoutMs: DEFAULT_TIMEOUT_MS, mcp: worker.mcp, nudgeRetry: true,
-            });
-            continue;
-          }
-          // A durable dispatch dependency is the scheduler's gate, not a
-          // launch option: leave the row for pumpQueued until every row it
-          // names is settled. Without this a restart would launch a dependent
-          // row before the work it waits for.
-          if (Array.isArray(worker.dependsOn) && worker.dependsOn.some((id) => {
-            const dependency = store.getWorker(id);
-            return !dependency || !['idle', 'completed'].includes(dependency.status);
-          })) continue;
-          const prompt = worker.transcript.findLast(({ role, internal }) => role === 'user' && !internal)?.text;
-          if (!prompt || !worker.queuedStart || worker.queuedStart.needsOriginalArgs) {
-            store.updateWorker(worker.id, { status: 'interrupted', queuedStart: null, error: 'Resubmit the worker to apply its original launch options.' });
-            continue;
-          }
-          void queueTurn(worker, prompt, {
-            timeoutMs: timeoutWithinBounds(worker.queuedStart.timeoutMs)
-              ?? timeoutWithinBounds(worker.lastTimeoutMs)
-              ?? DEFAULT_TIMEOUT_MS,
-            mcp: worker.mcp,
-          });
-        } else if (children && worker.status === 'parked') void queueTurn(worker, null, { timeoutMs: DEFAULT_TIMEOUT_MS });
-        else if (children && worker.status === 'running' && worker.failoverPending) {
-          const prompt = worker.transcript.findLast(({ role }) => role === 'user')?.text;
-          if (prompt) void queueTurn(worker, prompt, { timeoutMs: DEFAULT_TIMEOUT_MS, reviewed: worker.childReviewPending ?? null });
-          else store.updateWorker(worker.id, { status: 'failed', failoverPending: false, error: 'The worker request is unavailable for retry.' });
-        }
-      }
+      pumpQueued({ recovering: true });
     },
-    async whenSettled(id) { return withMcp(await (active.get(id) ?? store.getWorker(id))); },
+    async whenSettled(id, { includeQueued = false } = {}) {
+      if (!includeQueued) return withMcp(await (active.get(id) ?? store.getWorker(id)));
+      const worker = store.getWorker(id);
+      if (disposed || !reviewPending(worker)) return withMcp(worker);
+      let waiter = reviewWaiters.get(id);
+      if (!waiter) {
+        waiter = Promise.withResolvers();
+        reviewWaiters.set(id, waiter);
+      }
+      return waiter.promise;
+    },
     dispose,
     /** Snapshot for the browser, with transcript included. */
     state() {

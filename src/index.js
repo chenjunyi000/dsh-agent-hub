@@ -233,6 +233,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   }), {
     drivers: harnessDrivers.drivers, pooled,
     trustedPiRpc: ['pi', 'omp'].filter((id) => !overrides.harnessDrivers && typeof overrides.drivers?.[id] !== 'function'),
+    trustedWorkerQuestions: !overrides.harnessDrivers && typeof overrides.drivers?.codex !== 'function' ? ['codex'] : [],
   });
   const accounts = overrides.accounts ?? createAccounts({ store, environmentFor: harnessEnvironment, argumentsFor });
   const prices = createUsagePrices({ file: path.join(path.dirname(stateFile), 'usage-prices.json') });
@@ -390,6 +391,19 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const workerConfigFile = path.join(stateDir, 'mcp-worker-claude.json');
   const workerMcpHolder = { current: null };
   let subagentScheduler;
+  function syncWorkerSession(worker) {
+    const rootId = worker?.leadSessionId;
+    if (disposed || worker?.architectScope || typeof rootId !== 'string' || !rootId) return;
+    void syncTeamSessions(rootId, () => {
+      const retained = store.listWorkers(60);
+      const owned = retained.filter(row => row.leadSessionId === rootId && !row.architectScope);
+      const parents = new Set([`session:${rootId}`, ...owned.map(row => row.id)]);
+      const children = (subagents.roster?.() ?? []).filter(row => parents.has(row.parentId));
+      // Other workers contribute only task ownership, to disambiguate legacy roster links.
+      const ownership = retained.map(({ id, taskId }) => ({ id, taskId }));
+      return [owned, children, ownership];
+    }).catch(reportTeamSessionError);
+  }
   const workers = overrides.workers ?? createWorkers({
     store, detector, runner, secrets, accounts, pooled, connections, turnChanges,
     engine: { sessionTeamProfileId: (sessionId) => engine.sessionTeamProfileId?.(sessionId) },
@@ -397,9 +411,11 @@ export function apply(ctx, _config = {}, overrides = {}) {
     failoverWorker,
     mailboxBrief: (worker) => coordination.unreadBrief?.(worker.id, coordinationOwner({ worker }).scope),
     approveWorker: (sessionId, signal) => engine.workerApproval?.(sessionId, signal),
+    askWorkerQuestions: (sessionId, turn) => engine.workerQuestions?.(sessionId, turn),
     // Every settlement/cancel/orphan advances the snapshot's dispatch
     // watermark, which is what nextAction compares before it wakes the lead.
     onWorkerResult: (worker) => {
+      syncWorkerSession(worker);
       if (typeof teamState.markWorkerResult !== 'function') return;
       const scope = workerScopeOf(worker);
       if (scope === null) return;
@@ -486,10 +502,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
   /**
    * The seam: registerTools/tasks/routes get this manager, so a worker start,
    * queued dispatch or follow-up carries the hub MCP config unless the caller
-   * passed its own. Only `start`/`createQueued`/`followup` are overridden; every
-   * other method is the same function, and the underlying manager is always
-   * called through the live property (so a caller that swaps a method still
-   * wins).
+   * passed its own. Methods that inject MCP call through the live manager
+   * property (so a caller that swaps a method still wins).
    */
   function withWorkerMcp(manager) {
     if (!manager || typeof manager !== 'object') return manager;
@@ -509,6 +523,12 @@ export function apply(ctx, _config = {}, overrides = {}) {
       // A durable worker gets the same per-run bridge a direct start gets; the
       // queue row is not written until the (cached) config is ready.
       wrapped.createQueued = async (options) => manager.createQueued(await inject(options));
+    }
+    if (typeof manager.createQueuedBatch === 'function') {
+      wrapped.createQueuedBatch = async (specs) => {
+        const injected = Array.isArray(specs) ? await Promise.all(specs.map(inject)) : specs;
+        return manager.createQueuedBatch(injected);
+      };
     }
     if (typeof manager.followup === 'function') {
       wrapped.followup = async (options) => manager.followup(await inject(options));
@@ -934,6 +954,8 @@ export function apply(ctx, _config = {}, overrides = {}) {
     executableOverride,
     claudeFamilyLaunch: harness => configuredClaudeFamily(harness, { store, secrets }),
   });
+  const reportTeamSessionError = error => warn(ctx, `team child session: ${error?.message ?? error}`);
+  const syncTeamSessions = createTeamSessions({ ctx, engine, onError: reportTeamSessionError });
   const nativeConsole = createNativeConsole({ engine, terminal: boardTerminal,
     beforeResume: codexMetadata.beforeResume,
     prepareHarness: (source, launch, signal, assertCurrent) => engine.prepareNativeHarness?.(source, launch, signal, assertCurrent),
@@ -1052,9 +1074,6 @@ export function apply(ctx, _config = {}, overrides = {}) {
     .catch((error) => warn(ctx, `rule Git exclude recovery failed: ${error?.message ?? error}`));
 
   ctx.inject(['webServer'], (webCtx) => {
-    const syncTeamSessions = createTeamSessions({ ctx, engine,
-      onError: error => warn(ctx, `team child session: ${error?.message ?? error}`),
-    });
     const handler = createRouteHandler({
       store, teamState, accountQuota, moodboards, boardSession, boardAttachments, visualProgress, progressSession: readLocalSession,
       teamSessionAllowed: id => ctx.get?.('remoteAccess')?.allows?.({ kind: 'session', id }),
@@ -1263,6 +1282,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    const teamSessionsClosed = syncTeamSessions.dispose();
     if (taskReplyTimer) clearInterval(taskReplyTimer);
     try { teamPump?.stop?.(); } catch { /* ignore */ }
     try { teamPump?.dispose?.(); } catch { /* ignore */ }
@@ -1292,6 +1312,7 @@ export function apply(ctx, _config = {}, overrides = {}) {
     try { updates.dispose?.(); } catch { /* ignore */ }
     try { secrets.dispose(); } catch { /* ignore */ }
     try { store.dispose(); } catch { /* ignore */ }
+    return teamSessionsClosed;
   };
   ctx.on('dispose', dispose);
   // Team snapshot recovery already ran before the architect was created. The

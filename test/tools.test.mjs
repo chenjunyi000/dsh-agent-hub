@@ -1501,9 +1501,46 @@ test('agent_hub_team_directory bounds every member field and returns at most 50'
   assert.equal(first.updatedAt, 1234);
 });
 
+test('agent_hub_worker_dispatch sends one ordered batch with separate new keys and persisted dependency ids', async () => {
+  const admissions = [];
+  const fixture = makeFixture({ makeWorkers: ({ store }) => ({
+    createQueued() { assert.fail('the batch interface must take precedence'); },
+    async createQueuedBatch(specs) {
+      admissions.push(specs);
+      return specs.map(({ key, leadSessionId }) => store.upsertWorker({
+        id: `worker-${key}`, name: key, status: 'queued', agent: 'claude', leadSessionId,
+      }));
+    },
+    pumpQueued() { return { started: [], queued: [] }; },
+  }) });
+  const caller = leadExec('batch');
+  const dispatch = tool(fixture, 'agent_hub_worker_dispatch');
+  const submit = async (...assignments) => JSON.parse(await dispatch.execute({ assignments }, caller));
+  const existing = { key: 'existing', prompt: 'Earlier assignment' };
+  const seeded = await submit(existing);
+  assert.equal(seeded.ok, true, seeded.error);
+  fixture.store.upsertWorker({ id: 'worker-direct', name: 'direct', status: 'idle', agent: 'claude', leadSessionId: 'batch' });
+  const build = { key: 'build', prompt: 'Build', dependsOn: ['existing'] };
+  const verify = { key: 'verify', prompt: 'Verify', dependsOn: ['build', 'worker-direct'] };
+  const reply = await submit(existing, build, build, verify);
+  assert.equal(reply.ok, true, reply.error);
+  assert.deepEqual(admissions.map((specs) => specs.map(({ key, dependsOn, dependsOnKeys }) => [key, dependsOn, dependsOnKeys])), [
+    [['existing', [], []]],
+    [['build', ['worker-existing'], []], ['verify', ['worker-direct'], ['build']]],
+  ]);
+  assert.deepEqual(reply.workerIds, ['worker-existing', 'worker-build', 'worker-build', 'worker-verify']);
+  assert.deepEqual(reply.duplicates, [
+    { index: 0, key: 'existing', id: 'worker-existing' }, { index: 2, key: 'build', id: 'worker-build' },
+  ]);
+  assert.deepEqual(fixture.store.getSection('dispatches').find(({ key }) => key === 'verify').dependsOn,
+    ['worker-direct', 'worker-build']);
+});
+
 test('agent_hub_worker_dispatch returns queued ids immediately and the pump launches its dependency chain', async (t) => {
   const gates = [];
   const prompts = [];
+  const registered = [];
+  const reports = [];
   const runner = {
     run(input) {
       prompts.push(input.prompt);
@@ -1527,10 +1564,19 @@ test('agent_hub_worker_dispatch returns queued ids immediately and the pump laun
       { key: 'build', name: 'Build', prompt: 'Build the parser', agent: 'claude', files: ['src/parser.js'] },
       { key: 'test', name: 'Test', prompt: 'Test the parser', agent: 'claude', dependsOn: ['build'], read_only: true },
     ],
-  }, leadExec('lead-dispatch')));
+  }, {
+    ...leadExec('lead-dispatch'),
+    beginWorkerReview() {
+      const report = Promise.withResolvers();
+      reports.push(report.promise);
+      report.resolve.started = worker => registered.push(worker.id);
+      return report.resolve;
+    },
+  }));
   assert.equal(answer.ok, true, answer.error);
   assert.equal(answer.queued, true);
   assert.equal(answer.workerIds.length, 2);
+  assert.deepEqual(registered, answer.workerIds);
   assert.deepEqual(answer.duplicates, []);
   assert.deepEqual(answer.pump.started, [answer.workerIds[0]], 'the dispatch already asked the pump to start');
   assert.equal(prompts.length, 1, 'the tool did not await the first turn');
@@ -1544,12 +1590,15 @@ test('agent_hub_worker_dispatch returns queued ids immediately and the pump laun
 
   gates[0].resolve({ ok: true, output: 'built', sessionId: 'native-build' });
   assert.equal((await fixture.workers.whenSettled(buildId)).status, 'idle');
+  assert.equal((await reports[0]).lastOutput, 'built');
   assert.equal(fixture.store.getWorker(testId).status, 'queued', 'only the scheduler starts a dependent row');
+  assert.equal(await Promise.race([reports[1], Promise.resolve('pending')]), 'pending');
   const drained = fixture.workers.pumpQueued({ scope: 'lead:lead-dispatch' });
   assert.deepEqual(drained.started, [testId]);
   assert.equal(prompts.length, 2);
   gates[1].resolve({ ok: true, output: 'tested', sessionId: 'native-test' });
   assert.equal((await fixture.workers.whenSettled(testId)).status, 'idle');
+  assert.equal((await reports[1]).lastOutput, 'tested');
 });
 
 test('agent_hub_worker_dispatch is idempotent per key and refuses different content', async (t) => {
@@ -1610,23 +1659,29 @@ test('agent_hub_worker_dispatch is idempotent per key and refuses different cont
   assert.equal(forward.ok, false);
   assert.match(forward.error, /unknown dependsOn/);
   assert.equal(fixture.store.get().workers.length, before);
+});
 
-  // A later invalid assignment rolls back the rows this batch already wrote.
-  const beforeRollback = fixture.store.get().workers.length;
-  const rollback = JSON.parse(await dispatch.execute({
+test('agent_hub_worker_dispatch leaves no persisted workers, ledger or review when the second item cannot prepare', async (t) => {
+  const fixture = makeFixture({ makeWorkers: (deps) => createWorkers(deps) });
+  t.after(() => fixture.workers.dispose());
+  const old = fixture.store.upsertWorker({ id: 'worker-old', name: 'old', agent: 'claude', status: 'failed',
+    leadSessionId: 'lead-rollback' });
+  const before = fs.readFileSync(fixture.store.file, 'utf8');
+  const dispatch = tool(fixture, 'agent_hub_worker_dispatch');
+  let reviewCount = 0;
+  const reply = JSON.parse(await dispatch.execute({
     assignments: [
-      { key: 'rollback-ok', prompt: 'Creates one row', agent: 'claude' },
+      { key: 'rollback-ok', prompt: 'Replace the failed worker', agent: 'claude', replaces: old.id },
       { key: 'rollback-bad', prompt: 'Unknown agent', agent: 'not-a-real-agent' },
     ],
-  }, leadExec('lead-rollback')));
-  assert.equal(rollback.ok, false);
-  assert.match(rollback.error, /unknown agent/);
-  assert.equal(fixture.store.get().workers.length, beforeRollback + 1, 'only the cancelled rollback row remains');
-  const abandoned = fixture.store.get().workers.filter(
-    (worker) => worker.error === 'The dispatch batch was refused; this worker never started.',
-  );
-  assert.equal(abandoned.length, 1);
-  assert.equal(abandoned[0].status, 'cancelled');
+  }, { ...leadExec('lead-rollback'), beginWorkerReview() { reviewCount += 1; } }));
+  assert.equal(reply.ok, false);
+  assert.match(reply.error, /unknown agent/);
+  assert.deepEqual(fixture.store.listWorkers(), [old]);
+  assert.equal(fs.readFileSync(fixture.store.file, 'utf8'), before);
+  assert.deepEqual(fixture.calls, []);
+  assert.equal(reviewCount, 0);
+  assert.deepEqual(fixture.workers.pumpQueued().started, []);
 });
 
 test('agent_hub_worker_dispatch replaces an existing worker with abandoned and a reason', async (t) => {
@@ -1641,7 +1696,7 @@ test('agent_hub_worker_dispatch replaces an existing worker with abandoned and a
   t.after(() => fixture.workers.dispose());
   fixture.store.upsertWorker({
     id: 'worker-old-one', name: 'Old attempt', agent: 'claude', status: 'idle',
-    cwd: 'C:\\work', approval: 'ask', resultRevision: 2,
+    cwd: 'C:\\work', approval: 'plan', leadSessionId: 'lead-replace', resultRevision: 2,
   });
 
   const answer = JSON.parse(await tool(fixture, 'agent_hub_worker_dispatch').execute({
@@ -1657,6 +1712,184 @@ test('agent_hub_worker_dispatch replaces an existing worker with abandoned and a
   assert.equal(old.abandoned, true);
   assert.equal(old.error, 'the result had no tests');
   assert.equal(old.resultRevision, 3, 'the abandoned row advances its result revision');
+  const retry = fixture.store.getWorker(answer.workerIds[0]);
+  assert.equal(retry.attempt, 2);
+  assert.equal(retry.approval, 'plan');
+});
+
+test('agent_hub_worker_dispatch accepts worker references only inside the exact dispatch scope', async (t) => {
+  const fixture = makeFixture({ makeWorkers: (deps) => createWorkers(deps) });
+  t.after(() => fixture.workers.dispose());
+  const base = defaultProfile(1000);
+  fixture.store.saveProfiles([rosterProfile(base, 'team-a', 'claude', 'default'),
+    rosterProfile(base, 'team-b', 'claude', 'default')], 'team-a');
+  const dispatch = tool(fixture, 'agent_hub_worker_dispatch');
+  const seed = (id, owner) => fixture.store.upsertWorker({ id, name: id, agent: 'claude', status: 'idle', ...owner });
+  seed('other-team', { teamProfileId: 'team-b', leadSessionId: 'same-lead' });
+  seed('other-lead', { teamProfileId: 'team-a', leadSessionId: 'different-lead' });
+  seed('other-architect', { teamProfileId: 'team-a', architectScope: 'different-architect', leadSessionId: 'same-lead' });
+  seed('unowned', {});
+  const execLead = { ...leadExec('same-lead'), teamProfileId: 'team-a' };
+  const execArchitect = { architectScope: 'same-architect', teamProfileId: 'team-a' };
+  for (const [id, caller] of [['other-team', execLead], ['other-lead', execLead],
+    ['other-architect', execArchitect], ['other-architect', execLead], ['unowned', execLead]]) {
+    for (const reference of [{ dependsOn: [id] }, { replaces: id }]) {
+      const answer = JSON.parse(await dispatch.execute({ assignments: [{ key: 'work', prompt: 'run', ...reference }] }, caller));
+      assert.equal(answer.ok, false);
+      assert.match(answer.error, /same dispatch scope/);
+    }
+  }
+  const crossProfile = JSON.parse(await dispatch.execute({ assignments: [
+    { key: 'a', prompt: 'run A', profileId: 'team-a' },
+    { key: 'b', prompt: 'run B', profileId: 'team-b', dependsOn: ['a'] },
+  ] }, { architectScope: 'legacy-architect' }));
+  assert.equal(crossProfile.ok, false);
+  assert.match(crossProfile.error, /same dispatch scope/);
+  const standalone = JSON.parse(await dispatch.execute({ assignments: [
+    { key: 'standalone', prompt: 'run', profileId: 'team-a', dependsOn: ['other-lead'] },
+  ] }, { ...leadExec('different-lead'), teamProfileId: null }));
+  assert.equal(standalone.ok, false);
+  assert.match(standalone.error, /does not match the current team setup/);
+  assert.equal(fixture.store.listWorkers().length, 4);
+  assert.ok(fixture.store.listWorkers().every((row) => row.status === 'idle'));
+
+  seed('same-architect', { teamProfileId: 'team-a', architectScope: 'same-architect' });
+  const local = JSON.parse(await dispatch.execute({ assignments: [
+    { key: 'verified', prompt: 'verify', dependsOn: ['same-architect'] },
+  ] }, execArchitect));
+  assert.equal(local.ok, true, local.error);
+  assert.deepEqual(fixture.store.getWorker(local.workerIds[0]).dependsOn, ['same-architect']);
+  await fixture.workers.whenSettled(local.workerIds[0]);
+});
+
+test('agent_hub_worker_dispatch uses the native lead binding when the tool call omits the team', async (t) => {
+  const fixture = makeFixture({ makeWorkers: (deps) => createWorkers({ ...deps,
+    engine: { sessionTeamProfileId: (id) => id === 'native-lead' ? 'team-b' : null },
+  }) });
+  t.after(() => fixture.workers.dispose());
+  const base = defaultProfile(1000);
+  fixture.store.saveProfiles([rosterProfile(base, 'team-a', 'claude', 'default'),
+    rosterProfile(base, 'team-b', 'claude', 'default')], 'team-a');
+  for (const team of ['team-a', 'team-b']) {
+    fixture.store.upsertWorker({ id: `dep-${team}`, name: team, status: 'idle', agent: 'claude',
+      leadSessionId: 'native-lead', teamProfileId: team });
+  }
+  const dispatch = tool(fixture, 'agent_hub_worker_dispatch');
+  const submit = async (id, profileId) => JSON.parse(await dispatch.execute({ assignments: [
+    { key: 'check', prompt: 'Check the earlier result', dependsOn: [id], profileId },
+  ] }, leadExec('native-lead')));
+  const outside = await submit('dep-team-a');
+  assert.match(outside.error, /same dispatch scope/);
+  const override = await submit('dep-team-a', 'team-a');
+  assert.match(override.error, /does not match the current team setup/);
+  const inside = await submit('dep-team-b');
+  assert.equal(inside.ok, true, inside.error);
+  assert.equal(fixture.store.getWorker(inside.workerIds[0]).teamProfileId, 'team-b');
+  assert.equal(fixture.store.getSection('dispatches')[0].scope, 'team:team-b/lead:native-lead');
+  await fixture.workers.whenSettled(inside.workerIds[0]);
+});
+
+test('agent_hub_worker_dispatch rejects active, abandoned, exhausted and duplicated replacements', async (t) => {
+  const fixture = makeFixture({ makeWorkers: (deps) => createWorkers(deps) });
+  t.after(() => fixture.workers.dispose());
+  const caller = leadExec('retries');
+  const dispatch = tool(fixture, 'agent_hub_worker_dispatch');
+  for (const [id, status, attempt, abandoned] of [
+    ['pending', 'queued', 1, false], ['running', 'running', 1, false], ['parked', 'parked', 1, false],
+    ['stopped', 'cancelled', 1, false], ['abandoned', 'idle', 1, true], ['exhausted', 'failed', 3, false],
+    ['second', 'failed', 2, false],
+  ]) {
+    fixture.store.upsertWorker({ id, name: id, status, attempt, abandoned, agent: 'claude', leadSessionId: 'retries' });
+  }
+  const submit = async (...assignments) => JSON.parse(await dispatch.execute({ assignments }, caller));
+  for (const id of ['pending', 'running', 'parked', 'stopped', 'abandoned', 'exhausted']) {
+    const reply = await submit({ key: 'blocked', prompt: 'retry', replaces: id });
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, id === 'exhausted' ? /no replacements left/ : /settled, non-abandoned/);
+  }
+  const repeat = await submit({ key: 'one', prompt: 'retry', replaces: 'second' },
+    { key: 'two', prompt: 'another retry', replaces: 'second' });
+  assert.equal(repeat.ok, false);
+  assert.equal(fixture.store.listWorkers().length, 7);
+  const final = await submit({ key: 'last-attempt', prompt: 'retry', replaces: 'second' });
+  assert.equal(final.ok, true, final.error);
+  assert.equal(fixture.store.getWorker(final.workerIds[0]).attempt, 3);
+  const replaced = await submit({ key: 'replaced', prompt: 'another retry', replaces: 'second' });
+  assert.equal(replaced.ok, false);
+  await fixture.workers.whenSettled(final.workerIds[0]);
+  const beyondLimit = await submit({ key: 'too-many', prompt: 'one more', replaces: final.workerIds[0] });
+  assert.equal(beyondLimit.ok, false);
+  assert.match(beyondLimit.error, /no replacements left/);
+});
+
+test('agent_hub_worker_dispatch serializes concurrent keys and preserves ledger entries across scopes', async (t) => {
+  const entered = Promise.withResolvers();
+  const ready = Promise.withResolvers();
+  let creates = 0;
+  const fixture = makeFixture({ makeWorkers(deps) {
+    const manager = createWorkers(deps);
+    const create = manager.createQueuedBatch;
+    manager.createQueuedBatch = async (specs) => {
+      creates += 1;
+      entered.resolve();
+      await ready.promise;
+      return create(specs);
+    };
+    return manager;
+  } });
+  t.after(() => fixture.workers.dispose());
+  const dispatch = tool(fixture, 'agent_hub_worker_dispatch');
+  const submit = async (session, prompt) => JSON.parse(await dispatch.execute({ assignments: [
+    { key: 'same-key', prompt, agent: 'claude' },
+  ] }, leadExec(session)));
+  const initial = submit('first', 'shared');
+  await entered.promise;
+  const racing = [submit('first', 'shared'), submit('first', 'conflicting'), submit('second', 'shared')];
+  ready.resolve();
+  const [original, duplicate, conflict, otherLead] = await Promise.all([initial, ...racing]);
+  assert.equal(original.ok, true, original.error);
+  assert.equal(duplicate.ok, true, duplicate.error);
+  assert.deepEqual(duplicate.workerIds, original.workerIds);
+  assert.match(conflict.error, /idempotency key/);
+  assert.equal(otherLead.ok, true, otherLead.error);
+  assert.notDeepEqual(otherLead.workerIds, original.workerIds);
+  assert.equal(creates, 2);
+  assert.deepEqual(fixture.store.getSection('dispatches').map(({ scope, id }) => [scope, id]), [
+    ['lead:first', original.workerIds[0]], ['lead:second', otherLead.workerIds[0]],
+  ]);
+  await Promise.all([...original.workerIds, ...otherLead.workerIds].map((id) => fixture.workers.whenSettled(id)));
+});
+
+test('an in-flight one-shot dispatch preserves queued-worker ledger entries when it completes', async (t) => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const runner = {
+    async run(input) {
+      if (input.prompt === 'Hold the one-shot run') {
+        entered.resolve();
+        await release.promise;
+      }
+      return { ok: true, output: 'done', sessionId: `native-${input.id}` };
+    },
+    cancel() {},
+  };
+  const fixture = makeFixture({ runner, makeWorkers: (deps) => createWorkers(deps) });
+  t.after(() => fixture.workers.dispose());
+  const parallel = tool(fixture, 'agent_hub_run_parallel');
+  const durable = tool(fixture, 'agent_hub_worker_dispatch');
+  const caller = leadExec('shared');
+  const oneShot = parallel.execute({ tasks: [{ key: 'one-shot', prompt: 'Hold the one-shot run', agent: 'claude' }] }, caller);
+  await entered.promise;
+  let queued;
+  try {
+    queued = JSON.parse(await durable.execute({ assignments: [{ key: 'durable', prompt: 'Queue this', agent: 'claude' }] }, caller));
+    assert.equal(queued.ok, true, queued.error);
+  } finally {
+    release.resolve();
+  }
+  assert.equal(JSON.parse(await oneShot).ok, true);
+  assert.deepEqual(fixture.store.getSection('dispatches').map(({ key }) => key), ['durable', 'one-shot']);
+  await fixture.workers.whenSettled(queued.workerIds[0]);
 });
 
 test('agent_hub_worker_dispatch is lead/architect-only and absent from the worker catalog', async () => {

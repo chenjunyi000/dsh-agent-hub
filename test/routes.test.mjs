@@ -91,6 +91,73 @@ const request = (method, pathname, body = {}, query = new URLSearchParams()) => 
   headers: {},
 });
 
+test('overview revision returns a watermark, waits for a store commit, and times out unchanged', async (t) => {
+  const { handler, store, calls, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const readRevision = (params) => handler(request('GET', '/overview/revision', {}, new URLSearchParams(params)));
+  const first = await readRevision();
+  const { revision } = first.body;
+  assert.equal(typeof revision, 'string');
+  assert.ok(revision.length > 0);
+  assert.deepEqual(first, { status: 200, body: { ok: true, revision } });
+  assert.deepEqual(await readRevision({ since: 'old' }), first);
+  assert.equal(calls.snapshot, 0);
+
+  let settled = false;
+  const unchanged = readRevision({ since: revision }).then(answer => { settled = true; return answer; });
+  await handler(request('GET', '/overview'));
+  await handler(request('GET', '/overview'));
+  store.setSection('tasks', []);
+  t.mock.timers.tick(24_999);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await unchanged, first);
+
+  const pending = readRevision({ since: revision, teamSessionId: 'mine' });
+  store.setSection('tasks', [{ id: 'private-task' }]);
+  const updated = await pending;
+  assert.notEqual(updated.body.revision, revision);
+  assert.deepEqual(updated, { status: 200, body: { ok: true, revision: store.getRevision() } });
+});
+
+test('overview revision enforces session authorization before and after waiting', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let allowed = true;
+  const handle = createRouteHandler({ store, detector, runner, teamSessionAllowed: id => allowed && id === 'mine' });
+  const get = (teamSessionId, since) => handle(request('GET', '/overview/revision', {},
+    new URLSearchParams({ teamSessionId, since })));
+  const revision = store.getRevision();
+
+  assert.equal((await get('', revision)).status, 400);
+  assert.equal((await get('other', revision)).status, 404);
+  assert.equal((await handle(request('POST', '/overview/revision'))).status, 405);
+  assert.deepEqual((await get('mine', 'old')).body, { ok: true, revision });
+  const pending = get('mine', revision);
+  allowed = false;
+  store.setSection('tasks', [{ id: 'changed' }]);
+  const denied = await pending;
+  assert.equal(denied.status, 404);
+  assert.equal(Object.hasOwn(denied.body, 'revision'), false);
+});
+
+test('overview revision aborts when the HTTP response closes', async (t) => {
+  const { handler, store, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const req = Readable.from([]);
+  Object.assign(req, { url: ROUTE_PREFIX + '/overview/revision?since=' + store.getRevision(), method: 'GET',
+    headers: { host: '127.0.0.1:3000' } });
+  const res = new Readable({ read() {} });
+  res.writeHead = () => assert.fail('response already closed');
+  const response = serveHttp(req, res, handler);
+  assert.equal(res.listenerCount('close'), 1);
+  res.emit('close');
+  await response;
+  assert.equal(res.listenerCount('close'), 0);
+});
+
 test('team overview scopes linked and pending tasks plus approvals to each host conversation', async (t) => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -119,6 +186,10 @@ test('team overview scopes linked and pending tasks plus approvals to each host 
   const approvalB = approvals.request({ kind: 'task.full', summary: 'B approval', meta: { taskId: 'dispatch-b' } });
   const approvalShared = approvals.request({ kind: 'task.full', summary: 'Shared approval', meta: { taskId: 'shared-unbound' } });
   approvals.request({ kind: 'worktree.remove', summary: 'Unresolved approval', meta: { taskId: 'missing-task' } });
+  const workerApproval = approvals.request({ kind: 'worker.resume', summary: 'Worker approval', meta: { workerId: 'mine' } });
+  approvals.request({ kind: 'worker.resume', summary: 'Foreign worker with local task', meta: { workerId: 'other', taskId: 'task-a' } });
+  approvals.request({ kind: 'worker.resume', summary: 'Unbound worker with local task', meta: { workerId: 'unbound', taskId: 'task-a' } });
+  approvals.request({ kind: 'worker.resume', summary: 'Local worker with foreign task', meta: { workerId: 'mine', taskId: 'task-b' } });
   const coordination = createCoordination({ store });
   for (const scope of ['session:conversation-a', 'session:conversation-b', undefined]) {
     coordination.send({ to: 'architect', from: 'user', text: scope ?? 'global' }, { scope });
@@ -135,10 +206,10 @@ test('team overview scopes linked and pending tasks plus approvals to each host 
   const first = (await scopedOverview('conversation-a')).body;
   assert.deepEqual(first.workers.map(row => row.id), ['mine', 'a-dispatch', 'a-approval', 'a-shared']);
   assert.deepEqual(first.tasks.map(row => row.id), ['task-a', 'dispatch-a', 'approval-a']);
-  assert.deepEqual(first.approvals.map(row => row.id), [approvalA.id]);
+  assert.deepEqual(new Set(first.approvals.map(row => row.id)), new Set([approvalA.id, workerApproval.id]));
   assert.equal(first.tasks.some(row => row.id === 'shared-unbound'), false);
   assert.equal(first.approvals.some(row => row.id === approvalShared.id), false);
-  assert.equal(first.pendingApprovals, 1);
+  assert.equal(first.pendingApprovals, 2);
   assert.deepEqual(first.coordination.messages.map(row => row.text), ['session:conversation-a']);
   assert.equal(first.coordination.unread.unread, 1);
 
@@ -155,8 +226,8 @@ test('team overview scopes linked and pending tasks plus approvals to each host 
 
   const global = (await handle(request('GET', '/overview'))).body;
   assert.equal(global.tasks.length, 8);
-  assert.equal(global.approvals.length, 4);
-  assert.equal(global.pendingApprovals, 4);
+  assert.equal(global.approvals.length, 8);
+  assert.equal(global.pendingApprovals, 8);
 
   const approved = await handle(request('POST', '/approvals/decide', { id: approvalA.id, decision: 'approved' }));
   const denied = await handle(request('POST', '/approvals/decide', { id: approvalB.id, decision: 'denied' }));
@@ -164,8 +235,8 @@ test('team overview scopes linked and pending tasks plus approvals to each host 
   assert.equal(denied.body.approval.status, 'denied');
   const afterDecisionsA = (await scopedOverview('conversation-a')).body;
   const afterDecisionsB = (await scopedOverview('conversation-b')).body;
-  assert.equal(afterDecisionsA.approvals[0].status, 'approved');
-  assert.equal(afterDecisionsA.pendingApprovals, 0);
+  assert.equal(afterDecisionsA.approvals.find(row => row.id === approvalA.id).status, 'approved');
+  assert.equal(afterDecisionsA.pendingApprovals, 1);
   assert.equal(afterDecisionsB.approvals[0].status, 'denied');
   assert.equal(afterDecisionsB.pendingApprovals, 0);
 });
@@ -456,6 +527,53 @@ test('team control pauses, stops and resumes one team and cancels only its live 
   assert.deepEqual({ cancels: cancels.length, aborts: aborts.length }, beforeInvalid);
 });
 
+test('paused team resume stays in its native session when only another workspace has a saved run', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const teamState = createTeamState({ store });
+  const goal = 'shared objective';
+  const scope = 'team:alpha/architect:architect:' + 'a'.repeat(64);
+  const otherScope = 'team:alpha/architect:architect:' + 'b'.repeat(64);
+  teamState.ensureTeam(scope, { sessionId: 'native-a', objective: goal });
+  teamState.ensureTeam(otherScope, { sessionId: 'native-b', objective: goal });
+  teamState.pauseTeam(scope);
+  teamState.pauseTeam(otherScope);
+  const otherRun = store.recordArchitectRun({
+    goal, sessionId: 'native-b', profileId: 'alpha', cwd: dir, agent: 'codex', paused: true,
+  });
+
+  const starts = [];
+  const architect = {
+    isRunning() { return false; },
+    async start(options, previous) {
+      starts.push({ options, previous });
+      if (previous.sessionId === 'native-a') {
+        throw Object.assign(new Error('The architect workspace does not match the expected team scope.'), {
+          code: 'AGENT_HUB_CONFLICT',
+        });
+      }
+      return { ok: true, sessionId: previous.sessionId };
+    },
+  };
+  const handler = createRouteHandler({ store, detector, runner, teamState, architect });
+  const response = await handler(request('POST', '/team/control', { action: 'resume', scope }));
+  assert.equal(response.status, 200);
+  assert.equal(response.body.team.status, 'running');
+  assert.equal(teamState.getTeam(otherScope).status, 'paused');
+  assert.equal(starts.length, 1);
+  assert.deepEqual(starts[0].previous, { sessionId: 'native-a', goal, profileId: 'alpha' });
+  assert.equal(starts[0].options.cwd, undefined);
+  assert.equal(starts[0].options.agent, undefined);
+  assert.equal(starts[0].options.expectedTeamScope, scope);
+  assert.deepEqual(store.listArchitectRuns(20).map(({ id }) => id), [otherRun.id]);
+
+  const other = await handler(request('POST', '/team/control', { action: 'resume', scope: otherScope }));
+  assert.equal(other.status, 200);
+  assert.equal(starts[1].previous.id, otherRun.id);
+  assert.equal(starts[1].options.cwd, dir);
+  assert.equal(starts[1].options.expectedTeamScope, otherScope);
+});
+
 test('team resume requeues its stopped workers and asks the manager to relaunch them', async (t) => {
   const { store, detector, runner, dir } = fixture();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -494,6 +612,56 @@ test('team resume requeues its stopped workers and asks the manager to relaunch 
   assert.equal(store.getWorker('worker-cancelled').status, 'queued');
   assert.equal(store.getWorker('worker-cancelled').attempt, 1, 'a cancel does not consume an attempt');
   assert.equal(store.getWorker('worker-other').status, 'failed', 'another architect scope is untouched');
+});
+
+test('team pause and stop allow worker relaunch, while manual cancel abandons the worker', async (t) => {
+  const { store, detector, dir } = fixture();
+  const calls = [];
+  const runner = {
+    async run({ id, prompt, timeoutMs }) {
+      calls.push({ prompt, timeoutMs });
+      return { id, ok: true, output: 'done', exitCode: 0, durationMs: 1 };
+    },
+  };
+  const workers = createWorkers({ store, detector, runner, now: () => 1000 });
+  t.after(() => {
+    workers.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const teamState = createTeamState({ store, now: () => 1000 });
+  const scope = 'lead:conversation-a';
+  teamState.ensureTeam(scope, { sessionId: 'conversation-a' });
+  const handler = createRouteHandler({ store, detector, runner, workers, teamState });
+  const control = (action) => handler(request('POST', '/team/control', { scope, action }));
+  const seed = (id) => store.upsertWorker({
+    id, name: id, agent: 'claude', cwd: dir, status: 'queued',
+    leadSessionId: 'conversation-a',
+    lastTimeoutMs: 60_000,
+    queuedStart: { timeoutMs: 60_000, needsOriginalArgs: false },
+    transcript: [{ role: 'user', text: id, at: 1 }],
+  });
+
+  seed('manual');
+  const cancelled = await handler(request('POST', '/workers/cancel', { id: 'manual' }));
+  assert.equal(cancelled.status, 200);
+  assert.equal(cancelled.body.worker.abandoned, true);
+
+  for (const action of ['pause', 'stop']) {
+    const id = `worker-${action}`;
+    seed(id);
+    assert.equal((await control(action)).status, 200);
+    assert.equal(store.getWorker(id).status, 'cancelled');
+    assert.equal(store.getWorker(id).abandoned, false);
+
+    assert.equal((await control('resume')).status, 200);
+    const settled = await workers.whenSettled(id);
+    assert.equal(settled.status, 'idle', settled.error);
+    assert.deepEqual(calls.at(-1), { prompt: id, timeoutMs: 60_000 });
+  }
+
+  assert.equal(calls.length, 2);
+  assert.equal(store.getWorker('manual').status, 'cancelled');
+  assert.equal(store.getWorker('manual').abandoned, true);
 });
 
 test('coordination notes routes read and write one scope without leaking another', async (t) => {
@@ -2037,6 +2205,7 @@ test('architect resume loads the selected run after restart and rejects a stale 
     assert.equal(options.force, true);
     assert.equal(options.agent, 'codex');
     assert.equal(options.model, 'gpt');
+    assert.equal(Object.hasOwn(options, 'expectedTeamScope'), false);
     assert.equal(previous.profileId, 'team');
     assert.equal(previous.slotModel, 'default');
     assert.equal((await resume()).status, 409);

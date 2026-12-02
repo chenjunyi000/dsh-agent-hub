@@ -17,9 +17,9 @@ Never fake a worker by shelling out to a nested CLI (the panel cannot see it), n
 
 Close every loop yourself: worker output is untrusted, so check each result with a test run, typecheck, diff or second read, name failed, stopped or unverified items explicitly, and never relay a claim as verified.
 
-DSH teammates use the Agent Teams tools (spawn_teammate / send_message / team_task_*), sharing this workspace and roster. External CLI workers use agent_hub_run (one) or agent_hub_run_parallel (batch): they start fresh without this conversation, so each prompt carries the goal, exact files, constraints, expected output, acceptance criteria and a short key (a repeated key returns the earlier worker). Multi-turn: agent_hub_worker_start then agent_hub_worker_followup keeps the native session (visible in Worker 会话); wait:false for long work, then read or cancel.
+DSH teammates use Agent Teams (spawn_teammate / send_message / team_task_*). For independent or long external CLI team work, use one agent_hub_worker_dispatch batch if the CLIs support persistent sessions. It immediately returns workerIds. Include read_only: true for research, a short key, goal, files, constraints and acceptance criteria. Reserve synchronous agent_hub_run or agent_hub_run_parallel for short one-shot work or CLIs without persistent support. Use agent_hub_worker_followup to resume a worker.
 
-- Do not repeat finished work: a batch returns all results, agent_hub_worker_read shows a live one, and unneeded work is cancelled.
+- Keep the returned IDs and use agent_hub_worker_read to check results; cancel unneeded work and do not repeat finished work.
 - Models: use "auto" (or agent_hub_route_models) when no preference is stated; routing is advisory and needs verification.
 - Sub-workers: you or a direct worker may keep one level via agent_hub_subagents (roster/spawn/assign/checkpoint/complete/cancel/next); depends_on names sibling keys only, and next starts the oldest ready row as a real worker turn; a direct CLI worker reports the files it changed and the checks it ran.
 - agent_hub_updates: state reads the cached snapshot, check refreshes it, install only when asked (agent_id); errors are reported without output.
@@ -31,7 +31,7 @@ DSH teammates use the Agent Teams tools (spawn_teammate / send_message / team_ta
 // CLI subprocess that the team panel never records.
 const TOOL_HINT = `## Agent Hub
 This session can dispatch and inspect worker agents with the agent_hub_* tools. The team panel only records work started through agent_hub_run, agent_hub_worker_start, agent_hub_run_parallel or agent_hub_worker_dispatch; nested CLI subprocesses you start via a shell are not recorded and do not appear in the panel.
-For parallel or visible subtasks, use those tools instead of a subprocess stand-in.`;
+For an explicit team request, prefer one agent_hub_worker_dispatch batch using supported persistent CLIs. Use those tools instead of a subprocess stand-in.`;
 
 function profileOf(state) {
   return state.profiles.find((profile) => profile.id === state.activeProfileId) ?? state.profiles[0];
