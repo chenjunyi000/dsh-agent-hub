@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createStore } from '../src/store.js';
-import { createPrompt } from '../src/prompt.js';
+import { createPrompt, RULES } from '../src/prompt.js';
 
 function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-hub-prompt-'));
@@ -49,12 +49,37 @@ test('the prompt contains rules, roster and lead guidance', () => {
   assert.match(section.text, /agent_hub_run_parallel/);
   assert.match(section.text, /Maximum parallel workers: unlimited\./, 'the default setup has no limit');
   // The reference's batching rule (`architect.rs:739`), on the agent_hub tools.
-  assert.match(section.text, /together in one batch, then review results and changes before finishing/);
-  assert.match(section.text, /resolve failed or stopped workers explicitly/);
+  assert.match(section.text, /a batch returns all results/);
+  assert.match(section.text, /name failed, stopped or unverified items explicitly/);
   assert.ok(!/\[truncated\]/.test(section.text), 'the rules, the setup and the guidance all fit');
   assert.ok(section.text.length <= 4000);
+  assert.ok(RULES.length <= 2400, `the rules are ${RULES.length} characters`);
   assert.doesNotMatch(section.text, /team panel only records work started through/, 'the short hint is not added to the full rules');
   assert.doesNotMatch(section.text, /subprocess stand-in/);
+});
+
+test('the rules set decidable dispatch triggers, prohibitions and a closed loop', () => {
+  // "Must say use a team" was the complaint: dispatch is a default with
+  // conditions, not a reply to a keyword. Every condition below is checkable.
+  assert.match(RULES, /Dispatch by default, not when asked/);
+  assert.match(RULES, /≥ 2 independent subtasks \(different files, checks or sources\) go out in parallel/);
+  assert.match(RULES, /multi-round probing \(several files, commands, checks\) is sent out first and is summarized after/);
+  assert.match(RULES, /Read-only research \(reading files, searching code, docs\) goes to read_only workers/);
+  assert.match(RULES, /run disjoint scopes in parallel/);
+  assert.match(RULES, /serialize or escalate overlaps, saying why/);
+  assert.match(RULES, /Ask only when the split is unclear/);
+  // Anti-patterns: a shell-launched CLI is invisible to the panel, busywork is
+  // not dispatch, and dependencies must land before parallel work starts.
+  assert.match(RULES, /Never fake a worker by shelling out to a nested CLI \(the panel cannot see it\)/);
+  assert.match(RULES, /never dispatch unrelated workers to look busy/);
+  assert.match(RULES, /never start dependent work before its dependency lands/);
+  // A dispatch is not done until the architect has verified every result and
+  // owned the failures, instead of repeating the worker's own claim.
+  assert.match(RULES, /Close every loop yourself/);
+  assert.match(RULES, /check each result with a test run, typecheck, diff or second read/);
+  assert.match(RULES, /never relay a claim as verified/);
+  // The whole rule block stays bounded.
+  assert.ok(RULES.length <= 2400, `the rules are ${RULES.length} characters`);
 });
 
 test('a limited setup states its limit in the reference\'s sentence', () => {

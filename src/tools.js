@@ -1992,7 +1992,7 @@ export function registerTools(ctx, {
 
   register({
     name: 'agent_hub_run',
-    description: 'Send one self-contained task to an external CLI agent (Claude Code, Codex, OpenCode, Pi, ZCode, Grok or DeepSeek) and return its final answer. The worker cannot see this conversation, so include paths, requirements and acceptance checks in the prompt.',
+    description: 'Send one self-contained task to an external CLI agent (Claude Code, Codex, OpenCode, Pi, ZCode, Grok or DeepSeek) and return its final answer. The worker cannot see this conversation, so include paths, requirements and acceptance checks in the prompt.\n使用时机：单次、一次性、无需后续追问的委派，拿到结果即可收尾；需要多轮追问、保留会话或续跑时改用 agent_hub_worker_start。\n反例：不要用它做需要多轮追问或续跑的长期工作，也不要并行铺开互不依赖的多件任务——那用 agent_hub_run_parallel。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -2052,7 +2052,7 @@ export function registerTools(ctx, {
 
   register({
     name: 'agent_hub_run_parallel',
-    description: 'Dispatch independent external CLI assignments as one parallel batch (bounded waves, then it returns every result). Items with dependsOn start only after their dependency settled; writable items need disjoint file scopes while readOnly ones may overlap. A repeated key returns the earlier worker instead of running again, and replaces re-runs one that failed (at most 2 retries). One failed worker does not reject the batch.',
+    description: 'Dispatch independent external CLI assignments as one parallel batch (bounded waves, then it returns every result). Items with dependsOn start only after their dependency settled; writable items need disjoint file scopes while readOnly ones may overlap. A repeated key returns the earlier worker instead of running again, and replaces re-runs one that failed (at most 2 retries). One failed worker does not reject the batch.\n使用时机：任务含 ≥ 2 个互不依赖的子任务时默认用它；重叠写作用域要串行，用 dependsOn 排队或拆成两批。\n反例：不要先用它做单文件小改（用 agent_hub_run），也不要拿它并行写同一作用域。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -2302,7 +2302,7 @@ export function registerTools(ctx, {
 
   register({
     name: 'agent_hub_worker_start',
-    description: 'Start a persistent CLI worker for Claude Code, Codex, OpenCode, Pi or ZCode. The worker keeps its native session id; agent_hub_worker_followup continues the same conversation. With wait:false, a team conversation can receive a review turn after the workers settle. Use agent_hub_worker_read to inspect a specific worker.',
+    description: 'Start a persistent CLI worker for Claude Code, Codex, OpenCode, Pi or ZCode. The worker keeps its native session id; agent_hub_worker_followup continues the same conversation. With wait:false, a team conversation can receive a review turn after the workers settle. Use agent_hub_worker_read to inspect a specific worker.\n使用时机：需要多轮追问、保留上下文或可续跑的长期工作用它；先 wait:false 立即拿 worker id，再用 agent_hub_worker_read 看进展和结果。\n反例：不要用它做一次性、无需保留会话的委派（用 agent_hub_run），也不要用 shell 起嵌套 CLI 冒充 worker——面板看不到。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -2343,7 +2343,7 @@ export function registerTools(ctx, {
 
   register({
     name: 'agent_hub_worker_dispatch',
-    description: 'Create a batch of durable persistent CLI workers without blocking: each assignment is validated and stored queued, this returns their worker ids immediately, and the resident scheduler launches them when dependencies, team slots and file scopes allow. A repeated key with the same content returns the earlier worker ids; different content is refused. replaces abandons one existing worker and records why. Lead/architect only; a worker call is refused.',
+    description: 'Create a batch of durable persistent CLI workers without blocking: each assignment is validated and stored queued, this returns their worker ids immediately, and the resident scheduler launches them when dependencies, team slots and file scopes allow. A repeated key with the same content returns the earlier worker ids; different content is refused. replaces abandons one existing worker and records why. Lead/architect only; a worker call is refused.\n使用时机：要批量、非阻塞地派发持久 worker 时用它；dependsOn 排依赖、key 保幂等，它立刻返回 workerIds，并由调度泵在槽位和文件作用域允许时启动。\n反例：不要用它等待本轮结果或做一次性问答（用 agent_hub_run / agent_hub_run_parallel），也不要并行写同一作用域——重叠的会排队。',
     parameters: {
       type: 'object',
       additionalProperties: false,

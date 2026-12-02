@@ -372,6 +372,28 @@ test('registerTools registers the documented tools with string output', () => {
   }
 });
 
+test('the dispatch tools document when to use them, a counterexample and stay under 700 characters', () => {
+  const fixture = makeFixture();
+  const expected = {
+    agent_hub_run: [/单次|一次性/, /agent_hub_worker_start/, /多轮|续跑/],
+    agent_hub_run_parallel: [/≥ 2|>= 2/, /互不依赖/, /单文件/],
+    agent_hub_worker_start: [/多轮|续跑/, /wait:false/, /agent_hub_worker_read/],
+    agent_hub_worker_dispatch: [/批量/, /workerIds/, /dependsOn/, /调度泵/],
+  };
+  for (const [name, keywords] of Object.entries(expected)) {
+    const description = tool(fixture, name).description;
+    assert.ok(description.length <= 700, `${name} description is ${description.length} characters`);
+    assert.match(description, /使用时机：/, `${name} names when to use it`);
+    assert.match(description, /反例：/, `${name} names what not to use it for`);
+    const lines = description.split('\n');
+    const timing = lines.findIndex((line) => line.startsWith('使用时机：'));
+    const counter = lines.findIndex((line) => line.startsWith('反例：'));
+    assert.equal(timing >= 0, true, `${name} has a usage-timing line`);
+    assert.equal(counter, timing + 1, `${name} has one usage line and one counterexample line`);
+    for (const keyword of keywords) assert.match(description, keyword, `${name} describes ${keyword}`);
+  }
+});
+
 test('dispatch uses saved CLI paths while detector entries are stale or missing', async () => {
   const paths = { claude: '/fixture/claude', kilo: '/fixture/kilo' };
   const fixture = makeFixture({ executableOverride: (id) => paths[id] });
