@@ -20,7 +20,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "agent-hub-mcp": "./bin/agent-hub-mcp.mjs"
+    "agent-hub-mcp": "bin/agent-hub-mcp.mjs"
   },
   "files": [
     "src/**/*.js",
