@@ -502,76 +502,92 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
    fill, a hairline, 26/1.45 blur and the deep/near shadow pair; no inset glint.
    Width, padding, positioning and max-height are the existing pop contract. */
 .ah-pop{position:fixed;z-index:1100;width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 32px);overflow:auto;padding:14px 16px 12px;border:1px solid var(--ah-ds-border);border-radius:var(--ah-ds-radius-card);background:var(--ah-ds-glass);backdrop-filter:blur(26px) saturate(1.45);box-shadow:0 18px 48px -12px var(--ah-ds-shadow-deep),0 4px 12px -5px var(--ah-ds-shadow-near)}
-/* Team overlay: PandaCode's flat agents dock — one fixed 56px head, one list,
+/* Team overlay: PandaCode's flat agents dock — one fixed head, one list,
    and a detail view that replaces the list. No cards or tabs inside. */
-.ah-team-orchestrator.ah-pop{display:flex;flex-direction:column;box-sizing:border-box;width:min(480px,calc(100vw - 24px));max-height:min(680px,calc(100dvh - 120px));padding:0;overflow:hidden;overscroll-behavior:contain;border-radius:var(--ah-ds-radius)}
-.ah-team-orchestrator>.ah-pop-head{flex:0 0 auto;min-height:56px;margin:0;padding:0 8px 0 14px;border-bottom:1px solid var(--ah-ds-border);background:transparent}
-.ah-team-orchestrator>.ah-pop-head .ah-pop-title{display:flex;align-items:center;gap:10px;flex:1 1 auto;min-width:0}
-.ah-team-head-state{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto;overflow:hidden}
-.ah-team-head-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--ah-ds-faint);color:var(--ah-ds-faint);box-shadow:0 0 0 3px color-mix(in srgb,currentColor 12%,transparent)}
-.ah-team-head-dot.is-running{background:var(--ah-info);color:var(--ah-info)}
-.ah-team-head-dot.is-ok{background:var(--ah-ok-ink);color:var(--ah-ok-ink)}
-.ah-team-head-dot.is-warn{background:var(--ah-warn);color:var(--ah-warn)}
-.ah-team-head-dot.is-danger{background:var(--ah-danger);color:var(--ah-danger)}
-.ah-team-orchestrator>.ah-pop-head .ah-team-head-text{min-width:0;font-size:15px;font-weight:500;letter-spacing:.01em;line-height:1.3;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-orchestrator.ah-pop{--ah-team-run-ink:color-mix(in srgb,var(--ah-team) 58%,var(--ah-text));display:flex;flex-direction:column;box-sizing:border-box;width:min(480px,calc(100vw - 24px));max-height:min(760px,calc(100dvh - 96px));padding:0;overflow:hidden;overscroll-behavior:contain;border-radius:var(--ah-ds-radius)}
+body[data-ds-dark-theme] .ah-team-orchestrator{--ah-team-run-ink:var(--ah-team)}
+.ah-team-orchestrator>.ah-pop-head{flex:0 0 auto;min-height:56px;margin:0;padding:0 8px 0 12px;border-bottom:1px solid var(--ah-ds-border);background:transparent}
+.ah-team-orchestrator>.ah-pop-head .ah-pop-title{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0}
+.ah-team-head-state{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;overflow:hidden}
+.ah-team-orchestrator>.ah-pop-head .ah-team-head-text{flex:0 1 auto;min-width:0;font-size:15px;font-weight:600;letter-spacing:.01em;line-height:1.3;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ah-team-orchestrator .ah-pop-actions{gap:2px;min-width:0;flex:0 0 auto}
-.ah-team-header-count{padding-inline-end:4px;color:var(--ah-ds-faint);font-size:var(--ah-ds-text-meta);white-space:nowrap;font-variant-numeric:tabular-nums}
-.ah-team-orchestrator .ah-team-head-actions .ah-icon-btn{position:relative;width:26px;height:26px}
-.ah-team-msg-badge{position:absolute;top:-2px;right:-2px;display:inline-flex;align-items:center;justify-content:center;min-width:14px;height:14px;padding:0 3px;border-radius:999px;background:var(--ah-info);color:var(--ah-avatar-ink);font-size:9px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums;box-shadow:0 0 0 2px var(--ah-ds-glass)}
+.ah-team-header-count{flex:none;margin-inline-start:auto;padding-inline:6px 2px;color:var(--ah-ds-muted);font-size:11.5px;line-height:1.3;white-space:nowrap;font-variant-numeric:tabular-nums}
+.ah-team-orchestrator .ah-team-head-actions .ah-icon-btn{position:relative;width:26px;height:26px;color:var(--ah-ds-muted)}
+.ah-team-orchestrator .ah-team-head-actions .ah-icon-btn:hover:not(:disabled){color:var(--ah-text);background:var(--ah-ds-row-hover)}
+.ah-team-orchestrator .ah-team-head-actions .ah-icon-btn svg{width:14px;height:14px}
 .ah-team-overview-error{margin:8px 14px 0}
 .ah-team-alerts{display:flex;flex-direction:column;gap:4px;flex:0 0 auto;padding:8px 14px 0}
 .ah-team-note{margin:8px 14px 0;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.45;overflow-wrap:anywhere}
 .ah-team-control-error,.ah-team-control-reason{margin:0;min-width:0;max-width:100%;color:var(--ah-danger-ink);font-size:12px;line-height:1.4;overflow-wrap:anywhere}
 .ah-team-control-reason{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
 .ah-team-list-view{display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
-.ah-team-orchestrator .ah-team-list{display:flex;flex-direction:column;gap:0;flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:8px 8px 10px}
+.ah-team-orchestrator .ah-team-list{display:flex;flex-direction:column;gap:0;flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:8px 8px 14px}
+/* A row that ends at the panel edge should read as "more below", not as a
+   clipped card: a short fade over the last band of the scrolling list. */
+.ah-team-orchestrator .ah-team-list-view::after{content:"";position:absolute;inset-inline:8px;inset-block-end:8px;height:26px;pointer-events:none;background:linear-gradient(to bottom,transparent,var(--ah-ds-glass,var(--ah-bg)))}
 .ah-team-orchestrator .ah-team-list::-webkit-scrollbar,.ah-team-detail-body::-webkit-scrollbar,.ah-team-messages-body::-webkit-scrollbar,.ah-msg-list::-webkit-scrollbar{width:6px}
 .ah-team-orchestrator .ah-team-list::-webkit-scrollbar-thumb,.ah-team-detail-body::-webkit-scrollbar-thumb,.ah-team-messages-body::-webkit-scrollbar-thumb,.ah-msg-list::-webkit-scrollbar-thumb{background:var(--ah-ds-border-strong);border-radius:3px}
-.ah-team-orchestrator .ah-team-row{display:flex;align-items:center;gap:14px;width:100%;min-height:72px;padding:0 16px;border:0;border-radius:10px;background:transparent;color:inherit;text-align:start;cursor:pointer}
+.ah-team-orchestrator .ah-team-row{display:flex;align-items:center;gap:12px;width:100%;height:64px;min-height:64px;padding:0 12px;border:0;border-radius:0;background:transparent;color:inherit;text-align:start;cursor:pointer}
 .ah-team-orchestrator .ah-team-row:hover{background:var(--ah-ds-row-hover)}
 .ah-team-orchestrator .ah-team-row:focus-visible{outline:2px solid var(--ah-accent);outline-offset:-2px}
-.ah-team-orchestrator .ah-team-row-mark{display:grid;place-items:center;flex:none;width:32px;height:32px;box-sizing:border-box;border:1.5px dashed var(--ah-ds-border-strong);border-radius:50%;color:var(--ah-info)}
-.ah-team-orchestrator .ah-team-row-mark.is-running{border-color:var(--ah-info)}
-.ah-team-orchestrator .ah-team-row-mark.is-running::after{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
-.ah-team-orchestrator .ah-team-row-mark.is-done{border-style:solid;border-color:var(--ah-ok-ink);background:var(--ah-ok-ink);color:var(--ah-bg)}
-.ah-team-orchestrator .ah-team-row-mark.is-done::after{content:"";width:11px;height:6px;margin-top:-3px;border-left:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(-45deg)}
-.ah-team-orchestrator .ah-team-row-mark.is-danger{border-style:solid;border-color:var(--ah-danger-ink);color:var(--ah-danger-ink)}
-.ah-team-orchestrator .ah-team-row-mark.is-danger::after{content:"!";font-size:18px;font-weight:600;line-height:1}
-.ah-team-orchestrator .ah-team-row-mark.is-idle{border:0;color:var(--ah-ds-faint)}
-.ah-team-orchestrator .ah-team-row-mark.is-idle::after{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
-.ah-team-orchestrator .ah-team-row-main{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}
-.ah-team-orchestrator .ah-team-row-title{min-width:0;font-size:16px;font-weight:450;line-height:1.35;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ah-team-orchestrator .ah-team-row-sub{display:block;min-width:0;color:var(--ah-ds-muted);font-size:14px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-/* The list ends flush with the panel edge: a soft last-line fade and a little
-   bottom padding make "there is more" visible instead of cutting a row in half. */
+.ah-team-orchestrator .ah-team-row-mark{position:relative;display:flex;align-items:center;justify-content:center;flex:none;width:40px;height:40px;color:var(--ah-ds-muted)}
+.ah-team-orchestrator .ah-team-row-mark>svg{display:block;width:40px;height:40px;transform:translate(-1px,-1px)}
+.ah-team-orchestrator .ah-team-row-mark[data-glyph=running]{color:var(--ah-team-run-ink)}
+.ah-team-orchestrator .ah-team-row-mark[data-glyph=pending]{color:var(--ah-warn-ink)}
+.ah-team-orchestrator .ah-team-row-mark[data-glyph=completed]{color:var(--ah-ok-ink)}
+.ah-team-orchestrator .ah-team-row-mark[data-glyph=failed]{color:var(--ah-danger-ink)}
+.ah-team-orchestrator .ah-team-row-mark[data-glyph=idle]{color:var(--ah-ds-faint)}
+.ah-team-orchestrator .ah-team-row-logo{position:absolute;right:-3px;bottom:-3px;display:grid;place-items:center;width:18px;height:18px;overflow:hidden;border-radius:50%;background:var(--ah-ds-glass);box-shadow:0 0 0 2.5px var(--ah-page)}
+.ah-team-orchestrator .ah-team-row-logo .ah-avatar{width:18px;height:18px;border-radius:50%;font-size:9px;box-shadow:none}
+.ah-team-orchestrator .ah-team-row-logo .ah-logo,.ah-team-orchestrator .ah-team-row-logo img{width:18px;height:18px;border-radius:50%}
+.ah-team-orchestrator .ah-team-row-main{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
+.ah-team-orchestrator .ah-team-row-title{min-width:0;font-size:15px;font-weight:500;line-height:1.3;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-orchestrator .ah-team-row-sub{display:flex;align-items:center;gap:5px;min-width:0;color:var(--ah-ds-muted);font-size:12px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-orchestrator .ah-team-row-agent{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ah-team-glyph-spin{transform-origin:20px 20px}
+@media(prefers-reduced-motion:no-preference){.ah-team-glyph-spin{animation:ah-team-spin 2.4s linear infinite}@keyframes ah-team-spin{to{transform:rotate(360deg)}}}
+/* The list ends flush with the panel edge; a little bottom padding keeps the
+   last row off the rounded corner without fading it out. */
 .ah-team-orchestrator .ah-team-list{padding-block-end:8px;scroll-padding-block-end:8px}
 .ah-team-orchestrator .ah-team-list-view{position:relative}
-.ah-team-orchestrator .ah-team-list-view::after{content:"";position:absolute;inset-inline:0;inset-block-end:0;height:22px;pointer-events:none;background:linear-gradient(to bottom,transparent,var(--ah-ds-glass,var(--ah-bg)))}
 /* Entering a worker keeps the sheet's body tall, so the panel does not shrink
    under the pointer; a short summary still reads as a page, not a tooltip. */
 .ah-team-orchestrator .ah-team-detail-body{min-block-size:min(52vh,420px)}
 .ah-team-orchestrator .ah-team-row-status{color:var(--ah-ds-muted)}
-.ah-team-orchestrator .ah-team-row-status.is-running{color:var(--ah-info)}
+.ah-team-orchestrator .ah-team-row-status.is-running{color:var(--ah-team-run-ink)}
 .ah-team-orchestrator .ah-team-row-status.is-done{color:var(--ah-ok-ink)}
 .ah-team-orchestrator .ah-team-row-status.is-danger{color:var(--ah-danger-ink)}
 .ah-team-orchestrator .ah-team-row-status.is-warn{color:var(--ah-warn-ink)}
 .ah-team-orchestrator .ah-team-row-status.is-idle{color:var(--ah-ds-faint)}
-.ah-team-orchestrator .ah-team-row-chevron{display:inline-flex;flex:none;width:16px;height:16px;color:var(--ah-ds-faint)}
-.ah-team-orchestrator .ah-team-row-chevron svg{width:16px;height:16px}
+.ah-team-orchestrator .ah-team-row-chevron{display:inline-flex;flex:none;width:11px;height:11px;color:var(--ah-ds-faint)}
+.ah-team-orchestrator .ah-team-row-chevron svg{width:11px;height:11px}
 .ah-team-detail-back{display:grid;place-items:center;flex:none;width:32px;height:32px;padding:0;border:1px solid var(--ah-ds-border);border-radius:50%;background:var(--ah-ds-raised);color:var(--ah-text);cursor:pointer}
 .ah-team-detail-back:hover{background:color-mix(in srgb,var(--ah-text) 6%,var(--ah-ds-raised))}
 .ah-team-detail-back svg{width:15px;height:15px;transform:rotate(180deg)}
-.ah-team-orchestrator>.ah-pop-head .ah-team-detail-title{min-width:0;font-size:16px;font-weight:500;letter-spacing:.01em;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ah-team-detail-body{display:flex;flex-direction:column;gap:14px;flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:14px 16px 20px}
-.ah-team-detail-status{display:flex;align-items:center;gap:10px;min-width:0;color:var(--ah-ds-muted);font-size:14px}
-.ah-team-orchestrator .ah-team-detail-status .ah-team-row-mark{width:28px;height:28px}
-.ah-team-detail-meta{min-width:0;color:var(--ah-ds-faint);font-size:12.5px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-orchestrator>.ah-pop-head .ah-team-detail-title{flex:0 1 auto;min-width:0;font-size:15px;font-weight:600;letter-spacing:.01em;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-detail-body{display:flex;flex-direction:column;gap:16px;flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:12px 14px 16px;scrollbar-gutter:stable}
+.ah-team-orchestrator .ah-team-detail{display:flex;flex-direction:column;gap:16px;flex:1 1 auto;min-height:0}
+.ah-team-detail-ident{display:flex;flex-direction:column;gap:5px;min-width:0}
+.ah-team-detail-status{display:flex;align-items:center;gap:8px;min-width:0;color:var(--ah-ds-muted);font-size:11px}
+.ah-team-orchestrator .ah-team-detail-status .ah-team-row-mark{width:16px;height:16px}
+.ah-team-orchestrator .ah-team-detail-status .ah-team-row-mark>svg{width:16px;height:16px;transform:none}
+.ah-team-detail-name{min-width:0;font-size:13px;font-weight:500;line-height:1.3;color:var(--ah-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ah-team-detail-state{flex:none;font-size:11px;line-height:1.3}
+.ah-team-detail-meta{min-width:0;color:var(--ah-ds-faint);font-size:11.5px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ah-team-detail-section{display:flex;flex-direction:column;gap:5px;min-width:0}
-.ah-team-detail-section>h4{margin:0;color:var(--ah-ds-muted);font-size:12px;font-weight:500;letter-spacing:.02em;line-height:1.3}
-.ah-team-detail-text{margin:0;color:var(--ah-text);font-size:14px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.ah-team-detail-section>h4{margin:0;color:var(--ah-ds-muted);font-size:11px;font-weight:500;letter-spacing:.08em;line-height:1.3;text-transform:uppercase}
+.ah-team-detail-text{margin:0;color:var(--ah-text);font-size:12px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
 .ah-team-detail-text.is-error{color:var(--ah-danger-ink)}
-.ah-team-detail-actions{display:flex;flex-wrap:wrap;gap:8px;padding-top:2px}
-.ah-team-detail-actions .ah-btn{min-height:34px;padding:0 14px;border-radius:var(--ah-ds-radius-inner);font-size:13px}
+.ah-team-detail-rich p{margin:0 0 8px}
+.ah-team-detail-rich p:last-child{margin-bottom:0}
+.ah-team-detail-text pre{max-width:100%;margin:0 0 8px;padding:8px 10px;overflow:auto;border:1px solid var(--ah-ds-border);border-radius:8px;background:var(--ah-ds-inner);color:var(--ah-text);font:11px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;tab-size:2}
+.ah-team-detail-text pre code{font:inherit;white-space:pre}
+.ah-team-detail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:auto;padding-top:8px;border-top:1px solid var(--ah-ds-border)}
+.ah-team-orchestrator .ah-team-detail-action{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--ah-ds-muted);font-family:inherit;font-size:11px;font-weight:400;line-height:1;cursor:pointer}
+.ah-team-orchestrator .ah-team-detail-action:hover:not(:disabled){background:var(--ah-ds-row-hover);color:var(--ah-text)}
+.ah-team-orchestrator .ah-team-detail-action:disabled{opacity:.45;cursor:default}
+.ah-team-orchestrator .ah-team-detail-action svg{width:13px;height:13px}
+.ah-team-detail-copy-status{color:var(--ah-ok-ink);font-size:11px;line-height:1}
 .ah-team-messages-body{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:auto;padding:12px 14px 16px}
 .ah-team-messages-body>.ah-card{margin:0}
 .ah-team-orchestrator .ah-team-empty{display:flex;align-items:center;min-height:48px;margin:0;padding:0 12px;border:0;border-radius:8px;background:transparent;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.45}
@@ -590,7 +606,7 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-team-member-approvals .ah-btn-ghost:not(:disabled):active{background:var(--ah-ds-row-press);border-color:var(--ah-ds-border-strong)}
 .ah-team-member-approval-error{flex:1 1 100%;min-width:0;margin:0;color:var(--ah-danger-ink);font-size:11.5px;line-height:1.4;overflow-wrap:anywhere}
 .ah-team-orchestrator .ah-work-summary{margin:0;gap:6px}
-@media(max-width:560px){.ah-team-orchestrator.ah-pop{right:12px!important;bottom:12px!important;width:calc(100vw - 24px);max-height:calc(100dvh - 24px)}.ah-team-orchestrator>.ah-pop-head{padding-inline:8px 6px}.ah-team-orchestrator .ah-team-list{padding:6px 4px 8px}.ah-team-orchestrator .ah-team-row{padding-inline:12px}.ah-team-detail-body{padding-inline:12px}.ah-team-member-approvals{padding-left:18px}}
+@media(max-width:560px){.ah-team-orchestrator.ah-pop{right:12px!important;bottom:12px!important;width:min(480px,calc(100vw - 24px));max-height:calc(100dvh - 24px)}.ah-team-orchestrator>.ah-pop-head{padding-inline:8px 6px}.ah-team-orchestrator .ah-team-list{padding:6px 4px 8px}.ah-team-orchestrator .ah-team-row{padding-inline:12px}.ah-team-detail-body{padding-inline:12px}.ah-team-member-approvals{padding-left:18px}}
 @media(prefers-reduced-transparency:reduce){.ah-team-orchestrator.ah-pop,.ah-team-orchestrator>.ah-pop-head{background:var(--ah-glass-solid);backdrop-filter:none}}
 @media(prefers-reduced-motion:reduce){.ah-team-orchestrator *{transition:none!important;animation:none!important}}
 .ah-pop *{box-sizing:border-box}
@@ -12723,7 +12739,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
               : h('p', { className: 'ah-tier-empty' }, tier ? '空' : (rankable.length === 0 ? (poolLoaded ? '没有可分级的模型' : '加载中…') : '没有未分级的模型'))))))));
     }
 
-    function TeamModal({ overview, onClose, onSaved, onBoard, embedded = false, sessionId = null, profileId = null }) {
+    function TeamModal({ overview, onClose, onSaved, onBoard, onMessages = null, embedded = false, sessionId = null, profileId = null }) {
       // In session mode the lead is the conversation itself (architect.rs
       // `ModelSelection::from_session`): the row shows, and its picker changes,
       // the model this session answers with. One directory per session.
@@ -13743,6 +13759,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             : h('small', { role: 'status' }, TEAM_OFF_NOTE),
           h('div', { className: 'ah-modal-actions' },
             onBoard ? h('button', { type: 'button', className: 'ah-btn', onClick: () => onBoard() }, '任务看板') : null,
+            onMessages ? h('button', { type: 'button', className: 'ah-btn', onClick: () => onMessages() }, '团队消息') : null,
             embedded ? null : h('button', { type: 'button', className: 'ah-btn', onClick: onClose }, '取消'),
             h('button', { type: 'submit', className: 'ah-btn ah-btn-primary', disabled: busy }, busy ? h('span', { className: 'ah-spinner' }) : null, busy ? '保存中…' : '保存设置')))
         )),
@@ -17822,6 +17839,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
      * split across the two cards so neither repeats the other; the global view
      * and a failed read keep the plain short cards.
      */
+    const TEAM_EMPTY_TITLE = '暂无工作智能体';
     const TEAM_EMPTY_LEAD = '本会话还没有通过 Agent Hub 派发的工作。';
     const TEAM_EMPTY_DISPATCH = '只有 agent_hub_run / agent_hub_worker_start / agent_hub_run_parallel / agent_hub_worker_dispatch 发起的工作会出现在这里；自己 shell 起的 CLI 子进程不会被记录。CLI 自己起的后台子代理（例如 Claude Code 的 Agent/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。';
     const TEAM_EMPTY_HOST_UNAVAILABLE = '本次没读到原生子会话目录。';
@@ -17847,7 +17865,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
     function TeamAction({ sessionId = null }) {
       const overview = useOverview({ sessionId });
       const [open, setOpen] = useState(false);
-      // The overlay has one list and one detail/messages view that replaces it.
+      // The overlay has one list and one detail (or messages) view that replaces it.
       const [detailId, setDetailId] = useState(null);
       const [messagesOpen, setMessagesOpen] = useState(false);
       const [teamOpen, setTeamOpen] = useState(false);
@@ -17855,6 +17873,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const [selectedWorker, setSelectedWorker] = useState(null);
       const [teamControlBusy, setTeamControlBusy] = useState('');
       const [teamControlError, setTeamControlError] = useState('');
+      const [copyStatus, setCopyStatus] = useState('');
       // Inline member approvals are tracked per worker so a slow or refused
       // decision never disables another member's buttons or paints its error.
       const [memberApprovalBusy, setMemberApprovalBusy] = useState({});
@@ -17938,8 +17957,6 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const approvalsByWorker = pendingApprovalsByWorker(data?.approvals, tasks);
       const coordination = data?.coordination ?? {};
       const messages = Array.isArray(coordination.messages) ? coordination.messages : [];
-      const rawUnread = coordination.unread;
-      const unread = Number.isFinite(rawUnread) ? rawUnread : Number(rawUnread?.unread ?? 0);
       const configuredProfile = data
         ? (sessionId
           ? profilesOf(data).find((profile) => profile.id === data.sessionTeamProfileId) ?? null
@@ -18036,35 +18053,71 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const openDetail = (row) => {
         listScrollRef.current = Number(listRef.current?.scrollTop) || 0;
         setMessagesOpen(false);
+        setCopyStatus('');
         setDetailId(row.id);
       };
       const openMessages = () => {
+        setTeamOpen(false);
+        setOpen(true);
         listScrollRef.current = Number(listRef.current?.scrollTop) || 0;
         setDetailId(null);
+        setCopyStatus('');
         setMessagesOpen(true);
       };
       const backToView = () => {
         setDetailId(null);
         setMessagesOpen(false);
+        setCopyStatus('');
       };
       const AGENT_ROW_STATUS = {
-        queued: { text: '排队中', className: 'is-warn' },
-        running: { text: '运行中', className: 'is-running' },
-        waiting: { text: '等待中', className: 'is-warn' },
-        parked: { text: '等待子任务', className: 'is-warn' },
-        completed: { text: '完成', className: 'is-done' },
-        failed: { text: '失败', className: 'is-danger' },
-        interrupted: { text: '已中断', className: 'is-warn' },
-        cancelled: { text: '已取消', className: 'is-warn' },
-        idle: { text: '空闲', className: 'is-idle' },
+        queued: { text: '排队中', className: 'is-warn', glyph: 'pending' },
+        running: { text: '运行中', className: 'is-running', glyph: 'running' },
+        waiting: { text: '等待中', className: 'is-warn', glyph: 'pending' },
+        parked: { text: '等待子任务', className: 'is-warn', glyph: 'pending' },
+        completed: { text: '完成', className: 'is-done', glyph: 'completed' },
+        failed: { text: '失败', className: 'is-danger', glyph: 'failed' },
+        interrupted: { text: '已中断', className: 'is-idle', glyph: 'idle' },
+        cancelled: { text: '已取消', className: 'is-idle', glyph: 'idle' },
+        idle: { text: '空闲', className: 'is-idle', glyph: 'idle' },
       };
       const statusOfRow = (worker) => AGENT_ROW_STATUS[worker?.status]
-        ?? { text: '状态未知', className: 'is-idle' };
-      const markToneOf = (worker) => {
-        if (['failed', 'interrupted', 'cancelled'].includes(worker?.status)) return 'is-danger';
-        if (worker?.status === 'completed') return 'is-done';
-        if (['running', 'queued', 'waiting', 'parked'].includes(worker?.status)) return 'is-running';
-        return 'is-idle';
+        ?? { text: '状态未知', className: 'is-idle', glyph: 'idle' };
+      // The five reference glyphs on the 40px mark: a 36px ring plus an
+      // 18–20px inner symbol. The 18px badge sits at the bottom-right, so the
+      // SVG shifts 1px up-left and the inner check/dots stay clear of it.
+      const workerGlyph = (kind) => {
+        const ring = (dash = '3 5') => h('circle', {
+          cx: 20, cy: 20, r: 18, fill: 'none', stroke: 'currentColor', strokeWidth: 2.4,
+          strokeLinecap: 'round', strokeDasharray: dash,
+        });
+        if (kind === 'running') {
+          return h('svg', { viewBox: '0 0 40 40', 'aria-hidden': 'true' },
+            h('g', { className: 'ah-team-glyph-spin' }, ring()),
+            h('circle', { cx: 20, cy: 20, r: 5.5, fill: 'currentColor' }));
+        }
+        if (kind === 'pending') {
+          return h('svg', { viewBox: '0 0 40 40', 'aria-hidden': 'true' },
+            ring(),
+            h('g', { fill: 'currentColor' },
+              h('circle', { cx: 11.5, cy: 20, r: 2.5 }),
+              h('circle', { cx: 20, cy: 20, r: 2.5 }),
+              h('circle', { cx: 28.5, cy: 20, r: 2.5 })));
+        }
+        if (kind === 'completed') {
+          return h('svg', { viewBox: '0 0 40 40', 'aria-hidden': 'true' },
+            h('circle', { cx: 20, cy: 20, r: 19, fill: 'currentColor' }),
+            h('path', {
+              d: 'm10.5 20.5 5.2 5.2L28 13.5', fill: 'none', stroke: 'var(--ah-page)',
+              strokeWidth: 2.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+            }));
+        }
+        if (kind === 'failed') {
+          return h('svg', { viewBox: '0 0 40 40', 'aria-hidden': 'true' },
+            h('circle', { cx: 20, cy: 20, r: 19, fill: 'currentColor' }),
+            h('path', { d: 'M20 10v12.5', stroke: 'var(--ah-page)', strokeWidth: 3, strokeLinecap: 'round' }),
+            h('circle', { cx: 20, cy: 28, r: 1.9, fill: 'var(--ah-page)' }));
+        }
+        return h('svg', { viewBox: '0 0 40 40', 'aria-hidden': 'true' }, ring());
       };
       const providerOfRow = (row) => {
         const entry = agents.find((item) => item.id === row.worker.agent) ?? null;
@@ -18072,6 +18125,14 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         if (row.worker.provider) return row.worker.provider;
         if (row.worker.agent) return row.worker.agent;
         return row.isSessionWorker ? sessionWorkerSourceText(row.worker.source) : 'CLI';
+      };
+      const agentOfRow = (row) => {
+        const key = row.worker.agent || row.worker.provider || row.worker.source || row.id;
+        return agents.find((item) => item.id === key) ?? {
+          id: key,
+          name: providerOfRow(row),
+          letter: (providerOfRow(row) || '?').slice(0, 1).toUpperCase(),
+        };
       };
       const addressOfRow = (row) => (row.isSessionWorker
         ? hostSessionWorkerAddress(row.worker) ?? data?.nativeTeam?.addresses?.[row.id]
@@ -18153,9 +18214,9 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const renderRow = (row) => {
         const worker = row.worker;
         const status = statusOfRow(worker);
-        const provider = providerOfRow(row);
+        const agentName = providerOfRow(row);
         const title = worker.name || (row.isSessionWorker ? '工作回传' : '工作智能体');
-        const route = [provider, worker.model].filter(Boolean).join(' · ');
+        const route = [agentName, worker.model].filter(Boolean).join(' · ');
         return h('button', {
           type: 'button',
           key: row.id,
@@ -18167,13 +18228,28 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           title: `${title} · ${[status.text, route].filter(Boolean).join(' · ')}`,
           onClick: () => openDetail(row),
         },
-        h('span', { className: `ah-team-row-mark ${markToneOf(worker)}`, 'aria-hidden': 'true' }),
+        h('span', {
+          className: `ah-team-row-mark ${status.className}`,
+          'data-glyph': status.glyph,
+          'aria-hidden': 'true',
+        }, workerGlyph(status.glyph),
+        h('span', { className: 'ah-team-row-logo' }, agentAvatar(agentOfRow(row)))),
         h('span', { className: 'ah-team-row-main' },
           h('strong', { className: 'ah-team-row-title' }, title),
           h('small', { className: 'ah-team-row-sub' },
             h('span', { className: `ah-team-row-status ${status.className}` }, status.text),
-            route ? ` · ${route}` : '')),
+            ' ',
+            h('span', { className: 'ah-team-row-agent' }, agentName))),
         h('span', { className: 'ah-team-row-chevron', 'aria-hidden': 'true' }, icons.chevron));
+      };
+      const copySummary = async (text) => {
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          setCopyStatus('已复制');
+        } catch {
+          setCopyStatus('复制失败');
+        }
       };
       const detailSection = (title, body) => (body
         ? h('section', { className: 'ah-team-detail-section' },
@@ -18212,16 +18288,32 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           key: 'more', className: 'ah-team-member-more', title: files.slice(3).join('\n'),
           'aria-label': `另有 ${files.length - 3} 个文件`,
         }, `+${files.length - 3}`) : null) : null;
-        const detailText = (text, isError = false) => h('p', {
-          className: `ah-team-detail-text${isError ? ' is-error' : ''}`,
-        }, text);
+        const detailText = (text, isError = false) => {
+          const raw = String(text);
+          const parts = raw.split(/```/);
+          const className = `ah-team-detail-text${isError ? ' is-error' : ''}`;
+          if (parts.length < 3) return h('p', { className }, text);
+          return h('div', { className: `${className} ah-team-detail-rich` },
+            parts.map((part, index) => {
+              if (index % 2 === 0) return part.trim() ? h('p', { key: `text-${index}` }, part.trim()) : null;
+              const code = part.replace(/^[^\n]*\n/, '').replace(/\n$/, '');
+              return h('pre', { key: `code-${index}` }, h('code', null, code));
+            }));
+        };
+        const detailName = worker.name || (row.isSessionWorker ? '工作回传' : '工作智能体');
         return h('div', { className: 'ah-team-detail' },
-          h('div', { className: 'ah-team-detail-status' },
-            h('span', { className: `ah-team-row-mark ${markToneOf(worker)}`, 'aria-hidden': 'true' }),
-            h('span', { className: `ah-team-row-status ${status.className}` }, status.text),
-            h('span', { className: 'ah-team-detail-meta' },
+          h('div', { className: 'ah-team-detail-ident' },
+            h('div', { className: 'ah-team-detail-status' },
+              h('span', {
+                className: `ah-team-row-mark ${status.className}`,
+                'data-glyph': status.glyph,
+                'aria-hidden': 'true',
+              }, workerGlyph(status.glyph)),
+              h('strong', { className: 'ah-team-detail-name' }, detailName),
+              h('span', { className: `ah-team-detail-state ah-team-row-status ${status.className}` }, status.text)),
+            h('p', { className: 'ah-team-detail-meta' },
               `#${row.id}${route ? ` · ${route}` : ''}`)),
-          detailSection('工作摘要', summary ? detailText(summary) : null),
+          detailSection('工作摘要', detailText(summary || '还没有可显示的工作摘要。')),
           detailSection('检查点', checkpointSummary || checkpointNext
             ? h(React.Fragment, null,
               checkpointSummary && checkpointSummary !== summary ? detailText(checkpointSummary) : null,
@@ -18239,13 +18331,24 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
               queueKind ? h('code', { className: 'ah-team-member-queue-kind' }, queueKind) : null)
             : null),
           renderApprovalStrip(row),
-          action ? h('div', { className: 'ah-team-detail-actions' },
+          h('div', { className: 'ah-team-detail-actions' },
             h('button', {
               type: 'button',
-              className: 'ah-btn ah-btn-primary',
+              className: 'ah-team-detail-action',
+              'data-team-detail-action': 'copy',
+              disabled: !summary,
+              title: summary ? '复制工作摘要' : '这个工作智能体还没有摘要',
+              onClick: () => void copySummary(summary),
+            }, icons.copy, h('span', null, '复制摘要')),
+            copyStatus
+              ? h('span', { className: 'ah-team-detail-copy-status', role: 'status' }, copyStatus)
+              : null,
+            action ? h('button', {
+              type: 'button',
+              className: 'ah-team-detail-action',
               'data-team-detail-action': 'open',
               onClick: action.open,
-            }, action.text)) : null);
+            }, icons.sideChat, h('span', null, '打开对话')) : null));
       };
       // A wholly empty session view is the one place that needs an explanation:
       // the list holds no rows, tasks or messages. The global view has no
@@ -18272,16 +18375,16 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
       const emptyNodes = () => {
         if (showTeamEmptyReason) {
           return [
-            h('div', { key: 'lead', className: 'ah-team-empty' }, TEAM_EMPTY_LEAD),
+            h('div', { key: 'lead', className: 'ah-team-empty' }, TEAM_EMPTY_TITLE),
             h('div', { key: 'dispatch', className: 'ah-team-empty ah-team-empty-note' },
               h('span', null,
-                `${TEAM_EMPTY_DISPATCH}${otherSessionsNote ? ` ${otherSessionsNote}` : ''}`,
+                `${TEAM_EMPTY_LEAD} ${TEAM_EMPTY_DISPATCH}${otherSessionsNote ? ` ${otherSessionsNote}` : ''}`,
                 showHostUnavailable ? h('br', { 'aria-hidden': 'true' }) : null,
                 showHostUnavailable ? TEAM_EMPTY_HOST_UNAVAILABLE : null)),
           ];
         }
         return [h('div', { key: 'empty', className: 'ah-team-empty' },
-          overview.loading ? '正在读取工作智能体…' : '当前没有工作智能体。')];
+          overview.loading ? '正在读取…' : '暂无工作智能体')];
       };
       const headStatus = (() => {
         if (team) {
@@ -18317,13 +18420,12 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             'data-team-state': headStatus.className,
             title: headTitle,
           },
-          h('span', { className: `ah-team-head-dot ${headStatus.className}`, 'aria-hidden': 'true' }),
-          h('strong', { className: 'ah-team-head-text' }, headStatus.text))),
-        h('div', { className: 'ah-pop-actions ah-team-head-actions' },
+          h('strong', { className: 'ah-team-head-text' }, headStatus.text),
           h('span', {
             className: 'ah-team-header-count',
             'data-team-item-count': String(agentRows.length),
-          }, `${agentRows.length} 项`),
+          }, `${agentRows.length} 个任务`))),
+        h('div', { className: 'ah-pop-actions ah-team-head-actions' },
           teamControlButtons.map(([action, label]) => h('button', {
             type: 'button',
             key: action,
@@ -18337,31 +18439,9 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           h('button', {
             type: 'button',
             className: 'ah-icon-btn',
-            'data-team-panel': 'board',
-            'aria-label': '任务看板',
-            title: '任务看板',
-            onClick: () => { setOpen(false); setBoardOpen(true); },
-          }, icons.board),
-          h('button', {
-            type: 'button',
-            className: 'ah-icon-btn ah-team-message-btn',
-            'data-team-panel': 'messages',
-            'aria-label': unread > 0 ? `团队消息，${unread} 条未读` : '团队消息',
-            title: '团队消息',
-            onClick: openMessages,
-          },
-          icons.sideChat,
-          unread > 0 ? h('span', {
-            className: 'ah-team-msg-badge',
-            'data-team-message-unread': String(unread),
-            'aria-hidden': 'true',
-          }, unread > 99 ? '99+' : String(unread)) : null),
-          h('button', {
-            type: 'button',
-            className: 'ah-icon-btn',
             'data-team-settings': 'true',
             'aria-label': '团队设置',
-            title: '架构师与工作智能体',
+            title: '团队设置（含任务看板与消息）',
             onClick: () => { setOpen(false); setTeamOpen(true); },
           }, icons.gear),
           h('button', {
@@ -18406,7 +18486,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         : null;
       const view = detailRow
         ? h(React.Fragment, null,
-          renderDetailHead(detailRow.worker.name || '工作智能体'),
+          renderDetailHead(headStatus.text),
           h('div', { className: 'ah-team-detail-body', 'data-team-detail': detailRow.id }, renderDetail(detailRow)))
         : messagesOpen
           ? h(React.Fragment, null,
@@ -18474,6 +18554,7 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           onClose: () => setTeamOpen(false),
           onSaved: () => { void overview.reload(); },
           onBoard: () => { setTeamOpen(false); setBoardOpen(true); },
+          onMessages: openMessages,
         }) : null,
         boardOpen ? h(ProjectBoard, {
           sessionId,

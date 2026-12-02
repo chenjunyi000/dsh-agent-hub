@@ -850,7 +850,6 @@ test('PandaCode shared tokens: one layer for every panel, light and dark', () =>
     ['.ah-dot.is-danger', '--ah-danger'], ['.ah-dot.is-info', '--ah-info'], ['.ah-dot.is-done', '--ah-ok-ink'],
     ['.ah-status-dot.is-running', '--ah-info'], ['.ah-status-dot.is-done,.ah-status-dot.is-ok', '--ah-ok-ink'],
     ['.ah-status-dot.is-warn', '--ah-warn'], ['.ah-status-dot.is-danger', '--ah-danger'],
-    ['.ah-team-head-dot.is-ok', '--ah-ok-ink'],
   ]) {
     const value = color.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     assert.match(exactRule(selector), new RegExp(`background:var\\(${value}\\)`), `${selector} keeps a state colour`);
@@ -884,7 +883,7 @@ test('status inks, fallback polarity and the remaining contrast fixes', () => {
   // Every status *text* position uses an ink; raw state hues stay on borders,
   // fills and the solid dot fills (whose color matches their background).
   const nonDotCss = css.split('\n')
-    .filter((line) => !/(^|[ ,])\.ah-(dot|status-dot|team-status-dot|team-head-dot|team-row-mark)[.{, ]/.test(line))
+    .filter((line) => !/(^|[ ,])\.ah-(dot|status-dot|team-status-dot|team-row-mark)[.{, ]/.test(line))
     .join('\n');
   assert.doesNotMatch(nonDotCss, /color:var\(--ah-(success|danger|warn)\)/, 'no raw state hue is used as text');
   for (const selector of [
@@ -1120,7 +1119,7 @@ test('p6 parity: the team overlay keeps the shared counts and opens the board, m
   const card = source.slice(start, end);
 
   for (const label of [
-    '架构师正在工作', '等待审查', '工作智能体', '团队消息', '当前没有工作智能体',
+    '架构师正在工作', '等待审查', '工作智能体', '团队消息', '暂无工作智能体',
     '架构师与工作智能体', '任务看板', '完成', '运行中', '失败', '工作摘要', '检查点', '会话地址',
   ]) {
     assert.ok(source.includes(label), `missing label ${label}`);
@@ -1139,9 +1138,10 @@ test('p6 parity: the team overlay keeps the shared counts and opens the board, m
   assert.ok(card.includes("teamCountNode(counts, 'ah-trigger-count')"), 'the header badge is the shared count node');
   assert.ok(card.includes('data-team-item-count'), 'the overlay states its own item count');
   assert.ok(card.includes('setTeamOpen(true)'), 'opens the 架构师与工作智能体 popover');
-  assert.ok(card.includes('setBoardOpen(true)'), 'opens the project board');
-  assert.ok(card.includes("'data-team-panel': 'messages'"), 'the message icon opens the message view');
-  assert.ok(card.includes('TeamMessagesSection'), 'the message view reuses the existing section');
+  assert.ok(card.includes('setBoardOpen(true)'), 'opens the project board from team settings');
+  assert.ok(source.includes('TeamMessagesSection'), 'the message view reuses the existing section');
+  assert.ok(card.includes('onMessages: openMessages'), 'team settings can also open the message view');
+  assert.equal(card.includes("'data-team-panel'"), false, 'the header link row is gone');
   assert.ok(card.includes("title: '团队'"), 'trigger tooltip');
   assert.ok(card.includes('icons.team'), 'people icon trigger');
 
@@ -2289,7 +2289,7 @@ test('the team card renders current-session worker returns without changing task
   assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-head-text')), runtime.run),
     '有工作智能体失败', 'the header summarizes the failed return');
   assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-header-count')), runtime.run),
-    '8 项');
+    '8 个任务');
   assert.equal(nodes().some(node => node[1]?.['data-task-state']), false,
     'tasks stay on the project board, not in the list');
   assert.equal(rows().length, 8, 'every current-session return is browsable beyond the former six-row limit');
@@ -2297,7 +2297,9 @@ test('the team card renders current-session worker returns without changing task
     'existing worker id is not duplicated');
   assert.equal(row('worker-shared')[0], 'button', 'the merged row is one clickable button');
   assert.match(textOfNode(row('worker-shared'), runtime.run), /Persistent worker row/);
-  assert.match(textOfNode(row('worker-shared'), runtime.run), /persistent-model/);
+  assert.match(textOfNode(row('worker-shared'), runtime.run), /Codex/);
+  assert.doesNotMatch(textOfNode(row('worker-shared'), runtime.run), /persistent-model/,
+    'the two-line row names the agent, not the model');
   assert.match(textOfNode(row('worker-shared'), runtime.run), /运行中/);
   const sharedStatus = walkTree(row('worker-shared'), runtime.run).nodes
     .find(node => classesOfNode(node).includes('ah-team-row-status'));
@@ -2309,6 +2311,7 @@ test('the team card renders current-session worker returns without changing task
   row('worker-shared')[1].onClick();
   assert.match(text(), /Unique backend summary from the matching projection\./);
   assert.match(text(), /#worker-shared/);
+  assert.match(text(), /persistent-model/);
   back();
 
   assert.ok(row('settled-return-five'));
@@ -2355,16 +2358,8 @@ test('the team card renders current-session worker returns without changing task
   runtime.mount(probe.TeamAction, { sessionId: 'session-current' });
   await flushAsync();
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  const messageButton = () => nodes().find(node => node[1]?.['data-team-panel'] === 'messages');
-  assert.equal(messageButton()[1]['aria-label'], '团队消息，2 条未读');
-  assert.equal(nodes().find(node => classesOfNode(node).includes('ah-team-msg-badge'))[1]['data-team-message-unread'], '2');
-  messageButton()[1].onClick();
-  assert.ok(nodes().some(node => node[1]?.['data-team-messages'] === 'true'));
-  assert.equal(nodes().filter(node => classesOfNode(node).includes('ah-msg-line')).length, 10,
-    'the existing message section keeps every message');
-  assert.match(text(), /Coordination update 10/);
-  assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-row')), false,
-    'the message view replaces the list');
+  assert.equal(nodes().some(node => node[1]?.['data-team-message-unread']), false,
+    'the removed link row takes its unread badge with it');
   runtime.unmount();
 });
 
@@ -2415,7 +2410,7 @@ test('the merged list sorts live status first and its detail renders files, queu
   assert.equal(nodes().filter((node) => classesOfNode(node).includes('ah-team-tab')).length, 0,
     'the four tabs are gone');
   assert.equal(textOfNode(nodes().find((node) => classesOfNode(node).includes('ah-team-header-count')), runtime.run),
-    '10 项', 'the header count uses the deduplicated directory');
+    '10 个任务', 'the header count uses the deduplicated directory');
   assert.deepEqual(nodes().filter((node) => node[1]?.['data-team-member-id']).map((node) => node[1]['data-team-member-id']), [
     'member-running', 'member-waiting', 'session-waiting',
     'member-queued-files', 'member-queued-slot', 'member-queued-scope', 'member-queued-dependency',
@@ -2486,7 +2481,7 @@ test('the merged list sorts live status first and its detail renders files, queu
   runtime.unmount();
 });
 
-test('the list keeps an empty session state and opens the board and messages from the header', async () => {
+test('the list keeps an empty session state and opens team settings from the header', async () => {
   const runtime = hookRuntime();
   const overview = {
     ok: true,
@@ -2506,22 +2501,21 @@ test('the list keeps an empty session state and opens the board and messages fro
   assert.equal(nodes().filter((node) => classesOfNode(node).includes('ah-team-tab')).length, 0,
     'the tab bar stays hidden');
   assert.equal(textOfNode(nodes().find((node) => classesOfNode(node).includes('ah-team-header-count')), runtime.run),
-    '0 项');
-  assert.match(text(), /当前没有工作智能体。/);
+    '0 个任务');
+  assert.match(text(), /暂无工作智能体/);
   assert.equal(nodes().some((node) => node[1]?.['data-team-member-id']), false);
   assert.equal(nodes().some((node) => node[1]?.['data-task-state']), false,
     'tasks are not duplicated into the list');
+  assert.equal(nodes().some((node) => node[1]?.['data-team-panel']), false,
+    'the board and messages link row is gone');
 
-  nodes().find((node) => node[1]?.['data-team-panel'] === 'board')[1].onClick();
-  assert.ok(nodes().some((node) => node[1]?.role === 'region' && node[1]?.['aria-label'] === '任务看板'),
-    'the board icon opens the existing task board');
-  nodes().find((node) => node[1]?.['aria-label'] === '关闭任务看板')[1].onClick();
-
-  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
-  nodes().find((node) => node[1]?.['data-team-panel'] === 'messages')[1].onClick();
-  assert.ok(nodes().some((node) => node[1]?.['data-team-messages'] === 'true'));
-  assert.match(text(), /Message stays\./, 'the message view reuses the existing section');
-  assert.equal(nodes().some((node) => node[1]?.['data-team-member-id']), false);
+  const gear = nodes().find((node) => node[1]?.['data-team-settings'] === 'true');
+  assert.ok(gear, 'the gear stays the one settings entry');
+  assert.equal(gear[1]['aria-label'], '团队设置');
+  assert.equal(gear[1].title, '团队设置（含任务看板与消息）');
+  gear[1].onClick();
+  assert.ok(nodes().some((node) => node[1]?.role === 'dialog' && node[1]?.['aria-label'] === '架构师与工作智能体'),
+    'the gear opens the existing team settings dialog');
   runtime.unmount();
 });
 
@@ -2556,11 +2550,11 @@ test('the empty list names the dispatch tools and counts workers left in other s
   const notes = empty.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty-note'));
   assert.equal(notes.length, 1, 'one dispatch explanation under the lead line');
   assert.equal(notes[0][1].className, 'ah-team-empty ah-team-empty-note');
-  assert.equal(textOfNode(notes[0], empty.runtime.run).startsWith('只有 agent_hub_run'), true);
+  assert.equal(textOfNode(notes[0], empty.runtime.run).startsWith('本会话还没有通过 Agent Hub 派发的工作。 只有 agent_hub_run'), true);
   assert.equal(empty.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty')).length, 2,
     'the lead line and the dispatch note share the same empty block');
   const dispatchLine = textOfNode(notes[0], empty.runtime.run);
-  assert.match(dispatchLine, /^只有 agent_hub_run .*自己 shell 起的 CLI 子进程不会被记录。CLI 自己起的后台子代理（例如 Claude Code 的 Agent\/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。$/);
+  assert.match(dispatchLine, /^本会话还没有通过 Agent Hub 派发的工作。 只有 agent_hub_run .*自己 shell 起的 CLI 子进程不会被记录。CLI 自己起的后台子代理（例如 Claude Code 的 Agent\/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。$/);
   assert.doesNotMatch(dispatchLine, /其他会话还有/);
   empty.runtime.unmount();
 
@@ -2586,7 +2580,7 @@ test('the empty list names the dispatch tools and counts workers left in other s
   // it holds, so an empty global page keeps the plain short line.
   const global = await mountEmpty(emptyOverview(31), null);
   const globalText = textOfNode(global.runtime.tree, global.runtime.run);
-  assert.match(globalText, /当前没有工作智能体。/);
+  assert.match(globalText, /暂无工作智能体/);
   assert.doesNotMatch(globalText, /本会话还没有通过 Agent Hub 派发的工作。/);
   assert.equal(global.nodes().some((node) => classesOfNode(node).includes('ah-team-empty-note')), false);
   global.runtime.unmount();
@@ -2683,7 +2677,7 @@ test('a failed overview keeps its error and falls back to the short empty line',
   assert.match(text, /读取团队概览失败/, 'the failure stays visible');
   assert.doesNotMatch(text, /本会话还没有通过 Agent Hub 派发的工作。/, 'the explanation never covers the error');
   assert.doesNotMatch(text, /只有 agent_hub_run/);
-  assert.match(text, /当前没有工作智能体。/);
+  assert.match(text, /暂无工作智能体/);
   const errorLine = nodes().find((node) => classesOfNode(node).includes('ah-team-overview-error'));
   assert.equal(textOfNode(errorLine, runtime.run), '读取团队概览失败');
   runtime.unmount();
@@ -2698,7 +2692,7 @@ test('the explanation cards wrap inside 390px instead of widening the panel', ()
   assert.match(noteRule, /padding:8px 12px/);
   assert.doesNotMatch(noteRule, /white-space:nowrap/);
   const media = css.slice(css.indexOf('@media(max-width:560px)'), css.indexOf('@media(max-width:400px)'));
-  assert.match(media, /\.ah-team-orchestrator\.ah-pop\{[^}]*width:calc\(100vw - 24px\)/);
+  assert.match(media, /\.ah-team-orchestrator\.ah-pop\{[^}]*width:min\(480px,calc\(100vw - 24px\)\)/);
   assert.match(media, /max-height:calc\(100dvh - 24px\)/);
 });
 
@@ -2777,7 +2771,7 @@ test('member rows surface only their own pending approvals, preferring meta.work
   assert.equal(action('worker-inline-none', 'allow'), undefined);
   back();
   assert.equal(calls.length, reads, 'rendering the approvals adds no request');
-  assert.match(text(), /4 项/);
+  assert.match(text(), /4 个任务/);
   runtime.unmount();
 });
 
@@ -2872,7 +2866,7 @@ test('inline member approval decisions post per worker, disable while busy, relo
   assert.equal(action('worker-inline-b', 'deny'), undefined);
   assert.equal(errors('worker-inline-b').length, 0, 'a retried decision clears the row error');
   back();
-  assert.match(text(), /2 项/);
+  assert.match(text(), /2 个任务/);
   runtime.unmount();
 });
 
@@ -2948,10 +2942,14 @@ test('team list, detail and messages own the only scrolling inside a fixed heade
   assert.match(overlay, /display:flex/);
   assert.match(overlay, /flex-direction:column/);
   assert.match(overlay, /width:min\(480px,calc\(100vw - 24px\)\)/);
-  assert.match(overlay, /max-height:min\(680px,calc\(100dvh - 120px\)\)/);
+  // A tall sheet like the reference: the list gets the height, the shell does not.
+  assert.match(overlay, /max-height:min\(760px,calc\(100dvh - 96px\)\)/);
   assert.match(overlay, /padding:0/);
   assert.match(overlay, /overflow:hidden/, 'the shell itself never scrolls');
   assert.doesNotMatch(overlay, /gradient/, 'the panel keeps a flat PandaCode surface');
+  // Only the list scrolls, and its last band fades so a clipped row reads as "more".
+  assert.match(css, /.ah-team-orchestrator .ah-team-list-view::after{[^}]*linear-gradient/);
+  assert.match(css, /.ah-team-orchestrator .ah-team-list{[^}]*padding:8px 8px 14px/);
 
   const head = rule('.ah-team-orchestrator>.ah-pop-head');
   assert.match(head, /flex:0 0 auto/);
@@ -2980,41 +2978,64 @@ test('team overlay uses one list, a 56px header and a detail view in place of th
     return css.match(new RegExp(escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
   };
 
-  // The row is the whole target: 72px, 16px side padding, no rules between rows.
+  // The row is the whole target: 64px, 12px side padding, no rules between rows.
   const rowRule = rule('.ah-team-orchestrator .ah-team-row');
-  assert.match(rowRule, /min-height:72px/);
-  assert.match(rowRule, /padding:0 16px/);
+  assert.match(rowRule, /height:64px/);
+  assert.match(rowRule, /min-height:64px/);
+  assert.match(rowRule, /padding:0 12px/);
   assert.match(rowRule, /border:0/);
   assert.match(rowRule, /background:transparent/);
   assert.match(rowRule, /text-align:start/);
   assert.match(rule('.ah-team-orchestrator .ah-team-row:hover'), /background:var\(--ah-ds-row-hover\)/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /width:32px/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /height:32px/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /border-radius:50%/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-size:16px/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-weight:450/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /font-size:14px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /width:40px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /height:40px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /position:relative/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark>svg'), /width:40px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-logo'), /width:18px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-logo'), /height:18px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-logo'), /box-shadow:0 0 0 2\.5px var\(--ah-page\)/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-size:15px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-weight:500/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /font-size:12px/);
   assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /color:var\(--ah-ds-muted\)/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-chevron'), /width:11px/);
+  assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /font-size:15px/);
+  assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /font-weight:600/);
+  assert.match(rule('.ah-team-header-count'), /font-size:11\.5px/);
   assert.match(rule('.ah-team-detail-back'), /width:32px/);
   assert.match(rule('.ah-team-detail-back'), /height:32px/);
   assert.match(rule('.ah-team-detail-back'), /border-radius:50%/);
   assert.match(rule('.ah-team-detail-text'), /white-space:pre-wrap/);
   assert.match(rule('.ah-team-detail-text'), /overflow-wrap:anywhere/);
-  assert.match(rule('.ah-team-msg-badge'), /position:absolute/);
+  assert.match(rule('.ah-team-detail-text'), /font-size:12px/);
+  assert.match(rule('.ah-team-detail-text'), /line-height:1\.65/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-detail-status .ah-team-row-mark'), /width:16px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-detail-status .ah-team-row-mark>svg'), /width:16px/);
+  assert.match(rule('.ah-team-detail-section>h4'), /font-size:11px/);
+  assert.match(rule('.ah-team-detail-section>h4'), /text-transform:uppercase/);
+  assert.match(rule('.ah-team-detail-text pre'), /overflow:auto/);
+  assert.match(rule('.ah-team-detail-text pre'), /font:11px\/1\.55/);
 
   for (const className of [
-    'ah-team-head-state', 'ah-team-head-dot', 'ah-team-head-text', 'ah-team-header-count',
-    'ah-team-row', 'ah-team-row-mark', 'ah-team-row-title', 'ah-team-row-sub', 'ah-team-row-status',
-    'ah-team-row-chevron', 'ah-team-detail-back', 'ah-team-detail-body', 'ah-team-msg-badge',
+    'ah-team-head-state', 'ah-team-head-text', 'ah-team-header-count',
+    'ah-team-row', 'ah-team-row-mark', 'ah-team-row-logo', 'ah-team-row-title', 'ah-team-row-sub',
+    'ah-team-row-agent', 'ah-team-row-status', 'ah-team-row-chevron',
+    'ah-team-detail-back', 'ah-team-detail-body', 'ah-team-detail-status',
   ]) {
     assert.ok(card.includes(className), `TeamAction uses ${className}`);
+  }
+  for (const className of ['ah-team-head-dot', 'ah-team-links', 'ah-team-link', 'ah-team-msg-badge']) {
+    assert.equal(card.includes(className), false, `TeamAction no longer renders ${className}`);
+    assert.equal(css.includes(`.${className}`), false, `the stylesheet no longer carries .${className}`);
   }
   assert.ok(card.includes("'data-team-item-count': String(agentRows.length)"), 'the header states the item count');
   assert.ok(card.includes("'data-team-state': headStatus.className"), 'the header exposes its state tone');
   assert.ok(card.includes("'data-team-row': 'true'"), 'the row is an inspectable target');
-  assert.ok(card.includes("'data-team-detail-action': 'open'"), 'the detail keeps its primary action');
-  assert.ok(card.includes("'data-team-panel': 'board'") && card.includes("'data-team-panel': 'messages'"),
-    'board and messages moved to header icons');
+  assert.ok(card.includes("'data-team-detail-action': 'copy'") && card.includes("'data-team-detail-action': 'open'"),
+    'the detail footer has copy and open actions');
+  assert.equal(card.includes("'data-team-panel'"), false, 'board and messages no longer take a header link row');
+  assert.ok(card.includes('onMessages: openMessages'), 'team settings carries both board and message entries');
+  assert.ok(card.includes("title: '团队设置（含任务看板与消息）'"), 'the gear title names both destinations');
   assert.ok(card.includes("'data-team-action': action"), 'pause/stop/resume controls stay intact');
   assert.equal(card.includes('activeTab'), false, 'the tab state is gone');
   assert.equal(card.includes('ah-team-tabs'), false, 'the segmented control is gone');
@@ -3052,8 +3073,17 @@ test('team overlay uses one list, a 56px header and a detail view in place of th
 
   assert.equal(textOfNode(find('ah-team-head-text'), runtime.run), '架构师正在工作…');
   assert.equal(find('ah-team-head-state')[1]['data-team-state'], 'is-running');
-  assert.ok(classesOfNode(find('ah-team-head-dot')).includes('is-running'));
-  assert.equal(textOfNode(find('ah-team-header-count'), runtime.run), '2 项');
+  assert.equal(find('ah-team-head-dot'), undefined, 'the status sentence is the only header state');
+  assert.equal(textOfNode(find('ah-team-header-count'), runtime.run), '2 个任务');
+  const headerButtons = walkTree(find('ah-team-head-actions'), runtime.run).nodes
+    .filter(([tag]) => tag === 'button');
+  assert.equal(headerButtons.length, 4, 'the header holds exactly four icon buttons');
+  assert.deepEqual(headerButtons.map(([, props]) => props['aria-label']), ['暂停', '停止', '团队设置', '关闭']);
+  assert.equal(find('ah-team-links'), undefined, 'the board and messages link row is gone');
+  const linkPanels = nodes().filter(([tag, props]) => tag === 'button' && props?.['data-team-panel']);
+  assert.deepEqual(linkPanels, [], 'board and messages are no longer a row under the header');
+  assert.equal(headerButtons.find(([, props]) => props['data-team-settings'] === 'true')[1].title,
+    '团队设置（含任务看板与消息）', 'the gear title names both destinations');
   assert.equal(nodes().some((node) => classesOfNode(node).includes('ah-team-tab')), false);
   assert.equal(nodes().some((node) => classesOfNode(node).includes('ah-team-config-section')), false);
 
@@ -3063,10 +3093,18 @@ test('team overlay uses one list, a 56px header and a detail view in place of th
   assert.match(textOfNode(row('worker-running'), runtime.run), /Running worker/);
   assert.match(textOfNode(row('worker-running'), runtime.run), /运行中/);
   assert.match(textOfNode(row('worker-running'), runtime.run), /Codex/);
-  assert.match(textOfNode(row('worker-running'), runtime.run), /gpt-5/);
+  assert.doesNotMatch(textOfNode(row('worker-running'), runtime.run), /gpt-5/,
+    'the subtitle is status + agent, not the model');
   assert.ok(classesOfNode(row('worker-running')).includes('is-active'));
-  assert.ok(classesOfNode(walkTree(row('worker-running'), runtime.run).nodes
-    .find((node) => classesOfNode(node).includes('ah-team-row-mark'))).includes('is-running'));
+  const runningMark = walkTree(row('worker-running'), runtime.run).nodes
+    .find((node) => classesOfNode(node).includes('ah-team-row-mark'));
+  assert.ok(classesOfNode(runningMark).includes('is-running'));
+  assert.equal(runningMark[1]['data-glyph'], 'running', 'the row states its glyph for the five-state CSS');
+  assert.ok(walkTree(runningMark, runtime.run).nodes.some(([tag]) => tag === 'svg'), 'the glyph is real SVG');
+  const runningBadge = walkTree(runningMark, runtime.run).nodes
+    .find((node) => classesOfNode(node).includes('ah-team-row-logo'));
+  assert.ok(runningBadge, 'the 18px agent badge sits on the mark');
+  assert.ok(walkTree(runningBadge, runtime.run).nodes.some(([tag]) => tag === 'span' || tag === 'img'));
   assert.ok(classesOfNode(walkTree(row('worker-running'), runtime.run).nodes
     .find((node) => classesOfNode(node).includes('ah-team-row-status'))).includes('is-running'));
   assert.ok(classesOfNode(walkTree(row('worker-done'), runtime.run).nodes
@@ -3076,8 +3114,11 @@ test('team overlay uses one list, a 56px header and a detail view in place of th
 
   row('worker-running')[1].onClick();
   assert.equal(find('ah-team-detail-body')[1]['data-team-detail'], 'worker-running');
-  assert.equal(textOfNode(find('ah-team-detail-title'), runtime.run), 'Running worker');
+  assert.equal(textOfNode(find('ah-team-detail-title'), runtime.run), '架构师正在工作…',
+    'the detail keeps the team title');
   assert.ok(find('ah-team-detail-back'), 'the detail starts with the round back button');
+  assert.match(textOfNode(find('ah-team-detail-body'), runtime.run), /Running worker/,
+    'the worker name moves into the detail body');
   assert.match(textOfNode(find('ah-team-detail-body'), runtime.run), /Working on the release\./);
   assert.match(textOfNode(find('ah-team-detail-body'), runtime.run), /运行中/);
   find('ah-team-detail-back')[1].onClick();
@@ -3090,10 +3131,14 @@ test('team overlay uses one list, a 56px header and a detail view in place of th
     'a persistent worker can still open its conversation');
   find('ah-team-detail-back')[1].onClick();
 
-  assert.equal(find('ah-team-msg-badge')[1]['data-team-message-unread'], '1');
-  const messageButton = nodes().find((node) => node[1]?.['data-team-panel'] === 'messages');
-  messageButton[1].onClick();
-  assert.ok(find('ah-team-messages-body'), 'the message icon opens the existing section');
+  assert.equal(nodes().some((node) => node[1]?.['data-team-message-unread']), false,
+    'the removed link row takes its unread badge with it');
+  nodes().find((node) => node[1]?.['data-team-settings'] === 'true')[1].onClick();
+  const messagesButton = nodes().find((node) => node[0] === 'button'
+    && textOfNode(node, runtime.run) === '团队消息');
+  assert.ok(messagesButton, 'the settings dialog reaches the existing message section');
+  messagesButton[1].onClick();
+  assert.ok(find('ah-team-messages-body'), 'the settings shortcut opens the message view');
   find('ah-team-detail-back')[1].onClick();
   assert.ok(find('ah-team-row'), 'the message view returns to the list');
 
@@ -3162,7 +3207,7 @@ test('the team overlay and its rows stay inside 390px without horizontal overflo
   const mediaEnd = css.indexOf('@media(prefers-reduced-transparency', mediaStart);
   const media = css.slice(mediaStart, mediaEnd);
   assert.ok(mediaStart > 0 && mediaEnd > mediaStart, 'the 390px breakpoint exists');
-  assert.match(media, /\.ah-team-orchestrator\.ah-pop\{[^}]*width:calc\(100vw - 24px\)/);
+  assert.match(media, /\.ah-team-orchestrator\.ah-pop\{[^}]*width:min\(480px,calc\(100vw - 24px\)\)/);
   assert.match(media, /max-height:calc\(100dvh - 24px\)/);
   assert.match(media, /\.ah-team-orchestrator \.ah-team-row\{padding-inline:12px/);
   assert.doesNotMatch(css, /@media\(max-width:400px\)\{\.ah-team-header-count\{display:none/,
@@ -3190,37 +3235,47 @@ test('team row state markers and status words render with the shared scale', () 
     return css.match(new RegExp('(?:^|\\n)' + escaped + '\\{([^}]+)\\}'))?.[1] ?? '';
   };
 
-  // One 16/450 title, 14 muted subtitle and 13 faint tabular meta scale.
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-size:16px/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-weight:450/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /font-size:14px/);
+  // One 15/500 title, one 12 muted subtitle and a 15/600 header on an 11.5 count.
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-size:15px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /font-weight:500/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-title'), /line-height:1\.3/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /font-size:12px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /line-height:1\.35/);
   assert.match(rule('.ah-team-orchestrator .ah-team-row-sub'), /color:var\(--ah-ds-muted\)/);
   assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /font-size:15px/);
-  assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /font-weight:500/);
-  assert.match(rule('.ah-team-header-count'), /font-size:var\(--ah-ds-text-meta\)/);
+  assert.match(rule('.ah-team-orchestrator>.ah-pop-head .ah-team-head-text'), /font-weight:600/);
+  assert.match(rule('.ah-team-header-count'), /font-size:11\.5px/);
+  assert.match(rule('.ah-team-header-count'), /color:var\(--ah-ds-muted\)/);
   assert.match(rule('.ah-team-header-count'), /font-variant-numeric:tabular-nums/);
   assert.match(rule('.ah-team-member-more'), /font-size:var\(--ah-ds-text-meta\)/);
   assert.match(rule('.ah-team-member-more'), /font-variant-numeric:tabular-nums/);
 
-  // Marker tones: green check, dashed running ring, red exclamation, grey dot.
+  // Five reference glyphs, each painted by its data-glyph tone.
   for (const [selector, expected] of [
-    ['.ah-team-orchestrator .ah-team-row-mark.is-done', /background:var\(--ah-ok-ink\)/],
-    ['.ah-team-orchestrator .ah-team-row-mark.is-danger', /color:var\(--ah-danger-ink\)/],
-    ['.ah-team-orchestrator .ah-team-row-mark.is-running', /border-color:var\(--ah-info\)/],
-    ['.ah-team-orchestrator .ah-team-row-mark.is-idle', /color:var\(--ah-ds-faint\)/],
+    ['.ah-team-orchestrator .ah-team-row-mark[data-glyph=running]', /color:var\(--ah-team-run-ink\)/],
+    ['.ah-team-orchestrator .ah-team-row-mark[data-glyph=pending]', /color:var\(--ah-warn-ink\)/],
+    ['.ah-team-orchestrator .ah-team-row-mark[data-glyph=completed]', /color:var\(--ah-ok-ink\)/],
+    ['.ah-team-orchestrator .ah-team-row-mark[data-glyph=failed]', /color:var\(--ah-danger-ink\)/],
+    ['.ah-team-orchestrator .ah-team-row-mark[data-glyph=idle]', /color:var\(--ah-ds-faint\)/],
   ]) {
     assert.match(rule(selector), expected, `${selector} paints its state`);
   }
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark.is-done::after'), /border-left:2px solid currentColor/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark.is-done::after'), /border-bottom:2px solid currentColor/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark.is-danger::after'), /content:"!"/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /border:1.5px dashed var\(--ah-ds-border-strong\)/);
-  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark.is-idle::after'), /border-radius:50%/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /width:40px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark'), /height:40px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark>svg'), /width:40px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-mark>svg'), /transform:translate\(-1px,-1px\)/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-logo'), /width:18px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-logo'), /height:18px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-row-logo'), /box-shadow:0 0 0 2\.5px var\(--ah-page\)/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-detail-status .ah-team-row-mark'), /width:16px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-detail-status .ah-team-row-mark'), /height:16px/);
+  assert.match(rule('.ah-team-orchestrator .ah-team-detail-status .ah-team-row-mark>svg'), /width:16px/);
+  assert.match(css, /@media\(prefers-reduced-motion:no-preference\)\{\.ah-team-glyph-spin\{animation:ah-team-spin 2\.4s linear infinite\}/);
 
-  // Status words use ink, never raw hues.
+  // Status words use ink, never raw hues; the running word is team-tinted.
   for (const [selector, ink] of [
     ['.ah-team-orchestrator .ah-team-row-status.is-done', '--ah-ok-ink'],
-    ['.ah-team-orchestrator .ah-team-row-status.is-running', '--ah-info'],
+    ['.ah-team-orchestrator .ah-team-row-status.is-running', '--ah-team-run-ink'],
     ['.ah-team-orchestrator .ah-team-row-status.is-danger', '--ah-danger-ink'],
     ['.ah-team-orchestrator .ah-team-row-status.is-warn', '--ah-warn-ink'],
   ]) {
@@ -3329,10 +3384,12 @@ test('team status uses task and approval fields, shows the configured team and p
   await flushAsync();
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
   assert.equal(headText(), '有工作智能体失败');
-  assert.match(text(), /model-with-a-long-provider-specific-name-and-revision-2026/);
-  assert.match(text(), /4 项/);
   assert.match(text(), /Running worker/);
+  assert.match(text(), /Running worker[\s\S]*运行中[\s\S]*Codex/);
+  assert.match(text(), /4 个任务/);
   assert.match(text(), /Failed worker/);
+  assert.doesNotMatch(text(), /model-with-a-long-provider-specific-name-and-revision-2026/,
+    'the model stays out of the two-line row');
   assert.doesNotMatch(text(), /Unrelated approval/, 'the list never leaks another worker approval');
   assert.doesNotMatch(text(), /Failover: previous model failed/, 'runtime details stay in the detail view');
 
@@ -3342,7 +3399,11 @@ test('team status uses task and approval fields, shows the configured team and p
   assert.match(text(), new RegExp(longModel));
   nodes().find(node => classesOfNode(node).includes('ah-team-detail-back'))[1].onClick();
 
-  nodes().find(node => node[1]?.['data-team-panel'] === 'board')[1].onClick();
+  nodes().find(node => node[1]?.['data-team-settings'] === 'true')[1].onClick();
+  const boardEntry = nodes().find(node => node[0] === 'button'
+    && textOfNode(node, runtime.run) === '任务看板');
+  assert.ok(boardEntry, 'team settings reaches the board');
+  boardEntry[1].onClick();
   assert.ok(nodes().some(node => node[1]?.role === 'region' && node[1]?.['aria-label'] === '任务看板'),
     'tasks moved to the project board');
   nodes().find(node => node[1]?.['aria-label'] === '关闭任务看板')[1].onClick();
@@ -3357,7 +3418,7 @@ test('team status uses task and approval fields, shows the configured team and p
   await flushAsync();
   nodes().find(node => classesOfNode(node).includes('ah-trigger'))[1].onClick();
   assert.equal(headText(), '等待审查', 'a review task states the waiting state');
-  assert.match(text(), /0 项/);
+  assert.match(text(), /0 个任务/);
   assert.doesNotMatch(text(), /Review team|Review specialist|model-with-a-long-provider-specific-name/);
   assert.doesNotMatch(text(), /Needs approval|Full task failure explanation/);
   assert.deepEqual(calls.map(({ url }) => new URL(url, 'http://localhost').searchParams.get('teamSessionId')), ['session-a', 'session-b']);
@@ -3389,8 +3450,9 @@ test('the team header states every persisted snapshot and drops it without a tea
     assert.ok(state, `header state for ${status}`);
     assert.equal(state[1]['data-team-state'], tone);
     assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-head-text')), runtime.run), label);
-    assert.ok(classesOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-head-dot'))).includes(tone));
-    assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-header-count')), runtime.run), '0 项');
+    assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-head-dot')), false,
+      'the status sentence is the only header state');
+    assert.equal(textOfNode(nodes().find(node => classesOfNode(node).includes('ah-team-header-count')), runtime.run), '0 个任务');
     assert.match(state[1].title, /第 2 轮/);
     assert.match(state[1].title, /派发 5/);
     assert.match(state[1].title, /summary for/);
@@ -3634,8 +3696,8 @@ test('a failed team keeps busy and refusal feedback under its header', async () 
   resume()[1].onClick();
   assert.equal(resume()[1].disabled, true, 'the resume waits on the server');
   assert.equal(resume()[1]['aria-label'], '继续…');
-  const boardButton = nodes().find(node => node[1]?.['data-team-panel'] === 'board');
-  assert.notEqual(boardButton[1].disabled, true, 'busy stays scoped to the team control buttons');
+  const gearButton = nodes().find(node => node[1]?.['data-team-settings'] === 'true');
+  assert.notEqual(gearButton[1].disabled, true, 'busy stays scoped to the team control buttons');
   assert.equal(nodes().some(node => classesOfNode(node).includes('ah-team-control-error')), false,
     'no refusal before the server answers');
 
