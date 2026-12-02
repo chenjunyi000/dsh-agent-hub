@@ -2484,6 +2484,125 @@ test('the member view keeps an empty session state and leaves the other views un
   runtime.unmount();
 });
 
+test('the empty work tab names the dispatch tools and counts workers left in other sessions', async () => {
+  const emptyOverview = (workerSessions) => JSON.stringify({
+    ok: true, agents: [], workers: [], sessionWorkers: [], tasks: [], profiles: [],
+    activeProfileId: null, teamEnabled: false,
+    coordination: { messages: [], unread: 0 },
+    ...(workerSessions === undefined ? {} : { stats: { workerSessions } }),
+  });
+  const mountEmpty = async (overview, sessionId = 'session-empty-work') => {
+    const runtime = hookRuntime();
+    const { probe } = probeClient(runtime.hooks, { respond: (url) => (
+      String(url).includes('/overview') ? overview : JSON.stringify({ ok: true })
+    ) });
+    runtime.mount(probe.TeamAction, { sessionId });
+    await flushAsync();
+    const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+    nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+    return { runtime, nodes };
+  };
+
+  // No hub dispatch ever happened here (zero rows, no other session): the two
+  // empty cards explain the zeros without inventing a count.
+  const empty = await mountEmpty(emptyOverview());
+  const text = textOfNode(empty.runtime.tree, empty.runtime.run);
+  assert.match(text, /本会话还没有通过 Agent Hub 派发的工作。/);
+  assert.match(text, /只有 agent_hub_run \/ agent_hub_worker_start \/ agent_hub_run_parallel \/ agent_hub_worker_dispatch 发起的工作会出现在这里；自己 shell 起的 CLI 子进程不会被记录。/);
+  assert.doesNotMatch(text, /其他会话还有/);
+  assert.doesNotMatch(text, /当前没有进行中的工作。/);
+  assert.doesNotMatch(text, /还没有结算回传。/);
+  const notes = empty.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty-note'));
+  assert.equal(notes.length, 2, 'one explanation line in each empty card');
+  assert.equal(notes[0][1].className, 'ah-team-empty ah-team-empty-note');
+  assert.equal(textOfNode(notes[0], empty.runtime.run), '本会话还没有通过 Agent Hub 派发的工作。');
+  const dispatchLine = textOfNode(notes[1], empty.runtime.run);
+  assert.match(dispatchLine, /^只有 agent_hub_run .*自己 shell 起的 CLI 子进程不会被记录。$/);
+  assert.doesNotMatch(dispatchLine, /其他会话还有/);
+  empty.runtime.unmount();
+
+  // The persisted store still holds old-session workers, so the reason line
+  // says so and names the global panel that can show them.
+  const other = await mountEmpty(emptyOverview(31));
+  const otherText = textOfNode(other.runtime.tree, other.runtime.run);
+  assert.match(otherText, /其他会话还有 31 个工作智能体，可在全局面板查看。/);
+  assert.doesNotMatch(otherText, /其他会话还有 99\+/);
+  const otherNotes = other.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty-note'));
+  assert.match(textOfNode(otherNotes[1], other.runtime.run),
+    /不会被记录。 其他会话还有 31 个工作智能体，可在全局面板查看。$/);
+  other.runtime.unmount();
+
+  // The sentence lands at the end of the second line, and a large store is
+  // clipped to 99+ rather than spilling a huge number into 390px.
+  const many = await mountEmpty(emptyOverview(130));
+  assert.match(textOfNode(many.runtime.tree, many.runtime.run),
+    /其他会话还有 99\+ 个工作智能体，可在全局面板查看。/);
+  many.runtime.unmount();
+
+  // The global view has no current session to explain and shows every worker
+  // it holds, so an empty global page keeps the plain short cards.
+  const global = await mountEmpty(emptyOverview(31), null);
+  const globalText = textOfNode(global.runtime.tree, global.runtime.run);
+  assert.match(globalText, /当前没有进行中的工作。/);
+  assert.match(globalText, /还没有结算回传。/);
+  assert.doesNotMatch(globalText, /本会话还没有通过 Agent Hub 派发的工作。/);
+  assert.equal(global.nodes().some((node) => classesOfNode(node).includes('ah-team-empty-note')), false);
+  global.runtime.unmount();
+});
+
+test('a failed overview keeps its error and falls back to the short empty cards', async () => {
+  const runtime = hookRuntime();
+  let failed = false;
+  const { probe, calls } = probeClient(runtime.hooks, { respond: (url) => {
+    if (!String(url).includes('/overview')) return JSON.stringify({ ok: true });
+    if (failed) {
+      return { ok: false, status: 503, text: async () => JSON.stringify({
+        ok: false, error: { message: '读取团队概览失败' },
+      }) };
+    }
+    return JSON.stringify({
+      ok: true, agents: [], workers: [], sessionWorkers: [], tasks: [], profiles: [],
+      activeProfileId: null, teamEnabled: false,
+      coordination: { messages: [], unread: 0 }, stats: { workerSessions: 0 },
+    });
+  } });
+  const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+  runtime.mount(probe.TeamAction, { sessionId: 'session-empty-error' });
+  await flushAsync();
+  nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+  assert.match(textOfNode(runtime.tree, runtime.run), /本会话还没有通过 Agent Hub 派发的工作。/);
+
+  failed = true;
+  const refresh = nodes().find((node) => node[0] === 'button'
+    && textOfNode(node, runtime.run) === '刷新');
+  assert.ok(refresh, 'the session card reloads the overview');
+  refresh[1].onClick();
+  await flushAsync();
+  assert.equal(calls.filter(({ url }) => String(url).includes('/overview')).length, 2, 'the refresh read the overview again');
+  const text = textOfNode(runtime.tree, runtime.run);
+  assert.match(text, /读取团队概览失败/, 'the failure stays visible');
+  assert.doesNotMatch(text, /本会话还没有通过 Agent Hub 派发的工作。/, 'the explanation never covers the error');
+  assert.doesNotMatch(text, /只有 agent_hub_run/);
+  assert.match(text, /当前没有进行中的工作。/);
+  assert.match(text, /还没有结算回传。/);
+  const errorLine = nodes().find((node) => classesOfNode(node).includes('ah-team-overview-error'));
+  assert.equal(textOfNode(errorLine, runtime.run), '读取团队概览失败');
+  runtime.unmount();
+});
+
+test('the explanation cards wrap inside 390px instead of widening the panel', () => {
+  const css = cssSource();
+  const emptyRule = css.match(/\.ah-team-orchestrator \.ah-team-empty\{([^}]+)\}/)?.[1] ?? '';
+  const noteRule = css.match(/\.ah-team-orchestrator \.ah-team-empty\.ah-team-empty-note\{([^}]+)\}/)?.[1] ?? '';
+  assert.match(emptyRule, /min-height:48px/, 'the empty card keeps its existing geometry');
+  assert.match(noteRule, /overflow-wrap:anywhere/, 'a long tool id can break inside a 390px card');
+  assert.match(noteRule, /padding:8px 12px/);
+  assert.doesNotMatch(noteRule, /white-space:nowrap/);
+  const media = css.slice(css.indexOf('@media(max-width:560px)'), css.indexOf('@media(max-width:400px)'));
+  assert.match(media, /\.ah-team-orchestrator\.ah-pop\{[^}]*width:calc\(100vw - 24px\)/);
+  assert.match(media, /max-height:calc\(100dvh - 24px\)/);
+});
+
 test('member rows surface only their own pending approvals, preferring meta.workerId over the task link', async () => {
   const runtime = hookRuntime();
   const overview = {

@@ -624,6 +624,7 @@ body[data-ds-dark-theme] .ah-account-panel{--ah-account-base:#242b32;--ah-accoun
 .ah-team-orchestrator .ah-msg-line-head b{color:var(--ah-ds-muted);font-size:11.5px;font-weight:500}
 .ah-team-orchestrator .ah-msg-line p{margin:0;color:var(--ah-text);font-size:13px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
 .ah-team-orchestrator .ah-team-empty{display:flex;align-items:center;min-height:48px;margin:0;padding:0 12px;border:0;border-radius:8px;background:transparent;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.45}
+.ah-team-orchestrator .ah-team-empty.ah-team-empty-note{padding:8px 12px;overflow-wrap:anywhere}
 .ah-team-orchestrator .ah-team-member-list{display:flex;flex-direction:column;gap:2px;max-height:min(46vh,380px);overflow:auto;overscroll-behavior:contain;margin:0}
 .ah-team-member-details{display:flex;flex-direction:column;gap:3px;min-width:0;padding:0 0 3px 34px;color:var(--ah-ds-muted);font-size:12.5px;line-height:1.4}
 .ah-team-member-summary{min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2348,7 +2349,9 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
           setState({ sessionId, loading: false, error: '', data });
         } catch (error) {
           if (controller.signal.aborted) return;
-          setState((previous) => ({ loading: false, error: messageOf(error), data: previous.data }));
+          // Keep `sessionId` on the failure: without it `current` below treats
+          // the state as another session's and hides the error behind a load.
+          setState((previous) => ({ sessionId, loading: false, error: messageOf(error), data: previous.data }));
         } finally {
           if (request.current === controller) request.current = null;
         }
@@ -17861,6 +17864,17 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         }));
     }
 
+    /*
+     * The work tab's two empty cards: a session that never dispatched through a
+     * hub tool looks exactly like a broken panel. The active card states the
+     * fact; the settled card names the four tools that would record work here,
+     * plus the shelled CLI child (`pi -p`) the hub cannot see. The sentence is
+     * split across the two cards so neither repeats the other; the global view
+     * and a failed read keep the plain short cards.
+     */
+    const TEAM_EMPTY_LEAD = '本会话还没有通过 Agent Hub 派发的工作。';
+    const TEAM_EMPTY_DISPATCH = '只有 agent_hub_run / agent_hub_worker_start / agent_hub_run_parallel / agent_hub_worker_dispatch 发起的工作会出现在这里；自己 shell 起的 CLI 子进程不会被记录。';
+
     function TeamAction({ sessionId = null }) {
       const overview = useOverview({ sessionId });
       const [open, setOpen] = useState(false);
@@ -18079,9 +18093,31 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             sessionSummary ? h('p', null, sessionSummary) : null,
             recovery ? h('p', null, recovery) : null) : null);
       };
-      const emptyTeamCard = (text) => h('div', { className: 'ah-team-card' },
+      // A wholly empty session view is the one place that needs an explanation:
+      // all four tab counts are zero even though the overview answered. The
+      // global view has no `本会话` to talk about, and a failed read keeps its
+      // own error, so both stay on the short empty card.
+      const noTeamRows = activeStatusRows.length === 0 && settledStatusRows.length === 0
+        && memberRows.length === 0 && tasks.length === 0 && messages.length === 0;
+      const storedWorkerSessions = Number.isFinite(Number(data?.stats?.workerSessions))
+        ? Math.max(0, Math.trunc(Number(data.stats.workerSessions))) : 0;
+      const foreignWorkerCount = new Set(workers
+        .filter((worker) => typeof worker?.leadSessionId === 'string' && worker.leadSessionId.length > 0
+          && worker.leadSessionId !== sessionId)
+        .map((worker) => worker.id || worker.leadSessionId)).size;
+      // The persisted store outlives the current session: `stats.workerSessions`
+      // counts its whole population and `workers` is this session's page of it,
+      // so the remainder is what the global panel still holds.
+      const otherSessionWorkerCount = sessionId
+        ? Math.max(foreignWorkerCount, Math.max(0, storedWorkerSessions - workers.length))
+        : 0;
+      const showTeamEmptyReason = Boolean(sessionId) && Boolean(data) && !overview.error && noTeamRows;
+      const otherSessionsNote = otherSessionWorkerCount > 0
+        ? `其他会话还有 ${otherSessionWorkerCount > 99 ? '99+' : otherSessionWorkerCount} 个工作智能体，可在全局面板查看。`
+        : '';
+      const emptyTeamCard = (text, note = false) => h('div', { className: 'ah-team-card' },
         h('div', { className: 'ah-team-inner' },
-          h('div', { className: 'ah-team-empty' }, text)));
+          h('div', { className: `ah-team-empty${note ? ' ah-team-empty-note' : ''}` }, text)));
       const renderMemberRow = ({ id, worker, isSessionWorker, sessionWorker }) => {
         const entry = agents.find((item) => item.id === worker.agent) ?? null;
         const status = memberStatusOf(worker);
@@ -18346,12 +18382,16 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             h('div', { className: 'ah-team-section-head' }, h('h3', null, '进行中的工作'), h('span', { className: 'ah-team-section-count' }, String(activeStatusRows.length))),
             activeStatusRows.length
               ? h('div', { className: 'ah-team-card' }, h('div', { className: 'ah-team-inner ah-status-list', 'aria-label': '进行中的工作' }, activeStatusRows.map(renderStatusRow)))
-              : emptyTeamCard('当前没有进行中的工作。')),
+              : showTeamEmptyReason
+                ? emptyTeamCard(TEAM_EMPTY_LEAD, true)
+                : emptyTeamCard('当前没有进行中的工作。')),
           h('section', { className: 'ah-team-work-section', 'aria-label': '结算回传' },
             h('div', { className: 'ah-team-section-head' }, h('h3', null, '结算回传'), h('span', { className: 'ah-team-section-count' }, String(settledStatusRows.length))),
             settledStatusRows.length
               ? h('div', { className: 'ah-team-card' }, h('div', { className: 'ah-team-inner ah-status-list', 'aria-label': '结算回传' }, settledStatusRows.map(renderStatusRow)))
-              : emptyTeamCard('还没有结算回传。')))
+              : showTeamEmptyReason
+                ? emptyTeamCard(`${TEAM_EMPTY_DISPATCH}${otherSessionsNote ? ` ${otherSessionsNote}` : ''}`, true)
+                : emptyTeamCard('还没有结算回传。')))
           : null,
         activeTab === 'members' ? h('section', { className: 'ah-team-member-view', 'aria-label': '团队成员目录' },
           h('div', { className: 'ah-team-section-head' }, h('h3', null, '成员'), h('span', { className: 'ah-team-section-count' }, String(memberRows.length))),
