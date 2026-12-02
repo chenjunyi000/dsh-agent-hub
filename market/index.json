@@ -26,12 +26,12 @@
       },
       "versions": [
         {
-          "version": "0.3.6",
-          "publishTimestamp": 1796207181,
+          "version": "0.3.7",
+          "publishTimestamp": 1796210222,
           "source": {
             "type": "git",
             "url": "https://github.com/chenjunyi000/dsh-agent-hub",
-            "commit": "5a78048c051e3e68e77b6df01d242f18190e9c33"
+            "commit": "024b3661184b5335dc03eb2e59890cce7e172cb8"
           },
           "engines": {
             "dsh": ">=0.2.0-rc.2"
