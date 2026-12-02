@@ -25,13 +25,13 @@ import { PAUSE_REASON, STOP_REASON, selectTeamWorkers } from './team-state.js';
 import { assertRouteTeamRosterEnabled, ROUTING_MODES, availablePool, modelRoutingTierModels, routeDetectionSnapshot, routeTask, routingPool, routingStatus, tierModelsOf, unhealthyModels } from './router.js';
 import { routeDiagnosticFields } from './route-diagnostics.js';
 import { projectSessionWorkers } from './team-sessions.js';
+import { VERSION } from './version.js';
 
 export { ROUTE_PREFIX };
 
 const JSON_LIMIT = 64 * 1024;
 // The 16 KiB Markdown limit can expand sixfold in JSON, plus room for the rule fields.
 const SKILL_RULE_JSON_LIMIT = 6 * 16 * 1024 + 4 * 1024;
-const VERSION = '0.3.1';
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
 const TERMINAL_ROUTES = new Set(['tasks', 'projects'].flatMap(owner =>
   ['', '/output', '/activity', '/run-script', '/run-preview', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));

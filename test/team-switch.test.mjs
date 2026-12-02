@@ -179,17 +179,27 @@ test('PUT /profiles carries the switch and protects the legacy request', async (
   assert.equal(on.body.teamEnabled, true);
 });
 
-test('no team rules go out while the team is off, even with a CLI architect and guidance', () => {
+test('the team off sends only the tool hint, never the full team rules', () => {
   const { store, ctx, sections } = promptFixture();
   store.saveProfiles([savedSetup()], 'default');
   const prompt = createPrompt({ store });
   prompt.register(ctx);
   assert.equal(sections.length, 1);
 
+  // Emptying the roster is "use a single agent": the full rules stop, and the
+  // one section that stays only says which tools exist and what the panel
+  // records, so a session cannot mistake a nested CLI process for a worker.
   store.saveProfiles([{ ...savedSetup(), workers: [] }], 'default');
-  assert.equal(prompt.text(), '');
+  const hint = prompt.text();
+  assert.match(hint, /agent_hub_/);
+  assert.match(hint, /only records work started through/);
+  assert.match(hint, /nested CLI subprocesses/);
+  assert.doesNotMatch(hint, /## Agent Hub team/);
+  assert.doesNotMatch(hint, /Only coordinate\./);
+  assert.ok(hint.length <= 600, `the hint stays short (${hint.length} chars)`);
   prompt.register(ctx);
-  assert.equal(sections.length, 0);
+  assert.equal(sections.length, 1);
+  assert.equal(sections[0].text, hint);
 
   // Saving the setup again is applying it: the team is back on.
   store.saveProfiles([savedSetup()], 'default');

@@ -2,6 +2,7 @@ import os from 'node:os';
 import { mergeChildEnv } from './child-env.js';
 import { resolveCommandPath } from './detect.js';
 import { openJsonRpcProcess } from './jsonrpc-stdio.js';
+import { VERSION } from './version.js';
 
 const THREAD_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const CONTROL = /\p{Cc}/u;
@@ -87,7 +88,7 @@ async function exchange({ command, args = [], env = {}, openRpc = openJsonRpcPro
       signal: deadline, timeoutMs: REQUEST_TIMEOUT_MS,
     });
     await rpc.request('initialize', {
-      clientInfo: { name: 'dsh-agent-deck', version: '0.3.1' },
+      clientInfo: { name: 'dsh-agent-deck', version: VERSION },
       capabilities: { experimentalApi: true, requestAttestation: false },
     });
     rpc.notify('initialized', {});

@@ -56,6 +56,7 @@ import { ACP_LAUNCH, acpDiscoveryEnvironment, externalPath } from './acp-harness
 import { normalizeHarnessEffort } from './adapters.js';
 import { MUSE_CLIENT_INFO, museCommandId } from './muse-driver.js';
 import { codexFastTier, readGoalState } from './codex-appserver-driver.js';
+import { VERSION } from './version.js';
 
 const SECTION = 'modelCatalog';
 const SUCCESS_TTL_MS = 10 * 60_000;
@@ -1748,7 +1749,7 @@ export function createModelDiscovery(options = {}) {
           id: 1,
           method: 'initialize',
           params: {
-            clientInfo: { name: 'dsh-agent-deck', title: 'DSH Agent Deck', version: '0.3.1' },
+            clientInfo: { name: 'dsh-agent-deck', title: 'DSH Agent Deck', version: VERSION },
             ...(control ? { capabilities: { experimentalApi: true, requestAttestation: false } } : {}),
           },
         }));
@@ -2430,7 +2431,7 @@ export function createModelDiscovery(options = {}) {
       start(handle) {
         handle.write(jsonLine({
           jsonrpc: '2.0', id: 1, method: 'initialize',
-          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: '0.3.1' } },
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: VERSION } },
         }));
       },
       onFrame(frame, handle) {
@@ -2678,7 +2679,7 @@ export function createModelDiscovery(options = {}) {
           params: {
             protocolVersion: 1,
             clientCapabilities: {},
-            clientInfo: { name: 'dsh-agent-deck', version: '0.3.1' },
+            clientInfo: { name: 'dsh-agent-deck', version: VERSION },
           },
         }));
       },
@@ -2880,7 +2881,7 @@ export function createModelDiscovery(options = {}) {
       start: (handle) => {
         handle.write(jsonLine({
           jsonrpc: '2.0', id: 1, method: 'initialize',
-          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: '0.3.1' } },
+          params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: VERSION } },
         }));
       },
       onFrame: (frame, handle) => {

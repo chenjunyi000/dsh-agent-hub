@@ -15,6 +15,7 @@ import {
   startAcpTurn,
 } from '../src/acp-driver.js';
 import { isAcpPermissionCommand, isAcpReadOnlyDiagnostic } from '../src/slash-catalog.js';
+import { VERSION } from '../src/version.js';
 
 /*
  * Fixtures are transcribed from the Rust tests of PandaCode 0.3.100
@@ -318,7 +319,7 @@ test('a new session, its mode, model and effort, then the prompt and its updates
   assert.deepEqual(agent.written, [
     {
       jsonrpc: '2.0', id: 1, method: 'initialize',
-      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: '0.3.1' } },
+      params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: VERSION } },
     },
     { jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: 'D:/w', mcpServers: [] } },
     { jsonrpc: '2.0', id: 3, method: 'session/set_config_option', params: { sessionId: 'remote', configId: 'mode', value: 'build' } },
@@ -1149,7 +1150,7 @@ function kimiTurn(agent, extra = {}) {
 
 const INITIALIZE = {
   jsonrpc: '2.0', id: 1, method: 'initialize',
-  params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: '0.3.1' } },
+  params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'dsh-agent-deck', version: VERSION } },
 };
 
 test('Kimi opens or resumes its session, is put in the mode its engine means, and only then is prompted', async () => {

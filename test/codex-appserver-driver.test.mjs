@@ -13,6 +13,7 @@ import {
   createCodexProtocol,
   startCodexAppServerTurn,
 } from '../src/codex-appserver-driver.js';
+import { VERSION } from '../src/version.js';
 
 /*
  * Frames are transcribed from PandaCode's `providers/codex_stream_tests.rs` and
@@ -1235,7 +1236,7 @@ test('a turn: the handshake, thread/start, the catalog, turn/start, its items, t
   assert.deepEqual(frames.map((frame) => frame.method), ['initialize', 'initialized', 'thread/start', 'model/list', 'turn/start']);
   // `Protocol::initial`: the handshake, with the experimental API the turn needs.
   assert.deepEqual(frames[0].params, {
-    clientInfo: { name: 'dsh-agent-deck', title: 'DSH Agent Deck', version: '0.3.1' },
+    clientInfo: { name: 'dsh-agent-deck', title: 'DSH Agent Deck', version: VERSION },
     capabilities: { experimentalApi: true, requestAttestation: false },
   });
   assert.deepEqual(frames[1], { jsonrpc: '2.0', method: 'initialized', params: {} });

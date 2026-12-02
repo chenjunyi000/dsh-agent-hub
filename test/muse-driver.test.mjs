@@ -22,6 +22,7 @@ import {
   writePaths,
 } from '../src/muse-driver.js';
 import { createHarnessDrivers } from '../src/harness-drivers.js';
+import { VERSION } from '../src/version.js';
 
 /**
  * A Muse in `serve` mode: an EventEmitter child whose stdin is answered by a
@@ -257,7 +258,7 @@ test('a new session starts with mode, model and tools, then streams the turn', (
   // `muse.rs` tests `new_session_starts_with_mode_model_and_tools_then_streams_the_turn`
   const p = createMuseProtocol({ ...PROTOCOL, mode: 'ask', model: 'muse-spark-1.3', reasoningEffort: 'low', mcpServer: { type: 'http', name: 'pandacode_architect', url: 'http://127.0.0.1:9/mcp', headers: [{ name: 'Authorization', value: 'Bearer t' }] } });
   assert.equal(p.initial().params.capabilities.requestedCapabilities[0], 'sessionMcp');
-  assert.deepEqual(p.initial().params.clientInfo, { name: 'dsh_agent_deck', title: 'DSH Agent Deck', version: '0.3.1' });
+  assert.deepEqual(p.initial().params.clientInfo, { name: 'dsh_agent_deck', title: 'DSH Agent Deck', version: VERSION });
   const writes = p.receive(INITIALIZED).write;
   assert.equal(writes[0].method, 'initialized');
   const start = writes[1];

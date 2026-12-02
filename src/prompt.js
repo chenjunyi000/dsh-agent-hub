@@ -27,6 +27,14 @@ You are the architect for this session. Delegate when the user asks for a team o
 - The repository is a shared checkout. Tell the user which files workers changed and what remains unverified.
 - Use the configured worker roster below by default. Name a different agent or model only when the user asks for it or the task clearly needs it.`;
 
+// The minimal contract when the full team rules do not apply (single-agent
+// mode or no roster). It must still name the tools and the panel rule, so an
+// agent asked to "let a work agent message" does not fake one with a nested
+// CLI subprocess that the team panel never records.
+const TOOL_HINT = `## Agent Hub
+This session can dispatch and inspect worker agents with the agent_hub_* tools. The team panel only records work started through agent_hub_run, agent_hub_worker_start, agent_hub_run_parallel or agent_hub_worker_dispatch; nested CLI subprocesses you start via a shell are not recorded and do not appear in the panel.
+For parallel or visible subtasks, use those tools instead of a subprocess stand-in.`;
+
 function profileOf(state) {
   return state.profiles.find((profile) => profile.id === state.activeProfileId) ?? state.profiles[0];
 }
@@ -47,11 +55,12 @@ export function createPrompt({ store } = {}) {
     const workers = Array.isArray(profile.workers) ? profile.workers : [];
     // "Use a single agent" turned the team off: the saved setup stays, but no
     // team rules go out, as a task without a team gets none in the reference.
-    if (state.teamEnabled === false) return '';
+    // The short tool hint still does, so the agent knows the panel's tools.
+    if (state.teamEnabled === false) return TOOL_HINT;
     // A team's own guidance wins; otherwise the app-wide one from Settings
     // (`architect.rs:724-738` `rules`).
     const guidance = resolveLeadGuidance(state, profile);
-    if (workers.length === 0 && guidance.length === 0 && profile.architect?.mode !== 'cli') return '';
+    if (workers.length === 0 && guidance.length === 0 && profile.architect?.mode !== 'cli') return TOOL_HINT;
 
     const roster = workers.length === 0
       ? '- (no CLI workers configured)'

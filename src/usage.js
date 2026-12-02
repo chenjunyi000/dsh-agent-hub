@@ -35,6 +35,7 @@ import { resolveOpenCodeUsageKey } from './opencode-usage-auth.js';
 import { ANTIGRAVITY_USAGE_SOURCE, readAntigravityUsage } from './antigravity-usage.js';
 import { readKimiUsage } from './kimi-usage.js';
 import { MINIMAX_USAGE_SOURCE, readMinimaxUsage } from './minimax-usage.js';
+import { VERSION } from './version.js';
 
 export const USAGE_TTL_MS = 60_000;
 /** A forced refresh is still coalesced for ten seconds, as PandaCode does. */
@@ -668,7 +669,7 @@ export function createUsage({
     }
     const request = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params });
     const stdin = [
-      request(1, 'initialize', { clientInfo: { name: 'dsh-agent-deck', version: '0.3.1' } }),
+      request(1, 'initialize', { clientInfo: { name: 'dsh-agent-deck', version: VERSION } }),
       JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }),
       request(2, 'account/read', { refreshToken: false }),
       request(3, 'account/rateLimits/read', { excludeResetCreditDetails: true }),

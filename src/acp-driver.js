@@ -53,11 +53,12 @@ import { openJsonRpcProcess, RpcError } from './jsonrpc-stdio.js';
 import { childEnvValue, mergeChildEnv, removeChildEnv } from './child-env.js';
 import { acpPromptCommands, isAcpPermissionCommand, isAcpReadOnlyDiagnostic, slashCommandNames } from './slash-catalog.js';
 import { ACP_LAUNCH, deepseekResumeId, deepseekSavedSession } from './acp-harnesses.js';
+import { VERSION } from './version.js';
 
 /** `Protocol::initial`: ACP v1, and no client capability at all, so the agent runs its own tools. */
 const PROTOCOL_VERSION = 1;
 /** The reference sends `{ name: 'pandacode', version: '0.1.0' }`; this plugin names itself. */
-const DEFAULT_CLIENT_INFO = Object.freeze({ name: 'dsh-agent-deck', version: '0.3.1' });
+const DEFAULT_CLIENT_INFO = Object.freeze({ name: 'dsh-agent-deck', version: VERSION });
 
 /** Time a harness has to answer each startup step; any frame renews it (`providers.rs` STARTUP_STEP). */
 const STARTUP_STEP_MS = 120 * 1000;

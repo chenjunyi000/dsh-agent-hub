@@ -53,6 +53,8 @@ test('the prompt contains rules, roster and lead guidance', () => {
   assert.match(section.text, /resolve failed or stopped workers explicitly/);
   assert.ok(!/\[truncated\]/.test(section.text), 'the rules, the setup and the guidance all fit');
   assert.ok(section.text.length <= 4000);
+  assert.doesNotMatch(section.text, /team panel only records work started through/, 'the short hint is not added to the full rules');
+  assert.doesNotMatch(section.text, /subprocess stand-in/);
 });
 
 test('a limited setup states its limit in the reference\'s sentence', () => {
@@ -97,13 +99,55 @@ test('a CLI architect is named and points at agent_hub_plan', () => {
   assert.match(sections[0].text, /agent_hub_plan/);
 });
 
-test('no workers and no guidance registers nothing', () => {
+test('a disabled team still gets the short tool hint, not the full rules', () => {
   const { store, ctx, sections } = fixture();
   const state = store.get();
-  store.saveProfiles([{ ...state.profiles[0], workers: [], leadGuidance: '' }], 'default');
+  // "Use a single agent" keeps the saved setup and roster but stops the rules.
+  store.saveProfiles([state.profiles[0]], 'default', false);
   const prompt = createPrompt({ store });
   prompt.register(ctx);
-  assert.equal(prompt.text(), '');
-  assert.equal(sections.length, 0);
+  assert.equal(sections.length, 1);
+  const section = sections[0];
+  assert.equal(section.name, 'agent-hub:team');
+  assert.equal(section.order, 3050);
+  assert.equal(section.interpolate, false);
+  assert.match(section.text, /agent_hub_run/);
+  assert.match(section.text, /agent_hub_worker_start/);
+  assert.match(section.text, /agent_hub_run_parallel/);
+  assert.match(section.text, /agent_hub_worker_dispatch/);
+  assert.match(section.text, /team panel only records work started through/);
+  assert.match(section.text, /nested CLI subprocesses you start via a shell are not recorded and do not appear in the panel/);
+  assert.match(section.text, /use those tools instead of a subprocess stand-in/);
+  assert.doesNotMatch(section.text, /You are the architect for this session/);
+  assert.doesNotMatch(section.text, /DSH-native teammates/);
+  assert.ok(section.text.length <= 600, `the short hint is ${section.text.length} characters`);
+  // refresh() still swaps the section when the team is turned back on.
+  store.saveProfiles([store.get().profiles[0]], 'default', true);
+  prompt.refresh(ctx);
+  assert.equal(sections.length, 1);
+  assert.match(sections[0].text, /Agent Hub team/);
+  assert.doesNotMatch(sections[0].text, /subprocess stand-in/);
   prompt.dispose();
+  assert.equal(sections.length, 0);
+});
+
+test('an empty roster without guidance registers only the short tool hint', () => {
+  const { store, ctx, sections } = fixture();
+  const state = store.get();
+  // A fresh setup with no workers; the default setup keeps a fallback roster.
+  store.saveProfiles([{
+    ...state.profiles[0],
+    id: 'empty',
+    name: 'Empty setup',
+    workers: [],
+    leadGuidance: '',
+  }], 'empty');
+  const prompt = createPrompt({ store });
+  prompt.register(ctx);
+  assert.equal(sections.length, 1);
+  assert.match(sections[0].text, /team panel only records work started through/);
+  assert.match(sections[0].text, /nested CLI subprocesses.*not recorded and do not appear in the panel/);
+  assert.match(sections[0].text, /agent_hub_worker_dispatch/);
+  assert.doesNotMatch(sections[0].text, /Agent Hub team/);
+  assert.ok(sections[0].text.length <= 600);
 });

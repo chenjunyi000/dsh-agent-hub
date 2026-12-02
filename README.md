@@ -467,7 +467,7 @@ kimi / omp / muse / grok / command-code / cline / kilo / copilot / devin / herme
 dsh plugin --profile web add dsh-command-deck
 ```
 
-> 0.3.1 已提交 npm，但 npm 现在要求账号 2FA 才能批准发布；审核通过前这条命令会拿到 `0.0.0-stage` 占位包，请先用 GitHub 或本地安装。
+> 版本状态：`0.3.1` 已发布到 npm，`0.3.2` 是本次待发版本。两条渠道的限制不同：npm 只有在该版本发布并通过账号 2FA 批准后才装得到它（在那之前 `add dsh-command-deck` 装到的是 `0.3.1`）；GitHub 渠道不带版本号，装的是默认分支 HEAD 的当次快照，之后不会自己更新（见下面「更新插件」）。
 
 ### 从 GitHub 安装（Web / CLI profile）
 
@@ -489,8 +489,8 @@ dsh plugin --profile web add https://github.com/chenjunyi000/dsh-agent-hub.git
 
 | 输入 | 可用性 |
 | --- | --- |
-| `dsh-command-deck` | ⏳ 已提交 npm，等待账号 2FA 审核；审核通过前请用下面两种方式 |
-| `github:chenjunyi000/dsh-agent-hub` | ✅ 已实测，安装为 `dsh-command-deck@0.3.1` |
+| `dsh-command-deck` | ✅ `0.3.1` 已发布；`0.3.2` 发布前装到的是 `0.3.1` |
+| `github:chenjunyi000/dsh-agent-hub` | ✅ 已实测，安装为 `dsh-command-deck`（取默认分支 HEAD，不带版本号；当前 `main` 为 `0.3.2`） |
 | `https://github.com/chenjunyi000/dsh-agent-hub` | ✅ |
 | 本机仓库目录的绝对路径，或 `.tgz` 的绝对路径 | ✅ 本地安装 |
 
@@ -504,9 +504,9 @@ cd dsh-agent-hub
 npm pack
 ```
 
-得到 `dsh-command-deck-0.3.1.tgz`，在 DSH 的 **插件管理 → 本地安装** 选择它，启用后重启 DSH。
+得到 `dsh-command-deck-0.3.2.tgz`，在 DSH 的 **插件管理 → 本地安装** 选择它，启用后重启 DSH。
 
-> `desktop` profile 由 Electron 专用管理，不要用 `dsh plugin --profile desktop add` 修改。
+> `desktop` profile 由 Electron 专用管理，不要用 `dsh plugin --profile desktop add` 修改；桌面端的更新方式见下面「更新插件」。
 
 ### 本地开发
 
@@ -514,7 +514,7 @@ npm pack
 # 直接链接工作副本
 dsh plugin --profile web add link:<仓库路径>
 # 或安装打包产物
-dsh plugin --profile web add <仓库路径>\dsh-command-deck-0.3.1.tgz
+dsh plugin --profile web add <仓库路径>\dsh-command-deck-0.3.2.tgz
 ```
 
 重启该 profile 的 `dsh web`，浏览器刷新。
@@ -527,7 +527,30 @@ DSH 默认不带索引源。先打开 **插件 → 实验性插件 → Custom pl
 https://raw.githubusercontent.com/chenjunyi000/dsh-agent-hub/main/market/index.json
 ```
 
-添加后搜索「Agent Deck」或「智能体指挥台」即可找到并安装 0.3.0 版本。
+添加后搜索「Agent Deck」或「智能体指挥台」即可找到并安装索引里列出的最新版本。
+
+### 更新插件
+
+`github:` 依赖是**快照**：pnpm 在安装时把当时默认分支 HEAD 的 commit 写进 profile 的 `pnpm-lock.yaml`，之后 `install`、重启 DSH、升级 DSH 都不会重新解析它，所以会一直停在旧提交上。要换到新代码，必须重新添加这条依赖。
+
+更新统一用 **remove + add**，不要就地 `update`：0.3.1 把包名从 `dsh-agent-deck` 改成了 `dsh-command-deck`，从更早版本就地更新会把旧名字留在 profile 的 `package.json` 里，与仓库当前的 `package.json` 对不上。非桌面 profile 的完整流程：
+
+```powershell
+# 1. 看当前装的是哪个包名（0.3.0 及更早是 dsh-agent-deck，0.3.1 起是 dsh-command-deck）
+dsh plugin --profile web list
+
+# 2. 卸掉旧条目（按上一步看到的包名；下面以 0.3.1 起的名字为例）
+dsh plugin --profile web remove dsh-command-deck
+
+# 3. 重新安装，取默认分支 HEAD 的当前快照
+dsh plugin --profile web add github:chenjunyi000/dsh-agent-hub
+
+# 4. 重启该 profile 的 dsh web，再刷新浏览器
+```
+
+从更早版本升上来、上一步列出的还是 `dsh-agent-deck` 时，把第 2 步换成 `dsh plugin --profile web remove dsh-agent-deck`。用 `link:` 安装的同样先 `remove`，再 `add link:<仓库路径>` 重新链接。npm 渠道在 `0.3.2` 发布后可用 `dsh plugin --profile web add dsh-command-deck@0.3.2` 换版本；从 `dsh-agent-deck` 升上来的仍要先 remove 旧包名。
+
+桌面 profile 由 Electron 管理，不要用 `dsh plugin --profile desktop …` 更新：App 运行时它会被 App 持有的 profile 锁拒绝（等待 120 秒后失败），profile 没初始化时也会报错要求先打开一次 App。桌面端请在 App 的插件管理里操作，或按上面「桌面端（DSH Desktop）」的 `npm pack` 步骤装本地 tarball。
 
 ### 验证安装
 
@@ -813,6 +836,6 @@ P6/P7 最终验收（2026-11-24，桌面应用 1280×820）：
 - 原生终端斜杠入口集成的 `npm test` 共 **2,140 项，2,137 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 245 个文件语法检查及客户端 Hook 检查均通过。
 - 0.2.0 发布前的全量 `npm test` 共 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**。`npm run check` 的 255 个文件语法检查、客户端 Hook 检查与 `git diff --check` 均通过。
 - 0.3.0 改名为 `dsh-agent-deck` 后重跑全量 `npm test`，同样 **2,381 项，2,378 通过、0 失败、3 项 ONNX 跳过**；`npm run check` 与 `git diff --check` 通过。
-- `npm pack` → `dsh-command-deck-0.3.1.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`docs/`、`tools/preview/vendor-deps/` 都不进包。
+- `npm pack` → `dsh-command-deck-0.3.2.tgz`。`package.json` 的 `files` 是白名单：`tools/`、`test/`、`docs/`、`tools/preview/vendor-deps/` 都不进包。
 - 界面颜色全部走 token：浅色是默认规则，深色在 `body[data-ds-dark-theme]`（宿主自己的调色板开关）之下覆盖。文字对比度按用途分两层，不再承诺全局最小值：只读 WCAG 审计测得 muted/faint 家族最低 4.77:1；状态色文字/状态点的前景色改用独立的 `--ah-*-ink` 令牌，取值见 `client/client.js`，映射见 [`docs/pandacode-ui-map.md`](docs/pandacode-ui-map.md)。
 
