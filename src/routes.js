@@ -33,6 +33,12 @@ const JSON_LIMIT = 64 * 1024;
 // The 16 KiB Markdown limit can expand sixfold in JSON, plus room for the rule fields.
 const SKILL_RULE_JSON_LIMIT = 6 * 16 * 1024 + 4 * 1024;
 const GITHUB_LINK_REFRESH_MS = 5 * 60 * 1000;
+// Where the native host half of a session projection came from: the host's own
+// descendant catalog, the read-only session headers used when it fails, or no
+// trustworthy source at all. The panel needs this to explain an empty list.
+const SESSION_HOST_SOURCES = new Set(['catalog', 'sessions', 'unavailable']);
+// Keeps a host discovery reason to one panel line (src/team-sessions.js caps it too).
+const SESSION_HOST_DIAGNOSTIC_LIMIT = 240;
 const TERMINAL_ROUTES = new Set(['tasks', 'projects'].flatMap(owner =>
   ['', '/output', '/activity', '/run-script', '/run-preview', '/input', '/resize'].map(action => `/${owner}/terminals${action}`)));
 const SESSION_TERMINAL_ROUTES = new Set(['', '/output', '/input', '/resize'].map(action => '/sessions/terminals' + action));
@@ -714,11 +720,21 @@ export function createRouteHandler({
       : globalPendingApprovals;
     const childRoster = scope ? (subagents?.roster?.() ?? []).filter(row => row.parentId === scope || workerIds.has(row.parentId)) : [];
     const nativeTeam = scope ? await syncTeamSessions?.(teamSessionId, teamWorkers, childRoster, ownershipWorkers) : null;
+    // A sync result may carry verified host rows without a projection (an older
+    // host or a partial result); the fallback below must not silently drop them.
+    const nativeHosts = Array.isArray(nativeTeam?.hosts) ? nativeTeam.hosts : [];
     const sessionWorkers = scope
       ? (Array.isArray(nativeTeam?.sessionWorkers) ? nativeTeam.sessionWorkers
         : attempt(() => projectSessionWorkers({ rootId: teamSessionId, workers: teamWorkers, roster: childRoster,
-          ownershipWorkers, engine, addresses: nativeTeam?.addresses ?? {} }), []))
+          ownershipWorkers, engine, addresses: nativeTeam?.addresses ?? {}, hosts: nativeHosts }), []))
       : undefined;
+    // "No native children" and "native discovery could not answer" must not look
+    // the same in the panel. An absent or partial sync result is unavailable
+    // rather than a silent zero.
+    const sessionHostSource = SESSION_HOST_SOURCES.has(nativeTeam?.hostSource) ? nativeTeam.hostSource : 'unavailable';
+    const sessionHostDiagnostic = typeof nativeTeam?.hostDiagnostic === 'string' && nativeTeam.hostDiagnostic.length > 0
+      ? nativeTeam.hostDiagnostic.slice(0, SESSION_HOST_DIAGNOSTIC_LIMIT)
+      : sessionHostSource === 'unavailable' ? 'Host subagent discovery is unavailable.' : '';
     return result(200, {
       ok: true,
       plugin: { id: PLUGIN_ID, version: VERSION },
@@ -771,6 +787,8 @@ export function createRouteHandler({
         team: teamView,
         teamScope,
         sessionWorkers,
+        sessionHostSource,
+        sessionHostDiagnostic,
         sessionTeamProfileId: attempt(() => engine?.sessionTeamProfileId?.(teamSessionId), null),
       }),
     });

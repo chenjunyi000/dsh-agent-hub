@@ -17868,12 +17868,33 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
      * The work tab's two empty cards: a session that never dispatched through a
      * hub tool looks exactly like a broken panel. The active card states the
      * fact; the settled card names the four tools that would record work here,
-     * plus the shelled CLI child (`pi -p`) the hub cannot see. The sentence is
+     * plus the two children the hub cannot see: a shelled CLI child (`pi -p`)
+     * and a CLI-native background subagent (Claude Code's Agent/Task tool,
+     * whose sidechain lives only in that CLI's own session). The sentence is
      * split across the two cards so neither repeats the other; the global view
      * and a failed read keep the plain short cards.
      */
     const TEAM_EMPTY_LEAD = '本会话还没有通过 Agent Hub 派发的工作。';
-    const TEAM_EMPTY_DISPATCH = '只有 agent_hub_run / agent_hub_worker_start / agent_hub_run_parallel / agent_hub_worker_dispatch 发起的工作会出现在这里；自己 shell 起的 CLI 子进程不会被记录。';
+    const TEAM_EMPTY_DISPATCH = '只有 agent_hub_run / agent_hub_worker_start / agent_hub_run_parallel / agent_hub_worker_dispatch 发起的工作会出现在这里；自己 shell 起的 CLI 子进程不会被记录。CLI 自己起的后台子代理（例如 Claude Code 的 Agent/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。';
+    const TEAM_EMPTY_HOST_UNAVAILABLE = '本次没读到原生子会话目录。';
+    /*
+     * `/overview` may grow a host diagnostic (`sessionHostSource`,
+     * `sessionHostDiagnostic`, or another `sessionHost*` field) either at the
+     * top level or on the session-scoped `nativeTeam` snapshot. Only a literal
+     * `unavailable` earns the extra empty-card line: any other value, a missing
+     * field, or an internal error string leaves the existing copy untouched.
+     */
+    function sessionHostUnavailable(data) {
+      if (!data || typeof data !== 'object') return false;
+      const isUnavailable = (value) => value === 'unavailable'
+        || (value && typeof value === 'object'
+          && ['source', 'status', 'state'].some((key) => value[key] === 'unavailable'));
+      return [data, data.nativeTeam, data.sessionHost].some((container) => container
+        && typeof container === 'object' && !Array.isArray(container)
+        && Object.keys(container)
+          .filter((key) => key.startsWith('sessionHost'))
+          .some((key) => isUnavailable(container[key])));
+    }
 
     function TeamAction({ sessionId = null }) {
       const overview = useOverview({ sessionId });
@@ -18112,12 +18133,16 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
         ? Math.max(foreignWorkerCount, Math.max(0, storedWorkerSessions - workers.length))
         : 0;
       const showTeamEmptyReason = Boolean(sessionId) && Boolean(data) && !overview.error && noTeamRows;
+      const showHostUnavailable = showTeamEmptyReason && sessionHostUnavailable(data);
       const otherSessionsNote = otherSessionWorkerCount > 0
         ? `其他会话还有 ${otherSessionWorkerCount > 99 ? '99+' : otherSessionWorkerCount} 个工作智能体，可在全局面板查看。`
         : '';
-      const emptyTeamCard = (text, note = false) => h('div', { className: 'ah-team-card' },
+      const emptyTeamCard = (text, note = false, extraLine = '') => h('div', { className: 'ah-team-card' },
         h('div', { className: 'ah-team-inner' },
-          h('div', { className: `ah-team-empty${note ? ' ah-team-empty-note' : ''}` }, text)));
+          h('div', { className: `ah-team-empty${note ? ' ah-team-empty-note' : ''}` },
+            extraLine
+              ? h('span', null, text, h('br', { 'aria-hidden': 'true' }), extraLine)
+              : text)));
       const renderMemberRow = ({ id, worker, isSessionWorker, sessionWorker }) => {
         const entry = agents.find((item) => item.id === worker.agent) ?? null;
         const status = memberStatusOf(worker);
@@ -18390,7 +18415,8 @@ body[data-ds-dark-theme] .ah-picker{--ah-picker-glass:rgb(34 34 34 / .72);--ah-p
             settledStatusRows.length
               ? h('div', { className: 'ah-team-card' }, h('div', { className: 'ah-team-inner ah-status-list', 'aria-label': '结算回传' }, settledStatusRows.map(renderStatusRow)))
               : showTeamEmptyReason
-                ? emptyTeamCard(`${TEAM_EMPTY_DISPATCH}${otherSessionsNote ? ` ${otherSessionsNote}` : ''}`, true)
+                ? emptyTeamCard(`${TEAM_EMPTY_DISPATCH}${otherSessionsNote ? ` ${otherSessionsNote}` : ''}`, true,
+                  showHostUnavailable ? TEAM_EMPTY_HOST_UNAVAILABLE : '')
                 : emptyTeamCard('还没有结算回传。')))
           : null,
         activeTab === 'members' ? h('section', { className: 'ah-team-member-view', 'aria-label': '团队成员目录' },

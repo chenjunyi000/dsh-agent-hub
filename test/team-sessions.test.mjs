@@ -212,6 +212,125 @@ test('unloaded native children project only parent-attributed settlement or veri
   assert.equal(creates, 0);
 });
 
+test('a throwing host catalog falls back to read-only headers and reports a bounded reason', async () => {
+  class MemorySession {
+    constructor(id, header = {}) { this.id = id; this.header = { id, ...header }; this.events = []; this.messages = []; }
+    snapshotEvents() { return this.events; }
+    append(type, data) { this.events.push({ type, data }); }
+    deriveMessages() { return this.messages; }
+  }
+  const root = new MemorySession('root');
+  const live = new MemorySession('live-child', { parentSession: root.id, origin: 'subagent' });
+  live.events.push({ type: 'turn/start', data: { turn: 1 } });
+  live.messages.push({ role: 'assistant', text: 'Live child output.' });
+  const sessions = new Map([[root.id, root], [live.id, live]]);
+  const storedHeaders = new Map([
+    ['cold-child', { id: 'cold-child', parentSession: root.id, origin: 'subagent' }],
+    ['header-only-child', { id: 'header-only-child', parentSession: root.id, origin: 'subagent' }],
+    ['foreign-child', { id: 'foreign-child', parentSession: 'another-session', origin: 'subagent' }],
+    ['worker-origin-child', { id: 'worker-origin-child', parentSession: root.id, origin: 'worker' }],
+  ]);
+  const settled = 'Background subagent header-only-child finished and will do no further work unless you send it more.';
+  root.events.push(
+    { type: 'subagent/catalog', data: { childId: 'cold-child', label: 'Cold child' } },
+    { type: 'subagent/catalog', data: { childId: live.id, label: 'Live child' } },
+    { type: 'subagent/catalog', data: { childId: 'header-only-child', label: 'Header only' } },
+    { type: 'subagent/catalog', data: { childId: 'foreign-child', label: 'Foreign child' } },
+    { type: 'subagent/catalog', data: { childId: 'worker-origin-child', label: 'Worker origin' } },
+    { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: settled }],
+      source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'header-only-child', summary: settled } } },
+  );
+  const reads = [];
+  const sessionQuery = {
+    async listSessions() {
+      return [...storedHeaders.values()].map(header => ({ header, live: sessions.has(header.id), persisted: true }));
+    },
+    async readSession(id) {
+      reads.push(id);
+      if (id === 'cold-child') {
+        return { session: storedHeaders.get(id), events: [
+          { type: 'turn/start', data: { turn: 1 } },
+          { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Cold child finished the work.' }] } } },
+          { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+        ] };
+      }
+      throw Object.assign(new Error(`unreadable ${id}`), { code: 'ENOENT' });
+    },
+  };
+  let broken = false;
+  const subagents = { async listDescendants() {
+    if (broken) throw Object.assign(new Error(`catalog exploded\n  at ${'x'.repeat(400)}`), { code: 'SUBAGENTS_BROKEN' });
+    return [];
+  } };
+  const agents = { async create({ sessionId, meta, setup }) {
+    const session = new MemorySession(sessionId, { ...meta, createdAt: 1 });
+    setup(null, { session });
+    sessions.set(sessionId, session);
+    return { agent: { session } };
+  } };
+  const ctx = { get: key => ({ sessions, agents, subagents, sessionQuery })[key] };
+  const sync = createTeamSessions({ ctx, engine: {} });
+  const worker = { id: 'worker-1', name: 'Worker', leadSessionId: root.id, taskId: 'task-1', status: 'idle',
+    transcript: [{ role: 'user', text: 'Run the check', at: 1 }] };
+
+  const healthy = await sync(root.id, [worker], []);
+  assert.deepEqual([healthy.hostSource, healthy.hostDiagnostic, healthy.hosts], ['catalog', '', []]);
+
+  broken = true;
+  reads.length = 0;
+  const result = await sync(root.id, [worker], []);
+  assert.equal(result.hostSource, 'sessions');
+  assert.match(result.hostDiagnostic, /SUBAGENTS_BROKEN/);
+  assert.ok(result.hostDiagnostic.length <= 240);
+  assert.equal(result.hostDiagnostic.includes('\n'), false);
+  assert.ok(result.hostDiagnostic.endsWith('…'));
+  assert.deepEqual(reads.sort(), ['cold-child', 'header-only-child']);
+
+  const hosts = new Map(result.sessionWorkers.filter(row => row.source === 'host').map(row => [row.id, row]));
+  assert.deepEqual([...hosts.keys()].sort(), ['cold-child', 'header-only-child', live.id]);
+  assert.deepEqual(hosts.get('cold-child'), {
+    id: 'cold-child',
+    name: 'Cold child',
+    status: 'completed',
+    source: 'host',
+    address: { parentSessionId: root.id, childSessionId: 'cold-child', mode: 'one-shot' },
+    summary: 'Cold child finished the work.',
+  });
+  assert.equal(hosts.get('header-only-child').status, 'completed');
+  assert.equal(hosts.get(live.id).status, 'running');
+  assert.equal(hosts.get(live.id).summary, 'Live child output.');
+  // The plugin's own worker child is already addressed, so it must not reappear as a Host row.
+  assert.equal(hosts.has(result.addresses['worker-1'].childSessionId), false);
+  assert.deepEqual(result.hosts.map(row => row.id).sort(), [...hosts.keys()].sort());
+});
+
+test('a missing host subagent service yields an empty, explained host projection', async () => {
+  class MemorySession {
+    constructor(id, header = {}) { this.id = id; this.header = { id, ...header }; this.events = []; }
+    snapshotEvents() { return this.events; }
+    append(type, data) { this.events.push({ type, data }); }
+    deriveMessages() { return []; }
+  }
+  const root = new MemorySession('root');
+  const sessions = new Map([[root.id, root]]);
+  const agents = { async create({ sessionId, meta, setup }) {
+    const session = new MemorySession(sessionId, { ...meta, createdAt: 1 });
+    setup(null, { session });
+    sessions.set(sessionId, session);
+    return { agent: { session } };
+  } };
+  const ctx = { get: key => ({ sessions, agents })[key] }; // no `subagents`, no `sessionQuery`
+  const sync = createTeamSessions({ ctx, engine: {} });
+  const worker = { id: 'worker-1', leadSessionId: root.id, status: 'idle',
+    transcript: [{ role: 'user', text: 'Do the work', at: 1 }] };
+
+  const result = await sync(root.id, [worker], []);
+  assert.deepEqual(result.sessionWorkers.map(row => row.id), ['worker-1']);
+  assert.deepEqual(result.hosts, []);
+  assert.equal(result.hostSource, 'unavailable');
+  assert.match(result.hostDiagnostic, /subagent service is unavailable/i);
+});
+
 test('worker summaries use only a uniquely owned child on the current roster parent chain', () => {
   const worker = { id: 'worker-a', leadSessionId: 'root-a', taskId: 'child-a', status: 'idle' };
   const child = { id: 'child-a', parentId: 'worker-a', status: 'done', checkpoint: { summary: 'child checkpoint' } };

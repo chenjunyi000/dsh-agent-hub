@@ -13,6 +13,7 @@ import { createTasks } from '../src/tasks.js';
 import { createWorkers } from '../src/workers.js';
 import { createSubagents } from '../src/subagents.js';
 import { createCoordination } from '../src/coordination.js';
+import { createTeamSessions } from '../src/team-sessions.js';
 import { createTeamState, PAUSE_REASON, STOP_REASON } from '../src/team-state.js';
 
 function fixture() {
@@ -247,6 +248,44 @@ test('scoped overview returns an empty worker projection when host services are 
   const answer = await handler(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: 'empty-session' })));
   assert.equal(answer.status, 200);
   assert.deepEqual(answer.body.sessionWorkers, []);
+});
+
+test('scoped overview passes verified fallback host rows through with their source', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const hostRow = { id: 'cold-host', name: 'Cold host child', status: 'completed', source: 'host',
+    address: { parentSessionId: 'conversation-a', childSessionId: 'cold-host', mode: 'one-shot' } };
+  const diagnostic = `Host subagent catalog unavailable; read-only session headers were used instead: ${'SUBAGENTS_BROKEN: boom '.repeat(20)}`;
+  const handler = createRouteHandler({ store, detector, runner,
+    workers: { listForSession: () => [], list: () => [] },
+    // No sessionWorkers: the route must hand the verified host rows to its fallback.
+    syncTeamSessions() { return { hosts: [hostRow], hostSource: 'sessions', hostDiagnostic: diagnostic }; },
+  });
+  const answer = await handler(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: 'conversation-a' })));
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.sessionWorkers, [hostRow]);
+  assert.equal(answer.body.sessionHostSource, 'sessions');
+  assert.ok(answer.body.sessionHostDiagnostic.length <= 240);
+  assert.match(answer.body.sessionHostDiagnostic, /SUBAGENTS_BROKEN/);
+});
+
+test('scoped overview stays available and explains a missing host subagent service', async (t) => {
+  const { store, detector, runner, dir } = fixture();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = { id: 'conversation-a', header: { id: 'conversation-a' }, events: [],
+    snapshotEvents() { return this.events; }, append(type, data) { this.events.push({ type, data }); } };
+  const sessions = new Map([[root.id, root]]);
+  // The host mounts no `subagents` and no `sessionQuery` service.
+  const ctx = { get: key => ({ sessions, agents: { async create() { throw new Error('unexpected child write'); } } })[key] };
+  const handler = createRouteHandler({ store, detector, runner,
+    workers: { listForSession: () => [], list: () => [] },
+    syncTeamSessions: createTeamSessions({ ctx, engine: {} }),
+  });
+  const answer = await handler(request('GET', '/overview', {}, new URLSearchParams({ teamSessionId: 'conversation-a' })));
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body.sessionWorkers, []);
+  assert.equal(answer.body.sessionHostSource, 'unavailable');
+  assert.match(answer.body.sessionHostDiagnostic, /subagent service is unavailable/i);
 });
 
 test('scoped overview exposes the latest team snapshot without its objective', async (t) => {

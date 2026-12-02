@@ -1,9 +1,42 @@
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { readClaudeSubagents } from './claude-subagents.js';
+
+// The harnesses that run the Claude Code CLI (and keep their native subagents
+// under its own config home). A Claude sidechain never becomes a DSH child
+// session, so this is the only way the panel can show it.
+const CLAUDE_CLI_HARNESSES = new Set(['claude', 'glm', 'mimo']);
+const CLAUDE_ROW_LIMIT = 10;
 
 const provider = 'agent-hub';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const SUMMARY_LIMIT = 512;
 const HOST_ROW_LIMIT = 100;
+const HOST_DIAGNOSTIC_LIMIT = 240;
+
+/** Collapse arbitrary diagnostic text to one bounded line. */
+function boundedDiagnostic(value) {
+  const text = String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return '';
+  return text.length > HOST_DIAGNOSTIC_LIMIT ? `${text.slice(0, HOST_DIAGNOSTIC_LIMIT - 1).trimEnd()}…` : text;
+}
+
+/**
+ * A bounded single-line reason a host read could not answer. It is written for
+ * the panel, so it carries the error code and message but no stack, control
+ * characters or credential-shaped text.
+ */
+function hostDiagnostic(error) {
+  const code = typeof error?.code === 'string' && error.code.length > 0 ? `${error.code}: ` : '';
+  const message = typeof error === 'string' ? error : error?.message ?? error?.name ?? '';
+  return boundedDiagnostic(`${code}${typeof message === 'string' ? message : String(message)}`)
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/\b(token|secret|password|api[_-]?key)\s*[:=]\s*\S+/gi, '$1 [redacted]') || 'unknown error';
+}
 
 function childId(root, key) {
   const id = hash(JSON.stringify([root, key]));
@@ -149,28 +182,118 @@ function hostSettlement(events, childId) {
   return { status: hostSettlementStatus(sourceSummary, childId), summary };
 }
 
-/** Read native host children using their explicit catalog and parent headers. */
+/**
+ * Read native host children from the host's own descendant catalog. When that
+ * catalog is missing or throws, rebuild the same rows from the read-only
+ * `subagent/catalog` events and session headers (live or persisted) instead of
+ * reporting zero. The caller always learns which source answered and, when no
+ * row can be trusted, why.
+ */
 async function hostRows(rootId, sessions, addresses, subagentService, sessionQuery) {
+  const root = sessions?.get?.(rootId);
+  if (!root || typeof root.snapshotEvents !== 'function') {
+    return { rows: [], source: 'unavailable', diagnostic: 'The live root session is unavailable.' };
+  }
+  if (!subagentService) {
+    return { rows: [], source: 'unavailable', diagnostic: 'The host subagent service is unavailable.' };
+  }
+
+  const historyCache = new Map();
+  const readHistory = async id => {
+    if (historyCache.has(id)) return historyCache.get(id);
+    const live = sessions?.get?.(id);
+    if (live) {
+      const history = { header: live.header, events: hostEvents(live), live: true, session: live };
+      historyCache.set(id, history);
+      return history;
+    }
+    if (typeof sessionQuery?.readSession !== 'function') {
+      historyCache.set(id, null);
+      return null;
+    }
+    try {
+      const stored = await sessionQuery.readSession(id);
+      const history = stored?.session && typeof stored.session === 'object'
+        ? { header: stored.session, events: Array.isArray(stored.events) ? stored.events : [], live: false }
+        : null;
+      historyCache.set(id, history);
+      return history;
+    } catch {
+      historyCache.set(id, null);
+      return null;
+    }
+  };
+
+  // Header-only identity for cold children: the live session first, then one
+  // corpus listing, then one exact read for an id the listing did not include.
+  // Only `parentSession` and `origin` are consumed here, never a message.
+  let corpusHeaders;
+  const headers = new Map();
+  const corpusHeader = async id => {
+    if (corpusHeaders === undefined) {
+      corpusHeaders = null;
+      if (typeof sessionQuery?.listSessions === 'function') {
+        try {
+          const records = await sessionQuery.listSessions();
+          if (Array.isArray(records)) {
+            corpusHeaders = new Map(records
+              .filter(record => typeof record?.header?.id === 'string' && record.header.id)
+              .map(record => [record.header.id, record.header]));
+          }
+        } catch {
+          // Exact reads below can still identify a child.
+        }
+      }
+    }
+    return corpusHeaders?.get(id) ?? null;
+  };
+  const headerOf = async id => {
+    if (headers.has(id)) return headers.get(id);
+    const live = sessions?.get?.(id);
+    let header = live?.header ?? null;
+    if (!header) header = await corpusHeader(id);
+    if (!header) {
+      const history = await readHistory(id);
+      if (history?.header?.id === id) header = history.header;
+    }
+    headers.set(id, header);
+    return header;
+  };
+  const eventsOf = async id => (await readHistory(id))?.events ?? [];
+
   let entries;
-  if (typeof subagentService?.listDescendants === 'function') {
-    try { entries = await subagentService.listDescendants(rootId); }
-    catch { return []; } // An unavailable owner catalog fails closed.
+  let source = 'catalog';
+  let diagnostic = '';
+  const catalogAvailable = typeof subagentService.listDescendants === 'function';
+  if (catalogAvailable) {
+    try {
+      entries = await subagentService.listDescendants(rootId);
+    } catch (error) {
+      diagnostic = boundedDiagnostic(`Host subagent catalog failed (${hostDiagnostic(error)}); `
+        + 'read-only session headers were used instead.');
+      entries = undefined;
+    }
   }
   if (!Array.isArray(entries)) {
-    const root = sessions?.get?.(rootId);
-    if (!root || typeof root.snapshotEvents !== 'function') return [];
+    source = 'sessions';
+    if (!diagnostic) {
+      diagnostic = catalogAvailable
+        ? 'The host subagent catalog did not return a descendant list; read-only session headers were used instead.'
+        : 'The host subagent catalog has no listDescendants(); read-only session headers were used instead.';
+    }
     entries = [];
     const seen = new Set([rootId]);
-    const queue = [root];
+    const queue = [{ id: rootId, events: hostEvents(root) }];
     while (queue.length && entries.length < HOST_ROW_LIMIT) {
       const parent = queue.shift();
-      for (const event of parent.snapshotEvents()) {
+      for (const event of parent.events) {
         if (event?.type !== 'subagent/catalog' || typeof event.data?.childId !== 'string') continue;
         const id = event.data.childId;
-        if (seen.has(id)) continue;
+        if (!id || seen.has(id)) continue;
         seen.add(id);
-        const child = sessions.get?.(id);
-        if (!child || child.header?.parentSession !== parent.id || child.header?.origin !== 'subagent') continue;
+        const header = await headerOf(id);
+        if (!header || header.id !== id || header.parentSession !== parent.id || header.origin !== 'subagent') continue;
+        const child = { id, events: await eventsOf(id) };
         entries.push({ kind: 'child', id, parentId: parent.id, depth: entries.length + 1, mode: 'one-shot',
           label: event.data.label, activity: hostSessionStatus(child) === 'running' ? 'running' : 'inactive' });
         queue.push(child);
@@ -192,31 +315,6 @@ async function hostRows(rootId, sessions, addresses, subagentService, sessionQue
     return true;
   };
   const addressed = new Set(Object.values(addresses ?? {}).map(address => address?.childSessionId).filter(Boolean));
-  const historyCache = new Map();
-  const readHistory = async id => {
-    if (historyCache.has(id)) return historyCache.get(id);
-    const live = sessions?.get?.(id);
-    if (live) {
-      const history = { header: live.header, events: hostEvents(live), live: true, session: live };
-      historyCache.set(id, history);
-      return history;
-    }
-    if (typeof sessionQuery?.readSession !== 'function') {
-      historyCache.set(id, null);
-      return null;
-    }
-    try {
-      const stored = await sessionQuery.readSession(id);
-      const history = stored && Array.isArray(stored.events)
-        ? { header: stored.session, events: stored.events, live: false }
-        : null;
-      historyCache.set(id, history);
-      return history;
-    } catch {
-      historyCache.set(id, null);
-      return null;
-    }
-  };
   const parentEvents = async parentId => {
     const history = await readHistory(parentId);
     if (!history || history.header?.id !== parentId) return [];
@@ -263,7 +361,7 @@ async function hostRows(rootId, sessions, addresses, subagentService, sessionQue
     found.push(row);
     if (found.length >= HOST_ROW_LIMIT) break;
   }
-  return found;
+  return { rows: found, source, diagnostic };
 }
 
 /** A read-only, session-owned projection for the Team panel. */
@@ -366,6 +464,29 @@ export function projectSessionWorkers({ rootId, workers = [], ownershipWorkers =
   return projected;
 }
 
+/**
+ * A Claude Code turn's own background subagents, as read-only panel rows.
+ * Only the current session's CLI binding is read, and only metadata: the panel
+ * shows the name, model and whether it finished, never the child's transcript.
+ * Any lookup failure answers an empty list, like every other advisory read.
+ */
+async function claudeSidechainRows(engine, rootId) {
+  let binding = null;
+  try { binding = engine?.bindingOf?.(rootId) ?? null; } catch { return []; }
+  const adapter = typeof binding?.adapter === 'string' ? binding.adapter : '';
+  const parent = typeof binding?.cliSessionId === 'string' ? binding.cliSessionId : '';
+  if (!parent || !CLAUDE_CLI_HARNESSES.has(adapter)) return [];
+  const claudeHome = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  const found = await readClaudeSubagents({ claudeHome, parentSessionId: parent, limit: CLAUDE_ROW_LIMIT });
+  return found.map(child => ({
+    id: child.id,
+    name: child.name || 'Claude subagent',
+    status: child.finished ? 'completed' : 'running',
+    source: 'claude',
+    ...(child.model ? { summary: child.background ? `${child.model} · background` : child.model } : {}),
+  }));
+}
+
 /** Publish external transcripts as read-only children of the DSH conversation. */
 export function createTeamSessions({ ctx, engine, onError }) {
   const pending = new Map();
@@ -392,8 +513,9 @@ export function createTeamSessions({ ctx, engine, onError }) {
     const sessions = ctx.get?.('sessions');
     const root = sessions?.get?.(rootId);
     const agents = ctx.get?.('agents');
+    if (!root || typeof agents?.create !== 'function') return {};
     const subagentService = ctx.get?.('subagents');
-    if (!root || typeof agents?.create !== 'function' || !subagentService) return {};
+    const sessionQuery = ctx.get?.('sessionQuery');
     const currentWorkers = workers.filter(worker => worker?.leadSessionId === rootId && !worker.architectScope);
     const workerIds = new Set(currentWorkers.map(worker => worker.id).filter(Boolean));
     const rosterIdCounts = new Map();
@@ -465,11 +587,23 @@ export function createTeamSessions({ ctx, engine, onError }) {
     }
 
     for (const key of rows.keys()) await publish(key);
+    // A broken host catalog or a missing query service must degrade to "empty
+    // with a reason", never take the whole projection (or /overview) down.
+    const hosts = await hostRows(rootId, sessions, addresses, subagentService, sessionQuery)
+      .catch(error => ({ rows: [], source: 'unavailable',
+        diagnostic: boundedDiagnostic(`Host subagent discovery failed: ${hostDiagnostic(error)}`) }));
+    // A Claude Code turn can spawn its own background subagents. They live in
+    // that CLI's own session directory, never in the DSH session tree, so they
+    // are read from disk (metadata only) and merged as read-only rows.
+    const claudeRows = await claudeSidechainRows(engine, rootId).catch(() => []);
     return {
       addresses,
       changedParents: [...changedParents],
+      hosts: [...hosts.rows, ...claudeRows],
+      hostSource: hosts.source,
+      hostDiagnostic: hosts.diagnostic,
       sessionWorkers: projectSessionWorkers({ rootId, workers: currentWorkers, ownershipWorkers, roster: currentRoster, engine, addresses,
-        hosts: await hostRows(rootId, sessions, addresses, subagentService, ctx.get?.('sessionQuery')) }),
+        hosts: [...hosts.rows, ...claudeRows] }),
     };
   }
 

@@ -2508,7 +2508,7 @@ test('the empty work tab names the dispatch tools and counts workers left in oth
   const empty = await mountEmpty(emptyOverview());
   const text = textOfNode(empty.runtime.tree, empty.runtime.run);
   assert.match(text, /本会话还没有通过 Agent Hub 派发的工作。/);
-  assert.match(text, /只有 agent_hub_run \/ agent_hub_worker_start \/ agent_hub_run_parallel \/ agent_hub_worker_dispatch 发起的工作会出现在这里；自己 shell 起的 CLI 子进程不会被记录。/);
+  assert.match(text, /只有 agent_hub_run \/ agent_hub_worker_start \/ agent_hub_run_parallel \/ agent_hub_worker_dispatch 发起的工作会出现在这里；自己 shell 起的 CLI 子进程不会被记录。CLI 自己起的后台子代理（例如 Claude Code 的 Agent\/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。/);
   assert.doesNotMatch(text, /其他会话还有/);
   assert.doesNotMatch(text, /当前没有进行中的工作。/);
   assert.doesNotMatch(text, /还没有结算回传。/);
@@ -2517,7 +2517,7 @@ test('the empty work tab names the dispatch tools and counts workers left in oth
   assert.equal(notes[0][1].className, 'ah-team-empty ah-team-empty-note');
   assert.equal(textOfNode(notes[0], empty.runtime.run), '本会话还没有通过 Agent Hub 派发的工作。');
   const dispatchLine = textOfNode(notes[1], empty.runtime.run);
-  assert.match(dispatchLine, /^只有 agent_hub_run .*自己 shell 起的 CLI 子进程不会被记录。$/);
+  assert.match(dispatchLine, /^只有 agent_hub_run .*自己 shell 起的 CLI 子进程不会被记录。CLI 自己起的后台子代理（例如 Claude Code 的 Agent\/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。$/);
   assert.doesNotMatch(dispatchLine, /其他会话还有/);
   empty.runtime.unmount();
 
@@ -2529,7 +2529,7 @@ test('the empty work tab names the dispatch tools and counts workers left in oth
   assert.doesNotMatch(otherText, /其他会话还有 99\+/);
   const otherNotes = other.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty-note'));
   assert.match(textOfNode(otherNotes[1], other.runtime.run),
-    /不会被记录。 其他会话还有 31 个工作智能体，可在全局面板查看。$/);
+    /只在该 CLI 自己的会话里。 其他会话还有 31 个工作智能体，可在全局面板查看。$/);
   other.runtime.unmount();
 
   // The sentence lands at the end of the second line, and a large store is
@@ -2547,6 +2547,79 @@ test('the empty work tab names the dispatch tools and counts workers left in oth
   assert.match(globalText, /还没有结算回传。/);
   assert.doesNotMatch(globalText, /本会话还没有通过 Agent Hub 派发的工作。/);
   assert.equal(global.nodes().some((node) => classesOfNode(node).includes('ah-team-empty-note')), false);
+  global.runtime.unmount();
+});
+
+test('the empty work tab explains CLI-native background subagents and reads the host diagnostic defensively', async () => {
+  const overviewFor = (extra = {}) => JSON.stringify({
+    ok: true, agents: [], workers: [], sessionWorkers: [], tasks: [], profiles: [],
+    activeProfileId: null, teamEnabled: false,
+    coordination: { messages: [], unread: 0 }, stats: { workerSessions: 0 },
+    ...extra,
+  });
+  const mountEmpty = async (overview, sessionId = 'session-host-diagnostic') => {
+    const runtime = hookRuntime();
+    const { probe } = probeClient(runtime.hooks, { respond: (url) => (
+      String(url).includes('/overview') ? overview : JSON.stringify({ ok: true })
+    ) });
+    runtime.mount(probe.TeamAction, { sessionId });
+    await flushAsync();
+    const nodes = () => walkTree(runtime.tree, runtime.run).nodes;
+    nodes().find((node) => classesOfNode(node).includes('ah-trigger'))[1].onClick();
+    return { runtime, nodes };
+  };
+  const notesOf = (view) => view.nodes().filter((node) => classesOfNode(node).includes('ah-team-empty-note'));
+
+  // The settled explanation now covers both invisible children and stays short.
+  const plain = await mountEmpty(overviewFor());
+  const plainNotes = notesOf(plain);
+  const dispatchLine = textOfNode(plainNotes[1], plain.runtime.run);
+  assert.match(dispatchLine, /CLI 自己起的后台子代理（例如 Claude Code 的 Agent\/Task 工具）也不会出现在这里，它们只在该 CLI 自己的会话里。/);
+  assert.ok(dispatchLine.length <= 260, `the dispatch explanation stays within 260 characters (was ${dispatchLine.length})`);
+  assert.doesNotMatch(dispatchLine, /本次没读到原生子会话目录/);
+  assert.equal(walkTree(plainNotes[1], plain.runtime.run).nodes.filter((node) => node[0] === 'br').length, 0,
+    'a missing diagnostic adds no line');
+  plain.runtime.unmount();
+
+  // A diagnostic that exists but is not `unavailable` is ignored as well.
+  for (const extra of [
+    { sessionHostSource: 'native' },
+    { sessionHostDiagnostic: { source: 'native', message: 'ENOENT native directory' } },
+    { nativeTeam: { sessionHostSource: 'catalog' } },
+  ]) {
+    const view = await mountEmpty(overviewFor(extra));
+    assert.doesNotMatch(textOfNode(view.runtime.tree, view.runtime.run), /本次没读到原生子会话目录/);
+    view.runtime.unmount();
+  }
+
+  // `unavailable`, by contrast, earns exactly one quiet line after the
+  // explanation; an internal error string never reaches the card.
+  const unavailable = await mountEmpty(overviewFor({
+    sessionHostDiagnostic: { source: 'unavailable', message: 'ENOENT /home/u/.claude/projects' },
+  }));
+  const unavailableText = textOfNode(unavailable.runtime.tree, unavailable.runtime.run);
+  assert.match(unavailableText, /本次没读到原生子会话目录。/);
+  assert.doesNotMatch(unavailableText, /ENOENT|\/home\/u/);
+  const unavailableNote = notesOf(unavailable)[1];
+  assert.match(textOfNode(unavailableNote, unavailable.runtime.run),
+    /只在该 CLI 自己的会话里。 本次没读到原生子会话目录。$/);
+  assert.equal(walkTree(unavailableNote, unavailable.runtime.run).nodes.filter((node) => node[0] === 'br').length, 1,
+    'the hint is one additional line inside the same card');
+  assert.ok(textOfNode(unavailableNote, unavailable.runtime.run).length <= 260,
+    'the note with the host hint stays within 260 characters');
+  assert.equal(notesOf(unavailable).length, 2, 'the hint does not add a third empty card line');
+  unavailable.runtime.unmount();
+
+  // The named field works directly too, and a global view has no session scope
+  // for the hint.
+  const direct = await mountEmpty(overviewFor({ sessionHostSource: 'unavailable' }));
+  assert.match(textOfNode(direct.runtime.tree, direct.runtime.run), /本次没读到原生子会话目录。/);
+  direct.runtime.unmount();
+  const nested = await mountEmpty(overviewFor({ nativeTeam: { sessionHostSource: 'unavailable', addresses: {} } }));
+  assert.match(textOfNode(nested.runtime.tree, nested.runtime.run), /本次没读到原生子会话目录。/);
+  nested.runtime.unmount();
+  const global = await mountEmpty(overviewFor({ sessionHostSource: 'unavailable' }), null);
+  assert.doesNotMatch(textOfNode(global.runtime.tree, global.runtime.run), /本次没读到原生子会话目录/);
   global.runtime.unmount();
 });
 
